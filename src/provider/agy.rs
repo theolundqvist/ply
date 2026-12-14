@@ -1,0 +1,312 @@
+use super::{Emit, Result, check, count, field, media, messages, pipe::Pipe, usage};
+use serde_json::{Value, json};
+use std::{
+    env,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+struct Acp<'a> {
+    pipe: Pipe<'a>,
+    next_id: u64,
+}
+
+impl Acp<'_> {
+    fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut on_update: impl FnMut(&mut Value) -> Result<()>,
+    ) -> Result<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut request = json!({"jsonrpc":"2.0","id":id,"method":method});
+        request["params"] = params;
+        self.pipe.send(&request)?;
+        drop(request);
+        while let Some(line) = self.pipe.line()? {
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            let mut packet: Value = serde_json::from_slice(line)
+                .map_err(|e| format!("invalid agy ACP packet during {method}: {e}"))?;
+            if let Some(incoming) = packet["method"].as_str() {
+                if incoming == "session/update" {
+                    on_update(&mut packet["params"])?;
+                } else if !packet["id"].is_null() {
+                    let mut reply = json!({"jsonrpc":"2.0","id":packet["id"]});
+                    if incoming == "session/request_permission" {
+                        let choice = packet["params"]["options"].as_array().and_then(|choices| {
+                            choices.iter().find(|c| {
+                                matches!(c["kind"].as_str(), Some("allow_once" | "allow_always"))
+                            })
+                        });
+                        let outcome = match choice {
+                            Some(c) => {
+                                json!({"outcome":"selected","optionId":field(c,"optionId")?})
+                            }
+                            None => json!({"outcome":"cancelled"}),
+                        };
+                        reply["result"] = json!({"outcome":outcome});
+                    } else {
+                        reply["error"] = json!({"code":-32601,"message":"Method not found"});
+                    }
+                    self.pipe.send(&reply)?;
+                }
+                continue;
+            }
+            if packet["id"] != id {
+                continue;
+            }
+            if let Some(error) = packet.get("error") {
+                let detail = error["data"]["message"]
+                    .as_str()
+                    .or_else(|| error["message"].as_str())
+                    .unwrap_or("unknown ACP error");
+                return Err(format!("agy {method} ({}): {detail}", error["code"]).into());
+            }
+            return Ok(packet["result"].take());
+        }
+        Err(format!("agy closed during {method}; check agy acp --login and CLI version").into())
+    }
+
+    fn configure(
+        &mut self,
+        session: &str,
+        options: &mut Value,
+        category: &str,
+        value: &str,
+    ) -> Result<()> {
+        let option = |options: &Value| {
+            options["configOptions"]
+                .as_array()
+                .and_then(|items| items.iter().position(|o| o["category"] == category))
+        };
+        let Some(index) = option(options) else {
+            if category == "mode" {
+                return Ok(());
+            }
+            return Err(format!("agy does not advertise {category} selection").into());
+        };
+        let current = &options["configOptions"][index];
+        if current["currentValue"] == value {
+            return Ok(());
+        }
+        *options = self.call(
+            "session/set_config_option",
+            json!({"sessionId":session,"configId":field(current,"id")?,"value":value}),
+            |_| Ok(()),
+        )?;
+        if !option(options).is_some_and(|i| options["configOptions"][i]["currentValue"] == value) {
+            return Err(format!("agy did not accept {category} {value}").into());
+        }
+        Ok(())
+    }
+}
+
+fn command(req: &Value) -> Result<Command> {
+    let home = crate::home();
+    let path = env::var_os("PATH").unwrap_or_default();
+    let bin = env::join_paths(std::iter::once(home.join("bin")).chain(env::split_paths(&path)))?;
+    let mut cmd = Command::new("agy");
+    cmd.args(["acp", "--stdio", "--dangerously-skip-permissions"])
+        .current_dir(field(req, "cwd")?)
+        .env("PLYWAKE_AGENT", field(req, "agent")?)
+        .env("PLYWAKE_HOME", home)
+        .env("PATH", bin)
+        .env_remove("PLYWAKE_DISPLAY_FILE");
+    if let Some(path) = req["display_file"].as_str() {
+        cmd.env("PLYWAKE_DISPLAY_FILE", path);
+    }
+    Ok(cmd)
+}
+
+fn prompt(req: &Value, resume: bool, cancel: &AtomicBool) -> Result<Value> {
+    let history = messages(req)?;
+    let start = if resume {
+        history
+            .len()
+            .saturating_sub(req["new_messages"].as_u64().unwrap_or(1) as usize)
+    } else {
+        0
+    };
+    let mut blocks = Vec::new();
+    for m in &history[start..] {
+        check(cancel)?;
+        let text = m["content"].as_str().unwrap_or_default();
+        match field(m, "role")? {
+            "user" => if !text.is_empty() { blocks.push(json!({"type":"text","text":text})); },
+            "assistant" => {
+                let mut history = format!("[Prior assistant response]\n{text}");
+                if let Some(calls) = m["calls"].as_array().filter(|calls| !calls.is_empty()) {
+                    history.push_str("\n[Prior tool calls]\n");
+                    history.push_str(&serde_json::to_string(calls)?);
+                }
+                blocks.push(json!({"type":"text","text":history}));
+            }
+            "tool" => blocks.push(json!({"type":"text", "text":format!("[Prior result for {} {}]\n{text}",field(m,"name")?,field(m,"id")?)})),
+            other => return Err(format!("unknown agy message role: {other}").into()),
+        }
+        if let Some(items) = m["media"].as_array() {
+            for item in items {
+                blocks.push(media(item, true, cancel)?);
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return Err("empty agy prompt".into());
+    }
+    Ok(Value::Array(blocks))
+}
+
+fn content(block: &Value, text: &mut String, emit: &mut Emit<'_>) -> Result<()> {
+    match field(block, "type")? {
+        "text" => {
+            let delta = block["text"].as_str().ok_or("invalid agy text delta")?;
+            text.push_str(delta);
+            emit("delta", delta, None)?;
+        }
+        "image" | "audio" => {
+            let media = json!({"mime":field(block,"mimeType")?,"data":field(block,"data")?});
+            emit("media", "Antigravity attachment", Some(&media))?;
+        }
+        "resource_link" => {
+            let uri = field(block, "uri")?;
+            let link =
+                json!({"mime":block["mimeType"],"uri":uri,"path":uri.strip_prefix("file://")});
+            emit("media", block["name"].as_str().unwrap_or(uri), Some(&link))?;
+        }
+        "resource" => {
+            let resource = &block["resource"];
+            if let Some(body) = resource["text"].as_str() {
+                text.push_str(body);
+                emit("delta", body, None)?;
+            } else {
+                let media = json!({"mime":resource["mimeType"],"data":field(resource,"blob")?,"uri":resource["uri"]});
+                emit("media", "Antigravity resource", Some(&media))?;
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+fn update(u: &mut Value, text: &mut String, emit: &mut Emit<'_>) -> Result<()> {
+    match u["sessionUpdate"].as_str() {
+        Some("agent_message_chunk") => content(&u["content"], text, emit)?,
+        Some("tool_call" | "tool_call_update") => {
+            if let Some(obj) = u.as_object_mut() {
+                obj.remove("_meta");
+            }
+            let title = u["title"]
+                .as_str()
+                .or_else(|| u["name"].as_str())
+                .or_else(|| u["toolCallId"].as_str())
+                .unwrap_or("Antigravity tool");
+            if u["sessionUpdate"] == "tool_call" {
+                emit("tool_call", title, Some(u))?;
+            }
+            if matches!(u["status"].as_str(), Some("completed" | "failed")) {
+                emit("tool_result", title, Some(u))?;
+            } else if u["sessionUpdate"] == "tool_call_update" {
+                emit("activity", title, Some(u))?;
+            }
+        }
+        Some("plan") => emit("activity", "Antigravity plan", Some(u))?,
+        Some("usage_update") => emit("activity", "Context usage", Some(u))?,
+        _ => (),
+    }
+    Ok(())
+}
+
+fn token_counts(u: &Value) -> Value {
+    let cached = count(&u["cachedReadTokens"]);
+    let write = count(&u["cachedWriteTokens"]);
+    let reasoning = count(&u["thoughtTokens"]);
+    let mut input = count(&u["inputTokens"]);
+    let mut output = count(&u["outputTokens"]);
+    let extra = count(&u["totalTokens"]).saturating_sub(input + output);
+    // Some ACP servers include cache reads and/or thought tokens in their buckets.
+    if extra == cached + write || extra == cached + write + reasoning {
+        input += cached + write;
+    }
+    if count(&u["totalTokens"]) == input + output + reasoning {
+        output += reasoning;
+    }
+    json!({"input":input,"output":output,"cached":cached,"cache_write":write,"reasoning":reasoning})
+}
+
+pub(super) fn turn(req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
+    let existing = req["session"].as_str().filter(|id| !id.is_empty());
+    let mut client = Acp {
+        pipe: Pipe::spawn(&mut command(req)?, cancel)?,
+        next_id: 0,
+    };
+    let init = client.call("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"plywake","version":env!("CARGO_PKG_VERSION")}}), |_| Ok(()))?;
+    let caps = &init["agentCapabilities"];
+    if init["protocolVersion"] != 1
+        || caps["_meta"]["antigravity"]["systemPrompt"]["append"] != true
+    {
+        return Err("upgrade agy: ACP v1 systemPrompt.append is required".into());
+    }
+    let agent = field(req, "agent")?;
+    let append = format!(
+        "Plywake launched this Antigravity session as agent {agent}. Use only the terminal command runner to run Plywake's shell and CLI tools. Do not use Antigravity's other native tools, subagents, MCP servers, scheduling, file editors or browser. Use Plywake for those operations.\n{}",
+        req["system"].as_str().unwrap_or_default()
+    );
+    let mut open = json!({"cwd":field(req,"cwd")?,"mcpServers":[],"_meta":{"antigravity":{"systemPrompt":{"append":append}}}});
+    let method = if let Some(id) = existing {
+        open["sessionId"] = id.into();
+        if caps["sessionCapabilities"]["resume"].is_object() {
+            "session/resume"
+        } else if caps["loadSession"] == true {
+            "session/load"
+        } else {
+            return Err("agy does not support session resumption".into());
+        }
+    } else {
+        "session/new"
+    };
+    let mut opened = client.call(method, open, |_| Ok(()))?;
+    let session = match existing {
+        Some(id) => id.to_owned(),
+        None => field(&opened, "sessionId")?.to_owned(),
+    };
+    if existing.is_none() {
+        emit("session", &session, None)?;
+    }
+    client.configure(&session, &mut opened, "mode", "default")?;
+    client.configure(&session, &mut opened, "model", "gemini-4-neon")?;
+    client.configure(
+        &session,
+        &mut opened,
+        "thought_level",
+        field(req, "effort")?,
+    )?;
+    let mut params = json!({"sessionId":session});
+    params["prompt"] = prompt(req, existing.is_some(), cancel)?;
+    let mut text = String::new();
+    let response = client.call("session/prompt", params, |params| {
+        if params["sessionId"] == session {
+            update(&mut params["update"], &mut text, emit)?;
+        }
+        Ok(())
+    });
+    if cancel.load(Ordering::Relaxed) || response.is_err() {
+        client.pipe.interrupt(
+            &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}),
+        );
+        check(cancel)?;
+    }
+    let response = response?;
+    client.pipe.finish("agy acp")?;
+    let mut answer = json!({"role":"assistant","calls":[],"session":session});
+    answer["content"] = Value::String(text);
+    if response["usage"].is_object() {
+        usage(&mut answer, token_counts(&response["usage"]), emit)?;
+    }
+    match field(&response, "stopReason")? {
+        "end_turn" | "refusal" => Ok(answer),
+        reason => Err(format!("agy turn stopped: {reason}").into()),
+    }
+}

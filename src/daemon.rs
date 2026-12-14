@@ -1,0 +1,314 @@
+use crate::*;
+use rusqlite::TransactionBehavior;
+use std::{
+    collections::HashMap,
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+};
+
+static ACTIVE: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = LazyLock::new(Default::default);
+static CHANGE: Condvar = Condvar::new();
+static REVISION: Mutex<u64> = Mutex::new(0);
+static STOP: AtomicBool = AtomicBool::new(false);
+static WORK: AtomicU64 = AtomicU64::new(1);
+extern "C" fn shutdown(_: i32) {
+    STOP.store(true, Ordering::Relaxed)
+}
+pub fn wake() {
+    *REVISION.lock().unwrap() += 1;
+    CHANGE.notify_all();
+}
+pub fn dispatch() {
+    WORK.fetch_add(1, Ordering::Release);
+    wake();
+}
+pub fn cancel(id: &str) {
+    if let Some(token) = ACTIVE.lock().unwrap().get(id) {
+        token.store(true, Ordering::Release)
+    }
+}
+fn changed(rev: u64, duration: Duration) {
+    drop(
+        CHANGE
+            .wait_timeout_while(REVISION.lock().unwrap(), duration, |n| {
+                *n == rev && !STOP.load(Ordering::Relaxed)
+            })
+            .unwrap(),
+    );
+}
+pub fn wait(c: &Connection, id: &str) -> Result<Value> {
+    loop {
+        let rev = *REVISION.lock().unwrap();
+        let (state,busy):(String,bool)=c.query_row("SELECT state, EXISTS(SELECT 1 FROM inbox WHERE agent=?1 AND state IN ('running','pending')) FROM agents WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        if !busy {
+            return Ok(json!({"id":id,"state":state}));
+        }
+        if STOP.load(Ordering::Relaxed) {
+            return Err("server stopping".into());
+        }
+        changed(rev, Duration::from_secs(2));
+    }
+}
+fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) -> Result<()> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let delivery = if state == "idle" { "done" } else { state };
+    tx.execute(
+        "UPDATE inbox SET state=? WHERE seq=? AND state='running'",
+        (delivery, seq),
+    )?;
+    tx.execute("UPDATE agents SET state=?,updated=?,attention=max(attention,?) WHERE id=? AND state='running'",params![state,now(),state!="idle",agent])?;
+    let end = emit(
+        &tx,
+        agent,
+        if state == "error" { "error" } else { "end" },
+        detail,
+        Some(&json!({"seq":seq,"state":state})),
+    )?;
+    let mut s =
+        tx.prepare("DELETE FROM subscriptions WHERE target=? AND after_seq<? RETURNING owner")?;
+    let owners = s
+        .query_map((agent, end), |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(s);
+    for owner in owners {
+        let title: String =
+            tx.query_row("SELECT title FROM agents WHERE id=?", [agent], |r| r.get(0))?;
+        enqueue(
+            &tx,
+            &owner,
+            &format!("{title} ({agent}) finished: {state}. Read with agent logs {agent}"),
+            "queue",
+            &format!("finish:{end}:{owner}"),
+            Some(agent),
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+fn run_turn(agent: String, seq: i64, cancel: Arc<AtomicBool>) {
+    let result = std::panic::catch_unwind(|| runtime::run(&agent, seq, &cancel))
+        .unwrap_or_else(|_| Err("agent turn panicked".into()));
+    let (state, detail) = if cancel.load(Ordering::Acquire) {
+        ("interrupted", "Stopped".into())
+    } else {
+        match result {
+            Ok(()) => ("idle", String::new()),
+            Err(e) => ("error", e.to_string()),
+        }
+    };
+    if let Err(e) = db().and_then(|mut c| finish(&mut c, &agent, seq, state, &detail)) {
+        eprintln!("finalizing {agent}: {e}");
+        STOP.store(true, Ordering::Release);
+    }
+    ACTIVE.lock().unwrap().remove(&agent);
+    dispatch();
+}
+fn start_pending(c: &mut Connection) -> Result<()> {
+    let mut stmt=c.prepare_cached("SELECT i.agent FROM inbox i JOIN agents a ON a.id=i.agent WHERE i.state='pending' AND a.state NOT IN ('running','killed','killing') GROUP BY i.agent ORDER BY min(i.seq)")?;
+    let agents = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for agent in agents {
+        if STOP.load(Ordering::Relaxed) {
+            break;
+        }
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(seq)=tx.query_row("SELECT seq FROM inbox WHERE agent=? AND state='pending' ORDER BY (mode='interrupt') DESC,seq LIMIT 1",[&agent],|r|r.get::<_,i64>(0)).optional()? else{continue};
+        if tx.execute("UPDATE agents SET state='running',updated=? WHERE id=? AND state NOT IN ('running','killed','killing')",(now(),&agent))?==0{continue}
+        tx.execute("UPDATE inbox SET state='running' WHERE seq=?", [seq])?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut active = ACTIVE.lock().unwrap();
+        if active.contains_key(&agent) {
+            continue;
+        }
+        tx.commit()?;
+        active.insert(agent.clone(), cancel.clone());
+        drop(active);
+        let name = agent.clone();
+        if let Err(e) = thread::Builder::new()
+            .name(format!("turn-{seq}"))
+            .spawn(move || run_turn(name, seq, cancel))
+        {
+            ACTIVE.lock().unwrap().remove(&agent);
+            finish(c, &agent, seq, "error", &e.to_string())?;
+        }
+    }
+    Ok(())
+}
+fn recover(c: &mut Connection) -> Result<()> {
+    let mut stmt = c.prepare("SELECT agent,seq FROM inbox WHERE state='running'")?;
+    let interrupted = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for (agent, seq) in interrupted {
+        finish(
+            c,
+            &agent,
+            seq,
+            "interrupted",
+            "Daemon stopped mid-turn. Check command effects before continuing.",
+        )?;
+    }
+    jobs::recover()?;
+    let mut s = c.prepare("SELECT id FROM agents WHERE state='killing'")?;
+    for id in s.query_map([], |r| r.get::<_, String>(0))? {
+        agents::finish_kill(c, &id?)?;
+    }
+    Ok(())
+}
+pub fn reply(result: Result<Value>) -> Value {
+    let mut map = serde_json::Map::new();
+    match result {
+        Ok(v) => map.insert("ok".into(), v),
+        Err(e) => map.insert("error".into(), e.to_string().into()),
+    };
+    Value::Object(map)
+}
+fn request(c: &mut Connection, mut q: Value) -> Result<Value> {
+    let args: Vec<String> = if q["args"].is_null() {
+        vec![]
+    } else {
+        serde_json::from_value(q["args"].take())?
+    };
+    match q["op"].as_str() {
+        Some("hello") => Ok(
+            json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
+        ),
+        Some("upload" | "media") => media::transfer(&q),
+        Some("mcp") => hub::handle(&args),
+        Some("job") => {
+            if matches!(
+                args.first().map(String::as_str),
+                Some("attach" | "__supervise")
+            ) || args.iter().any(|a| matches!(a.as_str(), "--follow" | "-f"))
+            {
+                return Err("interactive job commands require a terminal".into());
+            }
+            jobs::cli(&args)
+        }
+        Some("events") => {
+            let cursor = q["cursor"].as_i64().unwrap_or_default();
+            let agent = q["agent"].as_str();
+            let rev = *REVISION.lock().unwrap();
+            let read = || {
+                if let Some(id) = agent {
+                    agents::rows(
+                        c,
+                        "SELECT seq,agent,kind,body,time,data FROM events WHERE agent=? AND seq>? ORDER BY seq LIMIT 200",
+                        (id, cursor),
+                    )
+                } else {
+                    agents::rows(
+                        c,
+                        "SELECT seq,agent,kind,time FROM events WHERE seq>? ORDER BY seq LIMIT 500",
+                        [cursor],
+                    )
+                }
+            };
+            let rows = read()?;
+            if rows.as_array().is_some_and(Vec::is_empty) && q["wait"] == true {
+                changed(rev, Duration::from_secs(20));
+                read()
+            } else {
+                Ok(rows)
+            }
+        }
+        _ => agents::handle(c, &q, &args),
+    }
+}
+fn connection(s: UnixStream) -> Result<()> {
+    let mut c = db()?;
+    let mut r = BufReader::new(&s);
+    let mut line = String::new();
+    let mut out = io::BufWriter::new(&s);
+    while r.read_line(&mut line)? != 0 {
+        let result = serde_json::from_str(&line)
+            .map_err(Into::into)
+            .and_then(|q| request(&mut c, q));
+        serde_json::to_writer(&mut out, &reply(result))?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        line.clear();
+    }
+    Ok(())
+}
+pub fn serve() -> Result<()> {
+    let lock = fs::File::create(home().join("instance.lock"))?;
+    lock.try_lock()
+        .map_err(|_| "another Plywake daemon owns this home")?;
+    let socket = home().join("server.sock");
+    if socket.exists() {
+        fs::remove_file(&socket)?;
+    }
+    let listener = UnixListener::bind(&socket)?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    let mut c = db()?;
+    recover(&mut c)?;
+    // Install process-wide settings before creating any threads.
+    unsafe {
+        libc::signal(libc::SIGTERM, shutdown as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, shutdown as *const () as libc::sighandler_t);
+    }
+    thread::Builder::new()
+        .name("requests".into())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(s) => {
+                        if let Err(e) =
+                            thread::Builder::new().name("client".into()).spawn(move || {
+                                if let Err(e) = connection(s) {
+                                    eprintln!("client: {e}")
+                                }
+                            })
+                        {
+                            eprintln!("accept: {e}")
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("listen: {e}");
+                        break;
+                    }
+                }
+            }
+            STOP.store(true, Ordering::Release);
+            wake();
+        })?;
+    let mut seen = 0;
+    let mut check = std::time::Instant::now();
+    let mut next = 0;
+    while !STOP.load(Ordering::Relaxed) {
+        let rev = *REVISION.lock().unwrap();
+        let pending = WORK.load(Ordering::Acquire);
+        let due = now() >= next;
+        let tick = std::time::Instant::now() >= check;
+        if due || tick || pending != seen {
+            next = schedule::fire(&mut c)?;
+            start_pending(&mut c)?;
+            seen = pending;
+            check = std::time::Instant::now() + Duration::from_secs(1);
+        }
+        changed(
+            rev,
+            Duration::from_millis(next.saturating_sub(now()).clamp(1, 500) as u64),
+        );
+    }
+    fs::remove_file(socket)?;
+    for token in ACTIVE.lock().unwrap().values() {
+        token.store(true, Ordering::Release)
+    }
+    wake();
+    hub::shutdown();
+    while !ACTIVE.lock().unwrap().is_empty() {
+        let rev = *REVISION.lock().unwrap();
+        changed(rev, Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}

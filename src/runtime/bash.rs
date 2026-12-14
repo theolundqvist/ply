@@ -1,0 +1,381 @@
+use super::DisplayFile;
+use crate::{Result, emit, home};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+pub(super) fn schema() -> Value {
+    json!({
+        "name":"shell", "strict":true,
+        "description":"Run one or more fresh Bash commands (-eo pipefail). Each timeout is in seconds; 0 means no timeout. Sequential by default, stopping on failure. Set parallel only for independent commands. Results preserve input order.",
+        "parameters":{
+            "type":"object", "additionalProperties":false, "required":["commands","parallel"],
+            "properties":{
+                "commands":{"type":"array","minItems":1,"items":{
+                    "type":"object","additionalProperties":false,"required":["command","timeout"],
+                    "properties":{"command":{"type":"string"},"timeout":{"type":"number","minimum":0}}
+                }},
+                "parallel":{"type":"boolean"}
+            }
+        }
+    })
+}
+
+pub(super) struct Batch<'a> {
+    pub db: &'a Connection,
+    pub agent: &'a str,
+    pub cwd: &'a Path,
+    pub cancel: &'a AtomicBool,
+    pub id: &'a str,
+}
+
+struct Stream {
+    pipe: Option<std::fs::File>,
+    bytes: Vec<u8>,
+    sent: usize,
+}
+
+impl Stream {
+    fn open(pipe: impl Into<std::os::fd::OwnedFd>) -> io::Result<Self> {
+        let fd: std::os::fd::OwnedFd = pipe.into();
+        let file = std::fs::File::from(fd);
+        let fd = file.as_raw_fd();
+        // The child's write end is a different open file description.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            pipe: Some(file),
+            bytes: Vec::new(),
+            sent: 0,
+        })
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        if let Some(pipe) = &mut self.pipe {
+            match pipe.read(buf) {
+                Ok(0) => self.pipe = None,
+                Ok(n) => self.bytes.extend_from_slice(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(
+        &mut self,
+        batch: &Batch<'_>,
+        index: usize,
+        stream: &str,
+        final_chunk: bool,
+    ) -> Result<()> {
+        let pending = &self.bytes[self.sent..];
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let count = match std::str::from_utf8(pending) {
+            Err(e) if !final_chunk && e.error_len().is_none() => e.valid_up_to(),
+            _ => pending.len(),
+        };
+        if count > 0 {
+            emit(
+                batch.db,
+                batch.agent,
+                "output",
+                &String::from_utf8_lossy(&pending[..count]),
+                Some(&json!({"id":batch.id,"index":index,"stream":stream})),
+            )?;
+            self.sent += count;
+        }
+        Ok(())
+    }
+
+    fn take(&mut self) -> String {
+        String::from_utf8(std::mem::take(&mut self.bytes))
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+}
+
+struct Process(Child);
+
+impl Process {
+    fn exited(&self) -> io::Result<bool> {
+        // WNOWAIT pins the leader PID until there can be no more group signals.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                self.0.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) == -1
+            {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                return Err(err);
+            }
+            Ok(info.si_pid() != 0)
+        }
+    }
+
+    fn terminate(&self) {
+        unsafe {
+            libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            self.terminate();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+struct Running {
+    process: Process,
+    index: usize,
+    start: Instant,
+    last: Instant,
+    timeout: Option<Duration>,
+    streams: [Stream; 2],
+    display: DisplayFile,
+}
+
+impl Running {
+    fn spawn(
+        batch: &Batch<'_>,
+        index: usize,
+        command: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Self> {
+        let display = DisplayFile::new()?;
+        let start = Instant::now();
+        let mut cmd = Command::new("bash");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let bin = home().join("bin");
+        if std::env::split_paths(&path).next().as_ref() != Some(&bin) {
+            cmd.env(
+                "PATH",
+                std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?,
+            );
+        }
+        cmd.args(["-eo", "pipefail", "-c", command])
+            .current_dir(batch.cwd)
+            .process_group(0)
+            .env("PLYWAKE_AGENT", batch.agent)
+            .env("PLYWAKE_HOME", home())
+            .env("PLYWAKE_DISPLAY_FILE", &display.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let parent = libc::getpid();
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                Ok(())
+            });
+        }
+        let mut process = Process(cmd.spawn()?);
+        let streams = [
+            Stream::open(process.0.stdout.take().unwrap())?,
+            Stream::open(process.0.stderr.take().unwrap())?,
+        ];
+        Ok(Self {
+            process,
+            index,
+            start,
+            last: start,
+            timeout,
+            streams,
+            display,
+        })
+    }
+
+    fn tick(
+        &mut self,
+        batch: &Batch<'_>,
+        buf: &mut [u8],
+        media: &mut Vec<Value>,
+    ) -> Result<Option<Value>> {
+        let reason = if self.process.exited()? {
+            Some("exited")
+        } else if batch.cancel.load(Ordering::Relaxed) {
+            Some("interrupted")
+        } else if self.timeout.is_some_and(|t| self.start.elapsed() >= t) {
+            Some("timed_out")
+        } else {
+            None
+        };
+        if reason.is_some() {
+            // A background descendant may keep a pipe open. Managed jobs run in their own session.
+            self.process.terminate();
+        }
+        let flush = reason.is_some() || self.last.elapsed() >= Duration::from_millis(50);
+        for (stream, name) in self.streams.iter_mut().zip(["stdout", "stderr"]) {
+            loop {
+                let len = stream.bytes.len();
+                stream.read(buf)?;
+                if reason.is_none() || len == stream.bytes.len() {
+                    break;
+                }
+            }
+            if flush {
+                stream.flush(batch, self.index, name, reason.is_some())?;
+            }
+        }
+        if flush {
+            self.last = Instant::now();
+        }
+        let Some(reason) = reason else {
+            return Ok(None);
+        };
+        let status = self.process.0.wait()?;
+        let mut result = json!({"index":self.index,"status":reason,"exit":status.code(),"signal":status.signal(),"elapsed_ms":self.start.elapsed().as_millis()});
+        result["stdout"] = Value::String(self.streams[0].take());
+        result["stderr"] = Value::String(self.streams[1].take());
+        let before = media.len();
+        self.display.collect(batch.db, batch.agent, media)?;
+        if media.len() > before {
+            result["images"] = json!(before..media.len());
+        }
+        Ok(Some(result))
+    }
+}
+
+fn specification(item: &Value) -> Result<(&str, Option<Duration>)> {
+    let cmd = item["command"].as_str().ok_or("command must be a string")?;
+    let timeout = match item.get("timeout") {
+        None => None,
+        Some(value) => {
+            let seconds = value
+                .as_f64()
+                .ok_or("timeout must be a number in seconds")?;
+            if seconds == 0.0 {
+                None
+            } else {
+                Some(Duration::try_from_secs_f64(seconds)?)
+            }
+        }
+    };
+    Ok((cmd, timeout))
+}
+
+impl Batch<'_> {
+    pub fn run(&self, args: &Value, media: &mut Vec<Value>) -> Result<Value> {
+        let parallel = match args.get("parallel") {
+            Some(v) => v.as_bool().ok_or("parallel must be boolean")?,
+            None => false,
+        };
+        let commands = match args.get("commands") {
+            Some(v) => v
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or("commands must be a nonempty array")?
+                .as_slice(),
+            None => std::slice::from_ref(args),
+        };
+        let specs = commands
+            .iter()
+            .map(specification)
+            .collect::<Result<Vec<_>>>()?;
+        let mut results = Vec::with_capacity(specs.len());
+        let mut running = Vec::new();
+        let mut fds = Vec::new();
+        let mut buf = [0; 65536];
+        let mut failed = false;
+        for (index, (command, timeout)) in specs.into_iter().enumerate() {
+            if self.cancel.load(Ordering::Relaxed) || (failed && !parallel) {
+                results.push(json!({"index":index,"status":"skipped","exit":null,"signal":null,"stderr":"","stdout":""}));
+                failed = true;
+            } else {
+                emit(
+                    self.db,
+                    self.agent,
+                    "shell",
+                    command,
+                    Some(
+                        &json!({"id":self.id,"index":index,"parallel":parallel,"timeout":timeout.map_or(0.0, |t| t.as_secs_f64())}),
+                    ),
+                )?;
+                match Running::spawn(self, index, command, timeout) {
+                    Ok(child) => {
+                        running.push(child);
+                        results.push(Value::Null);
+                    }
+                    Err(err) => {
+                        failed = true;
+                        results.push(json!({"index":index,"status":"spawn_error","exit":null,"signal":null,"stderr":err.to_string(),"stdout":""}));
+                    }
+                }
+            }
+            if parallel && index + 1 < commands.len() {
+                continue;
+            }
+            while !running.is_empty() {
+                fds.clear();
+                let mut wait = Duration::from_millis(30);
+                for child in &running {
+                    if let Some(timeout) = child.timeout {
+                        wait = wait.min(timeout.saturating_sub(child.start.elapsed()));
+                    }
+                    for stream in &child.streams {
+                        if let Some(file) = &stream.pipe {
+                            fds.push(libc::pollfd {
+                                fd: file.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            });
+                        }
+                    }
+                }
+                if fds.is_empty() {
+                    wait = wait.min(Duration::from_millis(2));
+                }
+                if unsafe {
+                    libc::poll(
+                        fds.as_mut_ptr(),
+                        fds.len() as libc::nfds_t,
+                        wait.as_millis() as i32,
+                    )
+                } < 0
+                {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(err.into());
+                    }
+                }
+                for pos in (0..running.len()).rev() {
+                    if let Some(res) = running[pos].tick(self, &mut buf, media)? {
+                        failed |= res["exit"] != 0 || res["status"] != "exited";
+                        results[running.swap_remove(pos).index] = res;
+                    }
+                }
+            }
+        }
+        let mut value = json!({"isError":failed});
+        value["results"] = Value::Array(results);
+        Ok(value)
+    }
+}

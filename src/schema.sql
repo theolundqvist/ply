@@ -1,0 +1,46 @@
+CREATE TABLE IF NOT EXISTS agents(
+ id TEXT PRIMARY KEY, title TEXT NOT NULL, cwd TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
+ parent TEXT, creator TEXT, state TEXT NOT NULL DEFAULT 'idle', status TEXT NOT NULL DEFAULT '',
+ title_source TEXT NOT NULL DEFAULT 'manual', attention INTEGER NOT NULL DEFAULT 0,
+ source TEXT, external_id TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+ UNIQUE(source,external_id)
+);
+CREATE INDEX IF NOT EXISTS by_parent ON agents(parent,updated DESC);
+CREATE INDEX IF NOT EXISTS by_creator ON agents(creator,updated DESC);
+CREATE INDEX IF NOT EXISTS by_activity ON agents(updated DESC);
+CREATE INDEX IF NOT EXISTS agent_title ON agents(title COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS events(
+ seq INTEGER PRIMARY KEY, agent TEXT NOT NULL REFERENCES agents(id), kind TEXT NOT NULL, body TEXT NOT NULL,
+ data TEXT, time INTEGER NOT NULL, key TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS transcript ON events(agent,seq);
+CREATE INDEX IF NOT EXISTS activity ON events(agent,seq) WHERE kind IN ('user','assistant','shell','tool_call','error');
+CREATE VIEW IF NOT EXISTS searchable AS SELECT seq,body FROM events WHERE kind IN ('user','assistant','shell','tool_call') AND body<>'';
+CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(body,content='searchable',content_rowid='seq',tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS index_event AFTER INSERT ON events WHEN new.kind IN ('user','assistant','shell','tool_call') AND new.body<>'' BEGIN
+ INSERT INTO search(rowid,body) VALUES(new.seq,new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS unindex_event AFTER DELETE ON events WHEN old.kind IN ('user','assistant','shell','tool_call') AND old.body<>'' BEGIN
+ INSERT INTO search(search,rowid,body) VALUES('delete',old.seq,old.body);
+END;
+CREATE TRIGGER IF NOT EXISTS reindex_event AFTER UPDATE OF body,kind ON events BEGIN
+ INSERT INTO search(search,rowid,body) SELECT 'delete',old.seq,old.body WHERE old.kind IN ('user','assistant','shell','tool_call') AND old.body<>'';
+ INSERT INTO search(rowid,body) SELECT new.seq,new.body WHERE new.kind IN ('user','assistant','shell','tool_call') AND new.body<>'';
+END;
+CREATE TABLE IF NOT EXISTS inbox(seq INTEGER PRIMARY KEY REFERENCES events(seq),agent TEXT NOT NULL,mode TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending');
+CREATE INDEX IF NOT EXISTS awaiting ON inbox(agent,state,seq);
+CREATE INDEX IF NOT EXISTS pending ON inbox(seq) WHERE state='pending';
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS automations(
+ id TEXT PRIMARY KEY, creator TEXT, owner TEXT, target TEXT, cwd TEXT NOT NULL,
+ model TEXT NOT NULL, effort TEXT NOT NULL, prompt TEXT NOT NULL, cron TEXT,
+ interval_ms INTEGER, next INTEGER, enabled INTEGER NOT NULL DEFAULT 1, last INTEGER, error TEXT
+);
+CREATE INDEX IF NOT EXISTS due ON automations(next) WHERE enabled=1;
+CREATE INDEX IF NOT EXISTS schedules_by_creator ON automations(creator);
+CREATE INDEX IF NOT EXISTS schedules_by_owner ON automations(owner);
+CREATE TABLE IF NOT EXISTS subscriptions(
+ owner TEXT NOT NULL, target TEXT NOT NULL, after_seq INTEGER NOT NULL,
+ PRIMARY KEY(owner,target)
+);
+CREATE TABLE IF NOT EXISTS receipts(key TEXT PRIMARY KEY, request TEXT NOT NULL,response TEXT NOT NULL);

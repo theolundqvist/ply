@@ -1,0 +1,600 @@
+use crate::{daemon::cancel, *};
+use rusqlite::TransactionBehavior;
+
+pub(crate) struct Args {
+    pub words: Vec<String>,
+    pub flags: std::collections::BTreeMap<String, String>,
+}
+impl Args {
+    pub fn parse(raw: &[String]) -> Result<Self> {
+        let mut flags = std::collections::BTreeMap::new();
+        let mut words = vec![];
+        let mut iter = raw.iter();
+        while let Some(s) = iter.next() {
+            let flag = match s.as_str() {
+                "--" => {
+                    words.extend(iter.cloned());
+                    break;
+                }
+                "-m" => "model",
+                "-e" => "effort",
+                v if v.starts_with("--") => &v[2..],
+                _ => {
+                    words.push(s.clone());
+                    continue;
+                }
+            };
+            let v = match flag {
+                "steer" | "interrupt" | "queue" | "detach" | "attention" | "all" | "auto"
+                | "notify" | "mine" | "unread" => String::new(),
+                "key" | "title" | "by" | "agent" | "cron" | "every" | "at" | "kind" | "model"
+                | "effort" | "cwd" | "after" | "before" | "limit" | "offset" | "image"
+                | "enable" | "default" | "cursor" => iter
+                    .next()
+                    .ok_or_else(|| format!("missing value for {s}"))?
+                    .clone(),
+                _ => {
+                    return Err(
+                        format!("unknown option {s}; use -- before literal arguments").into(),
+                    );
+                }
+            };
+            if flags.insert(flag.to_string(), v).is_some() {
+                return Err(format!("duplicate option {s}").into());
+            }
+        }
+        Ok(Self { words, flags })
+    }
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.flags.get(key).map(String::as_str)
+    }
+    pub fn has(&self, key: &str) -> bool {
+        self.flags.contains_key(key)
+    }
+    fn number(&self, key: &str, default: i64) -> Result<i64> {
+        let n = self
+            .get(key)
+            .map(str::parse)
+            .transpose()?
+            .unwrap_or(default);
+        if n < 0 {
+            return Err(format!("negative {key}").into());
+        }
+        Ok(n)
+    }
+    pub fn text(&self, from: usize) -> Result<String> {
+        let s = self.words.get(from..).unwrap_or_default().join(" ");
+        if s.trim().is_empty() {
+            return Err("missing text".into());
+        }
+        Ok(s)
+    }
+    pub fn first(&self) -> Result<&str> {
+        Ok(self.words.first().ok_or("expected an agent or ID")?)
+    }
+    pub fn scope(
+        &self,
+        c: &Connection,
+        caller: Option<&str>,
+        global: bool,
+    ) -> Result<Option<String>> {
+        if self.has("by") {
+            return Ok(Some(resolve(c, self.get("by").unwrap())?));
+        }
+        if self.has("mine") {
+            return Ok(Some(caller.ok_or("--mine requires an agent")?.into()));
+        }
+        Ok(if global || self.has("all") {
+            None
+        } else {
+            caller.map(str::to_owned)
+        })
+    }
+}
+pub fn resolve(c: &Connection, x: &str) -> Result<String> {
+    if x.is_empty() {
+        return Err("empty identifier".into());
+    }
+    if let Some(id) = c
+        .query_row("SELECT id FROM agents WHERE id=?", [x], |r| r.get(0))
+        .optional()?
+    {
+        return Ok(id);
+    }
+    let mut ids = Vec::new();
+    if x.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut s = c.prepare_cached("SELECT id FROM agents WHERE id GLOB ? LIMIT 2")?;
+        ids = s
+            .query_map([format!("{x}*")], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    if ids.is_empty() {
+        let mut s =
+            c.prepare_cached("SELECT id FROM agents WHERE title=? COLLATE NOCASE LIMIT 2")?;
+        ids = s
+            .query_map([x], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    match ids.len() {
+        1 => Ok(ids.pop().unwrap()),
+        0 => Err(format!("agent not found: {x}").into()),
+        _ => Err(format!("ambiguous agent: {x}; use a longer ID").into()),
+    }
+}
+pub fn rows(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Value> {
+    let mut stmt = c.prepare_cached(sql)?;
+    let names = stmt
+        .column_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let mut rs = stmt.query(p)?;
+    let mut out = vec![];
+    while let Some(r) = rs.next()? {
+        let mut fields = serde_json::Map::new();
+        for (i, name) in names.iter().enumerate() {
+            use rusqlite::types::ValueRef as V;
+            let value = match r.get_ref(i)? {
+                V::Integer(n)
+                    if matches!(name.as_str(), "attention" | "enabled" | "detached" | "pty") =>
+                {
+                    (n != 0).into()
+                }
+                V::Integer(n) => n.into(),
+                V::Real(n) => n.into(),
+                V::Text(t) if name == "data" => serde_json::from_slice(t)?,
+                V::Text(t) => std::str::from_utf8(t)?.into(),
+                V::Null => Value::Null,
+                V::Blob(_) => return Err("unexpected binary column".into()),
+            };
+            fields.insert(name.clone(), value);
+        }
+        out.push(Value::Object(fields));
+    }
+    Ok(Value::Array(out))
+}
+const SUMMARY:&str="a.id,a.title,a.cwd,a.model,a.effort,a.parent,a.creator,a.state,a.status,a.attention,a.updated,a.created,a.source,
+ (SELECT count(*) FROM agents b WHERE b.parent=a.id AND b.state='running') running_children,
+ (SELECT count(*) FROM jobs j WHERE j.owner=a.id AND j.state IN ('starting','running')) running_jobs,
+ (SELECT count(*) FROM automations t WHERE t.owner=a.id AND t.enabled=1) automations,
+ (SELECT substr(body,1,240) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error') ORDER BY seq DESC LIMIT 1) activity";
+fn listing(c: &Connection, scope: Option<&str>, only: Option<&str>, a: &Args) -> Result<Value> {
+    let filter = if only.is_some() {
+        "a.id=?1"
+    } else if scope.is_some() {
+        "a.creator=?1"
+    } else {
+        "?1 IS NULL"
+    };
+    rows(
+        c,
+        &format!(
+            "SELECT {SUMMARY} FROM agents a WHERE {filter} {} ORDER BY updated DESC,id LIMIT ?2 OFFSET ?3",
+            if a.has("unread") {
+                "AND a.attention=1"
+            } else {
+                ""
+            }
+        ),
+        params![
+            only.or(scope),
+            a.number("limit", 100)?,
+            a.number("offset", 0)?
+        ],
+    )
+}
+fn search(c: &Connection, a: &Args, caller: Option<&str>) -> Result<Value> {
+    let q = a.text(0)?;
+    let scope = a.scope(c, caller, true)?;
+    let kind = a.get("kind").unwrap_or("");
+    if !matches!(kind, "" | "title" | "user" | "assistant" | "tool_call") {
+        return Err("search kind must be title, user, assistant or tool_call".into());
+    }
+    let long = q.chars().nth(2).is_some();
+    let mut sql = String::from(
+        "SELECT id,title,state,updated,NULL seq,'title' kind,title snippet FROM agents WHERE (?1 IS NULL OR creator=?1) AND ?2 IN ('','title') AND instr(lower(title),lower(?3))>0",
+    );
+    if kind != "title" {
+        sql.push_str(" UNION ALL SELECT a.id,a.title,a.state,a.updated,e.seq,CASE WHEN e.kind='shell' THEN 'tool_call' ELSE e.kind END,");
+        if long {
+            sql.push_str("snippet(search,0,'','','…',32) FROM search JOIN events e ON e.seq=search.rowid JOIN agents a ON a.id=e.agent WHERE search MATCH ?4")
+        } else {
+            sql.push_str("substr(e.body,max(1,instr(lower(e.body),lower(?3))-48),140) FROM searchable s JOIN events e ON e.seq=s.seq JOIN agents a ON a.id=e.agent WHERE instr(lower(e.body),lower(?3))>0")
+        }
+        sql.push_str(" AND (?1 IS NULL OR a.creator=?1) AND (?2='' OR e.kind=?2 OR (?2='tool_call' AND e.kind='shell'))");
+    }
+    sql.push_str(" ORDER BY updated DESC,seq DESC LIMIT ?5 OFFSET ?6");
+    rows(
+        c,
+        &sql,
+        params![
+            scope,
+            kind,
+            q,
+            format!("\"{}\"", q.replace('"', "\"\"")),
+            a.number("limit", 50)?,
+            a.number("offset", 0)?
+        ],
+    )
+}
+const MODELS: &str = "neon,astra,fable,opus,sol";
+fn setting(c: &Connection, key: &str, default: &str) -> Result<String> {
+    Ok(
+        c.query_row("SELECT value FROM settings WHERE key=?", [key], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .unwrap_or_else(|| default.into()),
+    )
+}
+fn models(c: &Connection, a: &Args) -> Result<Value> {
+    let enabled = a
+        .get("enable")
+        .map(str::to_owned)
+        .unwrap_or(setting(c, "enabled", MODELS)?);
+    let selected = a
+        .get("default")
+        .map(str::to_owned)
+        .unwrap_or(setting(c, "default", "astra")?);
+    let list = enabled.split(',').collect::<Vec<_>>();
+    if !list.contains(&selected.as_str())
+        || list.iter().any(|m| !MODELS.split(',').any(|s| s == *m))
+    {
+        return Err("select a default from enabled models: neon,astra,fable,opus,sol".into());
+    }
+    if a.has("enable") || a.has("default") {
+        c.execute(
+            "INSERT OR REPLACE INTO settings VALUES ('enabled',?),('default',?)",
+            (&enabled, &selected),
+        )?;
+    }
+    Ok(
+        json!({"enabled":list,"default":selected,"models":{"neon":"Gemini 4 Neon","astra":"GPT-6.3 Astra","sol":"GPT-6.2 Sol","opus":"Claude Opus 5.5","fable":"Claude Fable 5.2"}}),
+    )
+}
+pub fn selection(c: &Connection, a: &Args, explicit: bool) -> Result<(String, String)> {
+    if explicit && (!a.has("model") || !a.has("effort")) {
+        return Err("specify both -m MODEL and -e EFFORT for every subagent".into());
+    }
+    let model = match a.get("model") {
+        Some(m) => m.into(),
+        None => setting(c, "default", "astra")?,
+    };
+    let effort = a.get("effort").unwrap_or("high");
+    if !setting(c, "enabled", MODELS)?
+        .split(',')
+        .any(|m| m == model)
+    {
+        return Err(format!("model not enabled: {model}").into());
+    }
+    if !matches!(effort, "low" | "medium" | "high" | "xhigh") {
+        return Err("invalid effort".into());
+    }
+    Ok((model, effort.into()))
+}
+pub fn create(
+    c: &Connection,
+    creator: Option<&str>,
+    cwd: &str,
+    model: &str,
+    effort: &str,
+    title: Option<&str>,
+    detached: bool,
+) -> Result<String> {
+    if !std::path::Path::new(cwd).is_dir() {
+        return Err(format!("not a working directory: {cwd}").into());
+    }
+    let key = id();
+    let t = now();
+    let label = title
+        .unwrap_or_else(|| {
+            std::path::Path::new(cwd)
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or("WORKSPACE")
+        })
+        .trim();
+    if label.is_empty() {
+        return Err("empty title".into());
+    }
+    c.execute("INSERT INTO agents(id,title,title_source,cwd,model,effort,parent,creator,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",params![key,if title.is_none(){label.to_uppercase()}else{label.into()},if title.is_none(){"auto"}else{"manual"},cwd,model,effort,creator.filter(|_|!detached),creator,t,t])?;
+    Ok(key)
+}
+fn alive(c: &Connection, agent: &str) -> Result<()> {
+    if !c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND state NOT IN ('killing','killed'))",
+        [agent],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err("agent not active".into());
+    }
+    Ok(())
+}
+fn send(
+    c: &Connection,
+    target: &str,
+    text: &str,
+    caller: Option<&str>,
+    a: &Args,
+    key: &str,
+    req: &Value,
+) -> Result<Value> {
+    let mode = if a.has("interrupt") {
+        "interrupt"
+    } else if a.has("steer") {
+        "steer"
+    } else {
+        "queue"
+    };
+    let mut attachments = req["attachments"].as_array().cloned().unwrap_or_default();
+    if let Some(path) = a.get("image") {
+        let path = PathBuf::from(req["cwd"].as_str().unwrap_or(".")).join(path);
+        let mime = media::mime(&path);
+        if !matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            return Err("unsupported image type".into());
+        }
+        attachments.push(snapshot(&path, mime)?);
+    }
+    let seq = deliver(
+        c,
+        target,
+        text,
+        mode,
+        key,
+        json!({"mode":mode,"sender":caller,"attachments":attachments}),
+    )?;
+    Ok(json!({"id":target,"seq":seq,"key":key,"accepted":true}))
+}
+fn transcript(c: &Connection, id: &str, a: &Args) -> Result<Value> {
+    let order = if a.has("after") { "ASC" } else { "DESC" };
+    let mut log = rows(
+        c,
+        &format!(
+            "SELECT e.seq,e.kind,e.body,e.data,e.time,i.state delivery FROM events e LEFT JOIN inbox i ON e.seq=i.seq WHERE e.agent=? AND e.seq>? AND e.seq<? ORDER BY e.seq {order} LIMIT ?"
+        ),
+        params![
+            id,
+            a.number("after", 0)?,
+            a.number("before", i64::MAX)?,
+            a.number("limit", 100)?
+        ],
+    )?;
+    if order == "DESC" {
+        log.as_array_mut().unwrap().reverse();
+    }
+    Ok(log)
+}
+fn tree(c: &Connection, root: &str) -> Result<Value> {
+    rows(
+        c,
+        &format!(
+            "WITH RECURSIVE tree(id,depth) AS (SELECT ?1,0 UNION ALL SELECT a.id,t.depth+1 FROM agents a JOIN tree t ON a.parent=t.id) SELECT {SUMMARY},tree.depth FROM tree JOIN agents a ON a.id=tree.id ORDER BY depth,updated DESC"
+        ),
+        [root],
+    )
+}
+fn kill(c: &Connection, id: &str) -> Result<Vec<String>> {
+    let mut stmt=c.prepare("WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT a.id FROM agents a JOIN family ON a.parent=family.id) SELECT id FROM family")?;
+    let ids = stmt
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for target in &ids {
+        c.execute(
+            "UPDATE agents SET state='killing',updated=? WHERE id=?",
+            (now(), target),
+        )?;
+        c.execute(
+            "UPDATE inbox SET state='cancelled' WHERE agent=? AND state='pending'",
+            [target],
+        )?;
+        c.execute(
+            "UPDATE automations SET enabled=0 WHERE owner=? OR target=?",
+            (target, target),
+        )?;
+        c.execute("DELETE FROM subscriptions WHERE owner=?", [target])?;
+    }
+    Ok(ids)
+}
+pub fn finish_kill(c: &Connection, target: &str) -> Result<()> {
+    cancel(target);
+    jobs::stop_owned(target)?;
+    c.execute(
+        "UPDATE agents SET state='killed' WHERE id=? AND state='killing'",
+        [target],
+    )?;
+    Ok(())
+}
+pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Result<Value> {
+    let c = &*connection;
+    let op = req["op"].as_str().ok_or("missing operation")?;
+    let a = Args::parse(raw)?;
+    let caller = req["caller"].as_str();
+    let cwd = a.get("cwd").or(req["cwd"].as_str()).unwrap_or(".");
+    let target = || resolve(c, a.first()?);
+    match op {
+        "list" | "ls" => return listing(c, a.scope(c, caller, false)?.as_deref(), None, &a),
+        "search" => return search(c, &a, caller),
+        "tree" => {
+            return tree(
+                c,
+                &resolve(
+                    c,
+                    a.words
+                        .first()
+                        .map(String::as_str)
+                        .or(caller)
+                        .ok_or("expected root")?,
+                )?,
+            );
+        }
+        "logs" => return transcript(c, &target()?, &a),
+        "wait" => return daemon::wait(c, &target()?),
+        "show" => {
+            let id = target()?;
+            let mut v = listing(c, None, Some(&id), &Args::parse(&[])?)?;
+            let mut item = v[0].take();
+            item["children"] = rows(
+                c,
+                &format!("SELECT {SUMMARY} FROM agents a WHERE parent=? ORDER BY updated DESC"),
+                [&id],
+            )?;
+            item["jobs"] = rows(
+                c,
+                "SELECT id,state,command,pty,detached,owner,creator FROM jobs WHERE owner=?1 OR creator=?1 ORDER BY created DESC",
+                [&id],
+            )?;
+            item["schedules"] = rows(
+                c,
+                "SELECT * FROM automations WHERE creator=?1 OR target=?1",
+                [&id],
+            )?;
+            return Ok(item);
+        }
+        "automations" => return schedule::list(c, a.scope(c, caller, false)?.as_deref()),
+        "models" if a.flags.is_empty() => return models(c, &a),
+        _ => {}
+    }
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let c = &*tx;
+    let key = a.get("key").or(req["key"].as_str());
+    let stored = matches!(op, "send" | "spawn" | "fork" | "schedule");
+    let mut signature = String::new();
+    if stored {
+        let key = key.ok_or("mutation requires a stable key")?;
+        signature = json!([op, caller, raw, cwd, req["attachments"]]).to_string();
+        if let Some((matches, response)) = c
+            .query_row(
+                "SELECT request=?, response FROM receipts WHERE key=?",
+                (&signature, key),
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            if !matches {
+                return Err("request key conflict".into());
+            }
+            return Ok(serde_json::from_str(&response)?);
+        }
+    }
+    if let Some(owner) = caller {
+        alive(c, owner)?;
+    }
+    let target = || resolve(c, a.first()?);
+    let mut killed = vec![];
+    let mut interrupt = None;
+    let result = match op {
+        "models" => models(c, &a)?,
+        "spawn" => {
+            let (model, effort) = selection(c, &a, caller.is_some())?;
+            let id = create(
+                c,
+                caller,
+                cwd,
+                &model,
+                &effort,
+                a.get("title"),
+                a.has("detach"),
+            )?;
+            if a.has("notify") {
+                subscribe(c, caller.ok_or("--notify requires a parent")?, &id)?;
+            }
+            if a.words.is_empty() {
+                json!({"id":id})
+            } else {
+                send(c, &id, &a.text(0)?, caller, &a, key.unwrap(), req)?
+            }
+        }
+        "send" => {
+            let id = target()?;
+            if a.has("interrupt") {
+                interrupt = Some(id.clone());
+            }
+            send(c, &id, &a.text(1)?, caller, &a, key.unwrap(), req)?
+        }
+        "watch" => {
+            let id = target()?;
+            let owner = caller.ok_or("watch requires caller")?;
+            if owner == id {
+                return Err("cannot watch yourself".into());
+            }
+            subscribe(c, owner, &id)?;
+            json!({"watching":id})
+        }
+        "stop" => {
+            let id = target()?;
+            interrupt = Some(id.clone());
+            json!({"stopping":id})
+        }
+        "kill" => {
+            killed = kill(c, &target()?)?;
+            json!({"killed":killed})
+        }
+        "resume" => {
+            let id = target()?;
+            if c.execute("UPDATE agents SET state='idle',updated=? WHERE id=? AND state IN ('killed','error','interrupted') AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=? AND state='running')",params![now(),id,id])?==0{return Err("not stopped or cleanup still running".into())}
+            json!({"id":id})
+        }
+        "detach" => {
+            let id = target()?;
+            c.execute("UPDATE agents SET parent=NULL WHERE id=?", [&id])?;
+            json!({"id":id})
+        }
+        "model" => {
+            let id = target()?;
+            let (m, e) = selection(c, &a, true)?;
+            if c.execute(
+                "UPDATE agents SET model=?,effort=? WHERE id=? AND state!='running'",
+                (&m, &e, &id),
+            )? == 0
+            {
+                return Err("wait for current turn to finish".into());
+            }
+            json!({"id":id,"model":m,"effort":e})
+        }
+        "title" | "status" => {
+            let id = resolve(c, a.get("agent").or(caller).ok_or("supply --agent ID")?)?;
+            let text = a.text(0)?;
+            if op == "title" {
+                c.execute("UPDATE agents SET title=?,title_source='manual',updated=? WHERE id=? AND (NOT ? OR title_source='auto')",params![text.trim(),now(),id,a.has("auto")])?;
+            } else {
+                c.execute(
+                    "UPDATE agents SET status=?,attention=?,updated=? WHERE id=?",
+                    params![text, a.has("attention"), now(), id],
+                )?;
+            }
+            json!({"id":id})
+        }
+        "fork" => {
+            let src = target()?;
+            let id = id();
+            let title = a.get("title");
+            c.execute("INSERT INTO agents(id,title,cwd,model,effort,parent,creator,created,updated) SELECT ?,coalesce(?,title||' FORK'),cwd,model,effort,?,?,?,? FROM agents WHERE id=?",params![id,title,caller,caller,now(),now(),src])?;
+            runtime::fork(c, &src, &id)?;
+            json!({"id":id})
+        }
+        "schedule" | "pause" | "enable" | "unschedule" => schedule::change(c, op, &a, caller, cwd)?,
+        _ => return Err(format!("unknown operation: {op}").into()),
+    };
+    if stored {
+        c.execute(
+            "INSERT INTO receipts VALUES(?,?,?)",
+            params![key, signature, result.to_string()],
+        )?;
+    }
+    if let Some(id) = interrupt {
+        cancel(&id);
+    }
+    tx.commit()?;
+    for id in killed {
+        finish_kill(connection, &id)?;
+    }
+    daemon::dispatch();
+    Ok(result)
+}
+fn subscribe(c: &Connection, owner: &str, target: &str) -> Result<()> {
+    c.execute("INSERT OR REPLACE INTO subscriptions(owner,target,after_seq) VALUES(?,?,coalesce((SELECT max(seq) FROM events WHERE agent=?),0))",(owner,target,target))?;
+    Ok(())
+}

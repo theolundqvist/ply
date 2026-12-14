@@ -1,0 +1,287 @@
+use super::{Emit, Result, check, count, field, media, messages, pipe::Pipe, usage};
+use serde_json::{Value, json, to_writer};
+use std::{
+    collections::HashSet, env, ffi::OsString, path::PathBuf, process::Command,
+    sync::atomic::AtomicBool,
+};
+
+// The gateway owns provider auth and wire translation. curl expands only the gateway
+// bearer from its file: neither the request JSON nor the process arguments contain it.
+fn gateway() -> Result<Command> {
+    let url = env::var("PLYWAKE_GATEWAY_URL").unwrap_or_else(|_| "http://127.0.0.1:4000".into());
+    let token = if let Some(path) = env::var_os("PLYWAKE_GATEWAY_TOKEN_FILE") {
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    } else {
+        let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
+        let profile = env::var("OMP_PROFILE")
+            .or_else(|_| env::var("PI_PROFILE"))
+            .unwrap_or_default();
+        let profile = profile.trim();
+        let resolve = |mut root: PathBuf| -> Result<Option<PathBuf>> {
+            if !matches!(profile, "" | "default") {
+                root.push("profiles");
+                root.push(profile);
+            }
+            root.push("auth-gateway.token");
+            Ok(root.try_exists()?.then_some(root))
+        };
+        if let Some(dir) = env::var_os("PI_CONFIG_DIR").filter(|p| !p.is_empty()) {
+            resolve(home.join(dir))?
+        } else {
+            let config = env::var_os("XDG_CONFIG_HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            match resolve(config.join("omp"))? {
+                Some(path) => Some(path),
+                None => resolve(home.join(".omp"))?,
+            }
+        }
+    };
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "--disable",
+        "--silent",
+        "--no-buffer",
+        "--globoff",
+        "--proto",
+        "=http,https",
+        "--header",
+        "Content-Type: application/json",
+        "--header",
+        "Accept: text/event-stream",
+        "--header",
+        "Expect:",
+        "--user-agent",
+        concat!("plywake/", env!("CARGO_PKG_VERSION")),
+    ]);
+    if let Some(token) = token {
+        let mut variable = OsString::from("gateway@");
+        variable.push(token);
+        cmd.arg("--variable")
+            .arg(variable)
+            .args(["--expand-header", "Authorization: Bearer {{gateway:trim}}"]);
+    }
+    cmd.args([
+        "--data-binary",
+        "@-",
+        "--write-out",
+        "\nplywake-http:%{http_code}:%{errormsg}\n",
+        "--url",
+    ])
+    .arg(format!("{}/v1/pi/stream", url.trim_end_matches('/')));
+    Ok(cmd)
+}
+
+fn history(m: &Value, model: &str, cancel: &AtomicBool) -> Result<Value> {
+    let role = field(m, "role")?;
+    let mut blocks = Vec::new();
+    if let Some(text) = m["content"].as_str().filter(|s| !s.is_empty()) {
+        blocks.push(json!({"type":"text", "text":text}));
+    }
+    if let Some(items) = m["media"].as_array() {
+        for item in items {
+            blocks.push(media(item, false, cancel)?);
+        }
+    }
+    let mut message = match role {
+        "user" => json!({"role":"user"}),
+        "tool" => {
+            json!({"role":"toolResult", "toolName":field(m,"name")?,"toolCallId":field(m,"id")?,"isError":m["isError"] == true})
+        }
+        "assistant" => {
+            // Imported or cross-harness history may not have a canonical pi message.
+            if let Some(calls) = m["calls"].as_array() {
+                for call in calls {
+                    blocks.push(json!({"type":"toolCall","id":field(call,"id")?,"name":field(call,"name")?,"arguments":call["arguments"]}));
+                }
+            }
+            let (provider, id) = model.split_once('/').unwrap();
+            json!({"role":"assistant", "api":if provider == "anthropic" { "anthropic-messages" } else { "openai-codex-responses" },
+                "provider":provider, "model":id, "stopReason":if m["calls"].as_array().is_some_and(|c| !c.is_empty()) {"toolUse"} else {"stop"},
+                "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}})
+        }
+        _ => return Err(format!("unsupported provider message: {role}").into()),
+    };
+    message["timestamp"] = m["timestamp"].as_i64().unwrap_or_else(crate::now).into();
+    message["content"] = Value::Array(blocks);
+    Ok(message)
+}
+
+fn request(model: &str, req: &Value, cancel: &AtomicBool) -> Result<Vec<u8>> {
+    let agent = field(req, "agent")?;
+    let options =
+        json!({"sessionId":agent,"promptCacheKey":agent,"reasoning":field(req,"effort")?});
+    // Serialize each message independently to avoid cloning native history or retaining
+    // a second copy of every attachment while building the request.
+    let mut buf = Vec::new();
+    buf.extend_from_slice(br#"{"stream":true,"modelId":"#);
+    to_writer(&mut buf, model)?;
+    buf.extend_from_slice(br#", "options":"#);
+    to_writer(&mut buf, &options)?;
+    buf.extend_from_slice(br#", "context":{"systemPrompt":["#);
+    to_writer(&mut buf, req["system"].as_str().unwrap_or_default())?;
+    buf.extend_from_slice(br#"],"tools":"#);
+    to_writer(
+        &mut buf,
+        req["tools"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    )?;
+    buf.extend_from_slice(br#", "messages":["#);
+    for (i, m) in messages(req)?.iter().enumerate() {
+        check(cancel)?;
+        if i != 0 {
+            buf.push(b',');
+        }
+        let native = &m["native"];
+        if m["role"] == "assistant" && native["role"] == "assistant" && native["content"].is_array()
+        {
+            to_writer(&mut buf, native)?;
+        } else {
+            to_writer(&mut buf, &history(m, model, cancel)?)?;
+        }
+    }
+    buf.extend_from_slice(b"]}}");
+    Ok(buf)
+}
+
+fn failure(event: &Value) -> String {
+    let err = &event["error"];
+    [
+        &err["errorMessage"],
+        &err["message"],
+        err,
+        &event["errorMessage"],
+        &event["reason"],
+    ]
+    .into_iter()
+    .find_map(Value::as_str)
+    .unwrap_or("unknown provider error")
+    .to_owned()
+}
+
+fn answer(message: Value, streamed: usize, emit: &mut Emit<'_>) -> Result<Value> {
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    let mut ids = HashSet::new();
+    let mut images = 0;
+    for block in message["content"]
+        .as_array()
+        .ok_or("missing gateway assistant content")?
+    {
+        match field(block, "type")? {
+            "text" => text.push_str(block["text"].as_str().ok_or("invalid gateway text block")?),
+            "toolCall" => {
+                let id = field(block, "id")?;
+                if !ids.insert(id) {
+                    return Err(format!("duplicate tool call id: {id}").into());
+                }
+                if !block["arguments"].is_object() {
+                    return Err("invalid gateway tool arguments".into());
+                }
+                calls.push(
+                    json!({"id":id,"name":field(block,"name")?,"arguments":block["arguments"]}),
+                );
+            }
+            "image" => {
+                let image = json!({"mime":field(block,"mimeType")?, "data":field(block,"data")?});
+                emit("media", "Assistant image", Some(&image))?;
+                images += 1;
+            }
+            _ => (), // Preserve signed and provider-specific content only in native history.
+        }
+    }
+    if let Some(tail) = text.get(streamed..).filter(|s| !s.is_empty()) {
+        emit("delta", tail, None)?;
+    }
+    let mut result = json!({"role":"assistant"});
+    let u = &message["usage"];
+    if u.is_object() {
+        let cached = count(&u["cacheRead"]);
+        let write = count(&u["cacheWrite"]);
+        usage(
+            &mut result,
+            json!({"input":count(&u["input"]) + cached + write,"cached":cached,"cache_write":write,"output":count(&u["output"]),"reasoning":count(&u["reasoningTokens"])}),
+            emit,
+        )?;
+    }
+    match message["stopReason"].as_str() {
+        Some("length") => return Err("gateway response reached the model output limit".into()),
+        Some("error" | "aborted") => return Err(failure(&message).into()),
+        Some("toolUse") if calls.is_empty() => {
+            return Err("gateway omitted requested tool calls".into());
+        }
+        _ => (),
+    }
+    if text.is_empty() && calls.is_empty() && images == 0 {
+        return Err("empty gateway response".into());
+    }
+    result["content"] = Value::String(text);
+    result["calls"] = Value::Array(calls);
+    result["native"] = message;
+    Ok(result)
+}
+
+pub(super) fn turn(
+    model: &str,
+    req: &Value,
+    cancel: &AtomicBool,
+    emit: &mut Emit<'_>,
+) -> Result<Value> {
+    let body = request(model, req, cancel)?;
+    let mut pipe = Pipe::spawn(&mut gateway()?, cancel)?;
+    pipe.post(body);
+    let mut streamed = 0;
+    let mut message = None;
+    let mut error = None;
+    while let Some(line) = pipe.line()? {
+        let line = line.trim_ascii();
+        if line.is_empty() || line.starts_with(b":") {
+            continue;
+        }
+        if let Some(info) = line.strip_prefix(b"plywake-http:") {
+            let info = std::str::from_utf8(info)?;
+            let (code, detail) = info.split_once(':').ok_or("invalid gateway HTTP status")?;
+            if code != "200" || !detail.is_empty() {
+                return Err(format!(
+                    "OMP auth-gateway HTTP {code}: {}",
+                    error.as_deref().unwrap_or(detail)
+                )
+                .into());
+            }
+            continue;
+        }
+        let Some(data) = line.strip_prefix(b"data:") else {
+            if let Ok(v) = serde_json::from_slice::<Value>(line) {
+                error = Some(failure(&v));
+            }
+            continue;
+        };
+        let data = data.trim_ascii();
+        if data == b"[DONE]" {
+            break;
+        }
+        let mut event: Value = serde_json::from_slice(data)?;
+        match field(&event, "type")? {
+            "text_delta" => {
+                let delta = event["delta"].as_str().ok_or("invalid gateway delta")?;
+                emit("delta", delta, None)?;
+                streamed += delta.len();
+            }
+            "done" => message = Some(event["message"].take()),
+            "error" => return Err(format!("OMP auth-gateway: {}", failure(&event)).into()),
+            _ => (),
+        }
+    }
+    pipe.finish("curl (OMP auth-gateway; requires curl 8.3+ for bearer files)")?;
+    if let Some(error) = error {
+        return Err(format!("OMP auth-gateway: {error}").into());
+    }
+    answer(
+        message.ok_or("gateway stream closed before completion")?,
+        streamed,
+        emit,
+    )
+}

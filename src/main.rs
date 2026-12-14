@@ -1,0 +1,314 @@
+mod agents;
+mod daemon;
+mod hub;
+mod import;
+mod jobs;
+mod media;
+mod provider;
+mod runtime;
+mod schedule;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, symlink},
+        net::UnixStream,
+    },
+    path::PathBuf,
+    sync::LazyLock,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
+fn home() -> PathBuf {
+    static HOME: LazyLock<PathBuf> = LazyLock::new(|| {
+        env::var_os("PLYWAKE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env::var_os("HOME").expect("HOME missing")).join(".plywake")
+            })
+    });
+    HOME.clone()
+}
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+fn id() -> String {
+    static RANDOM: LazyLock<fs::File> = LazyLock::new(|| fs::File::open("/dev/urandom").unwrap());
+    let mut bytes = [0; 16];
+    (&*RANDOM).read_exact(&mut bytes).unwrap();
+    format!("{:032x}", u128::from_be_bytes(bytes))
+}
+fn db() -> Result<Connection> {
+    let c = Connection::open(home().join("sessions.db"))?;
+    c.busy_timeout(Duration::from_secs(10))?;
+    c.execute_batch("PRAGMA foreign_keys=ON;PRAGMA synchronous=FULL;PRAGMA temp_store=MEMORY;")?;
+    Ok(c)
+}
+fn init() -> Result<()> {
+    let bin = home().join("bin");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&bin)?;
+    let exe = env::current_exe()?;
+    for name in ["plywake", "agent", "context", "job", "display", "mcp"] {
+        let link = bin.join(name);
+        if fs::read_link(&link).ok().as_ref() != Some(&exe) {
+            if link.exists() && !link.is_symlink() {
+                return Err(format!("{} already exists", link.display()).into());
+            }
+            let temp = bin.join(id());
+            symlink(&exe, &temp)?;
+            fs::rename(temp, link)?;
+        }
+    }
+    let c = db()?;
+    c.execute_batch("PRAGMA journal_mode=WAL;")?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    jobs::init(&c)?;
+    Ok(())
+}
+fn emit(c: &Connection, agent: &str, kind: &str, body: &str, data: Option<&Value>) -> Result<i64> {
+    let tx = if c.is_autocommit() {
+        Some(c.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let t = now();
+    c.prepare_cached("INSERT INTO events(agent,kind,body,data,time) VALUES(?,?,?,?,?)")?
+        .execute(params![agent, kind, body, data.map(Value::to_string), t])?;
+    let seq = c.last_insert_rowid();
+    c.prepare_cached("UPDATE agents SET updated=? WHERE id=?")?
+        .execute((t, agent))?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+        daemon::wake();
+    }
+    Ok(seq)
+}
+fn enqueue(
+    c: &Connection,
+    agent: &str,
+    body: &str,
+    mode: &str,
+    key: &str,
+    sender: Option<&str>,
+) -> Result<i64> {
+    deliver(
+        c,
+        agent,
+        body,
+        mode,
+        key,
+        json!({"sender":sender,"mode":mode}),
+    )
+}
+fn deliver(
+    c: &Connection,
+    agent: &str,
+    body: &str,
+    mode: &str,
+    key: &str,
+    data: Value,
+) -> Result<i64> {
+    if !matches!(mode, "queue" | "steer" | "interrupt") || key.is_empty() {
+        return Err("invalid delivery mode or key".into());
+    }
+    let tx = if c.is_autocommit() {
+        Some(rusqlite::Transaction::new_unchecked(
+            c,
+            rusqlite::TransactionBehavior::Immediate,
+        )?)
+    } else {
+        None
+    };
+    let encoded = data.to_string();
+    if let Some((seq, same)) = c
+        .query_row(
+            "SELECT seq,agent=? AND body=? AND data=? FROM events WHERE key=?",
+            params![agent, body, encoded, key],
+            |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?
+    {
+        return if same {
+            Ok(seq)
+        } else {
+            Err("delivery key already used for a different message".into())
+        };
+    }
+    let t = now();
+    if c.execute(
+        "UPDATE agents SET updated=?,attention=0 WHERE id=? AND state NOT IN ('killed','killing')",
+        (t, agent),
+    )? == 0
+    {
+        return Err("unknown or killed agent".into());
+    }
+    c.execute(
+        "INSERT INTO events(agent,kind,body,data,time,key) VALUES(?,'user',?,?,?,?)",
+        params![agent, body, encoded, t, key],
+    )?;
+    let seq = c.last_insert_rowid();
+    c.execute(
+        "INSERT INTO inbox(seq,agent,mode) VALUES(?,?,?)",
+        (seq, agent, mode),
+    )?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+        daemon::dispatch();
+    }
+    Ok(seq)
+}
+fn rpc(request: &Value) -> Result<Value> {
+    let mut s = UnixStream::connect(home().join("server.sock"))
+        .map_err(|e| format!("Plywake daemon: {e}; start with plywake serve"))?;
+    let mut bytes = serde_json::to_vec(request)?;
+    bytes.push(b'\n');
+    s.write_all(&bytes)?;
+    let mut reply = String::new();
+    BufReader::new(s).read_line(&mut reply)?;
+    let mut v: Value = serde_json::from_str(&reply)?;
+    if let Some(e) = v["error"].as_str() {
+        return Err(e.to_owned().into());
+    }
+    Ok(v["ok"].take())
+}
+fn snapshot(path: &std::path::Path, mime: &str) -> Result<Value> {
+    let dir = home().join("media");
+    fs::create_dir_all(&dir)?;
+    let mut dest = dir.join(id());
+    if let Some(ext) = path.extension() {
+        dest.set_extension(ext);
+    }
+    fs::copy(path, &dest)?;
+    Ok(json!({"path":dest,"source":path,"mime":mime}))
+}
+fn display(args: &[String]) -> Result<Value> {
+    if args.is_empty() {
+        return Err("display FILE ...".into());
+    }
+    let mut items = Vec::new();
+    for arg in args {
+        let path = fs::canonicalize(arg)?;
+        if !path.is_file() {
+            return Err("expected a file".into());
+        }
+        let item = snapshot(&path, media::mime(&path))?;
+        if let Some(out) = env::var_os("PLYWAKE_DISPLAY_FILE") {
+            let mut file = fs::OpenOptions::new().append(true).create(true).open(out)?;
+            file.write_all(format!("{item}\n").as_bytes())?;
+        } else if let Ok(agent) = env::var("PLYWAKE_AGENT") {
+            emit(&db()?, &agent, "media", "", Some(&item))?;
+        }
+        items.push(item);
+    }
+    Ok(Value::Array(items))
+}
+const HELP: &str = r#"plywake serve | init | bridge | rpc JSON | import [all|omp|agy] [PATH]
+plywake models [--enable astra,opus,... --default astra]
+agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [PROMPT]
+agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
+agent search QUERY [--by ID] [--kind user|assistant|tool_call|title] [--limit N] [--offset N]
+agent logs ID [--after SEQ|--before SEQ] [--limit N] | wait ID | watch ID
+agent send ID TEXT [--steer|--interrupt|--queue] [--key KEY] [--image FILE]
+agent stop ID | kill ID | resume ID | detach ID | fork ID [--title TITLE]
+agent title [--agent ID] TITLE | status [--agent ID] TEXT [--attention] | model ID -m MODEL -e EFFORT
+agent schedule (--cron 'M H D M W'|--every 15m|--at EPOCH_MS) (--agent ID|-m MODEL -e EFFORT) PROMPT
+agent automations [--all|--by ID] | pause ID | enable ID | unschedule ID
+job run|pty|list|read|input|resize|attach|logs|wait|stop|detach|status
+context list|read|drop|replace|restore|meter | display FILE ... | mcp [SERVICE [TOOL [JSON|--help]]]
+Models: neon astra sol fable opus. Effort: low medium high xhigh. Use -- before literal arguments.
+Board: vb read CHANNEL | vb post CHANNEL TEXT | vb reply THREAD TEXT"#;
+fn run() -> Result<Value> {
+    let mut a = env::args();
+    let exe = a.next().unwrap();
+    let mut args: Vec<_> = a.collect();
+    if let Some(name @ ("agent" | "job" | "context" | "mcp" | "display")) = exe.rsplit('/').next() {
+        args.insert(0, name.into());
+    }
+    if args.first().is_some_and(|s| s == "agent") {
+        args.remove(0);
+    }
+    let Some((op, rest)) = args.split_first() else {
+        return Ok(HELP.into());
+    };
+    match op.as_str() {
+        "help" | "--help" | "-h" => Ok(HELP.into()),
+        "init" => {
+            init()?;
+            Ok(json!({"home":home(),"bin":home().join("bin")}))
+        }
+        "serve" => {
+            init()?;
+            let paths = env::var_os("PATH").unwrap_or_default();
+            let path = env::join_paths(
+                std::iter::once(home().join("bin")).chain(env::split_paths(&paths)),
+            )?;
+            // Before the first worker starts, give every descendant the same CLI and absolute state directory.
+            unsafe {
+                env::set_var("PATH", path);
+                env::set_var("PLYWAKE_HOME", fs::canonicalize(home())?);
+            }
+            daemon::serve()?;
+            Ok(Value::Null)
+        }
+        "bridge" => {
+            let mut socket = UnixStream::connect(home().join("server.sock"))?;
+            let mut reader = BufReader::new(socket.try_clone()?);
+            let mut out = io::stdout().lock();
+            let mut reply = Vec::new();
+            for line in io::stdin().lock().lines() {
+                let mut request = line?;
+                request.push('\n');
+                socket.write_all(request.as_bytes())?;
+                reply.clear();
+                if reader.read_until(b'\n', &mut reply)? == 0 {
+                    return Err("daemon disconnected".into());
+                }
+                out.write_all(&reply)?;
+                out.flush()?;
+            }
+            Ok(Value::Null)
+        }
+        "rpc" => rpc(&serde_json::from_str(
+            rest.first().ok_or("expected JSON request")?,
+        )?),
+        "job" => jobs::cli(rest),
+        "context" => runtime::context(rest),
+        "shell" => runtime::shell(rest),
+        "mcp" => hub::cli(rest),
+        "display" => display(rest),
+        "import" => {
+            if !home().join("sessions.db").exists() {
+                init()?;
+            }
+            import::run(rest)
+        }
+        _ => {
+            let mut q = json!({"op":op,"args":rest,"caller":env::var("PLYWAKE_AGENT").ok(),"cwd":env::current_dir()?});
+            if matches!(op.as_str(), "spawn" | "send" | "fork" | "schedule") {
+                q["key"] = id().into();
+            }
+            rpc(&q)
+        }
+    }
+}
+fn main() {
+    match run() {
+        Ok(Value::Null) => {}
+        Ok(Value::String(s)) => println!("{s}"),
+        Ok(v) => println!("{v}"),
+        Err(e) => {
+            eprintln!("plywake: {e}");
+            std::process::exit(1)
+        }
+    }
+}

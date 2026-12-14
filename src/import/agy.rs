@@ -1,0 +1,506 @@
+use super::*;
+use std::{
+    collections::{BTreeMap, HashSet},
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
+
+#[derive(Default)]
+struct Conversation {
+    cwd: String,
+    title: String,
+    parent: String,
+    agent: String,
+    updated: i64,
+    steps: Option<i64>,
+    file: Option<PathBuf>,
+}
+fn workspace(uri: &str) -> String {
+    let Some(uri) = uri.strip_prefix("file://") else {
+        return uri.to_owned();
+    };
+    let mut path = Vec::with_capacity(uri.len());
+    let mut bytes = uri.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let mut probe = bytes.clone();
+            if let (Some(a), Some(b)) = (
+                probe.next().and_then(|b| (b as char).to_digit(16)),
+                probe.next().and_then(|b| (b as char).to_digit(16)),
+            ) {
+                path.push((a * 16 + b) as u8);
+                bytes = probe;
+                continue;
+            }
+        }
+        path.push(b);
+    }
+    String::from_utf8_lossy(&path).into_owned()
+}
+fn summaries(path: &Path, items: &mut BTreeMap<String, Conversation>) -> Result<()> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut q=db.prepare("SELECT conversation_id,title,workspace_uris,parent_conversation_id,agent_name,step_count,CAST(round((julianday(last_modified_time)-2440587.5)*86400000) AS INTEGER) FROM conversation_summaries")?;
+    let mut rows = q.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let item = items.entry(id).or_default();
+        item.title = row.get(1)?;
+        let uris: Value = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+        item.cwd = workspace(uris[0].as_str().unwrap_or_default());
+        item.parent = row.get(3)?;
+        item.agent = row.get(4)?;
+        item.steps = row.get(5)?;
+        item.updated = row.get::<_, Option<i64>>(6)?.unwrap_or_default().max(0);
+    }
+    Ok(())
+}
+fn location(home: &Path, path: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
+    let Some(root) = path else {
+        return (home.join(".gemini/antigravity-cli"), None);
+    };
+    if root.is_file() {
+        let dir = root.parent().unwrap();
+        if root
+            .file_name()
+            .is_some_and(|x| x == "conversation_summaries.db")
+        {
+            return (dir.to_owned(), None);
+        }
+        return (
+            dir.parent().unwrap_or(dir).to_owned(),
+            Some(root.to_owned()),
+        );
+    }
+    if root.file_name().is_some_and(|x| x == "conversations") {
+        return (root.parent().unwrap().to_owned(), None);
+    }
+    for sub in [".gemini/antigravity-cli", "antigravity-cli", "agy"] {
+        let dir = root.join(sub);
+        if dir.is_dir() {
+            return (dir, None);
+        }
+    }
+    (root.to_owned(), None)
+}
+fn signature(c: &Conversation) -> Result<String> {
+    let mut s = format!("{:?}:{}", c.steps, c.updated);
+    if let Some(p) = &c.file {
+        s.push(':');
+        s.push_str(&stamp(p)?);
+        let wal = p.with_extension("db-wal");
+        if wal.try_exists()? && wal.metadata()?.len() != 0 {
+            s.push(':');
+            s.push_str(&stamp(&wal)?);
+        }
+    }
+    Ok(s)
+}
+
+pub(super) fn run(
+    store: &mut Store,
+    home: &Path,
+    path: Option<&Path>,
+    explicit: bool,
+) -> Result<()> {
+    let (root, single) = location(home, path);
+    let dir = root.join("conversations");
+    let summary = root.join("conversation_summaries.db");
+    if !dir.is_dir()
+        && !summary.is_file()
+        && single
+            .as_ref()
+            .is_none_or(|p| p.extension().is_none_or(|x| x != "db"))
+    {
+        if explicit || path.is_none() {
+            store
+                .report
+                .error(root.display(), "AGY conversation store not found");
+        }
+        return Ok(());
+    }
+    let mut items = BTreeMap::new();
+    if summary.is_file()
+        && let Err(e) = summaries(&summary, &mut items)
+    {
+        store.report.error(summary.display(), e);
+    }
+    if let Some(p) = &single {
+        let id = p
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .ok_or("expected an AGY conversation database")?;
+        items.retain(|key, _| key == id);
+        items.entry(id.into()).or_default().file = Some(p.clone());
+    } else if dir.is_dir() {
+        walk(&dir, &mut store.report, &mut |p, r| {
+            if p.extension().is_some_and(|x| x == "db") {
+                if let Some(id) = p.file_stem().and_then(|x| x.to_str()) {
+                    items.entry(id.into()).or_default().file = Some(p.to_owned());
+                } else {
+                    r.error(p.display(), "invalid conversation id");
+                }
+            }
+        });
+    }
+    let mut acp = match Acp::start(home, &root) {
+        Ok(a) => Some(a),
+        Err(e) => {
+            store.report.error(root.display(), e);
+            None
+        }
+    };
+    if let Some(client) = &mut acp
+        && let Err(e) = client.list(&store.db, &mut items, single.is_none())
+    {
+        store.report.error(root.display(), e);
+    }
+    if items.is_empty() {
+        store
+            .report
+            .error(root.display(), "no AGY conversations found");
+        return Ok(());
+    }
+    // ACP replays the whole transcript over stdio. Stage on disk so a slow load
+    // doesn't hold the writer lock or buffer the entire conversation in RAM.
+    store
+        .db
+        .execute_batch("CREATE TEMP TABLE replay(kind TEXT,body TEXT,data TEXT,time INTEGER)")?;
+    for (id, mut item) in items {
+        let key = format!("agy:{}:{id}", root.display());
+        let stamp = match signature(&item) {
+            Ok(s) => s,
+            Err(e) => {
+                store.report.error(&key, e);
+                continue;
+            }
+        };
+        if store.unchanged(&key, &stamp)? {
+            continue;
+        }
+        let meta = store.meta.get(&format!("agy:{id}"));
+        if item.cwd.is_empty()
+            && let Some(m) = meta
+        {
+            item.cwd.clone_from(&m.cwd);
+        }
+        if item.updated == 0 {
+            item.updated = item
+                .file
+                .as_deref()
+                .map_or_else(|| modified(&root), modified);
+        }
+        let mut replay = Replay::default();
+        let mut complete = true;
+        if item.steps != Some(0) {
+            let load = if let Some(client) = &mut acp {
+                let cwd = if Path::new(&item.cwd).is_dir() {
+                    Path::new(&item.cwd)
+                } else {
+                    home
+                };
+                let tx = store.db.unchecked_transaction()?;
+                tx.execute("DELETE FROM replay", [])?;
+                let result = client.load(&id, cwd, |update| replay.update(&tx, update));
+                if result.is_ok() {
+                    tx.commit()?;
+                }
+                result
+            } else {
+                Err("ACP unavailable".into())
+            };
+            match load {
+                Ok(result) if replay.events > 0 => {
+                    let current = text(&result["models"], "currentModelId");
+                    if !current.is_empty() {
+                        replay.model = current.to_owned();
+                    }
+                }
+                Ok(_) => {
+                    store.report.error(
+                        &key,
+                        "ACP returned no transcript for a nonempty or unindexed session",
+                    );
+                    complete = false;
+                }
+                Err(e) => {
+                    if e.is::<rusqlite::Error>() {
+                        return Err(e);
+                    }
+                    store.report.error(&key, e);
+                    complete = false;
+                }
+            }
+        }
+        let tx = store
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let created = replay.created.unwrap_or(item.updated);
+        let mut session = Session::start(&tx, "agy", &id, &item.cwd, created)?;
+        session.updated = item.updated;
+        session.title = if !item.title.is_empty() {
+            item.title
+        } else if !replay.title.is_empty() {
+            replay.title
+        } else {
+            item.agent
+        };
+        if !item.parent.is_empty() {
+            session.parent = format!("agy:{}", item.parent);
+        }
+        if !replay.model.is_empty() {
+            session.model = replay.model;
+        }
+        if complete {
+            if item.steps != Some(0) {
+                session.events=tx.prepare_cached("INSERT INTO events(agent,kind,body,data,time,key) SELECT ?1,kind,body,data,coalesce(time,?2),'i:'||?1||':agy:'||rowid FROM replay WHERE true ORDER BY rowid ON CONFLICT(key) DO NOTHING")?.execute(params![session.id,item.updated])? as u64;
+            }
+            remember(&tx, &key, &stamp)?;
+        }
+        let count = session.finish(&tx, "", meta)?;
+        tx.commit()?;
+        store.report.events += count;
+        store.report.sessions += 1;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Replay {
+    events: usize,
+    title: String,
+    created: Option<i64>,
+    model: String,
+}
+impl Replay {
+    fn update(&mut self, db: &Connection, v: &Value) -> Result<()> {
+        let kind = text(v, "sessionUpdate");
+        let content = &v["content"];
+        let time = timestamp(db, &v["timestamp"])?.or(timestamp(db, &v["_meta"]["timestamp"])?);
+        let mut insert = |kind: &str, body: &str, data: &Value| -> Result<()> {
+            if let Some(t) = time {
+                self.created = Some(self.created.map_or(t, |old| old.min(t)));
+            }
+            if kind == "user" && self.title.is_empty() {
+                self.title = title(body);
+            }
+            db.prepare_cached("INSERT INTO replay VALUES(?,?,?,?)")?
+                .execute(params![kind, body, data.to_string(), time])?;
+            self.events += 1;
+            Ok(())
+        };
+        match kind {
+            "user_message_chunk" | "agent_message_chunk" => {
+                let role = if kind == "user_message_chunk" {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let mut data = json!({"sessionUpdate":kind});
+                if text(content, "type") != "text" {
+                    data["content"] = content.clone();
+                }
+                insert(role, text(content, "text"), &data)?;
+            }
+            "tool_call" | "tool_call_update" => {
+                let name = text(v, "title");
+                let data = json!({"toolCallId":v["toolCallId"],"toolName":name,"kind":v["kind"],"status":v["status"]});
+                let input = &v["rawInput"];
+                if kind == "tool_call" || !input.is_null() {
+                    if input.is_null() {
+                        insert("tool_call", name, &data)?;
+                    } else {
+                        insert("tool_call", &format!("{name} {input}"), &data)?;
+                    }
+                }
+                let mut out = String::new();
+                if let Some(parts) = content.as_array() {
+                    for part in parts {
+                        if text(&part["content"], "type") == "text" {
+                            out.push_str(text(&part["content"], "text"));
+                        } else {
+                            out.push_str(&part.to_string());
+                        }
+                    }
+                }
+                if out.is_empty() && !v["rawOutput"].is_null() {
+                    if let Some(s) = v["rawOutput"].as_str() {
+                        out.push_str(s);
+                    } else {
+                        out = v["rawOutput"].to_string();
+                    }
+                }
+                if !out.is_empty() || matches!(text(v, "status"), "completed" | "failed") {
+                    insert("tool", &out, &data)?;
+                }
+            }
+            "current_model_update" => self.model = text(v, "currentModelId").into(),
+            "session_info_update" if !text(v, "title").is_empty() => {
+                self.title = text(v, "title").into()
+            }
+            "plan" => insert(
+                "plan",
+                &v["entries"].to_string(),
+                &json!({"sessionUpdate":kind}),
+            )?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+struct Acp {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    serial: u64,
+    close: bool,
+    buffer: Vec<u8>,
+}
+impl Acp {
+    fn start(home: &Path, root: &Path) -> Result<Self> {
+        let mut cmd = Command::new("agy");
+        cmd.args([
+            "acp",
+            "--stdio",
+            "--disable-telemetry",
+            "--include-default-customizations=false",
+        ]);
+        if root != home.join(".gemini/antigravity-cli") {
+            let parent = root.parent().ok_or("invalid AGY application directory")?;
+            cmd.arg("--gemini-dir")
+                .arg(parent.strip_prefix(home).unwrap_or(parent))
+                .arg("--app-data-dir")
+                .arg(root.file_name().unwrap());
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot start agy acp: {e}"))?;
+        let mut client = Self {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            serial: 0,
+            close: false,
+            buffer: Vec::new(),
+        };
+        let result=client.request("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"plywake","version":env!("CARGO_PKG_VERSION")}}),|_|Ok(()))?;
+        let caps = &result["agentCapabilities"];
+        client.close = caps["sessionCapabilities"].get("close").is_some();
+        Ok(client)
+    }
+    fn list(
+        &mut self,
+        db: &Connection,
+        items: &mut BTreeMap<String, Conversation>,
+        all: bool,
+    ) -> Result<()> {
+        let mut params = json!({});
+        let mut cursors = HashSet::new();
+        loop {
+            let v = self.request("session/list", params, |_| Ok(()))?;
+            for row in v["sessions"]
+                .as_array()
+                .ok_or("ACP session/list missing sessions")?
+            {
+                let id = text(row, "sessionId");
+                if id.is_empty() || (!all && !items.contains_key(id)) {
+                    continue;
+                }
+                let item = items.entry(id.into()).or_default();
+                if !text(row, "title").is_empty() {
+                    item.title = text(row, "title").into();
+                }
+                if !text(row, "cwd").is_empty() {
+                    item.cwd = text(row, "cwd").into();
+                }
+                item.updated = item
+                    .updated
+                    .max(timestamp(db, &row["updatedAt"])?.unwrap_or_default());
+                if item.parent.is_empty() {
+                    item.parent = text(row, "parentSessionId").into();
+                }
+            }
+            let cursor = text(&v, "nextCursor");
+            if cursor.is_empty() {
+                return Ok(());
+            }
+            if !cursors.insert(cursor.to_owned()) {
+                return Err("repeated ACP session/list cursor".into());
+            }
+            params = json!({"cursor":cursor});
+        }
+    }
+    fn load(
+        &mut self,
+        id: &str,
+        cwd: &Path,
+        mut update: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<Value> {
+        let result = self.request(
+            "session/load",
+            json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+            |p| {
+                if text(p, "sessionId") == id {
+                    update(&p["update"])?;
+                }
+                Ok(())
+            },
+        )?;
+        if self.close {
+            self.request("session/close", json!({"sessionId":id}), |_| Ok(()))?;
+        }
+        Ok(result)
+    }
+    fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut update: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<Value> {
+        self.serial += 1;
+        writeln!(
+            self.input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":self.serial,"method":method,"params":params})
+        )?;
+        loop {
+            self.buffer.clear();
+            if self.output.read_until(b'\n', &mut self.buffer)? == 0 {
+                return Err(format!("agy acp ended during {method}").into());
+            }
+            let mut v: Value = serde_json::from_slice(&self.buffer)?;
+            if let Some(m) = v["method"].as_str() {
+                if m == "session/update" {
+                    update(&v["params"])?;
+                }
+                if let Some(id) = v.get("id") {
+                    writeln!(
+                        self.input,
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"read-only import"}})
+                    )?;
+                }
+            } else if v["id"].as_u64() == Some(self.serial) {
+                if let Some(err) = v.get("error") {
+                    let code = err["code"].as_i64().unwrap_or_default();
+                    let reason = if code == -32000 {
+                        "; check agy login"
+                    } else {
+                        ""
+                    };
+                    return Err(format!("agy ACP {method} failed (code {code}{reason})").into());
+                }
+                return Ok(v["result"].take());
+            }
+        }
+    }
+}
+impl Drop for Acp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
