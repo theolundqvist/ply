@@ -74,6 +74,7 @@ pub(super) struct Imports {
     accepted: Vec<String>,
     grouped: bool,
     history: bool,
+    opened: bool,
 }
 
 impl Imports {
@@ -167,6 +168,9 @@ impl Preview {
             return None;
         }
         let i = &self.imports;
+        if !i.opened && !i.grouped && (i.status.scanning || !i.busy()) {
+            return None;
+        }
         if i.error.is_some() || !i.status.errors.is_empty() {
             Some("Import · Review")
         } else if i.busy() || matches!(i.request, Some("move" | "history" | "ack")) {
@@ -176,10 +180,9 @@ impl Preview {
         }
     }
     pub(super) fn show_import(&mut self, cx: &App) {
+        self.imports.opened = true;
         self.filter_import(cx);
-        if self.imports.error.is_none() {
-            self.import_request("status");
-        }
+        self.poll_import();
     }
     pub(super) fn recover_import(&mut self) {
         if !self.imports.accepted.is_empty() {
@@ -188,11 +191,7 @@ impl Preview {
         if !self.imports.grouped {
             self.imports.error = None;
         }
-        if self.importing() || self.imports.busy() {
-            self.import_request("status");
-        } else {
-            self.import_request("recover");
-        }
+        self.import_request("status");
     }
     pub(super) fn poll_import(&mut self) {
         let i = &self.imports;
@@ -222,10 +221,6 @@ impl Preview {
         }
         let mut q = json!({"op":"import","action":action});
         match action {
-            "recover" => {
-                q["action"] = "status".into();
-                q["recover"] = true.into();
-            }
             "move" if i.editable() && !i.selected.is_empty() => {
                 q["ids"] = i.sessions().map(|s| Value::from(s.id.as_str())).collect();
             }
@@ -328,9 +323,6 @@ impl Preview {
             }
         }
         self.refresh_filter(cx);
-        if action == "recover" && self.importing() {
-            self.import_request("status");
-        }
     }
     fn open_moved(&mut self, moved: Vec<Moved>, cx: &mut Context<Self>) {
         self.apply_name(cx);
