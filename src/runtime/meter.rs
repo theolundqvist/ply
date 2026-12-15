@@ -4,14 +4,26 @@ use std::{fs, io};
 
 pub(super) struct Meter {
     rates: Value,
-    last: Value,
-    totals: [u64; 5],
+    pub(super) last: Value,
+    totals: [Option<u64>; 5],
     cost: Option<f64>,
     started: i64,
     steps: usize,
 }
 
 const COUNTERS: [&str; 5] = ["input", "output", "cached", "cache_write", "reasoning"];
+
+// OMP 19.6.1 `models --json`, by the deployed provider, not the model name alone.
+pub(super) fn catalog(model: &str) -> Option<(u64, &'static str)> {
+    const CODEX: &str = "Codex subscription, no context surcharge. Only direct OpenAI API input above 272,000 tokens including cache costs 2× input/cache and 1.5× output";
+    match model {
+        "astra" => Some((922_000, CODEX)),
+        "sol" => Some((500_000, CODEX)),
+        "opus" | "fable" => Some((1_000_000, "Anthropic: no context surcharge listed")),
+        "neon" => Some((1_048_576, "Antigravity: no context surcharge listed")),
+        _ => None,
+    }
+}
 
 impl Meter {
     pub fn new() -> Self {
@@ -25,7 +37,7 @@ impl Meter {
         Self {
             rates,
             last: Value::Null,
-            totals: [0; 5],
+            totals: [Some(0); 5],
             cost: Some(0.0),
             started: now(),
             steps: 0,
@@ -37,26 +49,27 @@ impl Meter {
     }
 
     pub fn record(&mut self, usage: Value) {
-        let mut tokens = [0; 5];
-        for (i, key) in COUNTERS.iter().enumerate() {
-            tokens[i] = usage[*key].as_u64().unwrap_or_default();
-            self.totals[i] += tokens[i];
+        let tokens = COUNTERS.map(|key| usage[key].as_u64());
+        for (total, count) in self.totals.iter_mut().zip(tokens) {
+            *total = total.zip(count).map(|(sum, n)| sum + n);
         }
-        let model = usage["model"].as_str().unwrap_or_default();
-        let rates = &self.rates[model];
-        let [input, output, cached, written, _] = tokens;
-        let uncached = input.saturating_sub(cached + written);
-        for (key, n) in [
-            ("input", uncached),
-            ("output", output),
-            ("cached", cached),
-            ("cache_write", written),
-        ] {
-            if n > 0 {
-                self.cost = self
-                    .cost
-                    .and_then(|total| Some(total + rates[key].as_f64()? * n as f64 / 1e6));
+        if let [Some(input), Some(output), Some(cached), Some(written), _] = tokens {
+            let model = usage["model"].as_str().unwrap_or_default();
+            let rates = &self.rates[model];
+            for (key, n) in [
+                ("input", input.saturating_sub(cached + written)),
+                ("output", output),
+                ("cached", cached),
+                ("cache_write", written),
+            ] {
+                if n > 0 {
+                    self.cost = self
+                        .cost
+                        .and_then(|total| Some(total + rates[key].as_f64()? * n as f64 / 1e6));
+                }
             }
+        } else {
+            self.cost = None;
         }
         self.last = usage;
         self.steps += 1;
@@ -69,7 +82,10 @@ impl Meter {
         }
         let mut report = json!({"model":model, "last":self.last, "total":totals, "steps":self.steps,
             "elapsed_ms":now().saturating_sub(self.started)});
-        if let Some(window) = self.rates[model]["context"].as_u64() {
+        if let Some(window) = self.rates[model]["context"]
+            .as_u64()
+            .or_else(|| catalog(model).map(|(window, _)| window))
+        {
             report["context_window"] = window.into();
         }
         if self.steps > 0

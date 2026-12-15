@@ -1,4 +1,4 @@
-use super::{Emit, Result, check, count, field, media, messages, pipe::Pipe, usage};
+use super::{Emit, Result, check, field, media, messages, pipe::Pipe, previous_request, usage};
 use serde_json::{Value, json, to_writer};
 use std::{
     collections::HashSet, env, ffi::OsString, path::PathBuf, process::Command,
@@ -84,6 +84,7 @@ fn history(m: &Value, model: &str, cancel: &AtomicBool) -> Result<Value> {
             blocks.push(media(item, false, cancel)?);
         }
     }
+    blocks.extend(previous_request(m));
     let mut message = match role {
         "user" => json!({"role":"user"}),
         "tool" => {
@@ -199,13 +200,15 @@ fn answer(message: Value, streamed: usize, emit: &mut Emit<'_>) -> Result<Value>
     let mut result = json!({"role":"assistant"});
     let u = &message["usage"];
     if u.is_object() {
-        let cached = count(&u["cacheRead"]);
-        let write = count(&u["cacheWrite"]);
-        usage(
-            &mut result,
-            json!({"input":count(&u["input"]) + cached + write,"cached":cached,"cache_write":write,"output":count(&u["output"]),"reasoning":count(&u["reasoningTokens"])}),
-            emit,
-        )?;
+        let cached = u["cacheRead"].as_u64();
+        let write = u["cacheWrite"].as_u64();
+        let input = u["input"].as_u64().and_then(|n| Some(n + cached? + write?));
+        let mut tokens = json!({"input":input,"cached":cached,"cache_write":write,
+            "output":u["output"],"reasoning":u["reasoningTokens"]});
+        if let Some(cost) = u["cost"]["total"].as_f64().filter(|n| *n > 0.) {
+            tokens["gateway_estimate_usd"] = cost.into();
+        }
+        usage(&mut result, tokens, emit)?;
     }
     match message["stopReason"].as_str() {
         Some("length") => return Err("gateway response reached the model output limit".into()),

@@ -107,22 +107,32 @@ fn infer(db: &Connection, agent: &str, req: &Value, cancel: &AtomicBool) -> Resu
         session: req["session"].as_str().map(str::to_owned),
         usage: None,
     };
-    let response = provider::turn(req, cancel, &mut |kind, body, data| {
+    let started = Instant::now();
+    let mut response = provider::turn(req, cancel, &mut |kind, body, data| {
         stream.push(kind, body, data)
     });
+    let elapsed = json!(started.elapsed().as_millis());
     stream.flush()?;
-    if let Ok(msg) = &response {
-        if let Some(session) = msg["session"].as_str() {
-            stream.push("session", session, None)?;
-        }
-        if msg["usage"].is_object() {
-            stream.usage = Some(msg["usage"].clone());
-        }
+    if let Ok(msg) = &response
+        && let Some(session) = msg["session"].as_str()
+    {
+        stream.push("session", session, None)?;
     }
-    if let Some(mut usage) = stream.usage {
-        usage["model"] = req["model"].clone();
-        emit(db, agent, "usage", "", Some(&usage))?;
+    let mut usage = stream.usage.unwrap_or_else(|| json!({}));
+    usage["model"] = req["model"].clone();
+    if req["model"] == "neon" {
+        // ACP wraps a whole agent turn, not an observable individual inference.
+        usage["agy_turn_ms"] = elapsed;
+    } else {
+        usage["request_ms"] = elapsed;
+        usage["cached_prefix_tokens"] = usage["cached"].clone();
     }
+    if let Ok(msg) = &mut response {
+        msg["usage"] = usage.clone();
+    } else {
+        usage["failed"] = true.into();
+    }
+    emit(db, agent, "usage", "", Some(&usage))?;
     response
 }
 
@@ -144,6 +154,7 @@ fn steer(db: &mut Connection, agent: &str) -> Result<usize> {
 }
 
 fn execute(batch: Batch<'_>, call: &Value, group: i64, report: Option<&History>) -> Result<()> {
+    let started = Instant::now();
     let mut media = Vec::new();
     let mut result = if call["name"] != "shell" {
         json!({"isError":true,"error":"Unknown tool. Only shell is available."})
@@ -152,6 +163,7 @@ fn execute(batch: Batch<'_>, call: &Value, group: i64, report: Option<&History>)
             .run(&call["arguments"], &mut media)
             .unwrap_or_else(|e| json!({"isError":true,"error":e.to_string()}))
     };
+    result["tool_ms"] = json!(started.elapsed().as_millis());
     if let Some(history) = report {
         result["meter"] = history.meter.report(&history.model);
     }
@@ -183,7 +195,7 @@ pub fn run(agent: &str, seq: i64, cancel: &AtomicBool) -> Result<()> {
     let neon = history.model == "neon";
     let mut req = json!({"agent":agent,"cwd":cwd,"model":history.model,"effort":effort});
     req["tools"] = Value::Array(vec![bash::schema()]);
-    req["system"] = prompt::system(agent, cwd, auto, neon)?.into();
+    req["system"] = prompt::system(agent, cwd, auto, &history.model)?.into();
     let mut fresh = 1;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -283,7 +295,9 @@ pub fn shell(args: &[String]) -> Result<Value> {
         cancel: &CLI_CANCEL,
         id: &id,
     };
+    let started = Instant::now();
     let mut result = batch.run(&args, &mut media)?;
+    result["tool_ms"] = json!(started.elapsed().as_millis());
     if !media.is_empty() {
         result["media"] = Value::Array(media);
     }

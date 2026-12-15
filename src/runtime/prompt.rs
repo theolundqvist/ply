@@ -60,15 +60,22 @@ fn discover(root: &Path, skills: &mut BTreeMap<String, PathBuf>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn system(agent: &str, cwd: &Path, title_auto: bool, neon: bool) -> Result<String> {
+pub(super) fn system(agent: &str, cwd: &Path, title_auto: bool, model: &str) -> Result<String> {
     let mut text = format!(
         "You are Plywake agent {agent}. Working directory: {}.\n{COMMANDS}",
         cwd.display()
     );
+    if let Some((window, pricing)) = super::meter::catalog(model) {
+        writeln!(
+            text,
+            "Your active route ({model}, {window} tokens): {pricing}."
+        )?;
+    }
+    text.push_str("Keep context fresh by trimming stale material and preserving useful cached prefixes to reduce cost and latency.\n");
     if title_auto {
         text.push_str("On your first step set your tab title with agent title --auto 'SEARCH INDEX' (example). Choose 1–2 uppercase words naming the durable subsystem, not the task or opening words. No punctuation.\n");
     }
-    if neon {
+    if model == "neon" {
         text.push_str("You were launched by Plywake. Use only its shell and CLI tools. From the host shell run plywake shell '{\"commands\":[{\"command\":\"pwd\",\"timeout\":0}],\"parallel\":false}' for Bash batches. AGY owns this session: context edits take effect on the next Plywake turn in a fresh AGY session. display publishes to the user; its output gives the saved paths.\n");
     }
     let mut skills = BTreeMap::new();

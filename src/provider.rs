@@ -47,6 +47,12 @@ fn messages(req: &Value) -> Result<&[Value]> {
         .ok_or_else(|| "missing provider messages".into())
 }
 
+fn previous_request(message: &Value) -> Option<Value> {
+    message
+        .get("previous_request")
+        .map(|usage| json!({"type":"text","text":format!("[Plywake previous request: {usage}]")}))
+}
+
 fn count(v: &Value) -> u64 {
     v.as_u64().unwrap_or_default()
 }

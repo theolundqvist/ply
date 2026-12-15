@@ -67,6 +67,7 @@ pub(super) struct History {
     pub messages: Vec<Value>,
     pub session: Option<String>,
     pub meter: Meter,
+    pending_feedback: bool,
     cursor: i64,
     edits: Edits,
     entries: Vec<Entry>,
@@ -152,6 +153,7 @@ impl History {
             entries: Vec::new(),
             calls: VecDeque::new(),
             meter: Meter::new(),
+            pending_feedback: false,
         })
     }
 
@@ -206,9 +208,12 @@ impl History {
                     continue;
                 }
                 "usage" => {
+                    self.pending_feedback =
+                        data["request_ms"].is_u64() || data["agy_turn_ms"].is_u64();
                     self.meter.record(data);
                     continue;
                 }
+                "tool" => self.pending_feedback = false,
                 "delivery" => return Err("missing delivered input".into()),
                 "user" if self.cursor != seq && data["mode"] != "steer" => {
                     self.meter.start(row.get(5)?)
@@ -272,6 +277,12 @@ impl History {
                 }
                 "user" => {
                     msg["role"] = "user".into();
+                    // A final answer has no tool result to carry its measurements.
+                    if std::mem::take(&mut self.pending_feedback) {
+                        msg["previous_request"] = self.meter.last.clone();
+                    } else if let Some(feedback) = data.get_mut("previous_request") {
+                        msg["previous_request"] = feedback.take();
+                    }
                     if let Some(sender) = data["sender"].as_str() {
                         body.insert_str(0, &format!("[From {sender}]\n"));
                     }
@@ -384,6 +395,9 @@ pub fn context(args: &[String]) -> Result<Value> {
     match op.as_str() {
         "meter" if args.is_empty() => {
             let mut meter = history.meter.report(&history.model);
+            if let Some((_, pricing)) = super::meter::catalog(&history.model) {
+                meter["context_pricing"] = pricing.into();
+            }
             let mut count = 0;
             let mut bytes = 0;
             for e in entries.iter().filter(|e| !e.hidden) {

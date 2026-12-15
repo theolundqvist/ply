@@ -1,9 +1,13 @@
-use super::{Emit, Result, check, count, field, media, messages, pipe::Pipe, usage};
+use super::{
+    Emit, Result, check, count, field, media, messages, pipe::Pipe, previous_request, usage,
+};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     env,
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 
 struct Acp<'a> {
@@ -152,6 +156,7 @@ fn prompt(req: &Value, resume: bool, cancel: &AtomicBool) -> Result<Value> {
                 blocks.push(media(item, true, cancel)?);
             }
         }
+        blocks.extend(previous_request(m));
     }
     if blocks.is_empty() {
         return Err("empty agy prompt".into());
@@ -191,12 +196,34 @@ fn content(block: &Value, text: &mut String, emit: &mut Emit<'_>) -> Result<()> 
     Ok(())
 }
 
-fn update(u: &mut Value, text: &mut String, emit: &mut Emit<'_>) -> Result<()> {
+#[derive(Default)]
+struct ToolTimes {
+    started: HashMap<String, Instant>,
+    observed: serde_json::Map<String, Value>,
+}
+
+fn update(
+    u: &mut Value,
+    text: &mut String,
+    times: &mut ToolTimes,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     match u["sessionUpdate"].as_str() {
         Some("agent_message_chunk") => content(&u["content"], text, emit)?,
         Some("tool_call" | "tool_call_update") => {
             if let Some(obj) = u.as_object_mut() {
                 obj.remove("_meta");
+            }
+            if let Some(id) = u["toolCallId"].as_str() {
+                if matches!(u["status"].as_str(), Some("completed" | "failed")) {
+                    if let Some((id, start)) = times.started.remove_entry(id) {
+                        let elapsed = json!(start.elapsed().as_millis());
+                        times.observed.insert(id, elapsed.clone());
+                        u["observed_tool_ms"] = elapsed;
+                    }
+                } else if u["sessionUpdate"] == "tool_call" {
+                    times.started.insert(id.into(), Instant::now());
+                }
             }
             let title = u["title"]
                 .as_str()
@@ -233,7 +260,10 @@ fn token_counts(u: &Value) -> Value {
     if count(&u["totalTokens"]) == input + output + reasoning {
         output += reasoning;
     }
-    json!({"input":input,"output":output,"cached":cached,"cache_write":write,"reasoning":reasoning})
+    json!({"input":u["inputTokens"].as_u64().map(|_| input),
+        "output":u["outputTokens"].as_u64().map(|_| output),
+        "cached":u["cachedReadTokens"],"cache_write":u["cachedWriteTokens"],
+        "reasoning":u["thoughtTokens"]})
 }
 
 pub(super) fn turn(req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
@@ -286,9 +316,10 @@ pub(super) fn turn(req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Res
     let mut params = json!({"sessionId":session});
     params["prompt"] = prompt(req, existing.is_some(), cancel)?;
     let mut text = String::new();
+    let mut times = ToolTimes::default();
     let response = client.call("session/prompt", params, |params| {
         if params["sessionId"] == session {
-            update(&mut params["update"], &mut text, emit)?;
+            update(&mut params["update"], &mut text, &mut times, emit)?;
         }
         Ok(())
     });
@@ -302,9 +333,11 @@ pub(super) fn turn(req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Res
     client.pipe.finish("agy acp")?;
     let mut answer = json!({"role":"assistant","calls":[],"session":session});
     answer["content"] = Value::String(text);
-    if response["usage"].is_object() {
-        usage(&mut answer, token_counts(&response["usage"]), emit)?;
+    let mut tokens = token_counts(&response["usage"]);
+    if !times.observed.is_empty() {
+        tokens["observed_tool_ms"] = Value::Object(times.observed);
     }
+    usage(&mut answer, tokens, emit)?;
     match field(&response, "stopReason")? {
         "end_turn" | "refusal" => Ok(answer),
         reason => Err(format!("agy turn stopped: {reason}").into()),
