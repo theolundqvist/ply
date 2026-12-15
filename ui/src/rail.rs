@@ -7,7 +7,6 @@ pub(super) const HOVER: u32 = 0x1f1f1f;
 pub(super) const SELECTED: u32 = 0x262626;
 pub(super) const FAINT: u32 = 0x6c6c6c;
 const RUNNING: u32 = 0x8a8a8a;
-const WARNING: u32 = 0xdb932e;
 const DANGER: u32 = 0xf7796d;
 const UNREAD: u32 = 0x4c8dff;
 
@@ -152,11 +151,8 @@ pub(super) fn marker(indicator: Indicator, id: impl Into<ElementId>) -> AnyEleme
                 |d, delta| d.child(canvas(|_, _, _| (), move |b, _, w, _| ring(b, delta, w)).size_full()),
             )
             .into_any_element(),
-        "waiting_user" => slot
-            .child(canvas(|_, _, _| (), |b, _, w, _| alert(b, w)).size(unit(12.)))
-            .into_any_element(),
         "erroring" => slot.child(dot(6., rgb(DANGER).into())).into_any_element(),
-        "done" if indicator.unread => slot.child(dot(8., rgb(UNREAD).into())).into_any_element(),
+        _ if indicator.unread => slot.child(dot(8., rgb(UNREAD).into())).into_any_element(),
         _ => slot.child(dot(6., rgba(FAINT << 8 | 0x4d).into())).into_any_element(),
     }
 }
@@ -202,17 +198,4 @@ fn ring(b: Bounds<Pixels>, delta: f32, w: &mut Window) {
         w.paint_path(path, rgba(RUNNING << 8 | 0xe6));
     }
     disc(w, c, 3. * s, rgb(RUNNING));
-}
-
-fn alert(b: Bounds<Pixels>, w: &mut Window) {
-    let s = f32::from(b.size.width) / 24.;
-    let xy = |x: f32, y: f32| b.origin + point(px(x * s), px(y * s));
-    let mut path = PathBuilder::stroke(px(2.2 * s));
-    arc(&mut path, xy(12., 12.), 10. * s, 0., TAU);
-    path.move_to(xy(12., 7.5));
-    path.line_to(xy(12., 12.5));
-    if let Ok(p) = path.build() {
-        w.paint_path(p, rgb(WARNING));
-    }
-    disc(w, xy(12., 16.5), 1.3 * s, rgb(WARNING));
 }
