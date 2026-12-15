@@ -1,130 +1,132 @@
+mod input;
 mod layout;
-use eframe::egui::{self, *};
-use layout::{Layout, neighbor};
-use std::collections::BTreeMap;
+use gpui::{prelude::*, *};
+use input::TextInput;
+use layout::{Handle, Layout, Rect, neighbor};
+use std::{borrow::Cow, collections::BTreeMap};
 
-const BG: Color32 = Color32::from_rgb(16, 18, 21);
-const FG: Color32 = Color32::from_rgb(217, 221, 225);
-const DIM: Color32 = Color32::from_rgb(142, 153, 167);
-const RULE: Color32 = Color32::from_rgb(57, 64, 71);
-const GREEN: Color32 = Color32::from_rgb(131, 203, 160);
-const RED: Color32 = Color32::from_rgb(231, 139, 130);
-const CYAN: Color32 = Color32::from_rgb(117, 207, 220);
-const SIZE: f32 = 14.;
+const BG: u32 = 0x101215;
+const FG: u32 = 0xd9dde1;
+const DIM: u32 = 0x8e99a7;
+const RULE: u32 = 0x394047;
+const CYAN: u32 = 0x75cfdc;
 const ROW: f32 = 21.;
 
 struct Pane {
     title: &'static str,
     model: &'static str,
     lines: &'static str,
-    draft: String,
+    input: Entity<TextInput>,
+    scroll: ScrollHandle,
 }
 impl Pane {
-    fn new(title: &'static str, model: &'static str, lines: &'static str) -> Self {
+    fn new(title: &'static str, model: &'static str, lines: &'static str, cx: &mut App) -> Self {
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_bottom();
         Self {
             title,
             model,
             lines,
-            draft: String::new(),
+            input: cx.new(|cx| TextInput::new(SharedString::default(), cx)),
+            scroll,
         }
     }
-    fn draw(&mut self, ui: &mut Ui, r: Rect, index: usize, active: bool, editing: bool) {
-        let mut child = ui.new_child(UiBuilder::new().id_salt(index).max_rect(r));
-        child.set_clip_rect(r);
-        let ui = &mut child;
+    fn draw(
+        &self,
+        id: usize,
+        r: Rect,
+        active: bool,
+        cx: &mut Context<Preview>,
+    ) -> impl IntoElement + use<> {
         let ink = if active { CYAN } else { DIM };
-        let pad = 9.;
-        let title = ui.painter().text(
-            r.min + vec2(pad, ROW * 0.5),
-            Align2::LEFT_CENTER,
-            self.title,
-            FontId::monospace(13.),
-            ink,
-        );
-        if r.width() > title.width() + 104. {
-            ui.painter().text(
-                pos2(title.right() + 12., title.center().y),
-                Align2::LEFT_CENTER,
-                self.model,
-                FontId::monospace(12.),
-                DIM,
+        let title = div()
+            .flex()
+            .gap(px(12.))
+            .h(px(ROW))
+            .flex_none()
+            .px(px(9.))
+            .text_size(px(13.))
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .text_color(rgb(ink))
+            .whitespace_nowrap()
+            .child(self.title)
+            .child(div().text_color(rgb(DIM)).child(self.model));
+        let lines = self.lines.lines().map(|line| {
+            let color = match line.as_bytes().first() {
+                Some(b'>') => CYAN,
+                Some(b'$' | b'|' | b':') => DIM,
+                Some(b'+') => 0x83cba0,
+                Some(b'-') => 0xe78b82,
+                _ => FG,
+            };
+            if line.is_empty() {
+                div().h(px(10.))
+            } else {
+                div().text_color(rgb(color)).child(line)
+            }
+        });
+        let output = div()
+            .id(("output", id))
+            .flex_1()
+            .min_h_0()
+            .px(px(9.))
+            .py(px(3.))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .children(lines);
+        let input = div()
+            .flex()
+            .flex_none()
+            .px(px(9.))
+            .gap(px(9.))
+            .h(px(ROW + 2.))
+            .child(
+                div()
+                    .text_color(rgb(ink))
+                    .child(if self.model == "bash" { "$" } else { ">" }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(self.input.clone()),
             );
-        }
-        ui.painter()
-            .hline(r.x_range(), r.top() + ROW, Stroke::new(1_f32, RULE));
-        if r.width() < 48. || r.height() < ROW * 2. + 10. {
-            return;
-        }
-        let input = Rect::from_min_size(
-            pos2(r.left() + pad, r.bottom() - ROW - 2.),
-            vec2(r.width() - 2. * pad, ROW),
-        );
-        let output = Rect::from_min_max(
-            pos2(r.left() + pad, r.top() + ROW + 4.),
-            pos2(r.right() - pad, input.top() - 4.),
-        );
-        let mut body = ui.new_child(UiBuilder::new().max_rect(output).id_salt("output"));
-        body.set_clip_rect(output);
-        ScrollArea::vertical()
-            .id_salt("scroll")
-            .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .stick_to_bottom(true)
-            .show(&mut body, |ui| {
-                for line in self.lines.lines() {
-                    let color = match line.as_bytes().first() {
-                        Some(b'>') => CYAN,
-                        Some(b'$' | b'|' | b':') => DIM,
-                        Some(b'+') => GREEN,
-                        Some(b'-') => RED,
-                        _ => FG,
-                    };
-                    if line.is_empty() {
-                        ui.add_space(ROW * 0.55);
-                        continue;
-                    }
-                    ui.add(
-                        Label::new(
-                            RichText::new(line)
-                                .monospace()
-                                .size(SIZE)
-                                .color(color)
-                                .line_height(Some(ROW)),
-                        )
-                        .wrap()
-                        .selectable(true),
-                    );
-                }
-            });
-        ui.painter().text(
-            input.left_center(),
-            Align2::LEFT_CENTER,
-            if self.model == "bash" { "$" } else { ">" },
-            FontId::monospace(SIZE),
-            ink,
-        );
-        let field = Rect::from_min_max(input.min + vec2(18., 0.), input.max);
-        let response = ui.put(
-            field,
-            TextEdit::singleline(&mut self.draft)
-                .font(FontId::monospace(SIZE))
-                .text_color(FG)
-                .margin(Margin::ZERO)
-                .frame(false)
-                .desired_width(field.width()),
-        );
-        if active && !editing {
-            response.request_focus();
-        }
+        at(r)
+            .id(("pane", id))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, w, cx| {
+                    this.apply_name(cx);
+                    this.tabs[this.current].focus = id;
+                    this.refocus(w, cx);
+                }),
+            )
+            .child(title)
+            .child(output)
+            .child(input)
     }
 }
+fn at(r: Rect) -> Div {
+    div()
+        .absolute()
+        .left(px(r.min[0]))
+        .top(px(r.min[1]))
+        .w(px(r.size()[0].max(0.)))
+        .h(px(r.size()[1].max(0.)))
+}
 struct Tab {
-    title: String,
+    title: SharedString,
     tree: Layout,
     focus: usize,
     zoom: bool,
 }
 impl Tab {
-    fn new(title: &str, focus: usize) -> Self {
+    fn new(title: &'static str, focus: usize) -> Self {
         Self {
             title: title.into(),
             tree: Layout::Pane(focus),
@@ -133,49 +135,33 @@ impl Tab {
         }
     }
 }
-struct Rename {
-    index: usize,
-    text: String,
-    begin: bool,
-}
 struct Preview {
     panes: BTreeMap<usize, Pane>,
     next: usize,
     tabs: Vec<Tab>,
     current: usize,
     leader: bool,
-    rename: Option<Rename>,
+    rename: Option<Entity<TextInput>>,
     top: bool,
     rects: Vec<(usize, Rect)>,
+    handles: Vec<Handle>,
+    drag: Option<Handle>,
+    strip: ScrollHandle,
 }
 impl Preview {
-    fn new(ctx: &Context, top: bool) -> Self {
-        let mut fonts = FontDefinitions::empty();
-        fonts.font_data.insert(
-            "mono".into(),
-            FontData::from_static(include_bytes!("../fonts/JetBrainsMono.ttf")).into(),
-        );
-        for f in [FontFamily::Monospace, FontFamily::Proportional] {
-            fonts.families.insert(f, vec!["mono".into()]);
-        }
-        ctx.set_fonts(fonts);
-        ctx.style_mut(|s| {
-            s.spacing.item_spacing = Vec2::ZERO;
-            s.visuals.selection.bg_fill = Color32::from_rgb(41, 74, 83);
-            s.visuals.text_cursor.stroke = Stroke::new(2_f32, CYAN);
-        });
+    fn new(window: &mut Window, cx: &mut Context<Self>, top: bool) -> Self {
         let panes = BTreeMap::from([
             (
                 0,
-                Pane::new("RECONNECT", "astra 6.3", include_str!("reconnect.txt")),
+                Pane::new("RECONNECT", "astra 6.3", include_str!("reconnect.txt"), cx),
             ),
             (
                 1,
-                Pane::new("SEARCH INDEX", "opus 5.5", include_str!("search.txt")),
+                Pane::new("SEARCH INDEX", "opus 5.5", include_str!("search.txt"), cx),
             ),
             (
                 2,
-                Pane::new("~/dev/plywake", "bash", include_str!("terminal.txt")),
+                Pane::new("~/dev/plywake", "bash", include_str!("terminal.txt"), cx),
             ),
             (
                 3,
@@ -183,6 +169,7 @@ impl Preview {
                     "SESSION IMPORT",
                     "neon",
                     "> Check the importer against an archived session.\n\nThe session and both child conversations are searchable.\nThe second import added no duplicate messages.",
+                    cx,
                 ),
             ),
             (
@@ -191,6 +178,7 @@ impl Preview {
                     "~/dev/scape",
                     "bash",
                     "$ git status -sb\n## staging...origin/staging",
+                    cx,
                 ),
             ),
         ]);
@@ -201,7 +189,7 @@ impl Preview {
             true,
             0.56,
         );
-        Self {
+        let view = Self {
             panes,
             next: 5,
             tabs: vec![main, Tab::new("imports", 3), Tab::new("scape", 4)],
@@ -210,108 +198,139 @@ impl Preview {
             rename: None,
             top,
             rects: vec![],
+            handles: vec![],
+            drag: None,
+            strip: ScrollHandle::new(),
+        };
+        let weak = cx.weak_entity();
+        let handle = window.window_handle();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != handle {
+                return;
+            }
+            if let Some(view) = weak.upgrade() {
+                view.update(cx, |this, cx| {
+                    if this.shortcut(&event.keystroke, window, cx) {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.refocus(window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+        view.refocus(window, cx);
+        view
+    }
+    fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self
+            .rename
+            .as_ref()
+            .unwrap_or(&self.panes[&self.tabs[self.current].focus].input);
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+    fn rename(&mut self, cx: &mut Context<Self>) {
+        let title = self.tabs[self.current].title.clone();
+        self.rename = Some(cx.new(|cx| TextInput::new(title, cx)));
+    }
+    fn apply_name(&mut self, cx: &App) {
+        if let Some(edit) = self.rename.take() {
+            let name = edit.read(cx).value().trim();
+            if !name.is_empty() {
+                self.tabs[self.current].title = name.to_owned().into();
+            }
         }
     }
-    fn rename(&mut self) {
-        self.rename = Some(Rename {
-            index: self.current,
-            text: self.tabs[self.current].title.clone(),
-            begin: true,
-        });
-    }
-    fn apply_name(&mut self) {
-        if let Some(edit) = self.rename.take()
-            && !edit.text.trim().is_empty()
-        {
-            self.tabs[edit.index].title = edit.text.trim().into();
-        }
-    }
-    fn new_pane(&mut self) -> usize {
+    fn new_pane(&mut self, cx: &mut App) -> usize {
         let id = self.next;
         self.next += 1;
         self.panes
-            .insert(id, Pane::new("NEW AGENT", "astra 6.3", ""));
+            .insert(id, Pane::new("NEW AGENT", "astra 6.3", "", cx));
         id
     }
-    fn shortcut(&mut self, key: Key, m: Modifiers, area: Rect) -> bool {
+    fn select(&mut self, i: usize) {
+        self.current = i;
+        self.strip.scroll_to_item(i);
+        self.drag = None;
+    }
+    fn area(&self, w: &Window) -> Rect {
+        let size = w.viewport_size();
+        let top = if self.top { ROW } else { 0. };
+        Rect {
+            min: [0., top],
+            max: [size.width.into(), f32::from(size.height) - ROW + top],
+        }
+    }
+    fn shortcut(&mut self, stroke: &Keystroke, w: &Window, cx: &mut Context<Self>) -> bool {
+        let key = stroke.key.as_str();
+        let m = stroke.modifiers;
+        let cmd = m.platform || (!cfg!(target_os = "macos") && m.control);
         if self.rename.is_some() {
             match key {
-                Key::Escape => self.rename = None,
-                Key::Enter => self.apply_name(),
+                "escape" => self.rename = None,
+                "enter" => self.apply_name(cx),
                 _ => return false,
             }
             return true;
         }
         let leader = std::mem::take(&mut self.leader);
-        if !leader && m.ctrl && !m.shift && key == Key::B {
+        if !leader && m.control && !m.shift && key == "b" {
             self.leader = true;
             return true;
         }
-        let keys = [
-            Key::Num1,
-            Key::Num2,
-            Key::Num3,
-            Key::Num4,
-            Key::Num5,
-            Key::Num6,
-            Key::Num7,
-            Key::Num8,
-            Key::Num9,
-        ];
-        if m.command
+        if cmd
             && !m.shift
-            && let Some(n) = keys.iter().position(|k| *k == key)
+            && let [digit @ b'1'..=b'9'] = key.as_bytes()
         {
+            let n = (digit - b'1') as usize;
             if n < self.tabs.len() {
-                self.current = n;
+                self.select(n);
             }
             return true;
         }
-        if m.ctrl && m.shift && matches!(key, Key::H | Key::L) {
+        if m.control && m.shift && matches!(key, "h" | "l") {
             let len = self.tabs.len();
-            self.current = (self.current + if key == Key::H { len - 1 } else { 1 }) % len;
+            self.select((self.current + if key == "h" { len - 1 } else { 1 }) % len);
             return true;
         }
-        if (m.command && key == Key::T) || (leader && key == Key::C) {
-            let id = self.new_pane();
+        if (cmd && key == "t") || (leader && key == "c") {
+            let id = self.new_pane(cx);
             self.tabs.push(Tab::new("new", id));
-            self.current = self.tabs.len() - 1;
+            self.select(self.tabs.len() - 1);
             return true;
         }
-        if leader && key == Key::Comma {
-            self.rename();
+        if leader && key == "," {
+            self.rename(cx);
             return true;
         }
-        if m.command && key == Key::N {
-            let id = self.new_pane();
+        if cmd && key == "n" {
+            let id = self.new_pane(cx);
             let tab = &mut self.tabs[self.current];
             tab.tree.split(tab.focus, id, !m.shift);
             tab.zoom = false;
             tab.focus = id;
             return true;
         }
+        if !(leader || m.control || m.platform) {
+            return false;
+        }
+        let area = self.area(w);
         let tab = &mut self.tabs[self.current];
-        if leader && key == Key::Z {
+        if leader && key == "z" {
             tab.zoom = !tab.zoom;
             return true;
         }
-        if !(leader || m.ctrl || m.command) {
-            return false;
-        }
         self.rects.clear();
-        tab.tree.arrange(area, &mut self.rects, None);
+        self.handles.clear();
+        tab.tree.arrange(area, &mut self.rects, &mut self.handles);
         let pos = self.rects.iter().position(|p| p.0 == tab.focus).unwrap();
         let count = self.rects.len();
         if leader {
             match key {
-                Key::Space => tab.tree = Layout::columns(&self.rects),
-                Key::OpenCurlyBracket
-                | Key::OpenBracket
-                | Key::K
-                | Key::CloseCurlyBracket
-                | Key::CloseBracket
-                | Key::J => {
-                    let prev = matches!(key, Key::OpenCurlyBracket | Key::OpenBracket | Key::K);
+                "space" | " " => tab.tree = Layout::columns(&self.rects),
+                "{" | "[" | "k" | "}" | "]" | "j" => {
+                    let prev = matches!(key, "{" | "[" | "k");
                     let other = self.rects[(pos + if prev { count - 1 } else { 1 }) % count].0;
                     tab.tree.swap(tab.focus, other);
                 }
@@ -319,7 +338,7 @@ impl Preview {
             }
             return true;
         }
-        if m.command && key == Key::W {
+        if cmd && key == "w" {
             if count > 1 {
                 self.panes.remove(&tab.focus);
                 tab.tree.close(tab.focus);
@@ -328,13 +347,13 @@ impl Preview {
             } else if self.tabs.len() > 1 {
                 let closed = self.tabs.remove(self.current);
                 self.panes.remove(&closed.focus);
-                self.current = self.current.min(self.tabs.len() - 1);
+                self.select(self.current.min(self.tabs.len() - 1));
             }
             return true;
         }
-        if matches!(key, Key::H | Key::J | Key::K | Key::L) && (m.ctrl || m.mac_cmd && m.shift) {
+        if matches!(key, "h" | "j" | "k" | "l") && (m.control || m.platform && m.shift) {
             if let Some(other) = neighbor(&self.rects, tab.focus, key) {
-                if m.mac_cmd && m.shift {
+                if m.platform && m.shift {
                     tab.tree.swap(tab.focus, other)
                 } else {
                     tab.focus = other;
@@ -344,169 +363,166 @@ impl Preview {
         }
         false
     }
-    fn strip(&mut self, ui: &mut Ui, bar: Rect) {
-        ui.painter()
-            .rect_filled(bar, 0, Color32::from_rgb(29, 33, 38));
-        let mut x = bar.left();
-        let mut clicked = None;
+    fn strip(&self, w: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut bar = div()
+            .id("tabs")
+            .absolute()
+            .left_0()
+            .top(if self.top {
+                px(0.)
+            } else {
+                w.viewport_size().height - px(ROW)
+            })
+            .w_full()
+            .h(px(ROW))
+            .flex()
+            .overflow_x_scroll()
+            .track_scroll(&self.strip)
+            .bg(rgb(0x1d2126))
+            .text_size(px(13.))
+            .text_color(rgb(DIM));
         for (i, t) in self.tabs.iter().enumerate() {
             let active = i == self.current;
-            let label = format!(
-                " {}:{}{} ",
-                i + 1,
-                t.title,
-                if t.zoom { " [Z]" } else { "" }
-            );
-            let ink = if active {
-                if self.top { CYAN } else { BG }
-            } else {
-                DIM
-            };
-            let text = ui
-                .painter()
-                .layout_no_wrap(label, FontId::monospace(13.), ink);
-            let editing = self.rename.as_ref().is_some_and(|e| e.index == i);
-            let width = if editing { 180. } else { text.size().x };
-            let tab = Rect::from_min_size(pos2(x, bar.top()), vec2(width, ROW));
-            if editing {
-                let e = self.rename.as_mut().unwrap();
-                let mut out = TextEdit::singleline(&mut e.text)
-                    .id(Id::new("rename"))
-                    .font(FontId::monospace(13.))
-                    .desired_width(width - 8.)
-                    .margin(Margin::ZERO)
-                    .frame(false)
-                    .show(&mut ui.new_child(UiBuilder::new().max_rect(tab.shrink2(vec2(4., 1.)))));
-                if e.begin {
-                    out.response.request_focus();
-                    out.state
-                        .cursor
-                        .set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            egui::text::CCursor::new(e.text.chars().count()),
-                        )));
-                    out.state.store(ui.ctx(), out.response.id);
-                    e.begin = false;
-                }
-            } else {
-                if active {
-                    if self.top {
-                        ui.painter().hline(
-                            tab.x_range(),
-                            tab.bottom() - 1.,
-                            Stroke::new(1_f32, CYAN),
-                        );
-                    } else {
-                        ui.painter().rect_filled(tab, 0, CYAN);
+            if active && let Some(input) = &self.rename {
+                bar = bar.child(
+                    div()
+                        .flex_none()
+                        .w(px(180.))
+                        .px(px(6.))
+                        .text_color(rgb(FG))
+                        .child(input.clone()),
+                );
+                continue;
+            }
+            let label = format!("{}:{}{}", i + 1, t.title, if t.zoom { " [Z]" } else { "" });
+            bar = bar.child(
+                div()
+                    .id(("tab", i))
+                    .flex_none()
+                    .h_full()
+                    .whitespace_nowrap()
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .when(active && self.top, |d| {
+                        d.text_color(rgb(CYAN)).border_b_1().border_color(rgb(CYAN))
+                    })
+                    .when(active && !self.top, |d| d.bg(rgb(CYAN)).text_color(rgb(BG)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.apply_name(cx);
+                        if this.current == i {
+                            this.rename(cx)
+                        } else {
+                            this.select(i)
+                        }
+                        this.refocus(w, cx);
+                    })),
+            )
+        }
+        bar.when(self.leader, |b| {
+            b.child(div().ml_auto().px(px(8.)).text_color(rgb(CYAN)).child("^B"))
+        })
+    }
+}
+impl Render for Preview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let area = self.area(window);
+        let tab = &self.tabs[self.current];
+        self.rects.clear();
+        self.handles.clear();
+        if tab.zoom {
+            self.rects.push((tab.focus, area));
+        } else {
+            tab.tree.arrange(area, &mut self.rects, &mut self.handles);
+        }
+        let mut root = div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(BG))
+            .text_color(rgb(FG))
+            .font_family("JetBrains Mono")
+            .text_size(px(14.))
+            .line_height(px(ROW))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if let Some(h) = this.drag {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        this.drag = None;
+                        return;
                     }
+                    let p = if h.axis == 0 {
+                        e.position.x
+                    } else {
+                        e.position.y
+                    };
+                    let ratio = (f32::from(p) - h.area.min[h.axis]) / h.area.size()[h.axis];
+                    this.tabs[this.current].tree.resize(h.index, ratio);
+                    cx.notify();
                 }
-                ui.painter()
-                    .galley(tab.left_center() - vec2(0., text.size().y / 2.), text, FG);
-                if ui
-                    .interact(tab, Id::new(("tab", i)), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    clicked = Some(i);
-                }
-            }
-            x = tab.right();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag = None),
+            );
+        for &(id, r) in &self.rects {
+            root = root.child(self.panes[&id].draw(id, r, id == tab.focus, cx));
         }
-        if let Some(i) = clicked {
-            self.apply_name();
-            if self.current == i {
-                self.rename()
-            } else {
-                self.current = i;
-            }
-        }
-        if self.leader {
-            ui.painter().text(
-                bar.right_center() - vec2(8., 0.),
-                Align2::RIGHT_CENTER,
-                "^B",
-                FontId::monospace(13.),
-                CYAN,
+        for &h in &self.handles {
+            let mut hit = h.line;
+            hit.min[h.axis] -= 3.;
+            hit.max[h.axis] += 3.;
+            root = root.child(at(h.line).bg(rgb(RULE))).child(
+                at(hit)
+                    .cursor(if h.axis == 0 {
+                        CursorStyle::ResizeLeftRight
+                    } else {
+                        CursorStyle::ResizeUpDown
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.drag = Some(h);
+                            cx.stop_propagation();
+                        }),
+                    ),
             );
         }
+        root.child(self.strip(window, cx))
     }
 }
-impl eframe::App for Preview {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
-            .show(ctx, |ui| {
-                let mut area = ui.max_rect();
-                let mut bar = area;
-                if self.top {
-                    area.min.y += ROW;
-                    bar.max.y = area.top();
-                } else {
-                    area.max.y -= ROW;
-                    bar.min.y = area.bottom();
-                }
-                ctx.input_mut(|input| {
-                    let mut skip = false;
-                    input.events.retain(|e| match e {
-                        Event::Key {
-                            key,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } => {
-                            skip = self.shortcut(*key, *modifiers, area);
-                            !skip
-                        }
-                        Event::Text(_) if skip => {
-                            skip = false;
-                            false
-                        }
-                        _ => true,
-                    });
-                });
-                if ctx.input(|i| {
-                    i.pointer.any_pressed()
-                        && i.pointer.interact_pos().is_some_and(|p| area.contains(p))
-                }) {
-                    self.apply_name();
-                }
-                self.strip(ui, bar);
-                let tab = &mut self.tabs[self.current];
-                self.rects.clear();
-                if tab.zoom {
-                    self.rects.push((tab.focus, area));
-                } else {
-                    tab.tree.arrange(area, &mut self.rects, Some(ui));
-                }
-                if let Some(mouse) = ctx.input(|i| i.pointer.press_origin())
-                    && let Some((id, _)) =
-                        self.rects.iter().find(|r| r.1.shrink(3.).contains(mouse))
-                {
-                    tab.focus = *id;
-                }
-                for &(id, r) in &self.rects {
-                    self.panes.get_mut(&id).unwrap().draw(
-                        ui,
-                        r,
-                        id,
-                        id == tab.focus,
-                        self.rename.is_some(),
-                    );
-                }
-            });
-    }
-}
-fn main() -> eframe::Result {
+fn main() {
     let top = std::env::args().nth(1).as_deref() == Some("top");
-    eframe::run_native(
-        "Plywake",
-        eframe::NativeOptions {
-            renderer: eframe::Renderer::Glow,
-            viewport: ViewportBuilder::default()
-                .with_inner_size([1440., 900.])
-                .with_min_inner_size([580., 360.]),
+    gpui_platform::application().run(move |cx| {
+        cx.text_system()
+            .add_fonts(vec![Cow::Borrowed(
+                include_bytes!("../fonts/JetBrainsMono.ttf").as_slice(),
+            )])
+            .expect("JetBrains Mono");
+        input::bind(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit()
+            }
+        })
+        .detach();
+        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(580.), px(360.))),
+            titlebar: None,
             ..Default::default()
-        },
-        Box::new(move |cc| Ok(Box::new(Preview::new(&cc.egui_ctx, top)))),
-    )
+        };
+        let opening = cx.open_window(options, move |w, cx| {
+            w.set_window_title("Plywake");
+            cx.new(|cx| Preview::new(w, cx, top))
+        });
+        cx.spawn(async move |cx| match opening.await {
+            Ok(_) => cx.update(|cx| cx.activate(true)),
+            Err(e) => {
+                eprintln!("Plywake: {e:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
 }

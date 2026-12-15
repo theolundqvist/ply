@@ -1,4 +1,26 @@
-use eframe::egui::*;
+#[derive(Clone, Copy)]
+pub struct Rect {
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+}
+impl Rect {
+    pub fn size(self) -> [f32; 2] {
+        [self.max[0] - self.min[0], self.max[1] - self.min[1]]
+    }
+    fn center(self) -> [f32; 2] {
+        [
+            (self.min[0] + self.max[0]) * 0.5,
+            (self.min[1] + self.max[1]) * 0.5,
+        ]
+    }
+}
+#[derive(Clone, Copy)]
+pub struct Handle {
+    pub index: usize,
+    pub axis: usize,
+    pub area: Rect,
+    pub line: Rect,
+}
 
 pub enum Layout {
     Pane(usize),
@@ -66,7 +88,34 @@ impl Layout {
         }
         tree
     }
-    pub fn arrange(&mut self, area: Rect, out: &mut Vec<(usize, Rect)>, mut ui: Option<&mut Ui>) {
+    pub fn resize(&mut self, index: usize, value: f32) -> bool {
+        let Self::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if index == 0 {
+            *ratio = value.clamp(0.1, 0.9);
+            return true;
+        }
+        let left = first.splits();
+        if index <= left {
+            first.resize(index - 1, value)
+        } else {
+            second.resize(index - left - 1, value)
+        }
+    }
+    fn splits(&self) -> usize {
+        match self {
+            Self::Pane(_) => 0,
+            Self::Split { first, second, .. } => 1 + first.splits() + second.splits(),
+        }
+    }
+    pub fn arrange(&self, area: Rect, out: &mut Vec<(usize, Rect)>, handles: &mut Vec<Handle>) {
         let Self::Split {
             horizontal,
             ratio,
@@ -86,45 +135,28 @@ impl Layout {
         let edge = area.min[axis] + ((span - 1.) * *ratio).round();
         a.max[axis] = edge;
         b.min[axis] = edge + 1.;
-        if let Some(ui) = ui.as_deref_mut() {
-            let mut line = area;
-            line.min[axis] = edge;
-            line.max[axis] = edge + 1.;
-            let response = ui
-                .allocate_rect(line.expand(2.), Sense::drag())
-                .on_hover_cursor(if *horizontal {
-                    CursorIcon::ResizeHorizontal
-                } else {
-                    CursorIcon::ResizeVertical
-                });
-            if response.dragged()
-                && let Some(p) = response.interact_pointer_pos()
-            {
-                *ratio = ((p[axis] - area.min[axis]) / span).clamp(0.1, 0.9);
-            }
-            ui.painter().rect_filled(
-                line,
-                0,
-                if response.hovered() || response.dragged() {
-                    super::CYAN
-                } else {
-                    super::RULE
-                },
-            );
-        }
-        first.arrange(a, out, ui.as_deref_mut());
-        second.arrange(b, out, ui);
+        let mut line = area;
+        line.min[axis] = edge;
+        line.max[axis] = edge + 1.;
+        handles.push(Handle {
+            index: handles.len(),
+            axis,
+            area,
+            line,
+        });
+        first.arrange(a, out, handles);
+        second.arrange(b, out, handles);
     }
 }
 
-pub fn neighbor(layout: &[(usize, Rect)], id: usize, key: Key) -> Option<usize> {
+pub fn neighbor(layout: &[(usize, Rect)], id: usize, key: &str) -> Option<usize> {
     let r = layout.iter().find(|p| p.0 == id)?.1;
-    let axis = usize::from(matches!(key, Key::J | Key::K));
+    let axis = usize::from(matches!(key, "j" | "k"));
     let cross = 1 - axis;
     layout
         .iter()
         .filter_map(|&(candidate, b)| {
-            let gap = if matches!(key, Key::H | Key::K) {
+            let gap = if matches!(key, "h" | "k") {
                 r.min[axis] - b.max[axis]
             } else {
                 b.min[axis] - r.max[axis]
