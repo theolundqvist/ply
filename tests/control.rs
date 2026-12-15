@@ -87,6 +87,75 @@ impl Drop for Host {
 }
 
 #[test]
+fn exact_paseo_history_import_waits_and_links_a_closed_child_without_starting_it() {
+    let host = Host::new("exact");
+    let agents = host.dir.join("paseo-home/agents");
+    fs::create_dir_all(&agents).unwrap();
+    let write = |id: &str, parent: &str| {
+        let path = host.dir.join(format!("{id}.jsonl"));
+        let header = json!({"type":"session","id":id,"cwd":host.dir});
+        let prompt = json!({"type":"message","message":{"role":"user","content":"original"}});
+        let reply = json!({"type":"message","message":{"role":"assistant","content":"finished"}});
+        fs::write(&path, format!("{header}\n{prompt}\n{reply}\n")).unwrap();
+        let meta = json!({"id":id,"provider":"omp","lastStatus":"closed","title":id,
+            "labels":{"paseo.parent-agent-id":parent},"persistence":{"sessionId":id,"nativeHandle":path}});
+        fs::write(agents.join(format!("{id}.json")), meta.to_string()).unwrap();
+    };
+    write("parent", "");
+    write("child", "parent");
+    let args = ["import", "paseo", "--agent", "child"];
+    let lock = fs::File::create(host.dir.join("import.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut import = host
+        .cmd()
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut waiting = String::new();
+    BufReader::new(import.stderr.take().unwrap())
+        .read_line(&mut waiting)
+        .unwrap();
+    assert!(waiting.contains("Waiting"));
+    assert!(
+        host.call(&["list", "--all"], None)
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    drop(lock);
+    let result = import.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let child: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let id = child["id"].as_str().unwrap();
+    assert_eq!(child["imported"], true);
+    assert_eq!(
+        host.call(&["list", "--all"], None)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(host.call(&args, None), json!({"id":id,"imported":false}));
+    let parent = host.call(&["import", "paseo", "--agent", "parent"], None);
+    let info = host.call(&["show", id], None);
+    assert_eq!(info["parent"], parent["id"]);
+    assert_eq!(info["state"], "idle");
+    let log = host.call(&["logs", id], None);
+    assert_eq!(log.as_array().unwrap().len(), 2);
+    assert_eq!(log[0]["body"], "original");
+    assert_eq!(log[1]["body"], "finished");
+    let db = host.db();
+    assert!(
+        !db.prepare("SELECT 1 FROM inbox UNION ALL SELECT 1 FROM import_moves")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[test]
 fn live_paseo_handoff_is_per_session_and_replay_safe() {
     let mut host = Host::new("handoff");
     let paseo = host.dir.join("paseo");

@@ -52,6 +52,8 @@ Use `/import` to bring over conversations from OMP, Claude Code, Codex and Antig
 
 Use `/effort` or click the model label while a chat is running to change reasoning effort. The next model request uses the new setting without interrupting the current request. For Antigravity, that means the next turn.
 
+On the host, `plywake import paseo --agent ID` copies one unarchived session by its full Paseo ID, including closed child agents. It waits for any current import and prints the destination `id` and whether it was newly `imported`. It does not stop or start either agent, send a handoff, or import other sessions. Parent links resolve when both sessions are present. Repeating the command returns the same ID without refreshing an existing conversation.
+
 `/usage` shows how much you have left across accounts and when each limit resets.
 
 ![Claude, Codex and Antigravity usage history](docs/images/usage.png)

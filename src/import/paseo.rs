@@ -115,6 +115,128 @@ impl Store {
     }
 }
 
+fn destination(db: &Connection, id: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT agent FROM import_refs WHERE ref=?",
+            [format!("paseo:{id}")],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(super) fn import_agent(id: &str) -> Result<Value> {
+    if id.is_empty() || id.starts_with('-') || id.contains(char::is_whitespace) {
+        return Err("Specify a full Paseo agent ID".into());
+    }
+    let lock = lock_file()?;
+    if let Err(e) = lock.try_lock() {
+        match e {
+            fs::TryLockError::WouldBlock => {
+                eprintln!("Waiting for the current import to finish…");
+                lock.lock()?;
+            }
+            fs::TryLockError::Error(e) => return Err(e.into()),
+        }
+    }
+    let mut store = Store::open()?;
+    if let Some(agent) = destination(&store.db, id)? {
+        return Ok(json!({"id":agent,"imported":false}));
+    }
+    let (home, paseo) = roots(None)?;
+    store.paseo(&paseo.join("agents"));
+    store.meta.retain(|_, m| m.id == id && !m.archived);
+    let mut owners = store.meta.iter().filter(|(k, m)| **k == m.key);
+    let (_, owner) = owners
+        .next()
+        .ok_or("No unarchived Paseo agent with that exact ID")?;
+    if owners.next().is_some() || store.meta.keys().any(|k| store.duplicates.contains(k)) {
+        return Err("Ambiguous Paseo session ownership".into());
+    }
+    let owner = owner.clone();
+    // A previous provider-only import may have committed before Paseo metadata was linked.
+    store.apply_meta()?;
+    if let Some(agent) = destination(&store.db, id)? {
+        store.link()?;
+        return Ok(json!({"id":agent,"imported":false}));
+    }
+    space()?;
+    let item = journal(&home, &paseo, &mut store, &owner)?;
+    let version = control::signature(&item)?;
+    let (mut stage, agent) = control::stage(&item)?;
+    check_owner(&store.db, &owner)?;
+    if destination(&stage, id)?.as_deref() != Some(&agent) || control::signature(&item)? != version
+    {
+        return Err("Paseo journal changed or does not match the requested agent".into());
+    }
+    control::publish(&mut stage, &agent, None, None)?;
+    store.link()?;
+    Ok(json!({"id":agent,"imported":true}))
+}
+
+fn journal(
+    home: &Path,
+    paseo: &Path,
+    store: &mut Store,
+    owner: &Arc<Meta>,
+) -> Result<catalog::Item> {
+    let (provider, id) = owner.key.split_once(':').unwrap();
+    let source = if owner.provider == "agy2" {
+        "agy2"
+    } else {
+        SOURCES
+            .iter()
+            .copied()
+            .find(|s| *s == provider)
+            .ok_or("Unsupported provider")?
+    };
+    let mut item = catalog::Item {
+        source,
+        external: id.into(),
+        owner: Some(owner.clone()),
+        ..Default::default()
+    };
+    if provider == "agy" {
+        let accounts = agy::accounts(store, home, None, &[source])?;
+        let account = accounts
+            .get(source)
+            .filter(|a| a.items.contains_key(id))
+            .ok_or("Antigravity conversation not found")?;
+        item.path.clone_from(&account.root);
+        return Ok(item);
+    }
+    let identity = |path: &Path| -> Result<String> {
+        if source == "omp" {
+            let mut reader = std::io::BufReader::new(fs::File::open(path)?);
+            let (header, _) = omp::header(&mut reader, &mut Vec::new(), &mut 0)?;
+            Ok(text(&header, "id").into())
+        } else {
+            Ok(native::identity(source, path)?.0)
+        }
+    };
+    let handle = Path::new(&owner.handle);
+    if handle.is_absolute() {
+        item.path = handle.into();
+        if id == owner.handle {
+            item.external = identity(handle)?;
+        }
+    } else {
+        let files = if source == "omp" {
+            omp::files(store, home, paseo, None)?
+        } else {
+            native::files(source, home, None, false, &mut store.report)
+        };
+        let mut matches = files.into_iter().filter(|p| {
+            p.extension().is_some_and(|x| x == "jsonl") && identity(p).is_ok_and(|v| v == id)
+        });
+        item.path = matches.next().ok_or("Provider journal not found")?;
+        if matches.next().is_some() {
+            return Err("Multiple journals claim this session".into());
+        }
+    }
+    Ok(item)
+}
+
 fn cli(args: &[&str]) -> Result<Value> {
     let (_, home) = roots(None)?;
     let out = Command::new("timeout")
@@ -161,7 +283,7 @@ fn field<'a>(v: &'a Value, upper: &str, lower: &str) -> &'a str {
     v[upper].as_str().unwrap_or_else(|| text(v, lower))
 }
 
-pub(super) fn inspect(db: &Connection, m: &Meta) -> Result<Option<String>> {
+fn check_owner(db: &Connection, m: &Meta) -> Result<()> {
     let current = read(db, &m.path)?;
     if current.id != m.id
         || current.key != m.key
@@ -169,8 +291,13 @@ pub(super) fn inspect(db: &Connection, m: &Meta) -> Result<Option<String>> {
         || current.provider != m.provider
         || current.archived
     {
-        return Err("Paseo ownership changed. Rescan before moving.".into());
+        return Err("Paseo ownership changed. Check the source before retrying.".into());
     }
+    Ok(())
+}
+
+pub(super) fn inspect(db: &Connection, m: &Meta) -> Result<Option<String>> {
+    check_owner(db, m)?;
     let v = cli(&["inspect", &m.id])?;
     if field(&v, "Id", "id") != m.id
         || field(&v, "Provider", "provider").split('/').next() != Some(m.provider.as_str())

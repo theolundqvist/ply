@@ -37,6 +37,15 @@ fn roots(path: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
 }
 
 pub fn run(args: &[String]) -> Result<Value> {
+    if let [source, flag, rest @ ..] = args
+        && source == "paseo"
+        && flag == "--agent"
+    {
+        let [id] = rest else {
+            return Err("usage: plywake import paseo --agent ID".into());
+        };
+        return paseo::import_agent(id);
+    }
     let known = |s: &str| s == "all" || SOURCES.contains(&s);
     let (source, path) = match args {
         [] => ("all", None),
@@ -107,8 +116,12 @@ fn history(selected: &[&str], path: Option<&Path>, desktop: bool) -> Result<Valu
     Ok(result)
 }
 
+fn lock_file() -> Result<fs::File> {
+    Ok(fs::File::create(crate::home().join("import.lock"))?)
+}
+
 fn import_lock() -> Result<fs::File> {
-    let file = fs::File::create(crate::home().join("import.lock"))?;
+    let file = lock_file()?;
     file.try_lock()
         .map_err(|_| "Another import is in progress")?;
     Ok(file)

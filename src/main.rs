@@ -223,6 +223,7 @@ fn display(args: &[String]) -> Result<Value> {
     Ok(Value::Array(items))
 }
 const HELP: &str = r#"plywake serve | init | bridge | rpc JSON | import [all|omp|claude|codex|agy|agy2|paseo] [PATH]
+plywake import paseo --agent ID  Copy one session as history without starting a turn
 plywake models [--enable astra,opus,... --default astra]
 plywake catalog  List available provider/model IDs
 plywake quota | refresh-usage  Read quota history or request a fresh account sample

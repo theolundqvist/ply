@@ -300,7 +300,7 @@ fn worker(action: &str, ids: &[String], index: Option<&Index>) -> Result<(Index,
     Ok((catalog::scan()?, message))
 }
 
-fn stage(item: &Item) -> Result<(Connection, String)> {
+pub(super) fn stage(item: &Item) -> Result<(Connection, String)> {
     let mut store = Store::scratch()?;
     if let Some(m) = &item.owner {
         store.meta.insert(m.key.clone(), m.clone());
@@ -369,7 +369,7 @@ fn preview(item: &Item, req: &Value) -> Result<Value> {
     Ok(page)
 }
 
-fn signature(item: &Item) -> Result<String> {
+pub(super) fn signature(item: &Item) -> Result<String> {
     if provider(item.source) == "agy" {
         let account = agy::one(&item.path, &item.external)?;
         let current = account
