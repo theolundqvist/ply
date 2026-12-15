@@ -152,7 +152,7 @@ impl Preview {
             Show(Collapse) => p.is_chat(),
             Paste if p.is_view() => false,
             Show(Model | Effort | SessionUsage) if !p.is_chat() => false,
-            Show(Title) | Fork => !p.agent.is_empty(),
+            Show(Title) | Fork | CurrentSubagents => !p.agent.is_empty(),
             Compact(_) => !p.agent.is_empty() && !p.pending() && p.state != "killed",
             Show(Model) => p.state != "running" && !p.pending(),
             Show(Effort) => !p.pending(),
@@ -181,6 +181,9 @@ impl Preview {
         let focus = self.tabs[self.current].focus;
         match a {
             Show(page) => self.show(page, cx),
+            CurrentSubagents => {
+                self.show_scoped(Sessions, Some(self.panes[&focus].agent.clone()), cx)
+            }
             Quit => self.quit(cx),
             ToggleReopen | ToggleMetrics => {
                 let setting = if a == ToggleReopen {

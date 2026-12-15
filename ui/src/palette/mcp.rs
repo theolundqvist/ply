@@ -66,7 +66,8 @@ impl Palette {
 
     pub(super) fn heading(&self) -> SharedString {
         match self.page {
-            Sessions if self.session_parent.is_some() => Subagents.title().into(),
+            Sessions if self.session_parent.is_some() => "Current subagents".into(),
+            Subagents => "All subagents".into(),
             McpTools => format!("{}  /  Tools", self.mcp.name).into(),
             McpTool => format!("{}  /  {}", self.server(), self.mcp.name).into(),
             page => page.title().into(),

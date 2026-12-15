@@ -47,6 +47,7 @@ pub enum Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Show(Page),
+    CurrentSubagents,
     New,
     Split(bool),
     Zoom,
@@ -112,7 +113,13 @@ commands![
     (Show(Model), "Change model", "model", ""),
     (Show(Effort), "Change reasoning effort", "effort", ""),
     (Show(Find), "Find in conversation", "find", "⌘F"),
-    (Show(Subagents), "Open subagents", "subagents", ""),
+    (Show(Subagents), "Show all subagents", "subagents", ""),
+    (
+        CurrentSubagents,
+        "Show current subagents",
+        "current-subagents",
+        ""
+    ),
     (Show(Crons), "View scheduled runs", "crons", ""),
     (Show(Usage), "Account usage", "usage", ""),
     (Show(Import), "Import", "import", ""),
@@ -224,6 +231,7 @@ impl Command {
         !matches!(
             self.action,
             Show(_)
+                | CurrentSubagents
                 | New
                 | Split(_)
                 | Balance

@@ -63,6 +63,8 @@ impl Preview {
                     || self.session_results["query"] != q
                 {
                     "Searching…"
+                } else if q.is_empty() && menu.session_parent.is_some() {
+                    "No subagents in this session"
                 } else if q.is_empty() {
                     "No sessions"
                 } else {
