@@ -50,7 +50,9 @@ impl Pane {
         let mut hidden = false;
         self.blocks.iter().enumerate().flat_map(move |(i, block)| {
             let mut header = None;
-            if self.tool_view == ToolView::Grouped && block.work && i >= end {
+            let filtered =
+                self.history.hide_activity && block.background && self.page != Some(block.seq);
+            if !filtered && self.tool_view == ToolView::Grouped && block.work && i >= end {
                 end = i;
                 let mut tools = 0;
                 let mut running = false;
@@ -74,7 +76,7 @@ impl Pane {
             }
             header
                 .into_iter()
-                .chain((!hidden || !block.work).then_some(Row::Block(i)))
+                .chain((!filtered && (!hidden || !block.work)).then_some(Row::Block(i)))
         })
     }
 
@@ -153,7 +155,10 @@ impl Pane {
         cx: &'a mut Context<Preview>,
     ) -> impl Iterator<Item = Div> + 'a {
         let progress = (!self.history.newer).then(|| self.progress()).flatten();
-        let stream = (!self.history.newer)
+        let quiet = self.history.hide_activity
+            && self.history.automated
+            && "NO_REPLY".starts_with(self.stream.text.trim());
+        let stream = (!self.history.newer && !quiet)
             .then(|| self.stream.block())
             .flatten()
             .map(|b| b.draw(self.blocks.len(), id, None, cx));

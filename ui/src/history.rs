@@ -24,6 +24,8 @@ pub(super) struct History {
     pub newer: bool,
     pub polled: i64,
     pub result_seq: i64,
+    pub hide_activity: bool,
+    pub automated: bool,
     pub loading: Option<Task<()>>,
     pub error: Option<(String, Fetch)>,
     pub restore: Option<Anchor>,
@@ -170,10 +172,43 @@ impl Pane {
         }
     }
 
+    pub(super) fn activity_label(&self) -> &'static str {
+        if self.history.hide_activity {
+            "Show agent, job and schedule activity"
+        } else {
+            "Hide agent, job and schedule activity"
+        }
+    }
+
+    pub(super) fn toggle_activity(&mut self, id: usize, cx: &mut Context<Preview>) {
+        let anchor = (!self.at_bottom()).then(|| self.anchor()).flatten();
+        self.history.hide_activity = !self.history.hide_activity;
+        self.history.scrolling.set(false);
+        self.page = None;
+        self.smooth = None;
+        if let Some(anchor) = anchor {
+            self.place(anchor);
+        } else {
+            self.scroll.scroll_to_bottom();
+        }
+        self.fill_hidden(id, cx);
+    }
+
+    fn fill_hidden(&mut self, id: usize, cx: &mut Context<Preview>) {
+        if self.history.hide_activity
+            && self.history.older
+            && self.history.loading.is_none()
+            && self.visible_rows().next().is_none()
+        {
+            self.request(id, Older, cx);
+        }
+    }
+
     fn append(&mut self, events: &[Value], tail: bool) {
         if !events.is_empty() {
             self.history.scrolling.set(false);
         }
+        let mut automated = self.history.automated;
         for e in events {
             let start = self.blocks.len();
             let body = s(&e["body"]);
@@ -198,6 +233,7 @@ impl Pane {
                 "output" | "shell_end" | "tool_result" | "tool" => self.result(e),
                 "user" => {
                     let sent = e["sender"].is_null();
+                    automated = !sent;
                     if !sent {
                         self.blocks.push(Block::tool(e, body));
                     } else if !body.trim().is_empty() {
@@ -234,9 +270,14 @@ impl Pane {
             }
             for block in &mut self.blocks[start..] {
                 block.seq = e["seq"].as_i64().unwrap();
+                block.background = automated
+                    && (kind == "user"
+                        || block.work
+                        || (kind == "assistant" && body.trim() == "NO_REPLY"));
                 self.history.bytes += block.bytes;
             }
         }
+        self.history.automated = automated;
     }
 
     fn remember_reply(&mut self, events: &[Value]) {
@@ -244,6 +285,7 @@ impl Pane {
             e["kind"] == "assistant"
                 && e["calls"].as_u64().unwrap_or(0) == 0
                 && !s(&e["body"]).trim().is_empty()
+                && !(self.history.hide_activity && s(&e["body"]).trim() == "NO_REPLY")
         }) {
             self.last_reply = Some(s(&e["body"]).to_owned());
         }
@@ -295,6 +337,7 @@ impl Pane {
         }
         self.append(events, true);
         let trimmed = self.trim(!initial && !self.at_bottom());
+        self.fill_hidden(id, cx);
         if initial {
             let offset = self.restore_offset.take();
             if let Some(a) = self.history.restore.take() {
@@ -412,11 +455,17 @@ impl Pane {
         if tail && events.iter().any(|e| e["kind"] == "delta") {
             self.stream.clear();
         }
+        let previous = self.history.automated;
+        if !matches!(fetch, Newer) {
+            self.history.automated = false;
+        }
         self.append(events, tail);
         if older {
+            self.history.automated = previous;
             self.blocks.rotate_left(start);
         }
         self.trim(older);
+        self.fill_hidden(id, cx);
         self.smooth = None;
         self.following = matches!(fetch, Latest);
         match fetch {

@@ -189,6 +189,8 @@ Use `/import` to bring over conversations from Paseo, OMP, Claude Code, Codex an
 
 `/collapse` sets how much each pane shows: full tool calls, inputs only, one line per call, or grouped calls. Sending a message resets temporary expansions.
 
+`/activity` hides or shows agent, job and schedule notices and their tool calls in the current pane. Replies, errors and your messages stay visible. The setting is also in `/collapse` and survives a restart. Hidden activity stays searchable.
+
 Use `/effort` or click the model label while a chat is running to change reasoning effort. The next model request uses the new setting without interrupting the current request. For Antigravity, that means the next turn.
 
 On the host, `plywake import paseo --agent ID` copies one unarchived session by its full Paseo ID, including closed child agents. It waits for any current import and prints the destination `id` and whether it was newly `imported`. It does not stop or start either agent, send a handoff, or import other sessions. Parent links resolve when both sessions are present. Repeating the command returns the same ID without refreshing an existing conversation.

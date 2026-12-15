@@ -372,7 +372,11 @@ impl Preview {
                     {
                         continue;
                     }
-                    out.push(Entry::command(c, pref));
+                    let mut entry = Entry::command(c, pref);
+                    if c.action == Action::ToggleActivity {
+                        entry.title = p.activity_label().into();
+                    }
+                    out.push(entry);
                 }
             }
             Projects | ProjectPath | ProjectName | ProjectRename | ProjectIcon => {
@@ -463,6 +467,11 @@ impl Preview {
                         Pick::Visibility(level),
                     ));
                 }
+                out.push(Entry::new(
+                    p.activity_label(),
+                    "/activity",
+                    Pick::Run(Action::ToggleActivity),
+                ));
             }
             Effort | DefaultEffort => {
                 let current = if page == DefaultEffort {

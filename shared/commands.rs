@@ -57,6 +57,7 @@ pub enum Action {
     ResetZoom,
     ToggleReopen,
     ToggleMetrics,
+    ToggleActivity,
     Columns,
     Swap(bool),
     Direction(&'static str, bool),
@@ -110,6 +111,12 @@ commands![
     (Show(Pulls), "Open PR Cockpit link", "prs", ""),
     (Show(Tools), "Inspect tool output", "tools", ""),
     (Show(Collapse), "Choose tool visibility", "collapse", ""),
+    (
+        ToggleActivity,
+        "Toggle agent, job and schedule activity",
+        "activity",
+        ""
+    ),
     (Paste, "Paste from clipboard", "paste", "⌘V"),
     (Show(Files), "Remove attachment", "files", ""),
     (Show(Model), "Change model", "model", ""),

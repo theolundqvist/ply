@@ -888,6 +888,7 @@ pub struct Block {
     pub bytes: usize,
     pub user: bool,
     pub work: bool,
+    pub background: bool,
     body: Body,
     prs: OnceCell<Vec<String>>,
 }
@@ -951,6 +952,7 @@ impl Block {
             bytes: body.len(),
             user: kind == "user",
             work: false,
+            background: false,
             body: Body::Message(sections),
             prs: OnceCell::new(),
         }
@@ -968,6 +970,7 @@ impl Block {
             bytes: data["data"].as_str().map_or(0, str::len),
             user: false,
             work: false,
+            background: false,
             body: Body::Media(super::artifact::Artifact::new(data), sent),
             prs: OnceCell::new(),
         }
@@ -1014,6 +1017,7 @@ impl Block {
             bytes,
             user: false,
             work: false,
+            background: false,
             body: Body::Message(vec![Section::Table(table)]),
             prs: OnceCell::new(),
         })
@@ -1032,6 +1036,7 @@ impl Block {
             bytes: body.len(),
             user: false,
             work: kind != ToolKind::Notice,
+            background: false,
             body: Body::Tool(Tool {
                 kind,
                 started: event["tool_started"].as_u64(),
