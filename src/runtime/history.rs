@@ -1,5 +1,5 @@
 use super::meter::Meter;
-use crate::{Result, db, emit};
+use crate::{Result, catalog::route, db, emit, provider::acp_profile};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
@@ -143,7 +143,13 @@ fn attachments(data: &mut Value, body: &mut String) -> Vec<Value> {
 
 impl History {
     pub fn new(db: &Connection, agent: &str) -> Result<Self> {
-        let (model,session) = db.query_row("SELECT model,CASE WHEN source='agy' AND model='neon' THEN external_id END FROM agents WHERE id=?",[agent],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (model, source, external): (String, Option<String>, Option<String>) = db.query_row(
+            "SELECT model,source,external_id FROM agents WHERE id=?",
+            [agent],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let session =
+            external.filter(|_| acp_profile(&model).is_some_and(|p| source.as_deref() == Some(p)));
         Ok(Self {
             model,
             session,
@@ -183,6 +189,7 @@ impl History {
         if self.cursor == 0 {
             self.edits = Edits::load(db, agent)?;
         }
+        let profile = acp_profile(&self.model);
         let mut stmt = db.prepare_cached(EVENTS)?;
         let mut rows = stmt.query((agent, self.cursor))?;
         while let Some(row) = rows.next()? {
@@ -196,15 +203,25 @@ impl History {
             if data["plywakeInactive"] == true {
                 continue;
             }
+            if self.session.is_some()
+                && matches!(kind, "usage" | "assistant")
+                && data["model"]
+                    .as_str()
+                    .is_some_and(|m| acp_profile(m) != profile)
+            {
+                self.session = None;
+            }
             match kind {
                 "context" => {
                     self.session = None;
                     continue;
                 }
                 "session" => {
-                    if self.model == "neon" {
-                        self.session = Some(row.get(3)?);
-                    }
+                    self.session = if profile == Some(data["profile"].as_str().unwrap_or("agy")) {
+                        Some(row.get(3)?)
+                    } else {
+                        None
+                    };
                     continue;
                 }
                 "usage" => {
@@ -217,9 +234,6 @@ impl History {
                 "delivery" => return Err("missing delivered input".into()),
                 "user" if self.cursor != seq && data["mode"] != "steer" => {
                     self.meter.start(row.get(5)?)
-                }
-                "assistant" if data["model"].is_string() && data["model"] != "neon" => {
-                    self.session = None
                 }
                 _ => (),
             }
@@ -260,7 +274,9 @@ impl History {
                         msg["calls"] = calls.take();
                     }
                     if !edited
-                        && data["model"] == self.model
+                        && data["model"]
+                            .as_str()
+                            .is_some_and(|m| route(m) == route(&self.model))
                         && let Some(native) = data.get_mut("native")
                     {
                         msg["native"] = native.take();
@@ -361,7 +377,7 @@ pub fn fork(db: &Connection, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-const HELP: &str = "context list [ID ...] | read [ID ...] | meter | drop ID ... | replace ID TEXT|- | restore ID ...\nIDs are event sequence numbers or inclusive A..B ranges. Drop/restore act on entire tool exchanges. Replace edits only the chosen message, removing its media. Originals stay in the transcript. Changes apply on the next inference; for Neon the next user turn starts a new AGY session with the edited history.";
+const HELP: &str = "context list [ID ...] | read [ID ...] | meter | drop ID ... | replace ID TEXT|- | restore ID ...\nIDs are event sequence numbers or inclusive A..B ranges. Drop/restore act on entire tool exchanges. Replace edits only the chosen message, removing its media. Originals stay in the transcript. Changes apply on the next inference; for Antigravity the next user turn starts a new AGY session with the edited history.";
 
 fn select(entries: &[Entry], ids: &[String]) -> Result<HashSet<i64>> {
     let mut selected = HashSet::new();

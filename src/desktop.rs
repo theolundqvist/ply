@@ -29,6 +29,41 @@ fn inline_small_media(item: &mut Value, budget: &mut usize) {
     }
 }
 
+pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
+    let query = req["query"].as_str().unwrap_or("").trim();
+    let title = query.strip_prefix("title:").map(str::trim);
+    let term = title.unwrap_or(query);
+    let indexed = title.is_none() && term.chars().nth(2).is_some() && !term.contains('\0');
+    let mut sql = String::from(
+        "WITH hits AS (SELECT id, NULL seq FROM agents WHERE parent IS NULL AND instr(lower(title),lower(?1))>0",
+    );
+    if title.is_none() && !term.is_empty() {
+        sql.push_str(" UNION ALL SELECT e.agent, max(e.seq) FROM events e ");
+        if indexed {
+            sql.push_str("JOIN search ON search.rowid=e.seq WHERE search MATCH ?2");
+        } else {
+            sql.push_str("WHERE instr(lower(e.body),lower(?1))>0");
+        }
+        sql.push_str(" AND e.kind='user' GROUP BY e.agent");
+    }
+    sql.push_str("), matches AS (SELECT id,max(seq) seq FROM hits GROUP BY id)
+        SELECT a.id,a.title,a.state,a.updated,
+            (SELECT count(*) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error')) steps,
+            substr(e.body,max(1,instr(lower(e.body),lower(?1))-44),140) snippet
+        FROM matches m JOIN agents a ON a.id=m.id LEFT JOIN events e ON e.seq=m.seq
+        WHERE a.parent IS NULL ORDER BY a.updated DESC,a.id");
+    let result = if indexed {
+        rows(
+            db,
+            &sql,
+            [term, &format!("\"{}\"", term.replace('"', "\"\""))],
+        )?
+    } else {
+        rows(db, &sql, [term])?
+    };
+    Ok(json!({"query":query,"rows":result,"now":crate::now()}))
+}
+
 pub fn snapshot(db: &Connection, req: &Value) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     let mut reply = json!({"sessions":[],"events":{}});

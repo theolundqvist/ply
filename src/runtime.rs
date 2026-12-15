@@ -60,7 +60,6 @@ struct Stream<'a> {
     agent: &'a str,
     buffer: String,
     flushed: Instant,
-    session: Option<String>,
     usage: Option<Value>,
 }
 
@@ -87,24 +86,23 @@ impl Stream<'_> {
             self.usage = data.cloned();
             return Ok(());
         }
-        if kind == "session" {
-            if self.session.as_deref() == Some(body) {
-                return Ok(());
-            }
-            self.session = Some(body.to_owned());
-        }
         emit(self.db, self.agent, kind, body, data)?;
         Ok(())
     }
 }
 
-fn infer(db: &Connection, agent: &str, req: &Value, cancel: &AtomicBool) -> Result<Value> {
+fn infer(
+    db: &Connection,
+    agent: &str,
+    req: &Value,
+    acp: bool,
+    cancel: &AtomicBool,
+) -> Result<Value> {
     let mut stream = Stream {
         db,
         agent,
         buffer: String::new(),
         flushed: Instant::now(),
-        session: req["session"].as_str().map(str::to_owned),
         usage: None,
     };
     let started = Instant::now();
@@ -113,14 +111,9 @@ fn infer(db: &Connection, agent: &str, req: &Value, cancel: &AtomicBool) -> Resu
     });
     let elapsed = json!(started.elapsed().as_millis());
     stream.flush()?;
-    if let Ok(msg) = &response
-        && let Some(session) = msg["session"].as_str()
-    {
-        stream.push("session", session, None)?;
-    }
     let mut usage = stream.usage.unwrap_or_else(|| json!({}));
     usage["model"] = req["model"].clone();
-    if req["model"] == "neon" {
+    if acp {
         // ACP wraps a whole agent turn, not an observable individual inference.
         usage["agy_turn_ms"] = elapsed;
     } else {
@@ -192,8 +185,13 @@ pub fn run(agent: &str, seq: i64, cancel: &AtomicBool) -> Result<()> {
     let cwd = Path::new(&cwd);
     let mut history = History::new(&db, agent)?;
     deliver(&db, agent, seq)?;
-    let neon = history.model == "neon";
-    let mut req = json!({"agent":agent,"cwd":cwd,"model":history.model,"effort":effort});
+    let acp = provider::acp_profile(&history.model).is_some();
+    let mut req = json!({"agent":agent,"cwd":cwd,"model":history.model});
+    req["effort"] = if !acp && let Some(levels) = crate::catalog::thinking(&db, &history.model)? {
+        provider::effort(&effort, levels.iter().map(String::as_str)).into()
+    } else {
+        effort.into()
+    };
     req["tools"] = Value::Array(vec![bash::schema()]);
     req["system"] = prompt::system(agent, cwd, auto, &history.model)?.into();
     let mut fresh = 1;
@@ -205,14 +203,14 @@ pub fn run(agent: &str, seq: i64, cancel: &AtomicBool) -> Result<()> {
         req["session"] = json!(history.session);
         req["new_messages"] = fresh.into();
         req["messages"] = Value::Array(std::mem::take(&mut history.messages));
-        let display = if neon {
+        let display = if acp {
             let file = DisplayFile::new()?;
             req["display_file"] = json!(file.path);
             Some(file)
         } else {
             None
         };
-        let response = infer(&db, agent, &req, cancel);
+        let response = infer(&db, agent, &req, acp, cancel);
         if let Some(display) = display {
             display.collect(&db, agent, &mut Vec::new())?;
         }

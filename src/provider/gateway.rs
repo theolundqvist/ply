@@ -97,8 +97,16 @@ fn history(m: &Value, model: &str, cancel: &AtomicBool) -> Result<Value> {
                     blocks.push(json!({"type":"toolCall","id":field(call,"id")?,"name":field(call,"name")?,"arguments":call["arguments"]}));
                 }
             }
-            let (provider, id) = model.split_once('/').unwrap();
-            json!({"role":"assistant", "api":if provider == "anthropic" { "anthropic-messages" } else { "openai-codex-responses" },
+            let (provider, id) = model.split_once('/').ok_or("missing gateway provider")?;
+            let api = match provider {
+                "anthropic" => "anthropic-messages",
+                "openai-codex" => "openai-codex-responses",
+                "openai" => "openai-responses",
+                "openrouter" => "openrouter",
+                "google" => "google-generative-ai",
+                _ => "openai-completions",
+            };
+            json!({"role":"assistant", "api":api,
                 "provider":provider, "model":id, "stopReason":if m["calls"].as_array().is_some_and(|c| !c.is_empty()) {"toolUse"} else {"stop"},
                 "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}})
         }
@@ -111,8 +119,10 @@ fn history(m: &Value, model: &str, cancel: &AtomicBool) -> Result<Value> {
 
 fn request(model: &str, req: &Value, cancel: &AtomicBool) -> Result<Vec<u8>> {
     let agent = field(req, "agent")?;
-    let options =
-        json!({"sessionId":agent,"promptCacheKey":agent,"reasoning":field(req,"effort")?});
+    let mut options = json!({"sessionId":agent,"promptCacheKey":agent});
+    if let Some(effort) = req["effort"].as_str() {
+        options["reasoning"] = effort.into();
+    }
     // Serialize each message independently to avoid cloning native history or retaining
     // a second copy of every attachment while building the request.
     let mut buf = Vec::new();

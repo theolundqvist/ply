@@ -16,11 +16,15 @@ const COUNTERS: [&str; 5] = ["input", "output", "cached", "cache_write", "reason
 // OMP 19.6.1 `models --json`, by the deployed provider, not the model name alone.
 pub(super) fn catalog(model: &str) -> Option<(u64, &'static str)> {
     const CODEX: &str = "Codex subscription, no context surcharge. Only direct OpenAI API input above 272,000 tokens including cache costs 2× input/cache and 1.5× output";
-    match model {
-        "astra" => Some((922_000, CODEX)),
-        "sol" => Some((500_000, CODEX)),
-        "opus" | "fable" => Some((1_000_000, "Anthropic: no context surcharge listed")),
-        "neon" => Some((1_048_576, "Antigravity: no context surcharge listed")),
+    match crate::catalog::route(model) {
+        "openai-codex/gpt-6.3-astra" => Some((922_000, CODEX)),
+        "openai-codex/gpt-6.2-sol" => Some((500_000, CODEX)),
+        "anthropic/claude-opus-5-5" | "anthropic/claude-fable-5-2" => {
+            Some((1_000_000, "Anthropic: no context surcharge listed"))
+        }
+        "antigravity-cli/gemini-4-neon" | "agy2/gemini-4-neon" => {
+            Some((1_048_576, "Antigravity: no context surcharge listed"))
+        }
         _ => None,
     }
 }

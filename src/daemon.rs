@@ -196,6 +196,8 @@ fn request(c: &mut Connection, mut q: Value) -> Result<Value> {
         }
         Some("desktop") => desktop::snapshot(c, &q),
         Some("services") => hub::services(),
+        Some("catalog") => crate::catalog::discover(c),
+        Some("sessions") => desktop::sessions(c, &q),
         Some("upload" | "media") => media::transfer(&q),
         Some("mcp") => hub::handle(&args),
         Some("job") => {

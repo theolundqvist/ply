@@ -5,6 +5,8 @@ const SNAPSHOT: usize = usize::MAX;
 pub const FORK: usize = usize::MAX - 1;
 pub const JOBS: usize = usize::MAX - 2;
 pub const MCP: usize = usize::MAX - 3;
+pub const SESSIONS: usize = usize::MAX - 7;
+pub const CATALOG: usize = usize::MAX - 6;
 pub fn rows(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
@@ -247,10 +249,11 @@ impl Preview {
     }
     fn update_live(&mut self, u: Update, cx: &mut Context<Self>) {
         match u {
-            Update::Connected(info) => {
+            Update::Connected(mut info) => {
                 self.online = true;
                 self.error = None;
-                self.models = info["models"].clone();
+                self.models.extend(info["models"].take());
+                self.filter_models(cx);
                 if self.workspace.loaded {
                     self.poll();
                 } else {
@@ -262,6 +265,11 @@ impl Preview {
                 self.error = Some(e.into());
             }
             Update::Reply(id, mut reply) => {
+                if id == CATALOG {
+                    self.models.receive(reply);
+                    self.filter_models(cx);
+                    return;
+                }
                 if id == workspace::SAVE || id == workspace::LOAD {
                     self.workspace_reply(id, reply, cx);
                     return;
@@ -280,6 +288,14 @@ impl Preview {
                     return;
                 }
                 let data = &mut reply["ok"];
+                if id == SESSIONS {
+                    if self.panel.as_ref().is_some_and(|p| {
+                        p.page == Page::Sessions && data["query"] == p.input.read(cx).value().trim()
+                    }) {
+                        self.session_results = data.take();
+                    }
+                    return;
+                }
                 if id == MCP {
                     self.mcp = data.take();
                     return;
@@ -513,8 +529,11 @@ impl Preview {
                 )
             });
         }
-        let name = s(&self.models["models"][&p.model]);
-        let label = if name.is_empty() { &p.model } else { name };
+        let label = if p.model.contains('/') {
+            p.model.as_str()
+        } else {
+            self.models.name(&p.model)
+        };
         details
             .child(
                 div()
@@ -581,7 +600,11 @@ impl Preview {
             let id = self.new_pane(cx);
             self.panes.get_mut(&id).unwrap().agent = agent.into();
             let mut t = Tab::new("session", id);
-            if let Some(row) = rows(&self.sessions).iter().find(|r| r["id"] == agent) {
+            if let Some(row) = rows(&self.session_results["rows"])
+                .iter()
+                .chain(rows(&self.sessions))
+                .find(|r| r["id"] == agent)
+            {
                 t.title = s(&row["title"]).to_owned().into();
             }
             self.tabs.push(t);

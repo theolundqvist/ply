@@ -59,10 +59,7 @@ impl Page {
         }
     }
     pub fn directory(self) -> bool {
-        matches!(
-            self,
-            Self::Sessions | Self::Subagents | Self::Crons | Self::Usage
-        )
+        matches!(self, Self::Subagents | Self::Crons | Self::Usage)
     }
     pub fn editing(self) -> bool {
         matches!(self, Self::Folder | Self::Title)
@@ -83,6 +80,7 @@ pub enum Action {
     Close,
     UndoClose,
     CheckUpdates,
+    Restart,
     Switch(bool),
     Rename,
     Jump(bool),
@@ -169,7 +167,8 @@ commands![
     (Bottom, "Jump to latest message", "bottom", ""),
     (Close, "Close pane or tab", "close", "⌘W"),
     (UndoClose, "Reopen closed pane", "reopen", "⌘Z"),
-    (CheckUpdates, "Check for updates", "", ""),
+    (CheckUpdates, "Check for updates", "", "Update now"),
+    (Restart, "Restart Plywake", "", ""),
     (Send, "Send draft", "", "Enter"),
     (Show(Commands), "Browse all commands", "help", "⌘K"),
     (Quit, "Quit Plywake", "", "⌘Q")
@@ -178,6 +177,8 @@ commands![
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Preferences {
     pub model: String,
+    #[serde(default = "default_favorites")]
+    pub favorites: Vec<SharedString>,
     pub effort: String,
     pub folder: String,
     pub font: u16,
@@ -185,6 +186,12 @@ pub struct Preferences {
     zoom_steps: i8,
     pub reopen: bool,
     pub metrics: bool,
+}
+fn default_favorites() -> Vec<SharedString> {
+    ["neon", "astra", "fable", "opus", "sol"]
+        .into_iter()
+        .map(SharedString::from)
+        .collect()
 }
 impl Preferences {
     pub fn scale(&self) -> f32 {
@@ -204,6 +211,7 @@ impl Preferences {
             Ok(data) => Ok(serde_json::from_slice(&data)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
                 model: "astra".into(),
+                favorites: default_favorites(),
                 effort: "high".into(),
                 folder: "/root/dev".into(),
                 font: 18,
@@ -243,7 +251,7 @@ impl Preview {
             Direction(key, _) => neighbor(&self.rects, t.focus, key).is_some(),
             Close => split || self.tabs.len() > 1,
             UndoClose => !self.closed.is_empty(),
-            CheckUpdates => cfg!(target_os = "macos"),
+            CheckUpdates => self.running_revision.is_some(),
             Switch(_) => self.tabs.len() > 1,
             Jump(_) | Bottom | Show(Find) => !p.blocks.is_empty(),
             _ => true,
@@ -255,6 +263,7 @@ impl Preview {
             Show(page) => self.show(page, cx),
             Quit => self.quit(cx),
             CheckUpdates => self.check_updates(cx),
+            Restart => self.restart(cx),
             UndoClose => self.undo_close(cx),
             Close => self.close_pane(cx),
             Send => self.submit(cx),

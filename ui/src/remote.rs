@@ -205,6 +205,17 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                 loop {
                     if pending.is_none() {
                         pending = Some(match rx.recv_timeout(Duration::from_secs(2)) {
+                            Ok((id @ crate::live::CATALOG, request)) => {
+                                // Discovery must not block sends, stop requests, or polling.
+                                let updates = send.clone();
+                                std::thread::spawn(move || {
+                                    let reply = Bridge::connect()
+                                        .and_then(|mut bridge| bridge.call(&request))
+                                        .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                                    let _ = updates.send_blocking(Update::Reply(id, reply));
+                                });
+                                continue;
+                            }
                             Ok((pane, reply)) if reply["error"].is_string() => {
                                 if send.send_blocking(Update::Reply(pane, reply)).is_err() {
                                     return Ok(());

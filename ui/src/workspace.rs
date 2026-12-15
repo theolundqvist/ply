@@ -5,9 +5,32 @@ use std::{fs, io, ops::Range};
 
 pub const LOAD: usize = usize::MAX - 4;
 pub const SAVE: usize = usize::MAX - 5;
+fn installed_exe() -> io::Result<std::path::PathBuf> {
+    if cfg!(target_os = "macos") {
+        Ok(std::path::PathBuf::from(
+            std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
+        )
+        .join("Applications/Plywake.app/Contents/MacOS/Plywake"))
+    } else {
+        // After an atomic install Linux appends " (deleted)" to the running executable path.
+        static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        if let Some(path) = PATH.get() {
+            return Ok(path.clone());
+        }
+        let path = std::env::current_exe()?;
+        Ok(PATH.get_or_init(|| path).clone())
+    }
+}
+
 pub fn installed_revision() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = installed_exe().ok()?;
     fs::read_to_string(exe.parent()?.parent()?.join("Resources/revision")).ok()
+}
+
+fn relaunching() -> bool {
+    std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--relaunch")
 }
 
 pub fn instance() -> io::Result<Option<fs::File>> {
@@ -18,6 +41,10 @@ pub fn instance() -> io::Result<Option<fs::File>> {
         .truncate(false)
         .write(true)
         .open(path)?;
+    if relaunching() {
+        file.lock()?;
+        return Ok(Some(file));
+    }
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -30,6 +57,7 @@ pub struct Sync {
     pub loaded: bool,
     saving: bool,
     quitting: bool,
+    restarting: bool,
     last: String,
     cached: std::collections::BTreeSet<String>,
 }
@@ -275,6 +303,16 @@ impl Preview {
         .unwrap();
         if state == self.workspace.last {
             if self.workspace.quitting {
+                if self.workspace.restarting
+                    && let Err(err) = installed_exe()
+                        .and_then(|path| std::process::Command::new(path).arg("--relaunch").spawn())
+                {
+                    self.workspace.restarting = false;
+                    self.workspace.quitting = false;
+                    self.error = Some(format!("Restart failed: {err}").into());
+                    cx.notify();
+                    return;
+                }
                 cx.quit();
             }
             return;
@@ -311,10 +349,11 @@ impl Preview {
             self.workspace.last.clear();
             self.workspace.cached.clear();
             self.workspace.quitting = false;
+            self.workspace.restarting = false;
             return;
         }
         if id == LOAD {
-            if self.settings.reopen
+            if (self.settings.reopen || relaunching())
                 && let Some(s) = reply["ok"].as_str()
             {
                 if let Err(e) = self.restore(s, cx) {
@@ -375,8 +414,48 @@ impl Preview {
             .unwrap_or(true)
         });
     }
+    pub fn restart(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace.loaded || self.initial || !self.online {
+            self.error = Some("Reconnect to save your workspace before restarting".into());
+            return;
+        }
+        self.workspace.restarting = true;
+        self.quit(cx);
+    }
+
+    pub fn watch_updates(cx: &mut Context<Self>) {
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(60))
+                    .await;
+                let installed = cx
+                    .background_executor()
+                    .spawn(async { installed_revision() })
+                    .await;
+                if view
+                    .update(cx, |v, cx| {
+                        let available = installed.is_some() && installed != v.running_revision;
+                        if v.update_available != available {
+                            v.update_available = available;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn check_updates(&mut self, cx: &mut Context<Self>) {
         const CHECK: &str = "Checking for updates…";
+        if self.update_available {
+            self.restart(cx);
+            return;
+        }
         if self.update_status.as_deref() == Some(CHECK) {
             return;
         }
@@ -395,21 +474,29 @@ impl Preview {
             if let Some(file) = log {
                 cmd.stderr(file);
             }
-            match cmd.output() {
+            Some(match cmd.output() {
                 Ok(out) if out.status.success() => {
                     if installed_revision() != running
                         || String::from_utf8_lossy(&out.stdout).contains("Installed ")
                     {
-                        "Update installed · reopen Plywake"
+                        return None;
                     } else {
                         "Plywake is up to date"
                     }
                 }
                 _ => "Update failed · check Plywake-update.log",
-            }
+            })
         });
         cx.spawn(async move |view, cx| {
-            let result = work.await;
+            let Some(result) = work.await else {
+                let _ = view.update(cx, |v, cx| {
+                    v.update_status = None;
+                    v.update_available = true;
+                    v.restart(cx);
+                    cx.notify();
+                });
+                return;
+            };
             let _ = view.update(cx, |v, cx| {
                 v.update_status = Some(result.into());
                 cx.notify();

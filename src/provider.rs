@@ -13,16 +13,43 @@ mod pipe;
 
 type Emit<'a> = dyn FnMut(&str, &str, Option<&Value>) -> Result<()> + 'a;
 
+fn acp_route(route: &str) -> Option<(&'static str, &str)> {
+    match route.split_once('/')? {
+        ("antigravity-cli", model) => Some(("agy", model)),
+        ("agy2", model) => Some(("agy2", model)),
+        _ => None,
+    }
+}
+
+pub fn acp_profile(model: &str) -> Option<&'static str> {
+    acp_route(crate::catalog::route(model)).map(|(profile, _)| profile)
+}
+
+pub fn effort<'a>(requested: &str, levels: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let order = [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "persistent",
+    ];
+    let rank = |level: &str| order.iter().position(|&s| s == level);
+    let target = rank(requested)?;
+    // Match OMP: prefer the highest supported level at or below the request.
+    levels
+        .filter_map(|level| Some((rank(level)?, level)))
+        .min_by_key(|&(i, _)| (i > target, i.abs_diff(target)))
+        .map(|(_, level)| level)
+}
+
 pub fn turn(req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
     check(cancel)?;
-    let model = match field(req, "model")? {
-        "neon" => return agy::turn(req, cancel, emit),
-        "astra" => "openai-codex/gpt-6.3-astra",
-        "sol" => "openai-codex/gpt-6.2-sol",
-        "opus" => "anthropic/claude-opus-5-5",
-        "fable" => "anthropic/claude-fable-5-2",
-        model => return Err(format!("unknown model: {model}").into()),
-    };
+    let model = crate::catalog::route(field(req, "model")?);
+    if let Some((profile, id)) = acp_route(model) {
+        return agy::turn(profile, id, req, cancel, emit);
+    }
     gateway::turn(model, req, cancel, emit)
 }
 

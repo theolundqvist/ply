@@ -1,0 +1,152 @@
+use crate::{Connection, OptionalExtension, Result, Value, json, now};
+use std::{process::Command, sync::Mutex, thread};
+
+const ALIASES: [(&str, &str, &str); 5] = [
+    ("neon", "antigravity-cli/gemini-4-neon", "Gemini 4 Neon"),
+    ("astra", "openai-codex/gpt-6.3-astra", "GPT-6.3 Astra"),
+    ("fable", "anthropic/claude-fable-5-2", "Claude Fable 5.2"),
+    ("opus", "anthropic/claude-opus-5-5", "Claude Opus 5.5"),
+    ("sol", "openai-codex/gpt-6.2-sol", "GPT-6.2 Sol"),
+];
+
+pub fn route(id: &str) -> &str {
+    ALIASES.iter().find(|a| a.0 == id).map_or(id, |a| a.1)
+}
+
+pub fn names() -> Value {
+    let mut names = json!({});
+    for (id, _, label) in ALIASES {
+        names[id] = label.into();
+    }
+    names
+}
+
+fn insert(out: &mut Value, selector: &str, name: &str) {
+    let id = ALIASES
+        .iter()
+        .find(|a| a.1 == selector)
+        .map_or(selector, |a| a.0);
+    out["models"][id] = name.into();
+    out["routes"][id] = selector.into();
+}
+
+fn source(program: &str, out: &mut Value) -> Result<()> {
+    let mut cmd = Command::new(program);
+    cmd.arg("models");
+    if program == "omp" {
+        cmd.args(["--no-extensions", "--json"]);
+    }
+    let result = cmd.output()?;
+    if !result.status.success() {
+        return Err(format!("model discovery failed ({})", result.status).into());
+    }
+    if program == "omp" {
+        let data: Value = serde_json::from_slice(&result.stdout)?;
+        for model in data["models"].as_array().ok_or("missing model list")? {
+            if model["kind"] != "chat" || model["provider"] == "antigravity-cli" {
+                continue;
+            }
+            if let (Some(selector), Some(name)) =
+                (model["selector"].as_str(), model["name"].as_str())
+            {
+                insert(out, selector, name);
+                if model["reasoning"] == false {
+                    out["thinking"][selector] = json!([]);
+                } else if model["thinking"].is_array() {
+                    out["thinking"][selector] = model["thinking"].clone();
+                }
+            }
+        }
+    } else {
+        let provider = if program == "agy" {
+            "antigravity-cli"
+        } else {
+            program
+        };
+        for line in std::str::from_utf8(&result.stdout)?.lines() {
+            let Some((id, label)) = line.split_once('\t') else {
+                continue;
+            };
+            let (id, label) = match id.rsplit_once('-') {
+                Some((base, "low" | "medium" | "high" | "xhigh" | "max" | "none")) => {
+                    (base, label.rsplit_once(" (").map_or(label, |(s, _)| s))
+                }
+                _ => (id, label),
+            };
+            insert(out, &format!("{provider}/{id}"), label);
+        }
+    }
+    Ok(())
+}
+
+pub fn discover(c: &Connection) -> Result<Value> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap();
+    let cached: Option<String> = c
+        .query_row(
+            "SELECT value FROM settings WHERE key='catalog' AND json_extract(value,'$.expires')>?",
+            [now()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(data) = cached {
+        return Ok(serde_json::from_str(&data)?);
+    }
+    let mut catalog = json!({"models":{},"routes":{},"errors":[],"thinking":{}});
+    for (_, selector, label) in ALIASES {
+        insert(&mut catalog, selector, label);
+    }
+    thread::scope(|scope| {
+        let jobs = ["omp", "agy", "agy2"].map(|program| {
+            scope.spawn(move || {
+                let mut out = json!({"models":{},"routes":{},"thinking":{}});
+                let result = source(program, &mut out);
+                (program, out, result)
+            })
+        });
+        for job in jobs {
+            let (program, mut out, result) = job.join().unwrap();
+            if let Err(e) = result {
+                catalog["errors"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(format!("{program}: {e}").into());
+            } else {
+                for key in ["routes", "models", "thinking"] {
+                    catalog[key]
+                        .as_object_mut()
+                        .unwrap()
+                        .append(out[key].as_object_mut().unwrap());
+                }
+            }
+        }
+    });
+    catalog["expires"] = (now()
+        + if catalog["errors"].as_array().unwrap().is_empty() {
+            300_000
+        } else {
+            15_000
+        })
+    .into();
+    let levels = catalog.as_object_mut().unwrap().remove("thinking").unwrap();
+    c.execute(
+        "INSERT OR REPLACE INTO settings VALUES ('catalog',?),('thinking',?)",
+        (catalog.to_string(), levels.to_string()),
+    )?;
+    Ok(catalog)
+}
+
+pub fn thinking(c: &Connection, id: &str) -> Result<Option<Vec<String>>> {
+    if !id.contains('/') {
+        return Ok(None);
+    }
+    let raw = c.query_row("SELECT r.value FROM settings s,json_each(s.value) r WHERE s.key='thinking' AND r.key=?1", [id], |r|r.get::<_,String>(0)).optional()?;
+    Ok(raw.map(|s| serde_json::from_str(&s)).transpose()?)
+}
+
+pub fn known(c: &Connection, model: &str) -> Result<bool> {
+    if !model.contains('/') {
+        return Ok(false);
+    }
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM settings,json_each(settings.value,'$.routes') AS r WHERE settings.key='catalog' AND r.key=?1 AND r.value=?1)", [model], |r|r.get(0))?)
+}

@@ -2,13 +2,17 @@ use super::*;
 use commands::{COMMANDS, Page::*};
 use live::{rows, s, usage};
 
+pub(super) mod models;
+
 pub struct Palette {
     parent: Option<Box<Palette>>,
     pub page: Page,
     pub input: Entity<TextInput>,
     index: usize,
     scroll: ScrollHandle,
+    models: Option<models::List>,
     _watch: Subscription,
+    search: Option<Task<()>>,
 }
 #[derive(Clone)]
 enum Pick {
@@ -47,6 +51,15 @@ impl Entry {
         self
     }
 }
+fn age(ms: i64) -> String {
+    let seconds = ms.max(0) / 1000;
+    match seconds {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m ago", seconds / 60),
+        3600..86400 => format!("{}h ago", seconds / 3600),
+        _ => format!("{}d ago", seconds / 86400),
+    }
+}
 impl Preview {
     pub fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         self.apply_name(cx);
@@ -62,7 +75,24 @@ impl Preview {
         let watch = cx.observe(&input, |v, _, cx| {
             if let Some(menu) = &mut v.panel {
                 menu.index = 0;
-                menu.scroll.scroll_to_item(0);
+                if let Some(list) = &mut menu.models {
+                    list.ids.clear();
+                    v.filter_models(cx);
+                } else {
+                    menu.scroll.scroll_to_item(0);
+                    if menu.page == Sessions {
+                        let query = menu.input.read(cx).value().trim().to_owned();
+                        let tx = v.tx.clone();
+                        let wait = cx
+                            .background_executor()
+                            .timer(std::time::Duration::from_millis(100));
+                        menu.search = Some(cx.background_executor().spawn(async move {
+                            wait.await;
+                            let _ =
+                                tx.send((live::SESSIONS, json!({"op":"sessions","query":query})));
+                        }));
+                    }
+                }
                 cx.notify();
             }
         });
@@ -72,8 +102,17 @@ impl Preview {
             input,
             index: 0,
             scroll: ScrollHandle::new(),
+            models: matches!(page, Model | DefaultModel).then(models::List::default),
             _watch: watch,
+            search: None,
         });
+        if matches!(page, Model | DefaultModel) {
+            self.models.request(&self.tx);
+            self.filter_models(cx);
+        }
+        if page == Sessions {
+            let _ = self.tx.send((live::SESSIONS, json!({"op":"sessions"})));
+        }
         if page.directory() {
             self.poll();
         }
@@ -97,7 +136,7 @@ impl Preview {
         let input = menu.input.read(cx).value().trim();
         let q = input.trim_start_matches('/').to_lowercase();
         let pref = &self.settings;
-        let model_name = |id: &str| self.models["models"][id].as_str().unwrap_or(id).to_owned();
+        let model_name = |id: &str| self.models.name(id).to_owned();
         match page {
             Commands | Slash => {
                 for c in COMMANDS {
@@ -140,12 +179,10 @@ impl Preview {
                     out.push(Entry::new(s(&item["name"]), s(&item["source"]), Pick::Info));
                 }
             }
-            Grid => {}
-            Model | DefaultModel | Effort | DefaultEffort | Font => {
+            Grid | Model | DefaultModel => {}
+            Effort | DefaultEffort | Font => {
                 let current = match page {
-                    DefaultModel => pref.model.clone(),
                     DefaultEffort => pref.effort.clone(),
-                    Model => p.model.clone(),
                     Effort => p.effort.clone(),
                     _ => pref.font.to_string(),
                 };
@@ -154,11 +191,6 @@ impl Preview {
                     out.push(Entry::new(title, hint, Pick::Choose(value)));
                 };
                 match page {
-                    Model | DefaultModel => {
-                        for m in rows(&self.models["enabled"]) {
-                            add(s(m).into(), model_name(s(m)));
-                        }
-                    }
                     Font => {
                         for n in 12..=26 {
                             add(n.to_string(), format!("{n} px"));
@@ -189,9 +221,40 @@ impl Preview {
                     ));
                 }
             }
-            Sessions | Subagents => {
+            Sessions => {
+                if self.session_results["query"] != input {
+                    return vec![Entry::new("Searching…", "", Pick::Info)];
+                }
+                let now = self.session_results["now"].as_i64().unwrap_or_default();
+                for r in rows(&self.session_results["rows"]) {
+                    let id = s(&r["id"]);
+                    let steps = r["steps"].as_i64().unwrap_or_default();
+                    let elapsed = age(now - r["updated"].as_i64().unwrap_or(now));
+                    let state = match s(&r["state"]) {
+                        "idle" => "",
+                        other => other,
+                    };
+                    let title = s(&r["title"]);
+                    let title = if id == p.agent {
+                        format!("Current  ·  {title}")
+                    } else {
+                        title.to_owned()
+                    };
+                    let unit = if steps == 1 { "step" } else { "steps" };
+                    let hint = format!("{state}  {steps:>5} {unit:<5}  {elapsed:>7}");
+                    out.push(
+                        Entry::new(title, hint, Pick::Session(id.into())).detail(
+                            s(&r["snippet"])
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        ),
+                    );
+                }
+            }
+            Subagents => {
                 for r in rows(&self.sessions) {
-                    if (page == Sessions) != r["parent"].is_null() {
+                    if r["parent"].is_null() {
                         continue;
                     }
                     let id = s(&r["id"]);
@@ -378,7 +441,7 @@ impl Preview {
             let mut settings = self.entries_for_settings();
             out.append(&mut settings);
         }
-        if !q.is_empty() && !page.editing() && !matches!(page, Find | Tools) {
+        if !q.is_empty() && !page.editing() && !matches!(page, Find | Tools | Sessions) {
             out.retain(|e| {
                 let hay = format!("{} {} {}", e.title, e.detail, e.hint).to_lowercase();
                 q.split_whitespace().all(|word| hay.contains(word))
@@ -496,10 +559,25 @@ impl Preview {
         }
         self.refocus(w, cx);
     }
-    pub fn palette_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn palette_key(
+        &mut self,
+        key: &str,
+        cmd: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let menu = self.panel.as_ref().unwrap();
         if menu.input.read(cx).composing() {
             return false;
+        }
+        if let Some(list) = &menu.models
+            && cmd
+            && key == "d"
+        {
+            if let Some(id) = list.ids.get(menu.index) {
+                self.favorite(id.clone(), w, cx);
+            }
+            return true;
         }
         if menu.page == Grid && key != "escape" {
             let i = menu.index;
@@ -529,17 +607,25 @@ impl Preview {
             }
             "up" | "down" | "tab" | "enter" => {
                 let list = self.entries(menu, cx);
-                if list.is_empty() {
+                let len = menu.models.as_ref().map_or(list.len(), |m| m.ids.len());
+                if len == 0 {
                     return true;
                 }
                 let menu = self.panel.as_mut().unwrap();
-                let len = list.len();
                 if key == "enter" {
                     let selected = menu.index.min(len - 1);
-                    self.pick(list.into_iter().nth(selected).unwrap().pick, w, cx);
+                    let pick = match &menu.models {
+                        Some(m) => Pick::Choose(m.ids[selected].to_string()),
+                        None => list.into_iter().nth(selected).unwrap().pick,
+                    };
+                    self.pick(pick, w, cx);
                 } else {
                     menu.index = (menu.index + if key == "up" { len - 1 } else { 1 }) % len;
-                    menu.scroll.scroll_to_item(menu.index);
+                    if let Some(m) = &menu.models {
+                        m.scroll.scroll_to_item(menu.index, ScrollStrategy::Top);
+                    } else {
+                        menu.scroll.scroll_to_item(menu.index);
+                    }
                 }
             }
             _ => return false,
@@ -555,7 +641,7 @@ impl Preview {
         let page = menu.page;
         let rows = self.entries(menu, cx);
         let active = menu.index.min(rows.len().saturating_sub(1));
-        let small = matches!(page, Model | Effort | DefaultModel | DefaultEffort | Font);
+        let small = matches!(page, Effort | DefaultEffort | Font);
         let height = f32::from(w.viewport_size().height);
         let max_h = (height * 0.8 - 64. * self.settings.scale()).max(96.);
         let mut list = div()
@@ -564,7 +650,7 @@ impl Preview {
             .overflow_y_scroll()
             .track_scroll(&menu.scroll)
             .p(unit(6.));
-        if rows.is_empty() {
+        if rows.is_empty() && menu.models.is_none() {
             list = list.child(
                 div()
                     .py(unit(20.))
@@ -579,6 +665,32 @@ impl Preview {
                     }),
             );
         }
+        let needle = (page == Sessions)
+            .then(|| {
+                let q = menu.input.read(cx).value().trim();
+                q.strip_prefix("title:")
+                    .unwrap_or(q)
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .filter(|q| !q.is_empty());
+        let text = |value: String| {
+            let Some(query) = &needle else {
+                return StyledText::new(value);
+            };
+            let source = value.to_ascii_lowercase();
+            StyledText::new(value).with_highlights(source.match_indices(query).map(
+                |(i, matched)| {
+                    (
+                        i..i + matched.len(),
+                        HighlightStyle {
+                            color: Some(rgb(ACCENT).into()),
+                            ..Default::default()
+                        },
+                    )
+                },
+            ))
+        };
         for (i, e) in rows.into_iter().enumerate() {
             let shortcut = matches!(page, Commands | Slash);
             let selected = i == active && !matches!(e.pick, Pick::Info);
@@ -588,7 +700,13 @@ impl Preview {
                 .items_center()
                 .gap(unit(12.))
                 .px(unit(12.))
-                .py(unit(if shortcut { 6. } else { 9. }))
+                .py(unit(if page == Sessions {
+                    4.
+                } else if shortcut {
+                    6.
+                } else {
+                    9.
+                }))
                 .rounded(unit(7.))
                 .when(selected, |d| d.bg(rgb(0x393939)))
                 .when(!matches!(e.pick, Pick::Info), |d| {
@@ -597,7 +715,7 @@ impl Preview {
             let mut label = div()
                 .flex_1()
                 .min_w_0()
-                .child(div().truncate().child(e.title));
+                .child(div().truncate().child(text(e.title)));
             if shortcut || !e.detail.is_empty() {
                 if shortcut {
                     let slash = div()
@@ -611,11 +729,14 @@ impl Preview {
                             .text_size(unit(13.))
                             .text_color(rgb(0xb4b4b4))
                             .truncate()
-                            .child(e.detail),
+                            .child(text(e.detail)),
                     );
                 }
             }
             let hint = div()
+                .when(page == Sessions, |d| {
+                    d.font_family(chat::MONO).whitespace_nowrap()
+                })
                 .text_size(unit(13.))
                 .text_color(rgb(
                     if e.hint == "Selected" || e.hint == "On" || e.hint == "running" {
@@ -664,6 +785,10 @@ impl Preview {
                             d.child(div().absolute().left_0().text_color(rgb(DIM)).child(
                                 if page == Commands {
                                     "What would you like to do?"
+                                } else if page == Sessions {
+                                    "Search titles and messages, or title:…"
+                                } else if menu.models.is_some() {
+                                    "Search provider/model/version…"
                                 } else {
                                     "Filter…"
                                 },
@@ -684,7 +809,12 @@ impl Preview {
                         v.refocus(w, cx);
                     })),
             );
-        let card_body = if page == Grid {
+        let card_body = if let Some(models) = &menu.models {
+            div()
+                .child(header)
+                .child(self.model_list(models, max_h, cx))
+                .into_any_element()
+        } else if page == Grid {
             let i = menu.index;
             let mut ids = vec![];
             self.tabs[self.current].tree.order(&mut ids);
@@ -739,7 +869,13 @@ impl Preview {
         let card = div()
             .id("palette")
             .occlude()
-            .w(unit(if small { 440. } else { 620. }))
+            .w(unit(if page == Sessions {
+                850.
+            } else if small {
+                440.
+            } else {
+                620.
+            }))
             .max_w(relative(0.94))
             .bg(rgb(0x232323))
             .rounded(unit(14.))

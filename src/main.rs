@@ -1,4 +1,5 @@
 mod agents;
+mod catalog;
 mod daemon;
 mod desktop;
 mod hub;
@@ -78,7 +79,10 @@ fn init() -> Result<()> {
 }
 fn emit(c: &Connection, agent: &str, kind: &str, body: &str, data: Option<&Value>) -> Result<i64> {
     let tx = if c.is_autocommit() {
-        Some(c.unchecked_transaction()?)
+        Some(rusqlite::Transaction::new_unchecked(
+            c,
+            rusqlite::TransactionBehavior::Immediate,
+        )?)
     } else {
         None
     };
@@ -215,6 +219,7 @@ fn display(args: &[String]) -> Result<Value> {
 }
 const HELP: &str = r#"plywake serve | init | bridge | rpc JSON | import [all|omp|agy] [PATH]
 plywake models [--enable astra,opus,... --default astra]
+plywake catalog  List available provider/model IDs
 agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [PROMPT]
 agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
 agent search QUERY [--by ID] [--kind user|assistant|tool_call|title] [--limit N] [--offset N]

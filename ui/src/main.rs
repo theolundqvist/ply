@@ -277,6 +277,8 @@ struct Preview {
     closed: Vec<workspace::Closed>,
     update_status: Option<SharedString>,
     running_revision: Option<String>,
+    update_available: bool,
+    session_results: Value,
     next: usize,
     tabs: Vec<Tab>,
     current: usize,
@@ -301,7 +303,7 @@ struct Preview {
     mcp: Value,
     moving: Option<drag::Moving>,
     error: Option<SharedString>,
-    models: Value,
+    models: palette::models::Catalog,
     sessions: Value,
     crons: Value,
     usage: Value,
@@ -311,6 +313,10 @@ impl Preview {
         let (tx, rx) = remote::start();
         Self::listen(rx, cx);
         Self::track_quit(window, cx);
+        let running_revision = workspace::installed_revision();
+        if running_revision.is_some() {
+            Self::watch_updates(cx);
+        }
         let settings = Preferences::load().expect("Read Plywake settings");
         let primary = Pane::new(&settings, cx);
         let view = Self {
@@ -321,13 +327,15 @@ impl Preview {
             workspace: Default::default(),
             closed: Vec::new(),
             update_status: None,
-            running_revision: workspace::installed_revision(),
+            running_revision,
+            update_available: false,
+            session_results: Value::Null,
             refocus_needed: false,
             panel: None,
             viewer: None,
             table_drag: None,
             error: None,
-            models: Value::Null,
+            models: Default::default(),
             sessions: Value::Null,
             crons: Value::Null,
             usage: Value::Null,
@@ -480,7 +488,7 @@ impl Preview {
             return true;
         }
         if self.panel.is_some() {
-            return self.palette_key(key, w, cx);
+            return self.palette_key(key, cmd, w, cx);
         }
         if self.rename.is_some() {
             match key {
@@ -636,6 +644,16 @@ impl Preview {
             tools = tools.child("Connecting…");
         } else if let Some(status) = &self.update_status {
             tools = tools.child(status.clone());
+        }
+        if self.update_available {
+            tools = tools.child(
+                div()
+                    .id("update-now")
+                    .cursor_pointer()
+                    .text_color(rgb(ACCENT))
+                    .child("Update available")
+                    .on_click(cx.listener(|v, _, _, cx| v.restart(cx))),
+            );
         }
         for page in [Page::Sessions, Page::Subagents, Page::Crons, Page::Commands] {
             let name = if page == Page::Commands {
