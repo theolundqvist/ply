@@ -97,8 +97,10 @@ mod tests {
 
     #[test]
     fn unread_is_per_session_and_survives_reopen() {
-        let mut reads = Reads::default();
-        reads.baseline = Some(10);
+        let mut reads = Reads {
+            baseline: Some(10),
+            ..Default::default()
+        };
         assert!(!reads.unread("a", 10));
         assert!(reads.unread("a", 11));
         reads.mark("a", 11);
