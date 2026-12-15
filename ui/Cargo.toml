@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "plywake-ui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["glow", "x11"] }
+
+[profile.dev]
+debug = 0
