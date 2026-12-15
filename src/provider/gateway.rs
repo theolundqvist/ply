@@ -215,6 +215,9 @@ fn answer(message: Value, streamed: usize, emit: &mut Emit<'_>) -> Result<Value>
         let input = u["input"].as_u64().and_then(|n| Some(n + cached? + write?));
         let mut tokens = json!({"input":input,"cached":cached,"cache_write":write,
             "output":u["output"],"reasoning":u["reasoningTokens"]});
+        if let Some(ttl) = u.get("cttl") {
+            tokens["cttl"] = ttl.clone();
+        }
         if let Some(cost) = u["cost"]["total"].as_f64().filter(|n| *n > 0.) {
             tokens["gateway_estimate_usd"] = cost.into();
         }

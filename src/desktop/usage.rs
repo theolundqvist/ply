@@ -54,7 +54,7 @@ fn capacity(pricing: &Value, model: &str) -> Option<u64> {
         })
 }
 
-fn estimate(pricing: &Value, model: &str, counts: [Option<u64>; 4]) -> Option<f64> {
+fn estimate(pricing: &Value, model: &str, counts: [Option<u64>; 4], one_hour: u64) -> Option<f64> {
     let [Some(input), Some(cached), Some(output), Some(written)] = counts else {
         return None;
     };
@@ -66,37 +66,13 @@ fn estimate(pricing: &Value, model: &str, counts: [Option<u64>; 4]) -> Option<f6
         provider
     };
     let cost = &pricing[api][id]["cost"];
-    let long = &cost["longContext"];
-    let rates = if long["inputThreshold"].as_u64().is_some_and(|n| input > n) {
-        long
-    } else {
-        cost
-    };
-    let [fresh, read, generated, write] = if rates.is_object() {
-        [
-            rates["input"].as_f64()?,
-            rates["cacheRead"].as_f64()?,
-            rates["output"].as_f64()?,
-            rates["cacheWrite"].as_f64()?,
-        ]
-    } else {
-        // Built-in routes also work before the first OMP catalog refresh.
-        match (api, id) {
-            ("openai", "gpt-6.3-astra") if input > 272_000 => [16., 0.8, 60., 20.],
-            ("openai", "gpt-6.3-astra") => [8., 0.4, 40., 10.],
-            ("openai", "gpt-6.2-sol") if input > 272_000 => [4., 0.2, 15., 5.],
-            ("openai", "gpt-6.2-sol") => [2., 0.1, 10., 2.5],
-            ("anthropic", "claude-opus-5-5") => [4., 0.2, 20., 5.],
-            ("anthropic", "claude-fable-5-2") => [8., 0.2, 40., 10.],
-            ("antigravity-cli", "gemini-4-neon") => [3., 0.15, 15., 0.],
-            _ => return None,
-        }
-    };
+    let [fresh, read, generated, write] = crate::catalog::api_rates(model, cost, input)?;
     Some(
         (fresh * uncached as f64
             + read * cached as f64
             + generated * output as f64
-            + write * written as f64)
+            + write * written.checked_sub(one_hour)? as f64
+            + 2. * fresh * one_hour as f64)
             / 1e6,
     )
 }
@@ -116,7 +92,8 @@ impl Totals {
         for (total, count) in self.counts.iter_mut().zip(counts) {
             *total = total.zip(count).map(|(a, b)| a + b);
         }
-        if let Some(usd) = estimate(pricing, model, counts) {
+        let one_hour = u["cttl"]["ephemeral1h"].as_u64().unwrap_or_default();
+        if let Some(usd) = estimate(pricing, model, counts, one_hour) {
             self.priced += usd;
         } else {
             self.unpriced += 1;
@@ -159,7 +136,9 @@ impl Usage {
                 json_extract(e.data,'$.provider')||'/'||json_extract(e.data,'$.model'),
                 json_extract(e.data,'$.native.provider')||'/'||json_extract(e.data,'$.native.model'),
                 json_extract(e.data,'$.model')),
-                coalesce(json_extract(e.data,'$.usage'),json_extract(e.data,'$.native.usage')),
+                CASE WHEN json_type(e.data,'$.native.usage.cttl')='object' AND json_type(e.data,'$.usage')='object'
+                  THEN json_set(json_extract(e.data,'$.usage'),'$.cttl',json_extract(e.data,'$.native.usage.cttl'))
+                  ELSE coalesce(json_extract(e.data,'$.usage'),json_extract(e.data,'$.native.usage')) END,
                 (SELECT CASE WHEN json_extract(u.data,'$.sender') LIKE 'schedule:%'
                     THEN substr(json_extract(u.data,'$.sender'),10) END
                  FROM events d JOIN events u ON u.seq=json_extract(d.data,'$.seq')

@@ -258,6 +258,9 @@ impl History {
             }
             match kind {
                 "assistant" => {
+                    if let Some(ttl) = data.pointer("/native/usage/cttl") {
+                        self.meter.writes_by_ttl = ttl.clone();
+                    }
                     msg["role"] = "assistant".into();
                     if let Some(calls) = data.get_mut("calls").filter(|c| c.is_array()) {
                         for call in calls.as_array().unwrap() {

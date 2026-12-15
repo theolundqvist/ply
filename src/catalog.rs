@@ -13,6 +13,38 @@ pub fn route(id: &str) -> &str {
     ALIASES.iter().find(|a| a.0 == id).map_or(id, |a| a.1)
 }
 
+pub fn api_rates(model: &str, cost: &Value, input: u64) -> Option<[f64; 4]> {
+    let long = &cost["longContext"];
+    let rates = if long["inputThreshold"].as_u64().is_some_and(|n| input > n) {
+        long
+    } else {
+        cost
+    };
+    if rates.is_object() {
+        return Some([
+            rates["input"].as_f64()?,
+            rates["cacheRead"].as_f64()?,
+            rates["output"].as_f64()?,
+            rates["cacheWrite"].as_f64()?,
+        ]);
+    }
+    // Built-in routes also work before the first OMP catalog refresh.
+    match route(model) {
+        "openai/gpt-6.3-astra" | "openai-codex/gpt-6.3-astra" if input > 272_000 => {
+            Some([16., 0.8, 60., 20.])
+        }
+        "openai/gpt-6.3-astra" | "openai-codex/gpt-6.3-astra" => Some([8., 0.4, 40., 10.]),
+        "openai/gpt-6.2-sol" | "openai-codex/gpt-6.2-sol" if input > 272_000 => {
+            Some([4., 0.2, 15., 5.])
+        }
+        "openai/gpt-6.2-sol" | "openai-codex/gpt-6.2-sol" => Some([2., 0.1, 10., 2.5]),
+        "anthropic/claude-opus-5-5" => Some([4., 0.2, 20., 5.]),
+        "anthropic/claude-fable-5-2" => Some([8., 0.2, 40., 10.]),
+        "antigravity-cli/gemini-4-neon" | "agy2/gemini-4-neon" => Some([3., 0.15, 15., 0.]),
+        _ => None,
+    }
+}
+
 pub fn names() -> Value {
     let mut names = json!({});
     for (id, _, label) in ALIASES {

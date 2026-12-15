@@ -5,8 +5,11 @@ use std::{fs, io};
 pub(super) struct Meter {
     rates: Value,
     pub(super) last: Value,
+    pub(super) writes_by_ttl: Value,
     totals: [Option<u64>; 5],
     window: Option<u64>,
+    route_cost: Value,
+    model: String,
     cost: Option<f64>,
     started: i64,
     steps: usize,
@@ -42,15 +45,27 @@ impl Meter {
         let mut window = rates[model]["context"]
             .as_u64()
             .or_else(|| catalog(model).map(|v| v.0));
-        if window.is_none()
-            && let Some((provider, id)) = crate::catalog::route(model).split_once('/')
-        {
-            window = db.query_row("SELECT (SELECT m.value ->> 'capacity' FROM settings s,json_each(s.value) p,json_each(p.value) m WHERE s.key='pricing' AND p.key=? AND m.key=?)", [provider,id], |row|row.get(0))?;
+        let mut route_cost = Value::Null;
+        if let Some((provider, id)) = crate::catalog::route(model).split_once('/') {
+            let provider = if provider == "agy2" {
+                "antigravity-cli"
+            } else {
+                provider
+            };
+            let raw:Option<String> = db.query_row("SELECT (SELECT m.value FROM settings s,json_each(s.value) p,json_each(p.value) m WHERE s.key='pricing' AND p.key=? AND m.key=?)", [provider,id], |row|row.get(0))?;
+            if let Some(raw) = raw {
+                let mut entry: Value = serde_json::from_str(&raw)?;
+                window = window.or_else(|| entry["capacity"].as_u64());
+                route_cost = entry["cost"].take();
+            }
         }
         Ok(Self {
             window,
+            model: model.into(),
+            route_cost,
             rates,
             last: Value::Null,
+            writes_by_ttl: Value::Null,
             totals: [Some(0); 5],
             cost: Some(0.0),
             started: now(),
@@ -85,6 +100,7 @@ impl Meter {
         } else {
             self.cost = None;
         }
+        self.writes_by_ttl = usage["cttl"].clone();
         self.last = usage;
         self.steps += 1;
     }
@@ -103,9 +119,52 @@ impl Meter {
         self.totals[0]?.checked_sub(self.totals[2]?)
     }
 
+    pub fn cache_price(&self) -> Option<String> {
+        let custom = &self.rates[&self.model];
+        let (input, read, write) = if custom["input"].is_number() {
+            (
+                custom["input"].as_f64()?,
+                custom["cached"].as_f64()?,
+                custom["cache_write"].as_f64(),
+            )
+        } else {
+            let [input, read, _, write] = crate::catalog::api_rates(
+                &self.model,
+                &self.route_cost,
+                self.last["input"].as_u64().unwrap_or_default(),
+            )?;
+            (input, read, Some(write))
+        };
+        if input <= 0. {
+            return None;
+        }
+        let ratio = if read > 0. && (input / read).fract() == 0. && read < input {
+            format!("1/{}", input / read)
+        } else {
+            format!("{}×", read / input)
+        };
+        let mut price = format!("read {ratio}");
+        if !custom["input"].is_number()
+            && crate::catalog::route(&self.model).starts_with("anthropic/")
+        {
+            price.push_str(", 5m write 1.25×, 1h write 2×");
+        } else if let Some(write) = write.filter(|n| *n > 0.) {
+            price.push_str(&format!(", write {}×", write / input));
+        }
+        Some(format!("{price} vs fresh input"))
+    }
+
+    fn hit_ratio(&self) -> Option<f64> {
+        let input = self.last["input"].as_u64()?;
+        let cached = self.last["cached"].as_u64()?;
+        (input > 0 && cached <= input).then(|| cached as f64 / input as f64)
+    }
+
     pub fn snapshot(&self) -> Value {
         json!({"last_input":self.last["input"],"context_window":self.window,
             "remaining_at_last_request":self.remaining(),
+            "cache_price":self.cache_price(),"last_cache_hit_ratio":self.hit_ratio(),
+            "last_cache_writes_by_ttl":self.writes_by_ttl,
             "cache_read":self.last["cached"],"uncached_input":self.uncached(),
             "cache_write":self.last["cache_write"],"total_uncached_input":self.total_uncached()})
     }
@@ -119,7 +178,15 @@ impl Meter {
         let mut report = json!({"model":model, "last":self.last, "total":totals, "steps":self.steps,
             "elapsed_ms":now().saturating_sub(self.started),"context_window":self.window,
             "remaining_at_last_request":self.remaining()});
+        if let Some(price) = self.cache_price() {
+            report["cache_price"] = price.into();
+        }
         if self.last.is_object() {
+            report["last"]["cache_hit_ratio"] = self.hit_ratio().into();
+            if !self.writes_by_ttl.is_null() {
+                report["last"].as_object_mut().unwrap().remove("cttl");
+                report["last"]["cache_writes_by_ttl"] = self.writes_by_ttl.clone();
+            }
             report["last"]["uncached_input"] = self.uncached().into();
         }
         if self.steps > 0

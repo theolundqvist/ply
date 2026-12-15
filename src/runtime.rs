@@ -182,7 +182,14 @@ fn run_loop(
         effort.into()
     };
     req["tools"] = Value::Array(vec![bash::schema()]);
-    req["system"] = prompt::system(agent, cwd, auto, &history.model)?.into();
+    let mut system = prompt::system(agent, cwd, auto, &history.model)?;
+    if let Some(price) = history.meter.cache_price() {
+        system.push_str(&format!(
+            "\nCache pricing for {}: {price}.\n",
+            history.model
+        ));
+    }
+    req["system"] = system.into();
     let mut fresh = 1;
     loop {
         if cancel.load(Ordering::Relaxed) {
