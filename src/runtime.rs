@@ -68,10 +68,13 @@ impl Drop for DisplayFile {
     }
 }
 
+const QUIET: &str = "NO_REPLY";
+
 struct Stream<'a> {
     db: &'a Connection,
     agent: &'a str,
     buffer: String,
+    quiet: bool,
     flushed: Instant,
     usage: Option<Value>,
 }
@@ -89,15 +92,23 @@ impl Stream<'_> {
     fn push(&mut self, kind: &str, body: &str, data: Option<&Value>) -> Result<()> {
         if kind == "delta" {
             self.buffer.push_str(body);
+            if self.quiet {
+                if QUIET.starts_with(self.buffer.trim()) {
+                    return Ok(());
+                }
+                self.quiet = false;
+            }
             if self.buffer.len() >= 8192 || self.flushed.elapsed() >= Duration::from_millis(50) {
                 self.flush()?;
             }
             return Ok(());
         }
-        self.flush()?;
         if kind == "usage" {
             self.usage = data.cloned();
             return Ok(());
+        }
+        if !self.quiet {
+            self.flush()?;
         }
         emit(self.db, self.agent, kind, body, data)?;
         Ok(())
@@ -115,6 +126,7 @@ fn infer(
         db,
         agent,
         buffer: String::new(),
+        quiet: req["notification"] == true,
         flushed: Instant::now(),
         usage: None,
     };
@@ -123,6 +135,17 @@ fn infer(
         stream.push(kind, body, data)
     });
     let elapsed = json!(started.elapsed().as_millis());
+    if req["notification"] == true
+        && let Ok(answer) = &mut response
+        && answer["content"]
+            .as_str()
+            .is_some_and(|s| s.trim() == QUIET)
+        && answer["calls"].as_array().is_none_or(Vec::is_empty)
+    {
+        stream.buffer.clear();
+        answer["content"] = "".into();
+        answer["quiet"] = true.into();
+    }
     stream.flush()?;
     let mut usage = stream.usage.unwrap_or_else(|| json!({}));
     usage["model"] = req["model"].clone();
@@ -151,10 +174,19 @@ fn deliver(db: &Connection, agent: &str, seq: i64) -> Result<()> {
     Ok(())
 }
 
-fn steer(db: &mut Connection, agent: &str) -> Result<usize> {
+fn drain(db: &mut Connection, agent: &str, notifications: bool) -> Result<usize> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut inputs = tx.prepare_cached("UPDATE inbox SET state='done' WHERE agent=? AND mode='steer' AND state='pending' RETURNING seq")?
-        .query_map([agent],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let sql = if notifications {
+        "UPDATE inbox SET state='done' WHERE agent=? AND state='pending' AND mode='queue'
+         AND EXISTS (SELECT 1 FROM events e WHERE e.seq=inbox.seq AND json_extract(e.data,'$.sender') NOT LIKE 'schedule:%'
+                     AND json_extract(e.data,'$.compact') IS NULL) RETURNING seq"
+    } else {
+        "UPDATE inbox SET state='done' WHERE agent=? AND mode='steer' AND state='pending' RETURNING seq"
+    };
+    let mut inputs = tx
+        .prepare_cached(sql)?
+        .query_map([agent], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     inputs.sort_unstable();
     for &seq in &inputs {
         deliver(&tx, agent, seq)?;
@@ -189,15 +221,22 @@ fn run_loop(
     } else {
         crate::catalog::thinking(&db, &history.model)?
     };
-    let soft: bool = db.query_row(
-        "SELECT json_extract(data,'$.compact') IS 'soft' FROM events WHERE seq=?",
+    let (soft, mut notification): (bool,bool) = db.query_row(
+        "SELECT json_extract(data,'$.compact') IS 'soft',
+         json_extract(data,'$.mode')='queue' AND json_extract(data,'$.compact') IS NULL
+         AND coalesce(json_extract(data,'$.sender') NOT LIKE 'schedule:%',0) FROM events WHERE seq=?",
         [seq],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?,r.get(1)?)),
     )?;
     req["tools"] = Value::Array(vec![bash::schema()]);
     let mut fresh = 1;
+    if notification {
+        fresh += drain(&mut db, agent, true)?;
+    }
     if acp && !soft {
-        fresh += steer(&mut db, agent)?;
+        let steers = drain(&mut db, agent, false)?;
+        fresh += steers;
+        notification &= steers == 0;
     }
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -209,9 +248,11 @@ fn run_loop(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         let near_limit = history.meter.near_limit();
+        req["notification"] = notification.into();
         if req["cwd"] != cwd || req["near_limit"] != near_limit {
             req["near_limit"] = near_limit.into();
             let mut system = prompt::system(agent, Path::new(&cwd), auto, &history.model)?;
+            system.push_str("\nFor turns consisting solely of [From …] agent or job notifications, handle all notices together and take any needed action. Report a useful result or blocker once, or reply with exactly NO_REPLY to finish silently. Answer human requests and scheduled tasks normally.\n");
             let limit = history.meter.preferred;
             system.push_str(&format!("\nPreferred max context: {limit} tokens (advisory). Near {} tokens, compact toward less than {} tokens using context drop and replace on redundant outputs and superseded details. Preserve all user messages, the objective, important facts, constraints, decisions and open work even if that exceeds the target.\n",limit*9/10,limit/3));
             if near_limit {
@@ -296,7 +337,8 @@ fn run_loop(
             tools.execute(&db, calls, group, &history)?;
         }
         let completed = tools.collect(&db, answered)?;
-        fresh = steer(&mut db, agent)?;
+        fresh = drain(&mut db, agent, false)?;
+        notification &= fresh == 0;
         if answered && !completed && fresh == 0 {
             return Ok(());
         }

@@ -373,6 +373,7 @@ impl History {
                     continue;
                 }
                 "tool" => self.pending_feedback = false,
+                "assistant" if data["quiet"] == true => continue,
                 "delivery" => return Err("missing delivered input".into()),
                 "user" if cursor != seq && data["mode"] != "steer" => self.meter.start(row.get(5)?),
                 _ => (),

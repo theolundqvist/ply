@@ -192,6 +192,7 @@ impl Rich {
 
 enum Section {
     Text(Rich),
+    Bullet(usize, Rich),
     Table(Table),
 }
 
@@ -200,6 +201,7 @@ struct Markdown<'a> {
     sections: Vec<Section>,
     draft: Draft,
     definitions: Vec<(&'a str, &'a str)>,
+    bullet_depth: usize,
 }
 impl<'a> Markdown<'a> {
     fn parse(root: &'a Node) -> Vec<Section> {
@@ -222,8 +224,12 @@ impl<'a> Markdown<'a> {
 
     fn flush(&mut self) {
         if !self.draft.text.is_empty() {
-            self.sections
-                .push(Section::Text(mem::take(&mut self.draft).finish()));
+            let text = mem::take(&mut self.draft).finish();
+            self.sections.push(if self.bullet_depth == 0 {
+                Section::Text(text)
+            } else {
+                Section::Bullet(self.bullet_depth, text)
+            });
         }
     }
 
@@ -251,6 +257,18 @@ impl<'a> Markdown<'a> {
             } else {
                 self.draft.literal(text, &run);
             }
+            return;
+        }
+        if let Node::List(list) = node
+            && !list.ordered
+        {
+            self.flush();
+            self.bullet_depth += 1;
+            for item in &list.children {
+                self.append(item, run.clone());
+                self.flush();
+            }
+            self.bullet_depth -= 1;
             return;
         }
         if let Node::Table(table) = node {
@@ -303,14 +321,20 @@ impl<'a> Markdown<'a> {
                 })
             }
             Node::Blockquote(_) => run.color = rgb(0xb8b8b8).into(),
-            Node::ListItem(_) => self.draft.push("•  ", &style(UI, ACCENT)),
+            Node::ListItem(_) if self.bullet_depth == 0 => {
+                self.draft.push("•  ", &style(UI, ACCENT))
+            }
             _ => {}
         }
         for (i, child) in children.iter().enumerate() {
             if matches!(child, Node::Definition(_)) {
                 continue;
             }
-            if i > 0 && !self.draft.text.is_empty() && !matches!(child, Node::Table(_)) {
+            if i > 0
+                && !self.draft.text.is_empty()
+                && !matches!(child, Node::Table(_))
+                && !matches!(child,Node::List(list) if !list.ordered)
+            {
                 match node {
                     Node::Root(_) | Node::Blockquote(_) => self.draft.push("\n\n", &run),
                     Node::List(_) | Node::ListItem(_) => self.draft.push("\n", &run),
@@ -1148,7 +1172,7 @@ impl Block {
                     };
                     for section in sections {
                         match section {
-                            Section::Text(text) => collect(text),
+                            Section::Text(text) | Section::Bullet(_, text) => collect(text),
                             Section::Table(table) => {
                                 table.rows.iter().flatten().for_each(&mut collect)
                             }
@@ -1196,17 +1220,38 @@ impl Block {
                     self.user && sections.iter().any(|s| matches!(s, Section::Table(_))),
                     |d| d.w_full(),
                 )
-                .children(
-                    sections
-                        .iter()
-                        .enumerate()
-                        .map(|(part, section)| match section {
-                            Section::Text(text) => text.draw([pane, index, part, 0, 0], cx),
-                            Section::Table(table) => {
-                                table.draw(part, index, pane, cx).into_any_element()
-                            }
-                        }),
-                ),
+                .children(sections.iter().enumerate().map(|(part, section)| {
+                    match section {
+                        Section::Text(text) => text.draw([pane, index, part, 0, 0], cx),
+                        Section::Bullet(depth, text) => div()
+                            .flex()
+                            .items_start()
+                            .pl(unit(20. * (*depth - 1) as f32))
+                            .when(
+                                part > 0 && matches!(sections[part - 1], Section::Bullet(..)),
+                                |d| d.mt(unit(-7.)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .w(unit(20.))
+                                    .child(div().size(unit(6.)).rounded_full().bg(rgb(FG)))
+                                    .child("\u{a0}"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(text.draw([pane, index, part, 0, 0], cx)),
+                            )
+                            .into_any_element(),
+                        Section::Table(table) => {
+                            table.draw(part, index, pane, cx).into_any_element()
+                        }
+                    }
+                })),
         };
         div()
             .flex()
