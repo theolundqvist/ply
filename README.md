@@ -2,7 +2,7 @@
 
 I got tired of bloated coding harnesses with a hundred features neither my agents nor I ever used. So I built Plywake.
 
-I borrowed the core idea from [Microsoft’s FreeHand](https://microsoft.github.io/FreeHand/): give the agent **one tool, Bash**, and let it decide how to work. Even starting a subagent is just a shell command.
+I borrowed the core idea from [Microsoft’s FreeHand](https://microsoft.github.io/FreeHand/): give the agent **one tool, Bash**, and let it decide how to work. Even managing its own context is just a shell command.
 
 I wanted a fast, native desktop where I could watch several agents work side by side. I wrote both the harness and the GPU-accelerated UI entirely in Rust.
 
@@ -46,6 +46,8 @@ Press **⌘K** to find a command or setting, or type `/` in an empty composer.
 | ⌃U / ⌃D | Jump to the previous / next prompt |
 | ⇧⌘T | Open a remote terminal |
 | ⌘W | Close a pane without stopping its agent, or end a new terminal shell |
+
+`/grid` arranges only the current tab. Use `/sessions` in an empty pane to open a conversation there. To move a pane, drag its title onto another tab or choose **Move pane to tab** (`/move-tab`). The pane keeps its session, draft and terminal connection.
 
 To keep a shell running, choose **Detach terminal** instead of closing it. Use `/terminals` to reconnect. Quitting or updating the desktop also preserves running shells.
 

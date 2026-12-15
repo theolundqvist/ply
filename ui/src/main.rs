@@ -640,6 +640,21 @@ impl Preview {
                             .border_b_1()
                             .border_color(rgb(accent))
                     })
+                    .when(!active, |d| {
+                        d.when(self.moving.is_some(), |d| {
+                            d.hover(|d| d.bg(rgb(RULE)).text_color(rgb(accent)))
+                        })
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, w, cx| {
+                                if this.moving.is_some() {
+                                    this.move_to_tab(i, cx);
+                                    this.refocus(w, cx);
+                                    cx.stop_propagation();
+                                }
+                            }),
+                        )
+                    })
                     .child(label)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.apply_name(cx);

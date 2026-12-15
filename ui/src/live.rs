@@ -715,18 +715,24 @@ impl Preview {
         if let Some((&id, _)) = self.panes.iter().find(|(_, p)| p.agent == agent) {
             self.focus_existing(id);
         } else {
-            let id = self.new_pane(cx);
+            let focus = self.tabs[self.current].focus;
+            let reuse = self.panes[&focus].blank(cx);
+            let id = if reuse { focus } else { self.new_pane(cx) };
             self.panes.get_mut(&id).unwrap().agent = agent.into();
-            let mut t = Tab::new("session", id);
-            if let Some(row) = rows(&self.session_results["rows"])
-                .iter()
-                .chain(rows(&self.sessions))
-                .find(|r| r["id"] == agent)
+            if !reuse {
+                self.tabs.push(Tab::new("New session", id));
+                self.select(self.tabs.len() - 1);
+            }
+            let t = &mut self.tabs[self.current];
+            if matches!(t.tree, Layout::Pane(_))
+                && t.title == "New session"
+                && let Some(row) = rows(&self.session_results["rows"])
+                    .iter()
+                    .chain(rows(&self.sessions))
+                    .find(|r| r["id"] == agent)
             {
                 t.title = s(&row["title"]).to_owned().into();
             }
-            self.tabs.push(t);
-            self.select(self.tabs.len() - 1);
             self.poll();
         }
         self.refocus(w, cx);

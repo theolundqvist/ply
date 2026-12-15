@@ -337,13 +337,19 @@ impl Preview {
                     );
                 }
             }
-            Tabs => {
+            Tabs | MoveTab => {
                 for (i, tab) in self.tabs.iter().enumerate() {
+                    if page == MoveTab && i == self.current {
+                        continue;
+                    }
                     out.push(Entry::new(
                         tab.title.to_string(),
                         format!("Tab {}", i + 1),
                         Pick::Tab(i),
                     ));
+                }
+                if page == MoveTab && matches!(t.tree, Layout::Split { .. }) {
+                    out.push(Entry::new("New tab", "", Pick::Tab(self.tabs.len())));
                 }
             }
             Panes | Resize => {
@@ -594,6 +600,7 @@ impl Preview {
             }
             Pick::Session(agent) => self.open(&agent, w, cx),
             Pick::Pane(i) => self.tabs[self.current].focus = i,
+            Pick::Tab(i) if menu.page == MoveTab => self.move_to_tab(i, cx),
             Pick::Tab(i) => self.select(i),
             Pick::Size(index, value) => {
                 self.tabs[self.current].tree.resize(index, value);
@@ -1047,7 +1054,7 @@ impl Preview {
                         capacity - plan.cells.len()
                     )
                 } else {
-                    "Longest running first across open tabs".into()
+                    "Longest running first in this tab".into()
                 },
             ))
             .into_any_element()

@@ -211,11 +211,19 @@ impl Preview {
         if ids.len() == 1 && self.tabs.len() == 1 {
             let next = self.new_pane(cx);
             self.tabs[0] = Tab::new("New tab", next);
-        } else if ids.len() == 1 {
+        } else {
+            self.remove_from_tab(index, id, &ids);
+            if ids.len() == 1 {
+                self.select(
+                    (self.current - usize::from(index < self.current)).min(self.tabs.len() - 1),
+                );
+            }
+        }
+    }
+
+    pub(super) fn remove_from_tab(&mut self, index: usize, id: usize, ids: &[usize]) {
+        if ids.len() == 1 {
             self.tabs.remove(index);
-            self.select(
-                (self.current - usize::from(index < self.current)).min(self.tabs.len() - 1),
-            );
         } else {
             let t = &mut self.tabs[index];
             let pos = ids.iter().position(|&i| i == id).unwrap();

@@ -56,7 +56,7 @@ impl Layout {
     }
 }
 impl Pane {
-    fn blank(&self, cx: &App) -> bool {
+    pub(super) fn blank(&self, cx: &App) -> bool {
         self.agent.is_empty()
             && self.term.is_none()
             && self.pending.is_none()
@@ -75,19 +75,14 @@ impl Preview {
     pub(super) fn plan_grid(&self, capacity: usize, cx: &App) -> Grid {
         let mut current = vec![];
         self.tabs[self.current].tree.order(&mut current);
-        let mut cells: Vec<_> = self
-            .panes
-            .iter()
-            .filter_map(|(&id, pane)| pane.started.map(|start| (start, id)))
-            .collect();
-        cells.sort_unstable();
-        let mut cells: Vec<_> = cells.into_iter().take(capacity).map(|(_, id)| id).collect();
+        current.sort_by_key(|id| {
+            let started = self.panes[id].started;
+            (started.is_none(), started)
+        });
+        let mut cells = Vec::with_capacity(capacity);
         let mut overflow = vec![];
         let mut discard = vec![];
         for id in current {
-            if cells.contains(&id) {
-                continue;
-            }
             if self.panes[&id].blank(cx) {
                 discard.push(id);
             } else if cells.len() < capacity {
@@ -115,27 +110,6 @@ impl Preview {
         for id in discard {
             self.panes.remove(&id);
         }
-        for index in (0..self.tabs.len()).rev() {
-            if index == self.current {
-                continue;
-            }
-            let tab = &mut self.tabs[index];
-            for &id in &cells {
-                if matches!(tab.tree, Layout::Pane(only) if only == id) {
-                    self.tabs.remove(index);
-                    if index < self.current {
-                        self.current -= 1;
-                    }
-                    break;
-                }
-                if tab.tree.close(id) && tab.focus == id {
-                    let mut remaining = vec![];
-                    tab.tree.order(&mut remaining);
-                    tab.focus = remaining[0];
-                    tab.zoom = false;
-                }
-            }
-        }
         while cells.len() < capacity {
             cells.push(self.new_pane(cx));
         }
@@ -151,8 +125,31 @@ impl Preview {
             self.tabs.insert(self.current + 1, extra);
         }
     }
+    pub(super) fn move_to_tab(&mut self, target: usize, cx: &App) {
+        let source = self.current;
+        let id = self.tabs[source].focus;
+        if target == self.tabs.len() {
+            self.tabs.push(Tab::new("New tab", id));
+        } else {
+            let tab = &mut self.tabs[target];
+            let focus = tab.focus;
+            if self.panes[&focus].blank(cx) {
+                tab.tree.swap(focus, id);
+                self.panes.remove(&focus);
+            } else {
+                tab.tree.split(focus, id, true);
+            }
+            tab.focus = id;
+            tab.zoom = false;
+        }
+        let mut ids = Vec::new();
+        self.tabs[source].tree.order(&mut ids);
+        self.remove_from_tab(source, id, &ids);
+        self.select(target - usize::from(ids.len() == 1 && source < target));
+    }
+
     pub fn begin_drag(&mut self, id: usize, start: Point<Pixels>) {
-        if !self.tabs[self.current].zoom && self.rects.len() > 1 {
+        if self.tabs.len() > 1 || self.rects.len() > 1 {
             self.moving = Some(Moving {
                 source: id,
                 start,
