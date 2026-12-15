@@ -331,13 +331,15 @@ host! {
     "ply shell" => "JSON|-",
 }
 
+#[allow(dead_code)] // Only the CLI and registry checks need the combined view.
 pub enum Entry {
     Desktop(&'static Command),
     Host(&'static HostCommand),
 }
 
-/// The palette and `agent commands` must enumerate this same set. A desktop
-/// action is dispatched through Preview::run_action; a host command through Ply.
+/// `agent commands` lists both sets. The palette searches desktop actions and
+/// accepts host commands only when the full command name has been entered.
+#[allow(dead_code)]
 pub fn all() -> impl Iterator<Item = Entry> {
     COMMANDS
         .iter()

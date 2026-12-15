@@ -126,7 +126,7 @@ For completed turns, the observer asks Jev through the OMP gateway about the fin
 
 Press **⌘K** to find any command, setting or project, or type `/` in an empty composer.
 
-⌘K and `agent commands [QUERY]` share the [command registry](shared/commands.rs). In ⌘K, type a CLI command such as `agent tree` or `agent logs ID --limit 5` and press Enter. Selecting a CLI suggestion fills in the command so you can add arguments. Output opens in a terminal tab. The command uses the originating pane’s directory and agent identity. Quotes group arguments; the palette doesn't interpret shell pipelines or substitutions.
+⌘K and `agent commands [QUERY]` share the [command registry](shared/commands.rs). In ⌘K, type a CLI command such as `agent tree` or `agent logs ID --limit 5` and press Enter. CLI commands only appear when you type their full name, so searching `agent` shows desktop actions rather than CLI syntax. Output opens in a terminal tab. The command uses the originating pane’s directory and agent identity. Quotes group arguments; the palette doesn't interpret shell pipelines or substitutions.
 
 From the CLI, `agent command balance` runs the same **Balance panes** action as ⌘K. You can also use its label: `agent command "Balance panes"`. Commands target the caller’s open pane, or the focused pane outside an agent. Use `--agent ID` to target another open pane. Interactive actions open their regular picker; sensitive actions such as sending a draft, using the clipboard or quitting require desktop confirmation. Unlike queued placements, these actions require a connected desktop and never replay after reconnecting.
 

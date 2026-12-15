@@ -50,7 +50,6 @@ impl Capture {
 }
 #[derive(Clone)]
 enum Pick {
-    Complete(&'static registry::HostCommand),
     Host(&'static registry::HostCommand, Vec<String>),
     Run(Action),
     Visibility(ToolView),
@@ -338,22 +337,14 @@ impl Preview {
         let model_name = |id: &str| self.models.name(id).to_owned();
         match page {
             Commands | Slash => {
-                for entry in registry::all() {
-                    match entry {
-                        registry::Entry::Desktop(c) => {
-                            if (page == Slash && c.slash.is_empty())
-                                || (!self.available(c.action, cx)
-                                    && (page == Slash || q.is_empty()))
-                            {
-                                continue;
-                            }
-                            out.push(Entry::command(c, pref));
-                        }
-                        registry::Entry::Host(cmd) if page == Commands => out.push(
-                            Entry::new(cmd.name, "CLI", Pick::Complete(cmd)).detail(cmd.usage),
-                        ),
-                        _ => {}
+                // Host commands are exact-input only, never fuzzy search results.
+                for c in commands::COMMANDS {
+                    if (page == Slash && c.slash.is_empty())
+                        || (!self.available(c.action, cx) && (page == Slash || q.is_empty()))
+                    {
+                        continue;
                     }
+                    out.push(Entry::command(c, pref));
                 }
             }
             Projects | ProjectPath | ProjectName | ProjectRename | ProjectIcon => {
@@ -746,17 +737,6 @@ impl Preview {
         let id = self.tabs[self.current].focus;
         let mut save = false;
         match pick {
-            Pick::Complete(cmd) => {
-                let mut menu = menu;
-                let text = format!("{} ", cmd.name);
-                let end = text.len();
-                menu.input.update(cx, |field, cx| {
-                    field.restore(text, end..end, false, vec![], cx)
-                });
-                menu.index = 0;
-                menu.scroll.scroll_to_item(0);
-                self.panel = Some(menu);
-            }
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
             Pick::Visibility(level) => {
                 let p = self.panes.get_mut(&id).unwrap();
@@ -1192,7 +1172,7 @@ impl Preview {
                 list = list.child(mcp::argument(e));
                 continue;
             }
-            let shortcut = matches!(page, Commands | Slash) && !matches!(e.pick, Pick::Project(_));
+            let shortcut = matches!(page, Commands | Slash) && matches!(e.pick, Pick::Run(_));
             let selected = i == active && !matches!(e.pick, Pick::Info);
             let unavailable = page == Commands
                 && matches!(e.pick, Pick::Run(action) if !self.available(action,cx));
@@ -1224,7 +1204,7 @@ impl Preview {
                         .text_color(rgb(ACCENT))
                         .text_size(unit(13.))
                         .child(e.detail);
-                    line = line.child(slash.w(unit(100.)));
+                    line = line.child(slash.w(unit(100.)).truncate());
                 } else {
                     label = label.child(
                         div()
@@ -1580,7 +1560,9 @@ mod host_tests {
             panic!()
         };
         assert_eq!(args, ["agent", "send", "abc", "one | two; $HOME"]);
-        assert!(host_entry("agent sender").is_none());
+        for query in ["", "agent", "agent sp", "job", "pane", "agent sender"] {
+            assert!(host_entry(query).is_none(), "{query}");
+        }
         assert!(host_entry("bash -c anything").is_none());
         assert!(matches!(
             host_entry("agent send 'unfinished").unwrap().pick,
