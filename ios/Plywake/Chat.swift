@@ -1,0 +1,287 @@
+import SwiftUI
+import PhotosUI
+import QuickLook
+
+struct Chat: View {
+    let session: Session?
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.scenePhase) private var phase
+    @State private var current: Session?
+    @State private var agent: String?
+    @State private var transcript = Transcript()
+    @State private var queued: [String] = []
+    @State private var children = 0
+    @State private var usage: Snapshot.Usage?
+    @State private var text = ""
+    @State private var cwd = ""
+    @State private var model = ""
+    @State private var effort = "high"
+    @State private var steer = true
+    @State private var pending: Delivery?
+    @State private var busy = false
+    @State private var files: [FileRef] = []
+    @State private var photo: PhotosPickerItem?
+    @State private var importing = false
+    @State private var error: String?
+    @State private var offline: String?
+    @State private var editing = false
+    @State private var follow = true
+    @State private var initialized = false
+    @State private var refresh = UUID()
+    @State private var preview: URL?
+    @FocusState private var focused: Bool
+
+    private var bridge: SSHBridge { workspace.bridge }
+    private var storage: String { "draft:\(bridge.server.address):\(bridge.server.hostKey):\(agent ?? "new")" }
+    private var running: Bool { current?.running == true }
+    private var active: Bool { phase == .active && initialized && workspace.path.last == .chat(session) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let offline { Text(offline).font(.caption).foregroundStyle(.orange).padding(6) }
+            if agent == nil { newSession } else { history }
+            composer
+        }
+        .background(Color.canvas)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(busy)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 2) {
+                    Text(current?.title ?? "New session").font(.headline).lineLimit(1)
+                    Text(current?.project ?? "Plywake").font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("Model and effort", systemImage: "slider.horizontal.3") { editing = true }
+                    if let agent {
+                        Button("Subagents (\(children))", systemImage: "person.2") { workspace.path.append(.children(agent)) }
+                        if let tokens = usage?.tokens { Text("\(tokens) context tokens") }
+                        if let usd = usage?.usd { Text(usd, format: .currency(code: "USD")) }
+                        Button("Copy session ID", systemImage: "doc.on.doc") { UIPasteboard.general.string = agent }
+                        if current?.state == "interrupted" {
+                            Button("Resume") { command("resume", [agent]) }
+                        }
+                    }
+                } label: { Image(systemName: "ellipsis") }
+            }
+        }
+        .sheet(isPresented: $editing) {
+            ModelPicker(model: model, effort: effort) { m, e in
+                if let agent { try await bridge.command("model", [agent, "-m", m, "-e", e]) }
+                model = m; effort = e; refresh = UUID()
+            }
+        }
+        .quickLookPreview($preview)
+        .onChange(of: preview) { old, new in
+            if let old, new == nil { try? FileManager.default.removeItem(at: old.deletingLastPathComponent()) }
+        }
+        .onAppear {
+            guard !initialized else { return }
+            current = session; agent = session?.id
+            model = session?.model ?? workspace.hello?.models.default ?? "astra"
+            effort = session?.effort ?? "high"
+            cwd = session?.cwd ?? workspace.hello?.cwd ?? ""
+            text = UserDefaults.standard.string(forKey: storage) ?? ""
+            if let data = UserDefaults.standard.data(forKey: storage + ":pending"),
+               let delivery = try? JSONDecoder().decode(Delivery.self, from: data) {
+                pending = delivery; text = delivery.text; files = delivery.attachments
+                cwd = delivery.cwd; model = delivery.model; effort = delivery.effort
+            }
+            initialized = true
+        }
+        .onChange(of: text) { _, value in
+            if value.isEmpty { UserDefaults.standard.removeObject(forKey: storage) }
+            else { UserDefaults.standard.set(value, forKey: storage) }
+        }
+        .task(id: "\(active)-\(agent ?? "")-\(refresh)") {
+            guard active, let agent else { return }
+            while !Task.isCancelled {
+                do {
+                    let page = try await bridge.snapshot(agent, after: transcript.cursor)
+                    try Task.checkCancellation()
+                    guard let info = page.sessions.first else { throw Problem("Session not found.") }
+                    current = info; model = info.model ?? model; effort = info.effort ?? effort
+                    queued = page.queued?[agent] ?? []
+                    children = page.children?[agent]?.count ?? 0
+                    usage = page.usage?.first ?? usage
+                    transcript.apply(page, for: agent)
+                    if follow && !info.running { workspace.markSeen(agent, through: transcript.cursor) }
+                    offline = nil
+                    if page.events[agent]?.count == 200 { continue }
+                } catch { if Task.isCancelled { return }; offline = "\(error.localizedDescription) Retrying…" }
+                try? await Task.sleep(for: .milliseconds(offline != nil ? 4000 : running ? 600 : 2500))
+            }
+        }
+    }
+
+    private var newSession: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("Working directory", systemImage: "folder").foregroundStyle(.secondary)
+            HStack {
+                TextField("Absolute path on server", text: $cwd, axis: .vertical)
+                    .autocorrectionDisabled().textInputAutocapitalization(.never).font(.body.monospaced())
+                Menu("Recent folders", systemImage: "chevron.down.circle") {
+                    ForEach(workspace.directories, id: \.self) { path in Button(path) { cwd = path } }
+                }.labelStyle(.iconOnly)
+            }.padding().background(Color.surface, in: RoundedRectangle(cornerRadius: 14))
+            Spacer()
+        }.padding().disabled(busy || pending != nil)
+    }
+
+    private var history: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 15) {
+                    if transcript.older {
+                        Button("Load earlier messages") { loadEarlier() }.frame(maxWidth: .infinity)
+                    }
+                    ForEach(transcript.events) { event in
+                        Message(event: event, agent: agent ?? "", bridge: bridge) { file in
+                            Task {
+                                do { preview = try await bridge.download(file) }
+                                catch { self.error = error.localizedDescription }
+                            }
+                        }
+                    }
+                    if !transcript.stream.isEmpty { Text(transcript.stream).textSelection(.enabled) }
+                    if running {
+                        HStack { ProgressView().controlSize(.small); Text(current?.activity ?? "Working") }
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Color.clear.frame(height: 1).id("bottom")
+                }.padding(.horizontal, 16).padding(.top, 12)
+            }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .scrollDismissesKeyboard(.interactively)
+            .onScrollGeometryChange(for: Bool.self) { g in
+                g.contentSize.height - g.visibleRect.maxY < 70
+            } action: { _, near in if near { follow = true } }
+            .onScrollPhaseChange { _, phase in if phase == .interacting { follow = false } }
+            .onChange(of: transcript.cursor) { _, _ in if follow { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: focused) { _, value in if value && follow { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .overlay(alignment: .bottomTrailing) {
+                if !follow {
+                    Button("Latest", systemImage: "arrow.down") { follow = true; proxy.scrollTo("bottom", anchor: .bottom) }
+                        .labelStyle(.iconOnly).buttonStyle(.borderedProminent).buttonBorderShape(.circle).padding()
+                }
+            }
+        }
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ForEach(queued.indices, id: \.self) { i in Text(queued[i]).lineLimit(1).font(.caption) }
+            if let error {
+                Button { self.error = nil } label: { Text(error).font(.footnote).foregroundStyle(.orange) }
+            }
+            if pending != nil && !busy {
+                HStack {
+                    Text("Delivery unconfirmed").foregroundStyle(.orange)
+                    Spacer()
+                    Button("Discard") { clearPending() }
+                    Button("Retry") { send() }
+                }.font(.footnote)
+            }
+            ForEach(files.indices, id: \.self) { i in
+                Button { files.remove(at: i) } label: { Label(files[i].label, systemImage: "xmark.circle").lineLimit(1) }
+                    .font(.footnote).disabled(busy || pending != nil)
+            }
+            TextField("Message \(model.capitalized)…", text: $text, axis: .vertical)
+                .focused($focused).lineLimit(1...7).disabled(busy || pending != nil)
+                .autocorrectionDisabled().padding(.horizontal, 4)
+            HStack(spacing: 15) {
+                Menu {
+                    PhotosPicker(selection: $photo, matching: .images) { Label("Photo", systemImage: "photo") }
+                    Button("File", systemImage: "paperclip") { importing = true }
+                } label: { Image(systemName: "plus.circle").font(.title2) }
+                .disabled(busy || pending != nil)
+                Button("\(model) · \(effort)") { editing = true }.font(.footnote.monospaced()).lineLimit(1)
+                Spacer(minLength: 0)
+                if running, let agent {
+                    Button(steer ? "Steer" : "Queue") { steer.toggle() }.font(.footnote)
+                    Button("Stop", systemImage: "stop.fill") { command("stop", [agent]) }
+                        .labelStyle(.iconOnly).foregroundStyle(.red)
+                }
+                if busy { ProgressView() }
+                else {
+                    Button("Send", systemImage: "arrow.up.circle.fill") { send() }
+                        .font(.title).labelStyle(.iconOnly)
+                        .disabled(pending != nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || cwd.isEmpty)
+                }
+            }
+        }
+        .padding(14).background(Color.surface, in: RoundedRectangle(cornerRadius: 22)).padding(10)
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
+            guard let url = try? result.get() else { return }
+            upload {
+                guard url.startAccessingSecurityScopedResource() else { throw Problem("Cannot read file.") }
+                defer { url.stopAccessingSecurityScopedResource() }
+                return (url.lastPathComponent, try Data(contentsOf: url, options: .mappedIfSafe))
+            }
+        }
+        .onChange(of: photo) { _, item in
+            guard let item else { return }
+            photo = nil
+            upload {
+                guard let data = try await item.loadTransferable(type: Data.self),
+                      let jpeg = UIImage(data: data)?.jpegData(compressionQuality: 0.9) else { throw Problem("Cannot read photo.") }
+                return ("photo.jpg", jpeg)
+            }
+        }
+    }
+
+    private func upload(_ read: @escaping () async throws -> (String, Data)) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let (name, data) = try await read()
+                guard data.count <= 32 * 1024 * 1024 else { throw Problem("Attachments must be under 32 MB.") }
+                files.append(try await bridge.upload(name: name, bytes: data))
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func command(_ op: String, _ args: [String]) {
+        Task {
+            do { try await bridge.command(op, args); refresh = UUID() }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func clearPending() {
+        UserDefaults.standard.removeObject(forKey: storage + ":pending")
+        pending = nil; error = nil
+    }
+
+    private func send() {
+        let delivery = pending ?? Delivery(key: UUID().uuidString, agent: agent, text: text, cwd: cwd,
+                                          model: model, effort: effort, steer: steer, attachments: files)
+        pending = delivery
+        busy = true
+        focused = false
+        Task {
+            defer { busy = false }
+            do {
+                UserDefaults.standard.set(try JSONEncoder().encode(delivery), forKey: storage + ":pending")
+                let id = try delivery.validate(await bridge.call(delivery.request))
+                clearPending()
+                UserDefaults.standard.removeObject(forKey: storage)
+                text = ""; files = []; follow = true; agent = id; refresh = UUID()
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func loadEarlier() {
+        guard let agent, let first = transcript.events.first else { return }
+        follow = false
+        Task {
+            do {
+                let page: History = try await bridge.call(["op": "transcript", "agent": agent, "before": first.seq])
+                if transcript.events.first?.seq == first.seq { transcript.prepend(page) }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+}

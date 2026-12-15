@@ -1,0 +1,218 @@
+import CryptoKit
+import Foundation
+import NIOCore
+import NIOPosix
+import NIOSSH
+import Security
+
+struct Problem: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+struct Server: Codable, Equatable {
+    var host = ""
+    var port = 22
+    var user = ""
+    var hostKey = ""
+
+    static var preset: Server {
+        guard let url = Bundle.main.url(forResource: "Server", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let server = try? JSONDecoder().decode(Self.self, from: data) else { return Server() }
+        return server
+    }
+
+    var address: String { "\(user)@\(host):\(port)" }
+    var valid: Bool {
+        !host.isEmpty && !user.isEmpty && (1...65535).contains(port)
+            && (try? NIOSSHPublicKey(openSSHPublicKey: hostKey)) != nil
+    }
+}
+
+enum Identity {
+    // One device-local key. The server only needs the public half; no laptop keys are copied.
+    static func load() throws -> NIOSSHPrivateKey {
+        let query: [CFString: Any] = [kSecClass: kSecClassGenericPassword,
+                                     kSecAttrService: "Plywake SSH", kSecAttrAccount: "device"]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query.merging([kSecReturnData: true]) { $1 } as CFDictionary, &result)
+        if status == errSecSuccess, let bytes = result as? Data {
+            return try NIOSSHPrivateKey(ed25519Key: .init(rawRepresentation: bytes))
+        }
+        guard status == errSecItemNotFound else { throw Problem("Could not read the device key (\(status)).") }
+        let key = Curve25519.Signing.PrivateKey()
+        let item = query.merging([kSecValueData: key.rawRepresentation,
+                                  kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]) { $1 }
+        let saved = SecItemAdd(item as CFDictionary, nil)
+        guard saved == errSecSuccess else { throw Problem("Could not save the device key (\(saved)).") }
+        return NIOSSHPrivateKey(ed25519Key: key)
+    }
+
+    static func publicLine() throws -> String {
+        let key = String(openSSHPublicKey: try load().publicKey)
+        return "restrict,command=\"plywake bridge\" \(key) plywake-ios"
+    }
+}
+
+private final class Authentication: NIOSSHClientUserAuthenticationDelegate, NIOSSHClientServerAuthenticationDelegate {
+    private let expected: NIOSSHPublicKey
+    private var offer: NIOSSHUserAuthenticationOffer?
+    // All delegate callbacks are on this connection's single event loop.
+    private(set) var rejection: Problem?
+
+    init(server: Server) throws {
+        expected = try NIOSSHPublicKey(openSSHPublicKey: server.hostKey)
+        offer = try .init(username: server.user, serviceName: "",
+                          offer: .privateKey(.init(privateKey: Identity.load())))
+    }
+
+    func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise promise: EventLoopPromise<Void>) {
+        if hostKey == expected { promise.succeed(()) }
+        else {
+            let error = Problem("SSH host key mismatch. Check the key on your server.")
+            rejection = error
+            promise.fail(error)
+        }
+    }
+
+    func nextAuthenticationType(availableMethods: NIOSSHAvailableUserAuthenticationMethods,
+                                nextChallengePromise promise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>) {
+        guard availableMethods.contains(.publicKey), let offer else {
+            let error = Problem("SSH refused this device. Add its public key on the server.")
+            rejection = error
+            promise.fail(error)
+            return
+        }
+        self.offer = nil
+        promise.succeed(offer)
+    }
+}
+
+private final class CloseOnError: ChannelInboundHandler {
+    typealias InboundIn = Any
+    func errorCaught(context: ChannelHandlerContext, error: Error) { context.close(promise: nil) }
+}
+
+// `plywake bridge` is one JSON line in, one JSON line out. Never decode partial UTF-8
+// or let a late response from a timed-out operation satisfy a later request.
+private final class Replies: ChannelInboundHandler {
+    typealias InboundIn = SSHChannelData
+    private var pending: EventLoopPromise<Data>?
+    private var bytes = Data()
+
+    func send(_ data: Data, on channel: Channel, promise: EventLoopPromise<Data>) {
+        guard channel.isActive else { promise.fail(Problem("SSH disconnected.")); return }
+        pending = promise
+        let packet = SSHChannelData(type: .channel, data: .byteBuffer(ByteBuffer(bytes: data)))
+        channel.writeAndFlush(packet).whenFailure { _ in channel.close(promise: nil) }
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let packet = unwrapInboundIn(data)
+        guard packet.type == .channel, case .byteBuffer(let part) = packet.data else { return }
+        guard pending != nil, bytes.count + part.readableBytes <= 32 * 1024 * 1024 else {
+            context.close(promise: nil)
+            return
+        }
+        bytes.append(contentsOf: part.readableBytesView)
+        if part.readableBytesView.contains(10) {
+            let complete = pending
+            pending = nil
+            let line = bytes
+            bytes = Data()
+            complete?.succeed(line)
+        }
+    }
+
+    func handlerRemoved(context: ChannelHandlerContext) {
+        pending?.fail(Problem("SSH disconnected. Check that plywake bridge is installed."))
+        pending = nil
+    }
+}
+
+private final class Connection {
+    private static let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+    let socket: Channel
+    let session: Channel
+    private let replies: Replies
+
+    init(_ server: Server) throws {
+        let auth = try Authentication(server: server)
+        let socket = try ClientBootstrap(group: Self.group).connectTimeout(.seconds(8))
+            .channelInitializer { channel in
+                channel.eventLoop.makeCompletedFuture {
+                    let config = SSHClientConfiguration(userAuthDelegate: auth, serverAuthDelegate: auth)
+                    let ssh = NIOSSHHandler(role: .client(config), allocator: channel.allocator,
+                                           inboundChildChannelInitializer: nil)
+                    try channel.pipeline.syncOperations.addHandler(ssh)
+                    try channel.pipeline.syncOperations.addHandler(CloseOnError())
+                }
+            }.connect(host: server.host, port: server.port).wait()
+        self.socket = socket
+        let loop = socket.eventLoop
+        let timeout = loop.scheduleTask(in: .seconds(12)) { socket.close(promise: nil) }
+        defer { timeout.cancel() }
+        let handler = Replies()
+        replies = handler
+        do {
+            let channel: Channel = try loop.flatSubmit {
+                let ssh: NIOSSHHandler
+                do { ssh = try socket.pipeline.syncOperations.handler(type: NIOSSHHandler.self) }
+                catch { return loop.makeFailedFuture(error) }
+                let promise = loop.makePromise(of: Channel.self)
+                ssh.createChannel(promise) { child, _ in
+                    loop.makeCompletedFuture { try child.pipeline.syncOperations.addHandler(handler) }
+                }
+                return promise.futureResult
+            }.wait()
+            session = channel
+            try channel.triggerUserOutboundEvent(
+                SSHChannelRequestEvent.ExecRequest(command: "plywake bridge", wantReply: false)
+            ).wait()
+        } catch {
+            socket.close(promise: nil)
+            if let rejection = try loop.submit({ auth.rejection }).wait() { throw rejection }
+            throw error
+        }
+    }
+
+    deinit { socket.close(promise: nil) }
+
+    func exchange(_ line: Data) throws -> Data {
+        let loop = session.eventLoop
+        let timeout = loop.scheduleTask(in: .seconds(20)) { [socket] in socket.close(promise: nil) }
+        defer { timeout.cancel() }
+        let response = loop.makePromise(of: Data.self)
+        loop.execute { [replies, session] in replies.send(line, on: session, promise: response) }
+        return try response.futureResult.wait()
+    }
+}
+
+// The protocol has no request IDs. Serialize complete exchanges on a dedicated
+// queue (never the main thread or NIO loop), including connection establishment.
+final class SSHBridge: @unchecked Sendable {
+    let server: Server
+    private let queue = DispatchQueue(label: "Plywake.bridge")
+    private var connection: Connection?
+
+    init(server: Server) { self.server = server }
+    func disconnect() { queue.async { self.connection = nil } }
+
+    func request(_ line: Data) async throws -> Data {
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    if self.connection?.session.isActive != true { self.connection = try Connection(self.server) }
+                    let data = try self.connection!.exchange(line)
+                    continuation.resume(returning: data)
+                } catch {
+                    self.connection = nil
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+}
