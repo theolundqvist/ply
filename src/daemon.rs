@@ -122,7 +122,7 @@ fn start_pending(c: &mut Connection) -> Result<()> {
         }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(seq)=tx.query_row("SELECT seq FROM inbox WHERE agent=? AND state='pending' ORDER BY (mode='interrupt') DESC,seq LIMIT 1",[&agent],|r|r.get::<_,i64>(0)).optional()? else{continue};
-        if tx.execute("UPDATE agents SET state='running',updated=? WHERE id=? AND state NOT IN ('running','killed','killing')",(now(),&agent))?==0{continue}
+        if tx.execute("UPDATE agents SET state='running',resolved_effort=NULL,updated=? WHERE id=? AND state NOT IN ('running','killed','killing')",(now(),&agent))?==0{continue}
         tx.execute("UPDATE inbox SET state='running' WHERE seq=?", [seq])?;
         let cancel = Arc::new(AtomicBool::new(false));
         let mut active = ACTIVE.lock().unwrap();

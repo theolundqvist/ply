@@ -111,6 +111,7 @@ struct Pane {
     title: SharedString,
     model: String,
     effort: String,
+    resolved_effort: Option<String>,
     state: String,
     activity: String,
     smooth: Option<std::time::Instant>,

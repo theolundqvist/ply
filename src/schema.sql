@@ -1,6 +1,6 @@
 CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agents(
- id TEXT PRIMARY KEY, title TEXT NOT NULL, cwd TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
+ id TEXT PRIMARY KEY, title TEXT NOT NULL, cwd TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, resolved_effort TEXT,
  parent TEXT, creator TEXT, state TEXT NOT NULL DEFAULT 'idle', status TEXT NOT NULL DEFAULT '',
  title_source TEXT NOT NULL DEFAULT 'manual', attention INTEGER NOT NULL DEFAULT 0,
  source TEXT, external_id TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL,

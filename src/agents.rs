@@ -560,7 +560,9 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             let id = target()?;
             let (m, e) = selection(c, &a, true)?;
             if c.execute(
-                "UPDATE agents SET model=?1,effort=?2 WHERE id=?3 AND (state!='running' OR model=?1)",
+                "UPDATE agents SET model=?1,effort=?2,
+                 resolved_effort=CASE WHEN model=?1 AND effort=?2 THEN resolved_effort END
+                 WHERE id=?3 AND (state!='running' OR model=?1)",
                 (&m, &e, &id),
             )? == 0
             {

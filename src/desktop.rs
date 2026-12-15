@@ -122,7 +122,7 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
     let ids = serde_json::to_string(opened)?;
     reply["sessions"] = rows(
         &tx,
-        "SELECT a.id,a.title,a.state,a.model,a.effort,a.parent,a.cwd,a.updated,
+        "SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.updated,
             CASE WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
             CASE WHEN a.state='running' THEN coalesce((
                 SELECT CASE

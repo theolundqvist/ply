@@ -461,6 +461,7 @@ case "$*" in
   */v1/pi/stream*)
     cat >> "$PLYWAKE_HOME/requests"
     echo >> "$PLYWAKE_HOME/requests"
+    while [ ! -f "$PLYWAKE_HOME/release" ]; do sleep 0.01; done
     echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}' ;;
   *) exit 1 ;;
 esac
@@ -476,6 +477,11 @@ esac
         .as_str()
         .unwrap()
         .to_owned();
+    let session = || {
+        let snapshot = host.request(&json!({"op":"desktop","opened":{(id.as_str()):0}}));
+        snapshot["ok"]["sessions"][0].clone()
+    };
+    assert!(session()["resolved_effort"].is_null());
     for (prompt, choice) in [("rename", "low"), ("investigate", "max")] {
         fs::write(
             host.dir.join("answer"),
@@ -483,10 +489,24 @@ esac
         )
         .unwrap();
         host.call(&["send", &id, prompt], None);
+        if prompt == "rename" {
+            let end = Instant::now() + Duration::from_secs(8);
+            while !host.dir.join("requests").exists() {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let live = session();
+            assert_eq!(live["state"], "running");
+            assert_eq!(live["effort"], "auto");
+            assert_eq!(live["resolved_effort"], "low");
+            fs::write(host.dir.join("release"), "").unwrap();
+        }
         host.call(&["wait", &id], None);
     }
     assert_eq!(host.call(&["show", &id], None)["effort"], "auto");
+    assert_eq!(session()["resolved_effort"], "high");
     host.call(&["model", &id, "-m", "astra", "-e", "medium"], None);
+    assert!(session()["resolved_effort"].is_null());
     host.call(&["send", &id, "manual"], None);
     host.call(&["wait", &id], None);
     let read = |file: &str| {

@@ -75,6 +75,9 @@ fn init() -> Result<()> {
     let c = db()?;
     c.execute_batch("PRAGMA journal_mode=WAL;")?;
     c.execute_batch(include_str!("schema.sql"))?;
+    if !c.column_exists(None, "agents", "resolved_effort")? {
+        c.execute_batch("ALTER TABLE agents ADD COLUMN resolved_effort TEXT")?;
+    }
     c.execute_batch(quota::SCHEMA)?;
     jobs::init(&c)?;
     Ok(())

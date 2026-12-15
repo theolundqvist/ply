@@ -187,10 +187,10 @@ fn run_loop(
         if cancel.load(Ordering::Relaxed) {
             return Err("interrupted".into());
         }
-        let (effort, cwd, auto): (String, String, bool) = db.query_row(
-            "SELECT effort,cwd,title_source='auto' FROM agents WHERE id=?",
+        let (effort, cwd, auto, resolved): (String, String, bool, Option<String>) = db.query_row(
+            "SELECT effort,cwd,title_source='auto',resolved_effort FROM agents WHERE id=?",
             [agent],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         if req["cwd"] != cwd {
             let mut system = prompt::system(agent, Path::new(&cwd), auto, &history.model)?;
@@ -205,6 +205,12 @@ fn run_loop(
         }
         if effort == "auto" {
             if let Some((level, source)) = &automatic {
+                if resolved.as_deref() != level.as_str() {
+                    db.execute(
+                        "UPDATE agents SET resolved_effort=? WHERE id=? AND effort='auto'",
+                        (level.as_str(), agent),
+                    )?;
+                }
                 req["effort"] = level.clone();
                 req["effort_source"] = json!(source);
             } else {

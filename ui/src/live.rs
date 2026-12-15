@@ -138,6 +138,7 @@ impl Pane {
             title: "New agent".into(),
             model: settings.model.clone(),
             effort: settings.effort.clone(),
+            resolved_effort: None,
             cursor: 0,
             history: Default::default(),
             blocks: vec![],
@@ -398,6 +399,7 @@ impl Preview {
                         p.title = s(&row["title"]).to_owned().into();
                         p.model = s(&row["model"]).into();
                         p.effort = s(&row["effort"]).into();
+                        p.resolved_effort = row["resolved_effort"].as_str().map(str::to_owned);
                         p.state = s(&row["state"]).into();
                         p.started = row["started"].as_u64();
                         p.activity = s(&row["activity"]).into();
@@ -542,7 +544,13 @@ impl Preview {
                     .truncate()
                     .cursor_pointer()
                     .hover(|d| d.text_color(rgb(ACCENT)))
-                    .child(if remaining < 400. {
+                    .child(if p.effort == "auto" {
+                        let name = if remaining < 400. { &p.model } else { label };
+                        match &p.resolved_effort {
+                            Some(level) => format!("{name} · {level} (auto)"),
+                            None => format!("{name} · auto"),
+                        }
+                    } else if remaining < 400. {
                         p.model.clone()
                     } else {
                         format!("{label} · {}", p.effort)
