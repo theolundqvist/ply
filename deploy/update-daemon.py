@@ -41,15 +41,51 @@ def service_binary(pid):
     return binary
 
 
-def connected(pid):
+def request(pid, op):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(2)
         client.connect(str(state / 'server.sock'))
         peer, _, _ = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         if peer != pid:
-            return False
-        client.sendall(b'{"op":"hello"}\n')
-        return json.loads(client.makefile('rb').readline()).get('ok', {}).get('protocol') == 1
+            raise RuntimeError('Daemon changed during update')
+        client.sendall(json.dumps({'op': op}).encode() + b'\n')
+        return json.loads(client.makefile('rb').readline())
+
+
+def connected(pid):
+    return request(pid, 'hello').get('ok', {}).get('protocol') == 1
+
+
+def wait_for_turns(pid, db):
+    # Renew a short lease while turns finish or pause between tool batches.
+    # A stuck provider or an indefinite shell wait must not block all updates.
+    deadline = time.monotonic() + 90
+    previous = None
+    legacy = False
+    while True:
+        if not legacy:
+            reply = request(pid, 'prepare-update')
+            legacy = reply.get('error') == 'unknown operation: prepare-update'
+        if legacy:
+            # The first update from an older daemon cannot park turns. Prefer
+            # idle, then a gap between commands, before the same hard deadline.
+            busy, tools = db.execute("""SELECT count(*), coalesce(sum((
+                SELECT kind IN ('shell','output','tool_call') FROM events
+                WHERE agent=i.agent ORDER BY seq DESC LIMIT 1)),0)
+                FROM inbox i WHERE state='running'""").fetchone()
+            if not tools and time.monotonic() >= deadline - 60:
+                return
+        else:
+            busy = reply['ok']['busy']
+        if not busy:
+            return
+        if time.monotonic() >= deadline:
+            print('Long-running turns will resume after restart…')
+            return
+        if busy != previous:
+            print(f'Waiting for a safe restart · {busy} busy')
+            previous = busy
+        time.sleep(1)
 
 
 def wait_for_daemon(pid):
@@ -67,7 +103,7 @@ def wait_for_daemon(pid):
 
 
 def mark_upgrade(db):
-    db.execute("""INSERT OR REPLACE INTO settings(key,value)
+    db.execute("""INSERT OR IGNORE INTO settings(key,value)
                   SELECT 'update_after',coalesce(max(seq),0) FROM events""")
     db.commit()
 
@@ -85,7 +121,9 @@ def install(binary, built, pid, original):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise SystemExit('An import is committing. Run Update daemon after it finishes.')
+                print('Waiting for import to finish…')
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            wait_for_turns(pid, db)
             if (int(property_of_service('MainPID')) != pid or service_binary(pid) != binary
                     or not os.path.samestat(original, binary.stat()) or not connected(pid)):
                 raise SystemExit('Daemon changed · run Update daemon again')
@@ -96,6 +134,10 @@ def install(binary, built, pid, original):
             run(*admin, 'mv', '-T', stage / 'new', binary)
             try:
                 mark_upgrade(db)
+            except Exception:
+                run(*admin, 'mv', '-T', stage / 'previous', binary)
+                raise
+            try:
                 run(*service, 'restart', 'plywake.service', timeout=120)
                 current = int(property_of_service('MainPID'))
                 wait_for_daemon(current)
@@ -104,12 +146,14 @@ def install(binary, built, pid, original):
             except Exception:
                 traceback.print_exc()
                 run(*admin, 'mv', '-T', stage / 'previous', binary)
-                try:
-                    db.rollback()
-                    db.execute("DELETE FROM settings WHERE key='update_after'")
-                    db.commit()
-                finally:
-                    run(*service, 'restart', 'plywake.service')
+                # Preserve the old marker if startup failed before recovery.
+                # If recovery already ran, mark the rollback as a fresh restart.
+                mark_upgrade(db)
+                run(*service, 'restart', 'plywake.service', timeout=120)
+                restored = int(property_of_service('MainPID'))
+                wait_for_daemon(restored)
+                if not os.path.samefile(f'/proc/{restored}/exe', binary):
+                    raise RuntimeError('Rollback failed: unexpected daemon binary')
                 raise SystemExit('Update failed · restored previous daemon')
     finally:
         run(*admin, 'rm', '-f', stage / 'new', stage / 'previous')
@@ -144,7 +188,13 @@ def update():
         print('Building daemon · ' + rev[:7])
         run('nice', '-n', '12', 'cargo', 'build', '--locked', '--release', '-j', '3',
             '--manifest-path', Path(source) / 'Cargo.toml', '--target-dir', cache / 'target', timeout=1200)
-        install(binary, cache / 'target/release/plywake', pid, original)
+        built = cache / 'target/release/plywake'
+        if (os.path.samefile(f'/proc/{pid}/exe', binary)
+                and hashlib.sha256(built.read_bytes()).digest() == hashlib.sha256(binary.read_bytes()).digest()):
+            receipt.write_text(rev + ':' + hashlib.sha256(binary.read_bytes()).hexdigest())
+            print('Daemon unchanged · ' + rev[:7])
+            return
+        install(binary, built, pid, original)
         receipt.write_text(rev + ':' + hashlib.sha256(binary.read_bytes()).hexdigest())
         print('Daemon updated · ' + rev[:7])
 

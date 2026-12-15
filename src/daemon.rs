@@ -8,9 +8,50 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
+    time::Instant,
 };
 
-static ACTIVE: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = LazyLock::new(Default::default);
+struct Turn {
+    cancel: Arc<AtomicBool>,
+    parked: bool,
+}
+#[derive(Default)]
+struct Workers {
+    turns: HashMap<String, Turn>,
+    drain_until: Option<Instant>,
+}
+impl Workers {
+    fn draining(&self) -> bool {
+        self.drain_until.is_some_and(|until| Instant::now() < until)
+    }
+}
+static ACTIVE: LazyLock<Mutex<Workers>> = LazyLock::new(Default::default);
+
+// Refreshed by the updater while it waits. Losing SSH or failing an install
+// must not strand workers or prevent new messages from being scheduled.
+fn prepare_update() -> Value {
+    let mut active = ACTIVE.lock().unwrap();
+    active.drain_until = Some(Instant::now() + Duration::from_secs(10));
+    let busy = active.turns.values().filter(|turn| !turn.parked).count();
+    json!({"busy":busy, "parked":active.turns.len()-busy})
+}
+
+pub(crate) fn update_checkpoint(agent: &str) -> Result<()> {
+    loop {
+        let mut active = ACTIVE.lock().unwrap();
+        let draining = active.draining();
+        let turn = active.turns.get_mut(agent).expect("registered turn");
+        if turn.cancel.load(Ordering::Acquire) {
+            return Err("interrupted".into());
+        }
+        turn.parked = draining;
+        if !draining {
+            return Ok(());
+        }
+        drop(active);
+        thread::sleep(Duration::from_millis(100));
+    }
+}
 static CHANGE: Condvar = Condvar::new();
 static REVISION: Mutex<u64> = Mutex::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -55,8 +96,8 @@ pub fn dispatch() {
     wake();
 }
 pub fn cancel(id: &str) {
-    if let Some(token) = ACTIVE.lock().unwrap().get(id) {
-        token.store(true, Ordering::Release)
+    if let Some(turn) = ACTIVE.lock().unwrap().turns.get(id) {
+        turn.cancel.store(true, Ordering::Release)
     }
 }
 fn changed(rev: u64, duration: Duration) {
@@ -89,14 +130,17 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
         (delivery, seq),
     )?;
     tx.execute("UPDATE agents SET state=?,updated=?,attention=max(attention,?) WHERE id=? AND state='running'",params![state,now(),state!="idle",agent])?;
+    // A user stop or explicit interrupt wins even if it races the restart.
+    let stopped = tx.execute("DELETE FROM settings WHERE key='stop:' || ?", [seq])? != 0;
     let end = emit(
         &tx,
         agent,
         if state == "error" { "error" } else { "end" },
         detail,
-        Some(&json!({"seq":seq,"state":state})),
+        Some(&json!({"seq":seq,"state":state,"stopped":stopped})),
     )?;
     if state == "interrupted"
+        && !stopped
         && tx
             .prepare("SELECT 1 FROM settings WHERE key='update_after'")?
             .exists([])?
@@ -139,10 +183,13 @@ fn run_turn(agent: String, seq: i64, cancel: Arc<AtomicBool>) {
     if let Err(e) = worker_db().and_then(|mut c| finish(&mut c, &agent, seq, state, &detail)) {
         fail(format!("finalizing {agent}: {e}"));
     }
-    ACTIVE.lock().unwrap().remove(&agent);
+    ACTIVE.lock().unwrap().turns.remove(&agent);
     dispatch();
 }
 fn start_pending(c: &mut Connection) -> Result<()> {
+    if ACTIVE.lock().unwrap().draining() {
+        return Ok(());
+    }
     let mut stmt=c.prepare_cached("SELECT i.agent FROM inbox i JOIN agents a ON a.id=i.agent WHERE i.state='pending' AND a.state NOT IN ('running','killed','killing') GROUP BY i.agent ORDER BY min(i.seq)")?;
     let agents = stmt
         .query_map([], |r| r.get::<_, String>(0))?
@@ -158,18 +205,24 @@ fn start_pending(c: &mut Connection) -> Result<()> {
         tx.execute("UPDATE inbox SET state='running' WHERE seq=?", [seq])?;
         let cancel = Arc::new(AtomicBool::new(false));
         let mut active = ACTIVE.lock().unwrap();
-        if active.contains_key(&agent) {
+        if active.draining() || active.turns.contains_key(&agent) {
             continue;
         }
         tx.commit()?;
-        active.insert(agent.clone(), cancel.clone());
+        active.turns.insert(
+            agent.clone(),
+            Turn {
+                cancel: cancel.clone(),
+                parked: false,
+            },
+        );
         drop(active);
         let name = agent.clone();
         if let Err(e) = thread::Builder::new()
             .name(format!("turn-{seq}"))
             .spawn(move || run_turn(name, seq, cancel))
         {
-            ACTIVE.lock().unwrap().remove(&agent);
+            ACTIVE.lock().unwrap().turns.remove(&agent);
             finish(c, &agent, seq, "error", &e.to_string())?;
         }
     }
@@ -182,6 +235,19 @@ fn recover(c: &mut Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     for (agent, seq) in interrupted {
+        // If killed between claiming the inbox item and delivering it, resume
+        // the original input, not a continuation with no user request in context.
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute("UPDATE inbox SET state='pending' WHERE seq=?1
+            AND EXISTS (SELECT 1 FROM settings WHERE key='update_after')
+            AND NOT EXISTS (SELECT 1 FROM settings WHERE key='stop:' || ?1)
+            AND EXISTS (SELECT 1 FROM agents WHERE id=?2 AND state='running')
+            AND NOT EXISTS (SELECT 1 FROM events WHERE agent=?2 AND seq>?1 AND kind='delivery' AND json_extract(data,'$.seq')=?1)", (seq,&agent))? != 0 {
+            tx.execute("UPDATE agents SET state='idle' WHERE id=?", [&agent])?;
+            tx.commit()?;
+            continue;
+        }
+        drop(tx);
         finish(
             c,
             &agent,
@@ -200,9 +266,15 @@ fn recover(c: &mut Connection) -> Result<()> {
         )
         .optional()?
     {
-        let mut stmt=tx.prepare("SELECT e.agent,max(e.seq) FROM events e JOIN agents a ON a.id=e.agent
-            WHERE e.seq>? AND e.kind='end' AND json_extract(e.data,'$.state')='interrupted' AND a.state='interrupted'
-            GROUP BY e.agent")?;
+        let mut stmt = tx.prepare(
+            "WITH latest AS (
+                SELECT agent,max(seq) seq FROM events WHERE seq>? AND kind='end' GROUP BY agent
+             )
+             SELECT e.agent,e.seq FROM latest l JOIN events e ON e.seq=l.seq JOIN agents a ON a.id=e.agent
+             WHERE a.state='interrupted' AND json_extract(e.data,'$.state')='interrupted'
+               AND coalesce(json_extract(e.data,'$.stopped'),0)=0
+               AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=e.agent AND state='pending' AND mode='interrupt')",
+        )?;
         for row in stmt.query_map([after], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })? {
@@ -243,6 +315,7 @@ fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Resu
         serde_json::from_value(q["args"].take())?
     };
     match q["op"].as_str() {
+        Some("prepare-update") => Ok(prepare_update()),
         Some("hello") => Ok(
             json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
         ),
@@ -440,12 +513,12 @@ pub fn serve() -> Result<()> {
         );
     }
     fs::remove_file(socket)?;
-    for token in ACTIVE.lock().unwrap().values() {
-        token.store(true, Ordering::Release)
+    for turn in ACTIVE.lock().unwrap().turns.values() {
+        turn.cancel.store(true, Ordering::Release)
     }
     wake();
     hub::shutdown();
-    while !ACTIVE.lock().unwrap().is_empty() {
+    while !ACTIVE.lock().unwrap().turns.is_empty() {
         let rev = *REVISION.lock().unwrap();
         changed(rev, Duration::from_millis(100));
         thread::sleep(Duration::from_millis(10));

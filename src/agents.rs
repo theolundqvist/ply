@@ -749,6 +749,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         )?;
     }
     if let Some(id) = interrupt {
+        c.execute("INSERT OR REPLACE INTO settings(key,value) SELECT 'stop:' || seq, '1' FROM inbox WHERE agent=? AND state='running'", [&id])?;
         cancel(&id);
     }
     tx.commit()?;

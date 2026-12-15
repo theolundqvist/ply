@@ -145,6 +145,10 @@ impl<'s, 'env> Tools<'s, 'env> {
         Ok(())
     }
 
+    pub fn idle(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub fn collect(&mut self, c: &Connection, wait: bool) -> Result<bool> {
         let mut completed = false;
         if wait && !self.pending.is_empty() {

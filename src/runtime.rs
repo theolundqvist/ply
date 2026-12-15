@@ -364,6 +364,11 @@ fn run_loop(
         if answered && !completed && fresh == 0 {
             return Ok(());
         }
+        // Both the assistant call and all its tool results are durable. Never
+        // report a safe boundary while a steered shell is still running.
+        if tools.idle() {
+            crate::daemon::update_checkpoint(agent)?;
+        }
     }
 }
 

@@ -139,6 +139,8 @@ rustup toolchain install 1.100.1 --profile minimal
 
 This installs Ply at `~/Applications/Plywake.app` and builds updates from `main`. Choose **Restart Ply** from ⌘K to switch to the latest build.
 
-**⌘K → Update daemon** builds `main` on the host and restarts the server as soon as the build finishes. Interrupted agents get a continuation message. They check what finished before repeating work. The desktop reconnects automatically. If the health check fails, the updater restores the previous binary. Build logs are in `~/.cache/plywake/daemon/update.log` on the host.
+**⌘K → Update daemon** builds `main` on the host while you work. If the binary is unchanged, it skips the restart. Otherwise it waits for imports to finish, queues new turns and gives active turns up to 90 seconds to finish or pause between tool batches. If the updater disconnects while waiting, the pause expires after 10 seconds. The first update from an older daemon can only wait for a quiet moment.
+
+The desktop reconnects automatically. Sessions interrupted by the update continue from saved history, including after a rollback. Stopped sessions stay stopped. A command still running at the deadline can be interrupted after making changes, so agents are asked to check what finished before repeating work. Use `job run` for long commands that must survive a restart. If the health check fails, the updater restores and checks the previous binary. Build logs are in `~/.cache/plywake/daemon/update.log` on the host.
 
 The [daemon updater](deploy/update-daemon.py) needs Python 3, Git, Cargo, and a systemd service with `KillMode=process`. **Update daemon** can start a stopped service for the default home. It supports a user service or the system service when connected as root. The binary must be `~/.local/bin/plywake` or `/usr/local/bin/plywake` (non-interactive sudo required if the latter directory is not writable).

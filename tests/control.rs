@@ -1131,3 +1131,135 @@ echo '{"answers":{"state":{"type":"choice","choice":"waiting_user"}}}'
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn update_waits_for_tools_resumes_once_and_respects_stop() {
+    let mut host = Host::new("update-checkpoint");
+    let agent = host.root();
+    let stopped = host.root();
+    let queued = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLYWAKE_HOME"
+input=$(cat)
+case "$input" in
+    *'server updated'*|*'queued message'*)
+        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished"}]}}' ;;
+    *)
+        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo running >> running; while [ ! -f release ]; do sleep .01; done; echo completed >> completed","timeout":8}]}}]}}' ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    for id in [&agent, &stopped] {
+        host.call(&["send", id, "start"], None);
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while fs::read_to_string(host.dir.join("running"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+        < 2
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prepare = || host.request(&json!({"op":"prepare-update"}))["ok"].take();
+    assert_eq!(prepare()["busy"], 2);
+    host.call(&["send", &queued, "queued message"], None);
+    fs::write(host.dir.join("release"), "").unwrap();
+    while prepare()["parked"] != 2 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let db = host.db();
+    assert_eq!(
+        db.query_row("SELECT state FROM inbox WHERE agent=?", [&queued], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        "pending"
+    );
+    db.execute(
+        "INSERT INTO settings SELECT 'update_after',max(seq) FROM events",
+        [],
+    )
+    .unwrap();
+    host.call(&["stop", &stopped], None);
+    assert_eq!(host.call(&["wait", &stopped], None)["state"], "interrupted");
+    let mut child = host.child.take().unwrap();
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    assert!(child.wait().unwrap().success());
+    host.start();
+    for id in [&agent, &queued] {
+        assert_eq!(host.call(&["wait", id], None)["state"], "idle");
+    }
+    assert_eq!(host.call(&["show", &stopped], None)["state"], "interrupted");
+    host.crash();
+    host.start();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM events WHERE key LIKE 'update:%'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(host.dir.join("completed"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM settings WHERE key='update_after' OR key LIKE 'stop:%'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn abandoned_update_releases_scheduling_and_recovers_unseen_input() {
+    let mut host = Host::new("update-abandoned");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl,r#"#!/bin/sh
+cat >> "$PLYWAKE_HOME/requests"
+echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished"}]}}'
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        host.request(&json!({"op":"prepare-update"}))["ok"]["busy"],
+        0
+    );
+    host.call(&["send", &agent, "first message"], None);
+    let db = host.db();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !host.dir.join("requests").exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    host.request(&json!({"op":"prepare-update"}));
+    host.call(&["send", &agent, "unseen message"], None);
+    host.crash();
+    db.execute_batch(
+        "INSERT INTO settings SELECT 'update_after',max(seq) FROM events;
+        UPDATE inbox SET state='running' WHERE state='pending';
+        UPDATE agents SET state='running';",
+    )
+    .unwrap();
+    host.start();
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    let requests = fs::read_to_string(host.dir.join("requests")).unwrap();
+    assert!(requests.contains("unseen message"));
+    assert!(!requests.contains("server updated"));
+}
