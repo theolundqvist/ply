@@ -560,11 +560,11 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             let id = target()?;
             let (m, e) = selection(c, &a, true)?;
             if c.execute(
-                "UPDATE agents SET model=?,effort=? WHERE id=? AND state!='running'",
+                "UPDATE agents SET model=?1,effort=?2 WHERE id=?3 AND (state!='running' OR model=?1)",
                 (&m, &e, &id),
             )? == 0
             {
-                return Err("wait for current turn to finish".into());
+                return Err("wait for current turn to finish before changing models".into());
             }
             json!({"id":id,"model":m,"effort":e})
         }

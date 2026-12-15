@@ -166,10 +166,10 @@ fn run_loop(
     tools: &mut tools::Tools<'_, '_>,
 ) -> Result<()> {
     let mut db = db()?;
-    let (cwd, auto, effort): (String, bool, String) = db.query_row(
-        "SELECT cwd,title_source='auto',effort FROM agents WHERE id=?",
+    let (cwd, auto): (String, bool) = db.query_row(
+        "SELECT cwd,title_source='auto' FROM agents WHERE id=?",
         [agent],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let cwd = Path::new(&cwd);
     let mut history = History::new(&db, agent)?;
@@ -177,10 +177,10 @@ fn run_loop(
     crate::import::notify_source(&db, agent, seq)?;
     let acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"cwd":cwd,"model":history.model});
-    req["effort"] = if !acp && let Some(levels) = crate::catalog::thinking(&db, &history.model)? {
-        provider::effort(&effort, levels.iter().map(String::as_str)).into()
+    let levels = if acp {
+        None
     } else {
-        effort.into()
+        crate::catalog::thinking(&db, &history.model)?
     };
     req["tools"] = Value::Array(vec![bash::schema()]);
     let mut system = prompt::system(agent, cwd, auto, &history.model)?;
@@ -197,6 +197,15 @@ fn run_loop(
             return Err("interrupted".into());
         }
         history.refresh(&db, agent, false)?;
+        let effort: String =
+            db.query_row("SELECT effort FROM agents WHERE id=?", [agent], |r| {
+                r.get(0)
+            })?;
+        req["effort"] = if let Some(levels) = &levels {
+            provider::effort(&effort, levels.iter().map(String::as_str)).into()
+        } else {
+            effort.into()
+        };
         req["session"] = json!(history.session);
         req["new_messages"] = fresh.into();
         req["messages"] = Value::Array(std::mem::take(&mut history.messages));

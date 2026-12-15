@@ -42,6 +42,8 @@ Use `/import` to bring over conversations from OMP, Claude Code, Codex and Antig
 
 **History** imports conversations without sending messages. In **Live & recent**, move one Paseo session at a time. When the first Plywake turn starts, Plywake sends the original Paseo agent a queued message asking it to stop work, forward follow-ups, and tell active collaborators where to reply. The new agent takes over and covers missed contacts. For Paseo-managed Antigravity sessions it starts a separate conversation with the imported history so the two agents do not write to the same conversation. Keep Paseo open for forwarding: it depends on the old agent receiving and acting on messages. Scheduled messages and other fixed routes are not redirected automatically.
 
+Use `/effort` or click the model label while a chat is running to change reasoning effort. The next model request uses the new setting without interrupting the current request. For Antigravity, that means the next turn.
+
 `/usage` shows how much you have left across accounts and when each limit resets.
 
 ![Claude, Codex and Antigravity usage history](docs/images/usage.png)

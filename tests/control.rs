@@ -432,3 +432,50 @@ fn independent_shell_results_and_pipeline_failure() {
     assert!(h.dir.join("second").exists());
     assert!(result.to_string().contains("separate"));
 }
+
+#[test]
+fn running_chat_uses_new_effort_on_next_request_without_switching_models() {
+    let host = Host::new("effort");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+set -eu
+cd "$PLYWAKE_HOME"
+if [ ! -f first ]; then
+    cat > request
+    mv request first
+    while [ ! -f release ]; do sleep 0.01; done
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"true","timeout":1}]}}]}}'
+else
+    cat > second
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}'
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(&["send", &agent, "go"], None);
+    let end = Instant::now() + Duration::from_secs(8);
+    while !host.dir.join("first").exists() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let change = |model| host.request(&json!({"op":"model","args":[agent,"-m",model,"-e","low"]}));
+    let denied = change("opus");
+    let accepted = change("astra");
+    fs::write(host.dir.join("release"), "").unwrap();
+    host.call(&["wait", &agent], None);
+    assert!(denied["error"].as_str().unwrap().contains("current turn"));
+    assert_eq!(accepted["ok"]["effort"], "low");
+    let read = |file: &str| {
+        serde_json::from_slice::<Value>(&fs::read(host.dir.join(file)).unwrap()).unwrap()
+    };
+    let first = read("first");
+    let second = read("second");
+    assert_eq!(first["options"]["reasoning"], "high");
+    assert_eq!(second["options"]["reasoning"], "low");
+    assert_eq!(first["modelId"], second["modelId"]);
+    assert_eq!(second["context"]["messages"][2]["role"], "toolResult");
+}
