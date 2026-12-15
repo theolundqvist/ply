@@ -348,13 +348,33 @@ impl Preview {
 
 impl Preview {
     pub(super) fn remote_action(&mut self, request: Value, w: &mut Window, cx: &mut Context<Self>) {
-        let result = self.dispatch_remote(&request, w, cx);
+        let project = request["project"].is_string();
+        let result = if project {
+            self.remote_project(&request)
+        } else {
+            self.dispatch_remote(&request, w, cx)
+                .map(Value::from)
+                .map_err(String::from)
+        };
         let mut reply = json!({"op":"command-result", "id":request["id"]});
         match result {
-            Ok(status) => reply["status"] = status.into(),
+            Ok(value) => reply[if project { "result" } else { "status" }] = value,
             Err(error) => reply["error"] = error.into(),
         }
         let _ = self.tx.send((live::COMMAND_RESULT, reply));
+    }
+
+    pub(crate) fn check_remote_ready(&self) -> Result<(), &'static str> {
+        if self.panel.is_some()
+            || self.rename.is_some()
+            || self.viewer.is_some()
+            || self.moving.is_some()
+            || self.drag.is_some()
+            || self.confirming
+        {
+            return Err("desktop is busy; finish the current interaction first");
+        }
+        Ok(())
     }
 
     fn dispatch_remote(
@@ -365,15 +385,7 @@ impl Preview {
     ) -> Result<&'static str, &'static str> {
         let command = Command::find(live::s(&request["command"]))
             .ok_or("update the desktop to use this command")?;
-        if self.panel.is_some()
-            || self.rename.is_some()
-            || self.viewer.is_some()
-            || self.moving.is_some()
-            || self.drag.is_some()
-            || self.confirming
-        {
-            return Err("desktop is busy; finish the current interaction first");
-        }
+        self.check_remote_ready()?;
         let previous = self.tabs[self.current].focus;
         let target = if let Some(agent) = request["target"].as_str() {
             self.panes

@@ -13,6 +13,7 @@ mod panes;
 #[cfg(feature = "plugins")]
 mod plugins;
 mod process_group;
+mod projects;
 mod provider;
 mod quota;
 #[allow(dead_code)] // Some page variants are only constructed on the desktop.
@@ -375,8 +376,17 @@ fn run() -> Result<Value> {
                 "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
                 | "split-window" | "new-window" | "join-pane" | "break-pane",
             ) => Ok(panes::help().into()),
+            Some("project" | "projects") => Ok(projects::HELP.into()),
             _ => Ok(commands::help()),
         },
+        "project" | "projects"
+            if matches!(
+                rest.first().map(String::as_str),
+                Some("help" | "--help" | "-h")
+            ) =>
+        {
+            Ok(projects::HELP.into())
+        }
         "commands" => Ok(commands::list(rest)),
         "init" => {
             init()?;

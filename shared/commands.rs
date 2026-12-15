@@ -278,6 +278,7 @@ host! {
     "agent tab" => "[--title TITLE] [ID...]",
     "agent pane" => "ID...",
     "agent split" => "right|down [ID...] [--from ID]",
+    "agent project" => "list | current | create | rename | icon | select | clear | forget  See agent help project (connected desktop)",
     "agent cwd" => "[DIR]",
     "agent list" => "[--all|--by ID] [--limit N] [--offset N]",
     "agent tree" => "[ID]",

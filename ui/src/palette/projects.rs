@@ -382,11 +382,7 @@ impl Preview {
             }
             Forget(path) => {
                 self.settings.projects.remove(Path::new(&path));
-                for tab in &mut self.tabs {
-                    if tab.directory() == Path::new(&path) {
-                        tab.project = false;
-                    }
-                }
+                self.clear_project_tabs(Path::new(&path));
                 return true;
             }
             Directory(path) => {
@@ -406,21 +402,199 @@ impl Preview {
             }
             Select(path) => path,
         };
-        let tab = &mut self.tabs[self.current];
+        self.settings.folder.clone_from(&path);
+        self.select_project(self.current, path);
+        true
+    }
+
+    fn clear_project_tabs(&mut self, path: &Path) {
+        for tab in &mut self.tabs {
+            if tab.directory() == path {
+                tab.project = false;
+            }
+        }
+    }
+
+    fn select_project(&mut self, index: usize, path: String) {
+        let tab = &mut self.tabs[index];
         tab.project = true;
-        tab.cwd.clone_from(&path);
+        tab.cwd = path;
         let pane = self.panes.get_mut(&tab.focus).unwrap();
         if pane.can_set_directory() {
             pane.agent_cwd = None;
         }
-        self.settings.folder = path;
-        true
+    }
+}
+
+impl Project {
+    fn summary(&self, path: &Path) -> Value {
+        json!({"path":path,"name":self.name,"icon":self.icon,"has_logo":self.logo.is_some()})
+    }
+}
+
+impl Preferences {
+    fn lookup_project(&self, key: &str) -> Result<&Path, &'static str> {
+        if let Some((path, _)) = self.projects.get_key_value(Path::new(key)) {
+            return Ok(path);
+        }
+        let mut matches = self.projects.iter().filter(|(_, p)| p.name == key);
+        let (path, _) = matches
+            .next()
+            .ok_or("unknown project; see plywake project list")?;
+        if matches.next().is_some() {
+            return Err("ambiguous project name; use its absolute path");
+        }
+        Ok(path)
+    }
+
+    fn edit_project(&mut self, q: &Value) -> Result<Value, &'static str> {
+        let action = s(&q["project"]);
+        let path = if action == "create" {
+            let path = Path::new(s(&q["path"]));
+            if !path.is_absolute() {
+                return Err("expected absolute host path");
+            }
+            if self.projects.contains_key(path) {
+                return Err("project already exists");
+            }
+            path.to_owned()
+        } else {
+            self.lookup_project(s(&q["key"]))?.to_owned()
+        };
+        let name = s(&q["name"]).trim();
+        if matches!(action, "rename" | "create") && name.is_empty() {
+            return Err("expected a project name");
+        }
+        match action {
+            "create" => {
+                self.projects.insert(
+                    path.clone(),
+                    Project {
+                        name: name.into(),
+                        icon: String::new(),
+                        logo: None,
+                    },
+                );
+            }
+            "rename" => self.projects.get_mut(&path).unwrap().name = name.into(),
+            "icon" => {
+                let icon = s(&q["icon"]);
+                if icon.graphemes(true).count() > 1 {
+                    return Err("use one symbol or leave blank");
+                }
+                let project = self.projects.get_mut(&path).unwrap();
+                project.icon = icon.into();
+                project.logo = None;
+            }
+            "forget" => return Ok(self.projects.remove(&path).unwrap().summary(&path)),
+            _ => return Err("unknown project action"),
+        }
+        Ok(self.projects[&path].summary(&path))
+    }
+}
+
+impl Preview {
+    pub(crate) fn remote_project(&mut self, q: &Value) -> Result<Value, String> {
+        let action = s(&q["project"]);
+        if action == "list" {
+            return Ok(self
+                .settings
+                .projects
+                .iter()
+                .map(|(path, p)| p.summary(path))
+                .collect());
+        }
+        if action != "current" {
+            self.check_remote_ready()?;
+        }
+        if matches!(action, "current" | "select" | "clear") {
+            let index = if let Some(agent) = q["target"].as_str() {
+                let pane = self
+                    .panes
+                    .iter()
+                    .find_map(|(&id, p)| (p.agent == agent).then_some(id))
+                    .ok_or("agent has no open pane")?;
+                self.tabs
+                    .iter()
+                    .position(|tab| tab.tree.contains(pane))
+                    .ok_or("agent has no open tab")?
+            } else {
+                self.current
+            };
+            match action {
+                "select" => {
+                    let path = self
+                        .settings
+                        .lookup_project(s(&q["key"]))?
+                        .to_string_lossy()
+                        .into_owned();
+                    let old = std::mem::replace(&mut self.settings.folder, path.clone());
+                    if let Err(e) = self.settings.save() {
+                        self.settings.folder = old;
+                        return Err(e.to_string());
+                    }
+                    self.select_project(index, path);
+                }
+                "clear" => self.tabs[index].project = false,
+                _ => (),
+            }
+            let tab = &self.tabs[index];
+            let project = tab
+                .project_path()
+                .and_then(|path| self.settings.projects.get(path).map(|p| p.summary(path)));
+            return Ok(json!({"cwd":tab.cwd,"project":project}));
+        }
+        let previous = self.settings.projects.clone();
+        let result = self.settings.edit_project(q)?;
+        if let Err(e) = self.settings.save() {
+            self.settings.projects = previous;
+            return Err(e.to_string());
+        }
+        if action == "forget" {
+            self.clear_project_tabs(Path::new(s(&result["path"])));
+        }
+        Ok(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Arc, Engine, Project, STANDARD, basename, json, symbol};
+
+    #[test]
+    fn cli_edits_the_desktop_catalog_by_path_or_unique_name() {
+        let mut settings: super::Preferences = serde_json::from_value(json!({
+            "model":"astra","effort":"high","folder":"/","font":18,"reopen":true,"metrics":true,
+            "projects":{"/one":{"name":"Code","logo":"image"}}
+        }))
+        .unwrap();
+        let create = json!({"project":"create","path":"/two","name":"Code"});
+        settings.edit_project(&create).unwrap();
+        assert!(settings.edit_project(&create).is_err());
+        assert!(settings.lookup_project("Code").is_err());
+        let renamed = settings
+            .edit_project(&json!({"project":"rename","key":"/one","name":"App"}))
+            .unwrap();
+        assert_eq!(renamed["has_logo"], true);
+        assert!(
+            settings
+                .edit_project(&json!({"project":"icon","key":"App","icon":"ab"}))
+                .is_err()
+        );
+        let changed = settings
+            .edit_project(&json!({"project":"icon","key":"App","icon":"👩‍💻"}))
+            .unwrap();
+        assert_eq!(changed["has_logo"], false);
+        assert_eq!(changed["icon"], "👩‍💻");
+        settings
+            .edit_project(&json!({"project":"forget","key":"App"}))
+            .unwrap();
+        assert!(settings.lookup_project("/one").is_err());
+        assert_eq!(
+            settings.lookup_project("Code").unwrap(),
+            super::Path::new("/two")
+        );
+    }
 
     #[test]
     fn project_icons_default_to_a_single_initial_and_accept_symbols() {

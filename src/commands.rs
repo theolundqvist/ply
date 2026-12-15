@@ -51,8 +51,12 @@ pub fn run(db: &Connection, caller: Option<&str>, args: &[String]) -> Result<Val
         .or(caller)
         .map(|id| agents::resolve(db, id))
         .transpose()?;
+    dispatch(json!({"command":command.id,"target":target}))
+}
+
+pub fn dispatch(mut request: Value) -> Result<Value> {
     let id = id();
-    let request = json!({"id":id,"command":command.id,"target":target});
+    request["id"] = id.clone().into();
     let (reply, rx) = mpsc::channel();
     {
         let mut pending = PENDING.lock().unwrap();

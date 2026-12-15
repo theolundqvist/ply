@@ -146,6 +146,21 @@ For a chord like `ctrl+b b`, press **Ctrl+B**, release it, then press **B**. Bin
 
 Projects are optional desktop shortcuts for host directories. **Projects → Create project** starts with the focused pane’s directory. Choose a name and paste a logo, type a symbol or press Enter for the initial. Custom directories and imported worktrees never create projects.
 
+With the desktop connected, `plywake project` (also `agent project`) manages those same shortcuts and returns JSON. Use a unique name or an absolute host path. Creating a shortcut doesn't switch tabs.
+
+```sh
+plywake project create . "My app"
+plywake project list
+plywake project icon "My app" 🚀
+plywake project select "My app"
+plywake project current
+plywake project rename "My app" App
+plywake project clear
+plywake project forget App
+```
+
+`select`, `current` and `clear` use the calling agent’s tab or, from a terminal outside an agent, the focused tab. Pass `--agent ID` to target another open tab. Clearing keeps the tab’s directory. Forgetting removes only the shortcut, never files or sessions.
+
 **⌘T** inherits the active tab’s project and default directory. Use **⌘K → Change project** or search by name to set a different one. **Rename project** changes its display name. **⌘N** opens another agent. Before its first message, **Working directory** can give that pane a different path. Panes from different checkouts can share a tab.
 
 Changing a tab’s project doesn’t move files, create worktrees, change existing sessions or add project details to prompts. An agent can run `agent cwd` to print its directory or `agent cwd DIR` to change it for future shell commands. Already running commands and jobs stay where they started.

@@ -358,6 +358,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
         #[cfg(feature = "plugins")]
         Some("plugin-render") => crate::plugins::render(q),
         Some("dashboard-read") => desktop::dashboard::read(&q),
+        Some("project" | "projects") => crate::projects::run(c, &q, &args),
         Some("command") => crate::commands::run(c, q["caller"].as_str(), &args),
         Some("command-result") => crate::commands::finish(&q),
         Some("desktop") => {

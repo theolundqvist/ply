@@ -1536,6 +1536,41 @@ fn dashboard_waits_for_a_capable_desktop_and_reads_only_changed_host_json() {
 }
 
 #[test]
+fn project_cli_targets_the_callers_tab_and_returns_desktop_json() {
+    let host = Host::new("project-cli");
+    let agent = host.root();
+    let child = host
+        .cmd()
+        .env("PLYWAKE_AGENT", &agent)
+        .args(["project", "select", "My app"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let request = loop {
+        let req =
+            host.request(&json!({"op":"desktop","opened":{},"commands":true}))["ok"]["command"]
+                .take();
+        if req.is_object() {
+            break req;
+        }
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(request["target"], agent);
+    assert_eq!(request["project"], "select");
+    assert_eq!(request["key"], "My app");
+    let result = json!({"cwd":"/app","project":{"name":"My app","path":"/app"}});
+    host.request(&json!({"op":"command-result","id":request["id"],"result":result}));
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        result
+    );
+}
+
+#[test]
 fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     let host = Host::new("commands");
     let agent = host.root();
