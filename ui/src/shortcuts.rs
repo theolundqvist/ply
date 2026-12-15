@@ -212,7 +212,8 @@ fn default_action(prefix: Option<&Keystroke>, s: &Keystroke) -> Option<Action> {
         "t" if cmd => New,
         "w" if plain_cmd => Close,
         "z" if cmd && !m.shift => UndoClose,
-        "n" if cmd => Split(!m.shift),
+        "n" if plain_cmd => New,
+        "d" if cmd => Split(!m.shift),
         "h" | "j" | "k" | "l" if m.control || m.platform && m.shift => Direction(
             match key {
                 "h" => "h",

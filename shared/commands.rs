@@ -103,7 +103,7 @@ macro_rules! commands {
     };
 }
 commands![
-    (New, "New session in a tab", "new", "⌘T"),
+    (New, "New session in a tab", "new", "⌘N"),
     (Show(Projects), "Change project", "project", ""),
     (Show(Sessions), "Open session", "sessions", ""),
     (Terminal, "Open terminal", "terminal", "⌘⇧T"),
@@ -150,8 +150,8 @@ commands![
     (Rename, "Rename tab", "rename", "Ctrl B  ,"),
     (Switch(true), "Previous tab", "", "Ctrl ⇧ H"),
     (Switch(false), "Next tab", "", "Ctrl ⇧ L"),
-    (Split(true), "Split right", "split", "⌘N"),
-    (Split(false), "Split down", "down", "⌘⇧N"),
+    (Split(true), "Split right", "split", "⌘D"),
+    (Split(false), "Split down", "down", "⌘⇧D"),
     (Show(Panes), "Focus pane", "panes", ""),
     (Zoom, "Toggle pane zoom", "zoom", "Ctrl B  Z"),
     (ZoomIn, "Zoom in", "", "⌘+"),

@@ -233,6 +233,10 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
         &tx,
         "SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.created,a.updated,
             (SELECT title FROM agents WHERE id=a.parent) parent_title,
+            (SELECT e.time FROM events e WHERE e.agent=a.id
+                AND e.kind IN ('user','assistant','shell','tool_call','error') AND e.kind='user'
+                AND json_extract(e.data,'$.sender') IS NULL
+                ORDER BY e.seq DESC LIMIT 1) sent,
             CASE WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
             CASE WHEN a.state='running' THEN coalesce((
                 SELECT CASE

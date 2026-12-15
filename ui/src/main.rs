@@ -164,7 +164,8 @@ struct Pane {
     term: Option<terminal::Terminal>,
     view: Option<views::View>,
     started: Option<u64>,
-    created: i64,
+    sent: i64,
+    sent_here: i64,
     updated: i64,
     interrupt_scroll: bool,
 }

@@ -169,7 +169,8 @@ impl Pane {
             parent: None,
             last_reply: None,
             started: None,
-            created: rail::now(),
+            sent: rail::now(),
+            sent_here: 0,
             updated: rail::now(),
             interrupt_scroll: false,
             agent: String::new(),
@@ -579,7 +580,7 @@ impl Preview {
                         p.indicator = Indicator::session(&p.state, &row["updated"], info);
                         p.started = row["started"].as_u64();
                         p.updated = row["updated"].as_i64().unwrap_or(p.updated);
-                        p.created = rail::created(row);
+                        p.sent = rail::sent(row).max(p.sent_here);
                         p.activity = s(&row["activity"]).into();
                         let waiting = rows(&data["queued"][&p.agent]);
                         if !p
@@ -666,6 +667,8 @@ impl Preview {
         } else {
             json!({"op":"send","key":key,"args":[p.agent,"--steer","--",message]})
         };
+        p.sent_here = rail::now();
+        p.sent = p.sent_here;
         p.outbox.push(q, draft.files.clone());
         p.input.update(cx, |field, cx| {
             field.restore(String::new(), 0..0, false, vec![], cx)
@@ -838,6 +841,7 @@ impl Preview {
                 .chain(rows(&self.sessions))
                 .find(|r| r["id"] == agent);
             let title = row.map(|r| s(&r["title"]).to_owned());
+            let sent = row.map(rail::sent);
             let tab = &self.tabs[self.current];
             let cwd = row.and_then(|r| r["cwd"].as_str());
             let id = if self.panes[&tab.focus].blank(cx) {
@@ -845,7 +849,9 @@ impl Preview {
             } else {
                 self.new_tab("New session", cwd.unwrap_or(&tab.cwd).to_owned(), cx)
             };
-            self.panes.get_mut(&id).unwrap().agent = agent.into();
+            let p = self.panes.get_mut(&id).unwrap();
+            p.agent = agent.into();
+            p.sent = sent.unwrap_or(p.sent);
             let t = &mut self.tabs[self.current];
             if matches!(t.tree, Layout::Pane(_))
                 && t.title == "New session"

@@ -33,10 +33,10 @@ impl Preview {
         self.tab_panes(tab).map(|p| p.updated).max().unwrap_or(0)
     }
 
-    fn created(&self, entry: &Entry) -> i64 {
+    fn sent(&self, entry: &Entry) -> i64 {
         match entry {
-            Entry::Tab(i) => self.tab_panes(&self.tabs[*i]).map(|p| p.created).min().unwrap_or(0),
-            Entry::Session(id) => self.session_row(id).map_or(0, created),
+            Entry::Tab(i) => self.tab_panes(&self.tabs[*i]).map(|p| p.sent).max().unwrap_or(0),
+            Entry::Session(id) => self.session_row(id).map_or(0, sent),
         }
     }
 
@@ -54,8 +54,8 @@ impl Preview {
         )
     }
 
-    // Chat history: open tabs plus every other top-level session, newest
-    // first by creation so rows never reshuffle. ⌘1… follows this order.
+    // Chat history: open tabs plus every other top-level session, ordered by
+    // your last message so only sending moves a row. ⌘1… follows this order.
     pub(super) fn sidebar_entries(&self) -> Vec<Entry> {
         let tabs = self.visible_tabs();
         let mut entries: Vec<Entry> = tabs.iter().map(|&i| Entry::Tab(i)).collect();
@@ -72,7 +72,7 @@ impl Preview {
                     .map(|r| Entry::Session(live::s(&r["id"]).to_owned())),
             );
         }
-        entries.sort_by_cached_key(|e| std::cmp::Reverse(self.created(e)));
+        entries.sort_by_cached_key(|e| std::cmp::Reverse(self.sent(e)));
         entries
     }
 
@@ -81,7 +81,7 @@ impl Preview {
         let mut rows = Vec::with_capacity(entries.len() + 4);
         let mut last = None;
         for entry in entries {
-            let label = day(self.created(&entry), today);
+            let label = day(self.sent(&entry), today);
             if last.as_ref() != Some(&label) {
                 rows.push(Row::Day(label.clone()));
                 last = Some(label);
@@ -102,9 +102,10 @@ impl Preview {
     }
 }
 
-pub(super) fn created(row: &Value) -> i64 {
-    row["created"]
+pub(super) fn sent(row: &Value) -> i64 {
+    row["sent"]
         .as_i64()
+        .or_else(|| row["created"].as_i64())
         .or_else(|| row["updated"].as_i64())
         .unwrap_or(0)
 }
