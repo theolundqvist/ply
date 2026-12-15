@@ -115,10 +115,11 @@ pub(super) fn identity(source: &str, path: &Path) -> Result<(String, Value)> {
                 return Ok((id.into(), meta));
             }
         } else if let Some(id) = v["sessionId"].as_str().filter(|s| !s.is_empty()) {
-            let external = if path
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|s| s == "subagents")
+            let external = if v["isSidechain"] == true
+                || path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|s| s == "subagents")
             {
                 format!("{id}:{}", path.file_stem().unwrap().to_string_lossy())
             } else {
@@ -128,6 +129,19 @@ pub(super) fn identity(source: &str, path: &Path) -> Result<(String, Value)> {
         }
     }
     Err(format!("Missing {source} session metadata").into())
+}
+
+pub(super) fn parent(source: &str, external: &str, header: &Value) -> String {
+    let id = if source == "claude" {
+        external.split_once(':').map(|(id, _)| id)
+    } else {
+        header
+            .pointer("/source/subagent/thread_spawn/parent_thread_id")
+            .and_then(Value::as_str)
+            .or_else(|| header["parent_thread_id"].as_str())
+    };
+    id.filter(|id| !id.is_empty())
+        .map_or_else(String::new, |id| format!("{source}:{id}"))
 }
 
 fn content(value: &Value, data: &mut Value) -> String {
@@ -249,16 +263,9 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let created = timestamp(&tx, &header["timestamp"])?.unwrap_or_else(|| modified(path));
     let mut session = Session::start(&tx, source, &id, text(&header, "cwd"), created)?;
+    session.parent = parent(source, &id, &header);
     if source == "claude" {
         session.model = "opus".into();
-        if let Some((parent, _)) = id.split_once(':') {
-            session.parent = format!("claude:{parent}");
-        }
-    } else if let Some(parent) = header
-        .pointer("/source/subagent/thread_spawn/parent_thread_id")
-        .and_then(Value::as_str)
-    {
-        session.parent = format!("codex:{parent}");
     }
     let (mut buf, mut line) = (Vec::new(), 0);
     let mut messages = 0;

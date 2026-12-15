@@ -491,9 +491,15 @@ impl Imports {
             .rsplit('/')
             .next()
             .unwrap_or_default();
-        let mut text = col()
-            .flex_1()
-            .child(label(s.title.clone(), PAPER).truncate());
+        let mut text = col().flex_1().child(
+            inline()
+                .gap(unit(8.))
+                .child(label(s.title.clone(), PAPER).truncate())
+                .when(s.subagents > 0, |d| {
+                    let suffix = if s.subagents == 1 { "" } else { "s" };
+                    d.child(small(format!("+{} subagent{suffix}", s.subagents), SOFT).flex_none())
+                }),
+        );
         if let Some(reason) = &s.blocked {
             text = text.child(small(reason.clone(), GOLD).truncate());
         } else if compact {
@@ -578,7 +584,11 @@ impl Imports {
     }
     fn footer(&self, width: f32, cx: &Context<Preview>) -> Div {
         let n = self.selected.len();
-        let running = self.sessions().filter(|s| s.running).count();
+        let running: usize = self
+            .sessions()
+            .map(|s| s.running_agents.unwrap_or(usize::from(s.running)))
+            .sum();
+        let children: usize = self.sessions().map(|s| s.subagents).sum();
         let plural = if n == 1 { "" } else { "s" };
         let title = if n == 0 {
             "Select sessions to move".into()
@@ -613,6 +623,14 @@ impl Imports {
         };
         let body = if n == 0 {
             "↑↓ Navigate    ↵ Select    → Preview".into()
+        } else if children > 0 {
+            let suffix = if children == 1 { "" } else { "s" };
+            let pause = if running > 0 {
+                format!("Pause {running} running  ·  ")
+            } else {
+                String::new()
+            };
+            format!("{pause}Include {children} subagent{suffix} without extra panes")
         } else if width < 700. {
             format!("Pause {running} running  ·  Final sync for {n} selected")
         } else if running == 0 {

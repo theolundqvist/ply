@@ -1,6 +1,17 @@
 use super::*;
 use std::process::Command;
 
+pub(super) fn parent(v: &Value) -> &str {
+    [
+        text(&v["labels"], "paseo.parent-agent-id"),
+        text(v, "parentAgentId"),
+        text(v, "creatorAgentId"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default()
+}
+
 fn read(db: &Connection, path: &Path) -> Result<Meta> {
     let v: Value = serde_json::from_slice(&fs::read(path)?)?;
     let persistence = &v["persistence"];
@@ -22,14 +33,7 @@ fn read(db: &Connection, path: &Path) -> Result<Meta> {
     .into_iter()
     .find(|s| !s.is_empty())
     .ok_or("Missing provider handle")?;
-    let parent = [
-        text(&v["labels"], "paseo.parent-agent-id"),
-        text(&v, "parentAgentId"),
-        text(&v, "creatorAgentId"),
-    ]
-    .into_iter()
-    .find(|s| !s.is_empty())
-    .unwrap_or_default();
+    let parent = parent(&v);
     let id = text(&v, "id");
     if id.is_empty() || id.starts_with('-') || id.contains(char::is_whitespace) {
         return Err("Invalid Paseo agent ID".into());
@@ -58,6 +62,7 @@ impl Store {
         if !root.exists() {
             return;
         }
+        let mut owners = HashSet::new();
         walk(root, &mut self.report, &mut |p, report| {
             if p.extension().is_none_or(|x| x != "json") {
                 return;
@@ -69,6 +74,9 @@ impl Store {
                     return;
                 }
             };
+            if !m.archived && !owners.insert(m.id.clone()) {
+                self.duplicates.insert(format!("paseo:{}", m.id));
+            }
             let mut keys = vec![m.key.clone()];
             if m.handle.starts_with('/') {
                 keys.push(format!("{}:{}", m.key.split_once(':').unwrap().0, m.handle));
@@ -178,7 +186,7 @@ pub(super) fn import_agent(id: &str) -> Result<Value> {
     {
         return Err("Paseo journal changed or does not match the requested agent".into());
     }
-    control::publish(&mut stage, &agent, None, None)?;
+    control::publish(&mut stage, &agent, None)?;
     store.link()?;
     Ok(json!({"id":agent,"imported":true}))
 }
@@ -292,7 +300,7 @@ fn field<'a>(v: &'a Value, upper: &str, lower: &str) -> &'a str {
     v[upper].as_str().unwrap_or_else(|| text(v, lower))
 }
 
-fn check_owner(db: &Connection, m: &Meta) -> Result<()> {
+fn check_owner(db: &Connection, m: &Meta) -> Result<Meta> {
     let current = read(db, &m.path)?;
     if current.id != m.id
         || current.key != m.key
@@ -302,12 +310,18 @@ fn check_owner(db: &Connection, m: &Meta) -> Result<()> {
     {
         return Err("Paseo ownership changed. Check the source before retrying.".into());
     }
-    Ok(())
+    Ok(current)
 }
 
 pub(super) fn inspect(db: &Connection, m: &Meta) -> Result<Option<String>> {
-    check_owner(db, m)?;
+    if check_owner(db, m)?.parent != m.parent {
+        return Err("Paseo parent changed. Rescan before moving.".into());
+    }
     let v = cli(&["inspect", &m.id])?;
+    let reported_parent = parent(&v);
+    if !reported_parent.is_empty() && reported_parent != m.parent {
+        return Err("Paseo reported a different parent. Rescan before moving.".into());
+    }
     if field(&v, "Id", "id") != m.id
         || field(&v, "Provider", "provider").split('/').next() != Some(m.provider.as_str())
         || v["Archived"] == true

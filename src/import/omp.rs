@@ -133,7 +133,10 @@ pub(super) fn files(
         defaults(home, paseo, &mut store.report, &mut files)?;
         for handle in store.meta.keys().filter_map(|x| x.strip_prefix("omp:/")) {
             let p = Path::new("/").join(handle);
-            if p.is_file() && supported(Path::new(p.file_name().unwrap())) {
+            if !files.contains(&p) && p.is_file() && supported(Path::new(p.file_name().unwrap())) {
+                if p.extension().is_some_and(|ext| ext == "jsonl") {
+                    collect(&p.with_extension(""), &mut store.report, &mut files);
+                }
                 files.insert(p);
             }
         }
@@ -333,6 +336,25 @@ fn keep<'a>(tree: &'a [Node], mut parent: Option<&'a str>, target: &str, after: 
     ""
 }
 
+pub(super) fn parent(header: &Value, path: &Path, nested: bool) -> String {
+    let Some(dir) = path.parent() else {
+        return String::new();
+    };
+    let trigger = text(header, "forkTrigger");
+    let parent = text(header, "parentSession");
+    // Paseo copies record the original journal as fork provenance, not a task parent.
+    let copy = dir.file_name().is_some_and(|s| s == "omp-import");
+    if !parent.is_empty() && (trigger == "task" || (trigger.is_empty() && !copy)) {
+        return format!("omp:{parent}");
+    }
+    let file = sibling(dir, ".jsonl");
+    if nested || trigger == "task" || file.is_file() || sibling(dir, ".tar.zst").is_file() {
+        format!("omp:{}", file.display())
+    } else {
+        String::new()
+    }
+}
+
 pub(super) fn journal(
     store: &mut Store,
     path: &Path,
@@ -359,15 +381,7 @@ pub(super) fn journal(
             session.reference(&db, &format!("omp:{f}"))?;
         }
     }
-    let parent = text(&header, "parentSession");
-    if !parent.is_empty() {
-        session.parent = format!("omp:{parent}");
-    } else if let Some(dir) = path.parent() {
-        let p = sibling(dir, ".jsonl");
-        if nested || p.is_file() || sibling(dir, ".tar.zst").is_file() {
-            session.parent = format!("omp:{}", p.display());
-        }
-    }
+    session.parent = parent(&header, path, nested);
     let mut tree: Vec<Node> = Vec::new();
     let mut branched = false;
     let mut prev: Option<String> = None;

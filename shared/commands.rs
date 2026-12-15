@@ -325,7 +325,7 @@ host! {
     "context replace" => "ID TEXT|-",
     "context restore" => "ID...",
     "context meter" => "",
-    "display" => "FILE... | --table JSON|-",
+    "display" => "FILE... | --table FILE... | --table JSON|- (native image cells; display --help)",
     "mcp" => "[SERVICE [TOOL [JSON|--help]]]",
     "ply import" => "[all|omp|claude|codex|agy|agy2|paseo] [PATH] | paseo --agent ID",
     "ply models" => "[--enable astra,opus,... --default astra]",

@@ -49,7 +49,7 @@ The desktop keeps your focused pane and moves open panes with their drafts intac
 
 Each Bash command can set `limit` in characters per stream (stdout and stderr separately). The default is 16,384; `null` uses the default and `0` is unlimited. A truncated preview includes the omitted character count and a path to the full output on the host.
 
-For a side-by-side comparison in chat, use `display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'`. Click a file to open it. Only the row and file counts go back to the model.
+`display --table old.png new.png` puts each image in its own clickable cell. For labeled rows, use `display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'`. Only the row and file counts go back to the model.
 
 Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `agent spawn` or `agent model`. Auto keeps your model and asks `typesafe/jev-latest` through the OMP gateway to choose low, medium, high or extra high once per turn. Only the first 16,000 characters of the incoming prompt go to Jev, not attachments, tools or earlier messages. Tool calls and steering keep that turn’s choice. If Jev is unavailable or takes more than two seconds, Ply requests high, adjusted to the model’s supported levels. The session header changes from `auto` to the chosen level, for example `medium (auto)`, before generation starts. `agent logs ID` shows the requested level and its source in usage events. The default remains high.
 
@@ -216,7 +216,9 @@ Once the desktop manages agent lifetimes, a new top-level turn requested outside
 
 Use `/import` to bring over conversations from Paseo, OMP, Claude Code, Codex and Antigravity. Selecting Paseo alone imports its local transcripts with their titles and workspaces. Overlapping sources count once. Use **Live & recent** to move a running session instead.
 
-**History** imports conversations without sending messages. In **Live & recent**, move one Paseo session at a time. When the first Ply turn starts, Ply asks the original Paseo agent to stop work, forward follow-ups, and tell active collaborators where to reply. The new agent takes over and covers missed contacts. For Paseo-managed Antigravity sessions it starts a separate conversation with the imported history so the two agents do not write to the same conversation. Keep Paseo open for forwarding: it depends on the old agent receiving and acting on messages. Scheduled messages and other fixed routes are not redirected automatically.
+**History** imports conversations without sending messages. **Live & recent** lists only main agents. Their subagents move with them, including nested ones, but only main agents open panes. Running subagents continue; idle ones stay idle.
+
+When the first Ply turn starts, Ply asks the original Paseo agent to stop work, forward follow-ups, and tell active collaborators where to reply. The new agent takes over and covers missed contacts. For Paseo-managed Antigravity sessions it starts a separate conversation with the imported history so the two agents do not write to the same conversation. Keep Paseo open for forwarding: it depends on the old agent receiving and acting on messages. Scheduled messages and other fixed routes are not redirected automatically.
 
 `/collapse` sets how much each pane shows: full tool calls, inputs only, one line per call, or grouped calls. Level 5 also folds agent messages, job wakes and silent acknowledgements into an expandable count. Replies, errors and your messages stay visible. Each pane remembers its level across restarts. Sending a message resets temporary expansions.
 

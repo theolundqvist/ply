@@ -296,6 +296,12 @@ fn publish_media(item: &Value) -> Result<()> {
     Ok(())
 }
 
+const DISPLAY_HELP: &str = r#"display FILE...
+display --table FILE...   One native image or file per column, with filename headers.
+display --table JSON|-    Text headers, then equal-width rows of text or {"file":"path"} cells. Use - for stdin.
+Example: display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'
+Each file opens separately. Tables go to chat; only row and file counts are returned."#;
+
 fn display(args: &[String]) -> Result<Value> {
     let file = |arg: &str| -> Result<PathBuf> {
         let path = fs::canonicalize(arg)?;
@@ -304,14 +310,33 @@ fn display(args: &[String]) -> Result<Value> {
         }
         Ok(path)
     };
-    if args.first().is_some_and(|s| s == "--table") {
-        let [_, input] = args else {
-            return Err("display --table JSON|-".into());
-        };
-        let mut rows: Vec<Vec<Value>> = if input == "-" {
-            serde_json::from_reader(io::stdin().lock())?
-        } else {
-            serde_json::from_str(input)?
+    let table = args.first().is_some_and(|s| s == "--table");
+    let inputs = &args[usize::from(table)..];
+    if matches!(inputs, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
+        return Ok(DISPLAY_HELP.into());
+    }
+    if inputs.is_empty() {
+        return Err(DISPLAY_HELP.into());
+    }
+    if table {
+        let mut rows: Vec<Vec<Value>> = match inputs {
+            [input] if input == "-" => serde_json::from_reader(io::stdin().lock())?,
+            [input] if input.trim_start().starts_with('[') => serde_json::from_str(input)?,
+            files => {
+                let headers = files
+                    .iter()
+                    .map(|name| {
+                        json!(
+                            std::path::Path::new(name)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(name)
+                        )
+                    })
+                    .collect();
+                let cells = files.iter().map(|name| json!({"file": name})).collect();
+                vec![headers, cells]
+            }
         };
         if rows.len() < 2
             || rows[0].is_empty()
@@ -335,9 +360,6 @@ fn display(args: &[String]) -> Result<Value> {
         let n = rows.len() - 1;
         publish_media(&json!({"table":rows}))?;
         return Ok(json!({"rows":n,"files":count}));
-    }
-    if args.is_empty() {
-        return Err("display FILE ... | display --table JSON|-".into());
     }
     let mut items = Vec::new();
     for arg in args {
@@ -377,6 +399,7 @@ fn run() -> Result<Value> {
                 "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
                 | "split-window" | "new-window" | "join-pane" | "break-pane",
             ) => Ok(panes::help().into()),
+            Some("display") => Ok(DISPLAY_HELP.into()),
             Some("filter" | "filters") => Ok(filters::HELP.into()),
             Some("project" | "projects") => Ok(projects::HELP.into()),
             _ => Ok(commands::help()),

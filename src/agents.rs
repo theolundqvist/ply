@@ -362,6 +362,7 @@ fn send(
         key,
         data,
     )?;
+    crate::import::continue_children(c, target, key, text)?;
     Ok(json!({"id":target,"seq":seq,"key":key,"accepted":true}))
 }
 fn transcript(c: &Connection, id: &str, a: &Args) -> Result<Value> {

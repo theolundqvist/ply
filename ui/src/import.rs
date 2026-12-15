@@ -40,6 +40,10 @@ struct Session {
     steps: usize,
     updated: i64,
     running: bool,
+    #[serde(default)]
+    subagents: usize,
+    #[serde(rename = "runningAgents")]
+    running_agents: Option<usize>,
     #[serde(default, rename = "paseoHandoff")]
     paseo_handoff: bool,
     blocked: Option<String>,

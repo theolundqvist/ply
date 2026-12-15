@@ -6,7 +6,7 @@ mod native;
 mod omp;
 mod paseo;
 
-pub(crate) use control::{handoff, notify_source, request};
+pub(crate) use control::{continue_children, handoff, notify_source, request};
 
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -344,8 +344,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        self.report.events +=
-            control::publish(&mut scratch.db, &staged, existing.as_deref(), None)?;
+        self.report.events += control::publish(&mut scratch.db, &staged, existing.as_deref())?;
         self.report.sessions += 1;
         Ok(())
     }
