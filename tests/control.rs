@@ -1155,6 +1155,41 @@ fi
 }
 
 #[test]
+fn grouped_sessions_include_all_ply_roots_and_search_archives_without_children() {
+    let host = Host::new("session-groups");
+    host.db()
+        .execute_batch(
+            "INSERT INTO agents(id,title,cwd,model,effort,created,updated,parent,source) VALUES
+         ('archived','needle','/','','',0,4,NULL,'history'),
+         ('child','needle','/','','',0,3,'root','history'),
+         ('continued','needle','/','','',0,2,NULL,'history'),
+         ('root','needle','/','','',0,1,NULL,NULL);
+         INSERT INTO events(seq,agent,kind,body,time,data) VALUES
+         (1,'continued','user','prompt',0,NULL),
+         (2,'root','delivery','',0,NULL),
+         (3,'root','assistant','Which option?',0,NULL),
+         (4,'root','end','',0,'{\"state\":\"idle\",\"seq\":2}');
+         INSERT INTO inbox(seq,agent,mode,state) VALUES(1,'continued','queue','done');",
+        )
+        .unwrap();
+    let page = |query: &str| {
+        host.request(&json!({"op":"sessions","grouped":true,"query":query,"limit":100}))["ok"]
+            .take()
+    };
+    let result = page("");
+    assert_eq!(result["grouped"], true);
+    assert_eq!(result["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(result["rows"][0]["id"], "continued");
+    assert_eq!(result["rows"][1]["inferred"], "waiting_user");
+    assert_eq!(result["rows"][1]["notice"], 3);
+    for query in ["needle", "title:needle", "title:"] {
+        let result = page(query);
+        assert_eq!(result["rows"].as_array().unwrap().len(), 3);
+        assert_eq!(result["rows"][0]["id"], "archived");
+    }
+}
+
+#[test]
 fn sessions_page_by_activity_then_id() {
     let host = Host::new("session-pages");
     let db = host.db();

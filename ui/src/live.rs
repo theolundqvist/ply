@@ -321,18 +321,29 @@ impl Preview {
             p.history.polled = p.cursor;
             opened[&p.agent] = json!(p.cursor);
         }
-        let visible = if self
-            .panel
-            .as_ref()
-            .is_some_and(|p| p.page == Page::Sessions)
-        {
-            rows(&self.session_results["rows"])
-                .get(self.visible_sessions.clone())
-                .unwrap_or_default()
+        let picker = self.panel.as_ref().filter(|p| p.page == Page::Sessions);
+        let session_rows = rows(&self.session_results["rows"]);
+        let visible = if picker.is_some() {
+            self.visible_sessions
+                .iter()
+                .filter_map(|&i| session_rows.get(i))
+                .collect::<Vec<_>>()
         } else {
-            &[]
+            Vec::new()
         };
         let mut indicators: Vec<_> = visible.iter().map(|r| &r["id"]).collect();
+        // A running agent can finish while Working is collapsed or filtered
+        // out. Keep it observed so it can move into an unread group.
+        if picker.is_some_and(|p| p.session_parent.is_none()) {
+            for row in session_rows {
+                let runtime = row["live"]["runtime"]
+                    .as_str()
+                    .unwrap_or_else(|| s(&row["state"]));
+                if runtime == "running" && !indicators.contains(&&row["id"]) {
+                    indicators.push(&row["id"]);
+                }
+            }
+        }
         let mut children = Vec::new();
         if self.shown(Field::Subagents) {
             children.extend(opened.as_object().unwrap().keys().map(String::as_str));
@@ -513,6 +524,23 @@ impl Preview {
                     self.workspace.reads.baseline = data["read_baseline"].as_i64();
                 }
                 self.indicators = data["indicators"].take();
+                // Keep the last observation when a session moves out of view
+                // (including into a collapsed group) instead of bouncing back.
+                if self
+                    .panel
+                    .as_ref()
+                    .is_some_and(|p| p.page == Page::Sessions)
+                    && let Some(rows) = self.session_results["rows"].as_array_mut()
+                {
+                    for row in rows {
+                        let info = &self.indicators[s(&row["id"])];
+                        if info.is_object()
+                            && info["updated"].as_i64() >= row["live"]["updated"].as_i64()
+                        {
+                            row["live"] = info.clone();
+                        }
+                    }
+                }
                 self.children.update(data);
                 let first = self.initial;
                 if self.initial {

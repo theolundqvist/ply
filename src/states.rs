@@ -247,6 +247,33 @@ fn cache_db() -> Option<Connection> {
         .ok()
 }
 
+// Grouping cannot depend on which rows have scrolled into view. Seed the
+// whole page locally; only the background observer ever asks the judge.
+pub(crate) fn session_labels(db: &Connection, items: &mut [Value]) {
+    let cache = Connection::open_with_flags(
+        home().join("state-cache.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()
+    .filter(|c| c.busy_timeout(Duration::ZERO).is_ok());
+    let time = now();
+    for item in items {
+        let Ok(mut view) = snapshot(db, item["id"].as_str(), 1, time) else {
+            continue;
+        };
+        if let Some(mut row) = view.rows.pop()
+            && row["updated"] == item["updated"]
+            && row["runtime"] == item["state"]
+        {
+            item["inferred"] = row["key"]
+                .as_str()
+                .and_then(|key| cached_label(cache.as_ref(), key))
+                .map(Value::String)
+                .unwrap_or_else(|| row["state"].take());
+        }
+    }
+}
+
 mod desktop;
 pub(crate) use desktop::indicators;
 

@@ -72,10 +72,15 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     }
     .to_vec();
     let parent = req["parent"].as_str();
+    let grouped = parent.is_none() && req["grouped"] == true;
     let scope = if parent.is_some() {
         args.push((":parent", &parent));
         "a.parent=:parent AND a.source IS NULL"
-    } else if term.is_empty() {
+    } else if grouped && query.is_empty() {
+        // Match `agent states`: imported history only joins the inbox once
+        // it has had a Ply turn. Search still reaches archived conversations.
+        "a.parent IS NULL AND (a.source IS NULL OR EXISTS(SELECT 1 FROM inbox WHERE agent=a.id))"
+    } else if grouped || term.is_empty() {
         "a.parent IS NULL"
     } else {
         "(a.parent IS NULL OR a.source IS NOT NULL)"
@@ -123,13 +128,16 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         let last = items.last().unwrap();
         next = json!({"updated":last["updated"],"id":last["id"]});
     }
-    if limit.is_some() {
+    if grouped {
+        crate::states::session_labels(db, items);
+    }
+    if limit.is_some() || grouped {
         for item in items {
             item["notice"] = notice(db, item["id"].as_str().unwrap())?.into();
         }
     }
     Ok(
-        json!({"query":query,"parent":parent,"rows":result,"now":crate::now(),"after":after,"next":next}),
+        json!({"query":query,"parent":parent,"grouped":grouped,"rows":result,"now":crate::now(),"after":after,"next":next}),
     )
 }
 

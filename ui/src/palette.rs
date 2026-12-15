@@ -8,7 +8,7 @@ pub(super) mod models;
 pub(super) mod projects;
 mod sessions;
 mod typography;
-pub(crate) use sessions::session_request;
+pub(crate) use sessions::{SessionGroups, session_request};
 
 const PR_FILTERS: [&str; 6] = ["All", "Open", "Ready", "Merging", "Merged", "Closed"];
 pub struct Palette {
@@ -18,6 +18,7 @@ pub struct Palette {
     index: usize,
     scroll: ScrollHandle,
     session_scroll: UniformListScrollHandle,
+    session: sessions::SessionState,
     pub(super) session_parent: Option<String>,
     models: Option<models::List>,
     mcp: mcp::Browser,
@@ -174,6 +175,8 @@ impl Preview {
                         return;
                     }
                     last_session_query = query.to_owned();
+                    menu.session.edit(!query.is_empty());
+                    v.visible_sessions.clear();
                 }
                 menu.index = 0;
                 if let Some(list) = &mut menu.models {
@@ -222,6 +225,7 @@ impl Preview {
             index: 0,
             scroll: ScrollHandle::new(),
             session_scroll: Default::default(),
+            session: Default::default(),
             session_parent: session_parent.clone(),
             models: matches!(page, Model | DefaultModel).then(models::List::default),
             mcp: Default::default(),
@@ -244,6 +248,7 @@ impl Preview {
             let _ = self.tx.send((live::QUOTA, json!({"op":"quota"})));
         }
         if page == Sessions {
+            self.visible_sessions.clear();
             let request = session_request("", Value::Null, session_parent.as_deref());
             self.session_results = if self.recent_sessions["parent"] == request["parent"] {
                 self.recent_sessions.clone()
@@ -1114,12 +1119,12 @@ impl Preview {
         match key {
             "escape" => self.palette_back(cx),
             "up" | "down" | "tab" | "enter" => {
+                if menu.page == Sessions {
+                    self.session_key(key, w, cx);
+                    return true;
+                }
                 let list = self.entries(menu, cx);
-                let len = if menu.page == Sessions {
-                    self.session_rows(menu, cx).len()
-                } else {
-                    menu.models.as_ref().map_or(list.len(), |m| m.ids.len())
-                };
+                let len = menu.models.as_ref().map_or(list.len(), |m| m.ids.len());
                 if len == 0 {
                     return true;
                 }
@@ -1128,9 +1133,6 @@ impl Preview {
                     let selected = menu.index.min(len - 1);
                     let pick = match &menu.models {
                         Some(m) => Pick::Choose(m.ids[selected].to_string()),
-                        None if menu.page == Sessions => {
-                            Pick::Session(s(&self.session_results["rows"][selected]["id"]).into())
-                        }
                         None => list.into_iter().nth(selected).unwrap().pick,
                     };
                     self.pick(pick, w, cx);
@@ -1138,9 +1140,6 @@ impl Preview {
                     menu.index = (menu.index + if key == "up" { len - 1 } else { 1 }) % len;
                     if let Some(m) = &menu.models {
                         m.scroll.scroll_to_item(menu.index, ScrollStrategy::Top);
-                    } else if menu.page == Sessions {
-                        menu.session_scroll
-                            .scroll_to_item(menu.index, ScrollStrategy::Top);
                     } else {
                         menu.scroll.scroll_to_item(menu.index);
                     }

@@ -91,6 +91,8 @@ pub struct Preferences {
     pub metrics: bool,
     #[serde(default)]
     pub status_bar: BTreeMap<extensions::Field, bool>,
+    #[serde(default)]
+    pub session_groups: palette::SessionGroups,
 }
 fn default_spacing() -> u16 {
     165
@@ -131,6 +133,7 @@ impl Preferences {
                 reopen: true,
                 metrics: true,
                 status_bar: BTreeMap::new(),
+                session_groups: Default::default(),
             }),
             Err(e) => Err(e),
         }

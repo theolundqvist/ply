@@ -1,5 +1,23 @@
 use super::*;
 
+mod groups;
+pub(crate) use groups::SessionGroups;
+pub(super) use groups::SessionState;
+use groups::{Filter, Group, Line, List};
+
+impl Render for Group {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(unit(10.))
+            .py(unit(4.))
+            .rounded_sm()
+            .bg(rgb(RULE))
+            .text_size(unit(13.))
+            .text_color(rgb(ACCENT))
+            .child(self.label())
+    }
+}
+
 // Trigram search cannot index shorter strings. Don't queue a scan of every
 // message while the user is still typing.
 fn query(input: &str) -> String {
@@ -12,7 +30,7 @@ fn query(input: &str) -> String {
 }
 
 pub(crate) fn session_request(input: &str, after: Value, parent: Option<&str>) -> Value {
-    json!({"op":"sessions", "query":query(input), "limit":100, "after":after,"parent":parent})
+    json!({"op":"sessions", "query":query(input), "limit":100, "after":after,"parent":parent,"grouped":parent.is_none()})
 }
 
 // Older daemons omit the parent field and return top-level sessions even
@@ -87,18 +105,29 @@ impl Preview {
             return;
         }
         if data["after"].is_null() {
-            // Don't move Enter to a different session as snippets arrive.
-            if self.session_results["partial"] == true
-                && let Some(selected) = rows(&self.session_results["rows"]).get(menu.index)
-            {
-                menu.index = rows(&data["rows"])
-                    .iter()
-                    .position(|r| r["id"] == selected["id"])
-                    .unwrap_or(0);
-                menu.session_scroll
-                    .scroll_to_item(menu.index, ScrollStrategy::Top);
+            // Keep Enter on the same agent when snippets or groups change.
+            let prefs = menu
+                .session_parent
+                .is_none()
+                .then_some(&self.settings.session_groups);
+            if self.session_results["partial"] == true && menu.session.selected.is_none() {
+                let old = rows(&self.session_results["rows"]);
+                let list = List::build(old, &self.workspace.reads, &menu.session, prefs);
+                if let Some(i) = list.active.and_then(|pos| list.lines[pos].index()) {
+                    menu.session.selected = Some(s(&old[i]["id"]).to_owned());
+                }
             }
             self.session_results = data.take();
+            if menu.session.selected.is_some() {
+                let list = List::build(
+                    rows(&self.session_results["rows"]),
+                    &self.workspace.reads,
+                    &menu.session,
+                    prefs,
+                );
+                menu.session_scroll
+                    .scroll_to_item(list.active.unwrap_or(0), ScrollStrategy::Nearest);
+            }
         } else if self.session_results["parent"] == data["parent"]
             && self.session_results["query"] == data["query"]
             && rows(&self.session_results["rows"])
@@ -112,23 +141,195 @@ impl Preview {
                 .unwrap()
                 .append(data["rows"].as_array_mut().unwrap());
             self.session_results["next"] = data["next"].take();
+        } else {
+            return;
+        }
+        // Drain the Ply directory even if the current filter hides every row.
+        // Search and older hosts can return thousands of archived sessions;
+        // keep those paged instead.
+        if q.is_empty() && self.session_results["grouped"] == true {
+            self.more_sessions();
         }
     }
 
-    pub(super) fn session_rows(&self, menu: &Palette, cx: &App) -> &[Value] {
-        if self.session_results["parent"].as_str() == menu.session_parent.as_deref()
+    fn more_sessions(&mut self) {
+        if self.session_results["next"].is_object() {
+            let after = self.session_results["next"].take();
+            let request = session_request(
+                s(&self.session_results["query"]),
+                after,
+                self.session_results["parent"].as_str(),
+            );
+            let _ = self.tx.send((live::SESSIONS, request));
+        }
+    }
+
+    fn session_view(&self, menu: &Palette, cx: &App) -> List {
+        let rows = if self.session_results["parent"].as_str() == menu.session_parent.as_deref()
             && self.session_results["query"] == query(menu.input.read(cx).value())
         {
             rows(&self.session_results["rows"])
         } else {
             &[]
+        };
+        List::build(
+            rows,
+            &self.workspace.reads,
+            &menu.session,
+            menu.session_parent
+                .is_none()
+                .then_some(&self.settings.session_groups),
+        )
+    }
+
+    fn session_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.panel {
+            self.visible_sessions.clear();
+            menu.session.set_filter(filter);
+            menu.session_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
         }
+    }
+
+    pub(super) fn session_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let menu = self.panel.as_ref().unwrap();
+        if key == "tab" && menu.session_parent.is_none() {
+            self.session_filter(menu.session.filter().cycle(w.modifiers().shift), cx);
+            return;
+        }
+        let list = self.session_view(menu, cx);
+        let Some(pos) = (if key == "enter" {
+            list.active
+        } else {
+            list.step(key == "up")
+        }) else {
+            return;
+        };
+        let i = list.lines[pos].index().unwrap();
+        let id = s(&self.session_results["rows"][i]["id"]).to_owned();
+        if key == "enter" {
+            self.pick(Pick::Session(id), w, cx);
+        } else {
+            menu.session_scroll
+                .scroll_to_item(pos, ScrollStrategy::Nearest);
+            self.panel.as_mut().unwrap().session.selected = Some(id);
+            cx.notify();
+        }
+    }
+
+    fn session_tabs(&self, filter: Filter, counts: [usize; 3], cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .h(unit(36.))
+            .px(unit(6.))
+            .gap(unit(4.))
+            .text_size(unit(13.))
+            .children(Filter::TABS.map(|(tab, name)| {
+                div()
+                    .id(("session-tab", tab as usize))
+                    .cursor_pointer()
+                    .rounded(unit(6.))
+                    .px(unit(10.))
+                    .py(unit(3.))
+                    .text_color(rgb(DIM))
+                    .when(tab == filter, |d| {
+                        d.bg(rgb(0x383838)).text_color(rgb(ACCENT))
+                    })
+                    .hover(|d| d.bg(rgb(RULE)))
+                    .child(format!("{name}  {}", counts[tab as usize]))
+                    .on_click(cx.listener(move |v, _, _, cx| v.session_filter(tab, cx)))
+            }))
+            .child(div().flex_1())
+            .when(self.session_results["next"].is_object(), |d| {
+                // A filtered or collapsed page may have no scrollable rows.
+                d.child(
+                    div()
+                        .id("more-sessions")
+                        .cursor_pointer()
+                        .text_color(rgb(ACCENT))
+                        .px(unit(8.))
+                        .child("Load more")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.more_sessions();
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .text_color(rgb(DIM))
+                    .text_size(unit(12.))
+                    .pr(unit(6.))
+                    .child("Tab  Switch"),
+            )
+    }
+
+    fn save_groups(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.settings.save() {
+            self.error = Some(e.to_string().into());
+        }
+        cx.notify();
+    }
+
+    fn session_header(
+        group: Group,
+        count: usize,
+        closed: bool,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(("session-group", group as usize))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(unit(height))
+            .px(unit(12.))
+            .gap(unit(9.))
+            .rounded(unit(6.))
+            .text_size(unit(13.))
+            .text_color(rgb(DIM))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(0x303030)))
+            .child(if closed { "▸" } else { "▾" })
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(FG))
+                    .child(group.label()),
+            )
+            .child(count.to_string())
+            .child(div().flex_1().h(px(1.)).bg(rgb(RULE)))
+            .child("⠿")
+            .on_click(cx.listener(move |v, _, _, cx| {
+                if let Some(menu) = &mut v.panel {
+                    if menu.session.toggle(&mut v.settings.session_groups, group) {
+                        v.save_groups(cx);
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_drag(group, |group, _, _, cx| cx.new(|_| *group))
+            .drag_over::<Group>(|d, _, _, _| d.bg(rgb(RULE)).text_color(rgb(ACCENT)))
+            .on_drop(cx.listener(move |v, from: &Group, _, cx| {
+                if *from != group {
+                    v.settings.session_groups.move_to(*from, group);
+                    v.save_groups(cx);
+                }
+            }))
+            .into_any_element()
     }
 
     pub(super) fn session_list(&self, menu: &Palette, max_h: f32, cx: &mut Context<Self>) -> Div {
         let q = query(menu.input.read(cx).value());
-        let count = self.session_rows(menu, cx).len();
-        let body = div().p(unit(6.));
+        let list = self.session_view(menu, cx);
+        let count = list.lines.len();
+        let grouped = menu.session_parent.is_none();
+        let filter = menu.session.filter();
+        let body = div().p(unit(6.)).when(grouped, |d| {
+            d.child(self.session_tabs(filter, list.counts, cx))
+        });
         if count == 0 {
             return body.child(div().py(unit(12.)).px(unit(12.)).child(
                 if self.session_results["partial"] == true
@@ -140,6 +341,12 @@ impl Preview {
                     "None"
                 } else if self.session_results["error"].is_string() {
                     "Search failed. Edit your query to retry."
+                } else if self.session_results["next"].is_object() {
+                    "No matches in loaded sessions"
+                } else if filter == Filter::Unread {
+                    "No unread sessions"
+                } else if filter == Filter::Read {
+                    "No read sessions"
                 } else if q.is_empty() {
                     "No sessions"
                 } else {
@@ -157,25 +364,29 @@ impl Preview {
             .unwrap_or(&q)
             .trim()
             .to_ascii_lowercase();
-        let active = menu.index.min(count - 1);
-        let parent = menu.session_parent.clone();
         body.child(
             uniform_list(
                 "session-results",
                 count,
                 cx.processor(move |v, range: std::ops::Range<usize>, _, cx| {
-                    // Take the cursor once, even if layout asks for this range repeatedly.
-                    if range.end + 30 >= count && v.session_results["next"].is_object() {
-                        let after = v.session_results["next"].take();
-                        let _ = v.tx.send((
-                            live::SESSIONS,
-                            session_request(&q, after, parent.as_deref()),
-                        ));
+                    if range.end + 30 >= count && (!grouped || count > 30) {
+                        v.more_sessions();
                     }
-                    v.visible_sessions = range.clone();
+                    v.visible_sessions = list.lines[range.clone()]
+                        .iter()
+                        .filter_map(Line::index)
+                        .collect();
                     let current = &v.panes[&v.tabs[v.current].focus].agent;
                     range
-                        .map(|i| {
+                        .map(|pos| {
+                            let (i, indicator) = match list.lines[pos] {
+                                Line::Header {
+                                    group,
+                                    count,
+                                    closed,
+                                } => return Self::session_header(group, count, closed, height, cx),
+                                Line::Agent(i, indicator) => (i, indicator),
+                            };
                             let r = &v.session_results["rows"][i];
                             let id = s(&r["id"]).to_owned();
                             let title = s(&r["title"]);
@@ -184,17 +395,6 @@ impl Preview {
                             } else {
                                 title.to_owned()
                             };
-                            let info = &v.indicators[&id];
-                            let indicator = if info["updated"].as_i64() >= r["updated"].as_i64() {
-                                Indicator::new(s(&info["runtime"]), s(&info["state"]))
-                            } else {
-                                Indicator::new(s(&r["state"]), "")
-                            };
-                            let notice = info["notice"]
-                                .as_i64()
-                                .max(r["notice"].as_i64())
-                                .unwrap_or_default();
-                            let indicator = indicator.unread(v.workspace.reads.unread(&id, notice));
                             let mut label = div()
                                 .flex_1()
                                 .min_w_0()
@@ -218,7 +418,7 @@ impl Preview {
                                 .gap(unit(12.))
                                 .px(unit(12.))
                                 .rounded(unit(7.))
-                                .when(i == active, |d| d.bg(rgb(0x393939)))
+                                .when(Some(pos) == list.active, |d| d.bg(rgb(0x393939)))
                                 .hover(|h| h.bg(rgb(0x303030)))
                                 .cursor_pointer();
                             v.with_extensions(
@@ -233,16 +433,19 @@ impl Preview {
                                 cx,
                             )
                             .id(("option", i))
-                            .on_click(cx.listener(
-                                move |v, _, w, cx| v.pick(Pick::Session(id.clone()), w, cx),
-                            ))
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.pick(Pick::Session(id.clone()), w, cx)
+                            }))
+                            .into_any_element()
                         })
                         .collect::<Vec<_>>()
                 }),
             )
             .track_scroll(&menu.session_scroll)
             .h(unit(
-                (max_h / self.settings.scale() - 12.).min(height * count as f32),
+                (max_h / self.settings.scale() - if grouped { 48. } else { 12. })
+                    .min(height * count as f32)
+                    .max(height),
             ))
             .w_full(),
         )
@@ -304,6 +507,11 @@ mod tests {
         assert_eq!(query("åäö"), "åäö");
         let cursor = json!({"updated":123,"id":"a"});
         let page = session_request(&query("CI"), cursor.clone(), Some("parent"));
+        assert_eq!(
+            session_request("", serde_json::Value::Null, None)["grouped"],
+            true
+        );
+        assert_eq!(page["grouped"], false);
         assert_eq!(page["parent"], "parent");
         assert_eq!(page["query"], "title:CI");
         assert_eq!(page["after"], cursor);

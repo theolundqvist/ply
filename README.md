@@ -116,7 +116,11 @@ Replace the file atomically as the data changes. Use a regular `.json` file (no 
 
 [Customize the status bar and Sessions list](docs/desktop-extensions.md) independently. This changes presentation only, not state inference or read tracking.
 
-By default, the Sessions picker and each pane’s status bar use the same dot: blue for working, gray for done or stopped, amber for waiting for you, purple for other waits, and red for errors. A green dot means done with an unread reply. A white ring marks unread replies in other states. Hover for the label. The desktop asks for open panes and visible results only. A background observer checks these sessions and fills the same cache as the CLI. The desktop never waits for Jev. Older daemons show only runtime state.
+**Sessions** groups top-level Ply agents by status: Waiting on you, Errored, Done, Working, and Waiting on someone else. The most recently active agent comes first within each group. Click a heading to collapse it, or drag it onto another heading to change the order. The desktop remembers both settings. Click **All**, **Unread**, or **Read**, or cycle with Tab and Shift+Tab. Use ↑/↓ and Enter to open a session.
+
+Searching starts on **All** with the groups expanded. Clear the query to restore your previous filter and collapsed groups. History-only imports are searchable but stay out of the default list. Use `title:` to browse all top-level history. The separate Subagents picker still lists direct children.
+
+By default, the Sessions picker and each pane’s status bar use the same dot: blue for working, gray for done or stopped, amber for waiting for you, purple for other waits, and red for errors. A green dot means done with an unread reply. A white ring marks unread replies in other states. Hover for the label. The picker loads local and cached labels for each page. A background observer refreshes open panes, visible results and running agents in the picker, filling the same cache as the CLI. The desktop never waits for Jev. Older daemons show only runtime state.
 
 The desktop marks replies and errors read when the focused pane is at the latest message in the active window. The Sessions picker, background panes, and scrolling through older messages don’t mark anything read. Read positions are saved with the workspace, including for closed sessions. Existing history starts read when you first use this feature.
 
