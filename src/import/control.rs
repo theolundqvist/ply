@@ -414,8 +414,13 @@ fn stage_into(store: &mut Store, item: &Item) -> Result<String> {
         .db
         .query_row(
             "SELECT id FROM agents WHERE source=? AND external_id=? AND EXISTS(
-        SELECT 1 FROM events WHERE agent=agents.id AND kind IN ('user','assistant','tool_call'))",
-            params![provider(item.source), item.external],
+        SELECT 1 FROM events WHERE agent=agents.id AND (kind IN ('user','assistant','tool_call')
+            OR (?3 AND kind='session_init' AND body<>'')))",
+            params![
+                provider(item.source),
+                item.external,
+                !item.parent.is_empty() && !item.running
+            ],
             |r| r.get(0),
         )
         .optional()?
@@ -529,7 +534,7 @@ fn prepare<'a>(dest: &Store, item: &'a Item) -> Result<Member<'a>> {
     if let Some(reason) = &item.blocked {
         return Err(reason.clone().into());
     }
-    if !Path::new(&item.cwd).is_dir() {
+    if (item.parent.is_empty() || item.running) && !Path::new(&item.cwd).is_dir() {
         return Err("Working directory no longer exists".into());
     }
     let source = provider(item.source);
@@ -720,6 +725,9 @@ fn migrate(dest: &Store, root: &Item, children: &[Item]) -> Result<()> {
             }
         }
         members.push(member);
+    }
+    if !catalog::task_leases(children.iter())?.is_empty() {
+        return Err("An OMP task has a writer. Pause it and rescan.".into());
     }
     if members.iter().any(|m| m.running) {
         for member in members.iter().filter(|m| !m.running) {

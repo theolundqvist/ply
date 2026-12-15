@@ -32,6 +32,7 @@ pub(super) struct Item {
     pub steps: i64,
     pub version: String,
     pub imported: bool,
+    pub check_writer: bool,
 }
 
 impl Item {
@@ -403,6 +404,37 @@ impl Scan {
                 if recent || child.updated < self.since {
                     self.prepare(child, report);
                 }
+            }
+            if !children.is_empty() {
+                self.index.children.insert(key.clone(), children);
+            }
+            self.index.items.insert(key, root);
+        }
+        let leases = task_leases(self.index.children.values().flatten());
+        for (key, children) in &mut self.index.children {
+            let root = self.index.items.get_mut(key).unwrap();
+            for child in children {
+                if child.check_writer
+                    && leases
+                        .as_ref()
+                        .is_ok_and(|busy| !busy.contains(&child.external))
+                {
+                    child.running = false;
+                }
+                if child.running
+                    && child.owner.is_none()
+                    && child.source == "omp"
+                    && child.blocked.is_none()
+                {
+                    child.blocked = Some(
+                        if leases.is_err() {
+                            "OMP could not confirm task ownership"
+                        } else {
+                            "Pause this session in OMP first, then rescan"
+                        }
+                        .into(),
+                    );
+                }
                 if root.blocked.is_none()
                     && let Some(reason) = &child.blocked
                 {
@@ -414,11 +446,19 @@ impl Scan {
                     root.blocked = Some(format!("Subagent {name}: {reason}"));
                 }
             }
-            if !children.is_empty() {
-                self.index.children.insert(key.clone(), children);
-            }
-            self.index.items.insert(key, root);
         }
+        self.index.items.retain(|key, root| {
+            root.running
+                || root.updated >= self.since
+                || self
+                    .index
+                    .children
+                    .get(key)
+                    .is_some_and(|children| children.iter().any(|c| c.running))
+        });
+        self.index
+            .children
+            .retain(|key, _| self.index.items.contains_key(key));
     }
 
     fn prepare(&self, item: &mut Item, report: &mut Report) -> bool {
@@ -515,6 +555,29 @@ impl Scan {
     }
 }
 
+// A crashed OMP task can end at a tool call. Probe writer ownership without claiming it.
+pub(super) fn task_leases<'a>(items: impl Iterator<Item = &'a Item>) -> Result<HashSet<String>> {
+    let ids: Vec<_> = items
+        .filter(|i| i.check_writer)
+        .map(|i| i.external.as_str())
+        .collect();
+    let mut busy = HashSet::new();
+    for chunk in ids.chunks(512) {
+        let out = std::process::Command::new("omp")
+            .args(["session", "lease", "--json", "--"])
+            .args(chunk)
+            .output()?;
+        if !out.status.success() {
+            return Err("OMP could not confirm task ownership".into());
+        }
+        let mut leases: Value = serde_json::from_slice(&out.stdout)?;
+        for field in ["held", "unknown"] {
+            busy.extend(serde_json::from_value::<Vec<String>>(leases[field].take())?);
+        }
+    }
+    Ok(busy)
+}
+
 fn describe(item: &mut Item, omp_index: Option<&Connection>) -> Result<()> {
     if item.source == "paseo" {
         return Ok(());
@@ -537,15 +600,23 @@ fn describe(item: &mut Item, omp_index: Option<&Connection>) -> Result<()> {
         }
         if item.owner.is_none() && stamp(&item.path)? != item.version {
             item.running = true;
+        } else if item.source == "omp"
+            && item.running
+            && item.owner.is_none()
+            && !item.parent.is_empty()
+        {
+            item.check_writer = true;
         }
-        if item.running && item.owner.is_none() {
+        if item.running && item.owner.is_none() && !item.check_writer {
             item.blocked = Some(format!(
                 "Pause this session in {} first, then rescan",
                 name(item.source)
             ));
         }
     }
-    if !Path::new(&item.cwd).is_dir() {
+    if (item.parent.is_empty() || item.running && !item.check_writer)
+        && !Path::new(&item.cwd).is_dir()
+    {
         item.blocked = Some("The original working directory is unavailable".into());
     }
     if item.title.is_empty() {

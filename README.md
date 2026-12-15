@@ -216,7 +216,7 @@ Once the desktop manages agent lifetimes, a new top-level turn requested outside
 
 Use `/import` to bring over conversations from Paseo, OMP, Claude Code, Codex and Antigravity. Selecting Paseo alone imports its local transcripts with their titles and workspaces. Overlapping sources count once. Use **Live & recent** to move a running session instead.
 
-**History** imports conversations without sending messages. **Live & recent** lists only main agents. Their subagents move with them, including nested ones, but only main agents open panes. Running subagents continue; idle ones stay idle.
+**History** imports conversations without sending messages. **Live & recent** lists only main agents. Their subagents move with them, including nested ones, but only main agents open panes. Running subagents continue; idle ones stay idle. With one main agent selected, **⌘P** switches between **New tab** and **Current pane**.
 
 When the first Ply turn starts, Ply asks the original Paseo agent to stop work, forward follow-ups, and tell active collaborators where to reply. The new agent takes over and covers missed contacts. For Paseo-managed Antigravity sessions it starts a separate conversation with the imported history so the two agents do not write to the same conversation. Keep Paseo open for forwarding: it depends on the old agent receiving and acting on messages. Scheduled messages and other fixed routes are not redirected automatically.
 

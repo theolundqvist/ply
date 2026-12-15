@@ -617,7 +617,17 @@ impl Imports {
                             })
                     }),
                 )
-                .child(small("← Switch", DIM).ml(unit(5.)))
+                .child(
+                    small(
+                        if cfg!(target_os = "macos") {
+                            "⌘P Switch"
+                        } else {
+                            "Ctrl+P Switch"
+                        },
+                        DIM,
+                    )
+                    .ml(unit(5.)),
+                )
         } else {
             inline().child(bold(title))
         };

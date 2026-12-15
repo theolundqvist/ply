@@ -572,10 +572,16 @@ impl Preview {
                     self.preview_session(index, cx);
                 }
             }
-            "left" if i.live && i.selected.len() == 1 && i.editable() && i.focus.is_some() => {
-                i.current_pane = !i.current_pane
-            }
-            "p" if cmd && i.live && i.editable() && i.selected.len() == 1 => {
+            "left" | "p"
+                if i.live
+                    && i.editable()
+                    && i.selected.len() == 1
+                    && (if key == "p" {
+                        cmd
+                    } else {
+                        i.focus.is_some() || menu.input.read(cx).value().is_empty()
+                    }) =>
+            {
                 i.current_pane = !i.current_pane;
             }
             "enter" if cmd => {
