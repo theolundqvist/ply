@@ -160,7 +160,7 @@ impl Preview {
             Compact(_) => !p.agent.is_empty() && !p.pending() && p.state != "killed",
             Show(Model) => p.state != "running" && !p.pending(),
             Show(Effort) => !p.pending(),
-            Detach => p.parent,
+            Detach => p.parent.is_some(),
             Stop => p.state == "running",
             Resume => matches!(p.state.as_str(), "killed" | "error" | "interrupted"),
             Copy => p.last_reply.is_some(),

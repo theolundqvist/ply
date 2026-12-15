@@ -45,6 +45,28 @@ impl Children {
 }
 
 impl Preview {
+    pub(super) fn parent_link(&self, id: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (parent, hint) = self.panes[&id].parent.clone()?;
+        Some(
+            div()
+                .id(("pane-parent", id))
+                .flex_none()
+                .px(unit(3.))
+                .mx(unit(-3.))
+                .cursor_pointer()
+                .hover(|d| d.text_color(rgb(ACCENT)))
+                .child("↑")
+                .tooltip(move |_, cx| cx.new(|_| quota::Tip(hint.clone())).into())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    cx.stop_propagation();
+                    v.tabs[v.current].focus = id;
+                    v.open(&parent, w, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn subagents(
         &self,
         agent: &str,

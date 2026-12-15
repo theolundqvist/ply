@@ -166,7 +166,7 @@ impl Pane {
         Self {
             term: None,
             view: None,
-            parent: false,
+            parent: None,
             last_reply: None,
             started: None,
             interrupt_scroll: false,
@@ -541,7 +541,21 @@ impl Preview {
                                 .map(|v| SharedString::from(s(v).to_owned()))
                                 .collect();
                         }
-                        p.parent = row["parent"].is_string();
+                        p.parent =
+                            row["parent"].as_str().map(|parent| {
+                                let name =
+                                    row["parent_title"]
+                                        .as_str()
+                                        .or_else(|| {
+                                            rows(&self.sessions)
+                                                .iter()
+                                                .find(|r| r["id"] == parent)?["title"]
+                                                .as_str()
+                                        })
+                                        .filter(|name| !name.is_empty())
+                                        .unwrap_or(parent);
+                                (parent.to_owned(), format!("Go to parent: {name}").into())
+                            });
                         if p.agent_cwd.as_deref() != row["cwd"].as_str() {
                             p.agent_cwd = row["cwd"].as_str().map(str::to_owned);
                         }

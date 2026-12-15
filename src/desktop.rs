@@ -224,6 +224,7 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     reply["sessions"] = rows(
         &tx,
         "SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.updated,
+            (SELECT title FROM agents WHERE id=a.parent) parent_title,
             CASE WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
             CASE WHEN a.state='running' THEN coalesce((
                 SELECT CASE

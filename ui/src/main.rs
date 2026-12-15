@@ -150,7 +150,7 @@ struct Pane {
     input: Entity<TextInput>,
     scroll: ScrollHandle,
     last_reply: Option<String>,
-    parent: bool,
+    parent: Option<(String, SharedString)>,
     term: Option<terminal::Terminal>,
     view: Option<views::View>,
     started: Option<u64>,

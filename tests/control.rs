@@ -1244,7 +1244,18 @@ fn desktop_counts_direct_children_without_loading_the_directory() {
         assert!(next["next"].is_null());
         assert!(page["rows"][0]["id"] == child || next["rows"][0]["id"] == child);
     }
+    db.execute(
+        "UPDATE agents SET title='Coordinator' WHERE id=?",
+        [&parent],
+    )
+    .unwrap();
+    let child_view = host.request(&json!({"op":"desktop","opened":{(&child):0}}));
+    let sessions = &child_view["ok"]["sessions"];
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["parent"], parent);
+    assert_eq!(sessions[0]["parent_title"], "Coordinator");
     let live = poll();
+    assert!(live["sessions"][0]["parent_title"].is_null());
     assert_eq!(live["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(
         live["children"],

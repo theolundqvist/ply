@@ -273,6 +273,11 @@ impl Preview {
         let pane = row.is_none();
         let state = !pane || self.shown(Field::State);
         let subagents = !pane || self.shown(Field::Subagents);
+        let parent = if pane && subagents {
+            self.parent_link(index, cx)
+        } else {
+            None
+        };
         let mut render = |item: &Item| -> Option<AnyElement> {
             if (!state && item.is_state()) || (!subagents && matches!(item, Item::Subagents)) {
                 return None;
@@ -335,6 +340,7 @@ impl Preview {
                     .chain(&layout.before_title)
                     .filter_map(&mut render),
             )
+            .children(parent)
             .child(title)
             .children(layout.after_title.iter().chain(after).filter_map(render))
     }
