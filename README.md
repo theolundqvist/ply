@@ -19,6 +19,8 @@ agent spawn -m astra -e high --notify 'Review the offline map changes.'
 agent tree
 ```
 
+Use `-m neon`, `-m astra`, `-m fable`, `-m opus` or `-m sol` for both agents and subagents. Ply stores the alias and resolves it through the [model catalog](src/catalog.rs) at request time, so a model upgrade does not require changing spawn commands.
+
 The parent keeps working and gets notified when the review is done. You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for the current batch of tools to finish and joins the next model request without interrupting those tools. If the agent finishes its reply first, the message starts a new turn. Scheduled prompts and compaction requests always get their own turn.
 
 Ply supports a subset of tmux pane commands. Use `agent` instead of `tmux` and agent IDs instead of pane numbers. `self` means the calling agent. Find sessions with `agent tree`, `agent list --all` or `agent search`.

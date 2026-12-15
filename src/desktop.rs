@@ -111,7 +111,7 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     }
     sql.push_str(" AND a.updated<=:updated AND (a.updated<:updated OR a.id>:id)
         ORDER BY a.updated DESC,a.id LIMIT :limit)
-        SELECT a.id,a.title,a.cwd,a.state,a.updated,
+        SELECT a.id,a.title,a.cwd,a.state,a.updated,a.model,a.effort,a.resolved_effort,
             (SELECT count(*) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error')) steps,
             substr(e.body,max(1,instr(lower(e.body),lower(:term))-44),140) snippet
         FROM page a LEFT JOIN events e ON e.seq=a.seq ORDER BY a.updated DESC,a.id");
@@ -210,6 +210,10 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
     let opened = &req["opened"];
     let ids = serde_json::to_string(opened)?;
     // Only aggregate requested parents; never fetch child transcripts.
+    if req["children"].is_array() {
+        // An empty map distinguishes zero children from a legacy daemon.
+        reply["children"] = json!({});
+    }
     if let Some(parents) = req["children"].as_array().filter(|ids| !ids.is_empty()) {
         let mut stmt = tx.prepare_cached(
             "SELECT parent,count(*),json_group_array(id) FILTER (WHERE state='running')

@@ -520,7 +520,7 @@ impl Preview {
                         Entry::new(s(&r["title"]), s(&r["state"]), Pick::Session(id.into()))
                             .detail(format!(
                                 "{}  ·  {}",
-                                model_name(s(&r["model"])),
+                                self.model_effort(r),
                                 usage(&self.usage, id, false)
                             )),
                     );

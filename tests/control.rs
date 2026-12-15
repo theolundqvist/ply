@@ -1158,6 +1158,26 @@ fn sessions_page_by_activity_then_id() {
 }
 
 #[test]
+fn spawn_keeps_model_aliases_for_agents_and_subagents() {
+    let host = Host::new("spawn-aliases");
+    let parent = host.root();
+    let db = host.db();
+    for alias in ["neon", "astra", "fable", "opus", "sol"] {
+        for caller in [None, Some(parent.as_str())] {
+            let agent = host.call(&["spawn", "-m", alias, "-e", "medium"], caller);
+            let stored: String = db
+                .query_row(
+                    "SELECT model FROM agents WHERE id=?",
+                    [agent["id"].as_str().unwrap()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, alias);
+        }
+    }
+}
+
+#[test]
 fn desktop_counts_direct_children_without_loading_the_directory() {
     let host = Host::new("children");
     let parent = host.root();
@@ -1183,6 +1203,8 @@ fn desktop_counts_direct_children_without_loading_the_directory() {
             ["ok"]
             .take();
         assert_eq!(page["parent"], parent);
+        assert!(page["rows"][0]["model"].is_string());
+        assert!(page["rows"][0]["effort"].is_string());
         assert_eq!(page["rows"].as_array().unwrap().len(), 1);
         let next = host.request(
             &json!({"op":"sessions","parent":parent,"query":query,"limit":1,"after":page["next"]}),
@@ -1201,6 +1223,9 @@ fn desktop_counts_direct_children_without_loading_the_directory() {
     db.execute("UPDATE agents SET state='idle' WHERE id=?", [&child])
         .unwrap();
     assert_eq!(poll()["children"][&parent], json!({"count":2,"running":[]}));
+    db.execute("UPDATE agents SET parent=NULL WHERE parent=?", [&parent])
+        .unwrap();
+    assert_eq!(poll()["children"], json!({}));
 }
 
 #[test]

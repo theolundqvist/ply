@@ -53,6 +53,7 @@ impl Default for Subagents {
 enum Item {
     StateDot,
     StateHint,
+    ModelEffort,
     Subagents,
     Steps,
     Age,
@@ -158,6 +159,15 @@ pub(super) struct Session<'a> {
 }
 
 impl Preview {
+    pub(super) fn model_effort(&self, row: &Value) -> String {
+        let name = self.models.name(live::s(&row["model"]));
+        match (live::s(&row["effort"]), row["resolved_effort"].as_str()) {
+            ("auto", Some(level)) => format!("{name} · {level} (auto)"),
+            ("", _) => name.to_owned(),
+            (level, _) => format!("{name} · {level}"),
+        }
+    }
+
     pub(super) fn with_extensions(
         &self,
         container: Div,
@@ -190,6 +200,15 @@ impl Preview {
                 Item::StateDot => return Some(indicator.dot((dot, index)).into_any_element()),
                 Item::Subagents => return self.subagents(agent, (children, index), cx),
                 Item::StateHint => indicator.hint().to_owned(),
+                Item::ModelEffort => {
+                    let mut r = row?;
+                    if !r["model"].is_string() {
+                        r = live::rows(&self.sessions)
+                            .iter()
+                            .find(|r| r["id"] == agent)?;
+                    }
+                    self.model_effort(r)
+                }
                 Item::Steps => {
                     let n = row?["steps"].as_i64().unwrap_or_default();
                     let unit = if n == 1 { "step" } else { "steps" };
@@ -247,7 +266,7 @@ mod tests {
         ));
         assert!(matches!(
             defaults.session_list.after_title[..],
-            [Item::StateHint, Item::Steps, Item::Age]
+            [Item::ModelEffort, Item::StateHint, Item::Steps, Item::Age]
         ));
         let custom = Extensions::parse(br##"{
             "status_bar":{"before_title":[],"after_title":[]},

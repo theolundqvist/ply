@@ -330,10 +330,12 @@ impl Preview {
         }
         if self.extensions.subagents.show_working {
             for parent in &children {
-                indicators.extend(rows(&self.children[*parent]["running"]));
+                indicators.extend(rows(&self.children.groups[*parent]["running"]));
             }
         }
-        let directory = self.initial || self.panel.as_ref().is_some_and(|p| p.page.directory());
+        let directory = self.initial
+            || (!children.is_empty() && self.children.refresh_due())
+            || self.panel.as_ref().is_some_and(|p| p.page.directory());
         self.polling = self
             .tx
             .send((
@@ -486,7 +488,7 @@ impl Preview {
                     self.workspace.reads.baseline = data["read_baseline"].as_i64();
                 }
                 self.indicators = data["indicators"].take();
-                self.children = data["children"].take();
+                self.children.update(data);
                 let first = self.initial;
                 if self.initial {
                     self.initial = false;
