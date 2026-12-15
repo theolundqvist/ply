@@ -24,7 +24,7 @@ impl Default for Zoom {
 impl Zoom {
     fn scroll(&mut self, e: &ScrollEvent, image: &RenderImage) {
         let delta = f32::from(e.delta.pixel_delta(px(36.)).y);
-        let next = (self.scale * (delta / 240.).exp()).clamp(1., 16.);
+        let next = (self.scale * (delta / 240.).exp()).clamp(0.1, 16.);
         if next == self.scale {
             return;
         }
@@ -36,7 +36,7 @@ impl Zoom {
         let axis = |position: Pixels, length: Pixels, offset: f32, fraction: f32| {
             let half = fraction * 0.5;
             let anchor = ((position / length - 0.5 - offset) / self.scale).clamp(-half, half);
-            let edge = half * (next - 1.);
+            let edge = half * (next - 1.).max(0.);
             (offset + anchor * (self.scale - next)).clamp(-edge, edge)
         };
         self.offset = point(
@@ -124,10 +124,16 @@ impl Viewer {
             ),
             Self::Player(name, player) => (name, player.draw()),
         };
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
+        let image = matches!(self, Self::Image(..));
+        let preview = div()
+            .size_full()
+            .when(image, |d| {
+                d.max_w(px(1000.))
+                    .max_h(px(1000.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(RULE))
+            })
             .bg(rgb(0x101010))
             .flex()
             .flex_col()
@@ -167,7 +173,16 @@ impl Viewer {
                     .w_full()
                     .overflow_hidden()
                     .child(content),
-            )
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(image, |d| d.p(px(24.)).bg(rgba(0x00000080)))
+            .child(preview)
     }
 }
 
