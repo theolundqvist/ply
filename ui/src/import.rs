@@ -8,7 +8,7 @@ mod panel;
 pub(super) const STATUS: usize = usize::MAX - 9;
 pub(super) const PREVIEW: usize = usize::MAX - 10;
 pub(super) const CONTINUE: usize = usize::MAX - 11;
-const MESSAGE: &str = "Moved to Plywake, continue.";
+const MESSAGE: &str = "Moved to Ply, continue.";
 
 #[derive(Deserialize)]
 struct Source {
@@ -17,14 +17,16 @@ struct Source {
     detail: String,
     found: usize,
     matched: usize,
+    #[serde(default)]
+    overlap: usize,
+    #[serde(default)]
+    overlap_imported: usize,
+    #[serde(default)]
+    missing: usize,
 }
 impl Source {
     fn new_count(&self) -> usize {
-        if self.id == "paseo" {
-            0
-        } else {
-            self.found.saturating_sub(self.matched)
-        }
+        self.found.saturating_sub(self.matched)
     }
 }
 
@@ -44,6 +46,7 @@ struct Session {
 }
 #[derive(Deserialize)]
 struct Moved {
+    message: Option<String>,
     #[serde(default)]
     cwd: String,
     agent: String,
@@ -74,6 +77,8 @@ pub(super) struct Imports {
     destination: Option<usize>,
     visible: Vec<usize>,
     scroll: UniformListScrollHandle,
+    source_scroll: ScrollHandle,
+    source_focus: Option<usize>,
     focus: Option<usize>,
     sending: VecDeque<(usize, String)>,
     accepted: Vec<String>,
@@ -100,6 +105,17 @@ impl Imports {
             .sessions
             .iter()
             .filter(|s| self.selected.contains(&s.id))
+    }
+    fn toggle_all(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        if self.excluded.is_empty() {
+            self.excluded
+                .extend(self.status.sources.iter().map(|s| s.id.clone()));
+        } else {
+            self.excluded.clear();
+        }
     }
     fn toggle(&mut self, index: usize) {
         if !self.editable() {
@@ -213,7 +229,7 @@ impl Preview {
             }
             i.request = Some(action);
         } else {
-            i.error = Some("Import connection closed. Restart Plywake to reconnect.".into());
+            i.error = Some("Import connection closed. Restart Ply to reconnect.".into());
         }
     }
     fn retry_import(&mut self) {
@@ -415,7 +431,11 @@ impl Preview {
                 ));
                 continue;
             }
-            let q = json!({"op":"send","key":item.key,"args":[item.agent,"--",MESSAGE]});
+            let message = item
+                .message
+                .as_deref()
+                .unwrap_or("Moved to Plywake, continue.");
+            let q = json!({"op":"send","key":item.key,"args":[item.agent,"--",message]});
             match remote::send(&self.tx, CONTINUE, q, &[]) {
                 Ok(()) => {
                     p.continuing = true;
@@ -489,12 +509,23 @@ impl Preview {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if cmd && key == "r" {
+            if !self.imports.busy() && self.imports.accepted.is_empty() {
+                self.imports.error = None;
+                self.import_request("scan");
+            }
+            cx.notify();
+            return true;
+        }
         let menu = self.panel.as_mut().unwrap();
         if let Some(reading) = &mut menu.reading {
             let scroll = &reading.pane.scroll;
             match key {
-                "escape" => menu.reading = None,
-                "enter" => self.preview_page(cx),
+                "escape" | "left" => menu.reading = None,
+                "end" => reading.pane.latest(PREVIEW, cx),
+                "enter" if reading.pane.history.older || reading.pane.history.error.is_some() => {
+                    self.preview_page(cx)
+                }
                 "up" | "down" | "pageup" | "pagedown" => {
                     let dy = if key.starts_with("page") {
                         f32::from(w.viewport_size().height) * 0.6
@@ -515,15 +546,40 @@ impl Preview {
         let i = &mut self.imports;
         match key {
             "escape" => self.panel = None,
-            "tab" => i.live = !i.live,
+            "tab" => self.import_tab(!self.imports.live),
+            "s" if cmd => self.show(Page::Sessions, cx),
+            "a" if cmd && !i.live => i.toggle_all(),
+            "up" | "down" if !i.live && !i.status.sources.is_empty() => {
+                let last = i.status.sources.len() - 1;
+                let index = match (key, i.source_focus) {
+                    ("up", Some(n)) => n.saturating_sub(1).min(last),
+                    ("up", None) => last,
+                    (_, Some(n)) => (n + 1).min(last),
+                    (_, None) => 0,
+                };
+                i.source_focus = Some(index);
+                i.source_scroll.scroll_to_item(index * 2);
+            }
+            "enter" | "space" if !cmd && !i.live && !i.status.sources.is_empty() => {
+                let index = i.source_focus.unwrap_or(0).min(i.status.sources.len() - 1);
+                i.source_focus = Some(index);
+                i.toggle(index);
+            }
+            "right" if i.live && i.focus.is_some() => {
+                if let Some(&index) = i.visible.get(i.focus.unwrap()) {
+                    self.preview_session(index, cx);
+                }
+            }
+            "left" if i.live && i.selected.len() == 1 && i.editable() && i.focus.is_some() => {
+                i.current_pane = !i.current_pane
+            }
             "p" if cmd && i.live && i.editable() && i.selected.len() == 1 => {
                 i.current_pane = !i.current_pane;
             }
             "enter" if cmd => {
                 self.import_request(if self.imports.live { "move" } else { "history" })
             }
-            "r" if cmd && i.error.is_some() => self.retry_import(),
-            "r" if cmd => self.import_request("scan"),
+            "t" if cmd && (i.error.is_some() || !i.status.errors.is_empty()) => self.retry_import(),
             "1" | "2" if !i.live || cmd => i.live = key == "2",
             "up" | "down" if i.live && !i.visible.is_empty() => {
                 let last = i.visible.len() - 1;

@@ -43,6 +43,7 @@ fn read(db: &Connection, path: &Path) -> Result<Meta> {
         cwd: text(&v, "cwd").into(),
         created: v["createdAt"].clone(),
         provider: provider.into(),
+        cost_usd: v["totalCostUsd"].as_f64().filter(|n| *n > 0.),
         key: format!("{source}:{external}"),
         handle: handle.into(),
         path: path.into(),
@@ -81,7 +82,7 @@ impl Store {
                         continue;
                     }
                 }
-                self.meta.insert(key, m.clone());
+                Arc::make_mut(&mut self.meta).insert(key, m.clone());
             }
         });
     }
@@ -90,7 +91,7 @@ impl Store {
         let db = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for (key, m) in &self.meta {
+        for (key, m) in self.meta.iter() {
             if *key != m.key {
                 continue;
             }
@@ -103,12 +104,20 @@ impl Store {
                 db.prepare_cached("INSERT OR REPLACE INTO import_parents VALUES(?,?)")?
                     .execute(params![agent, format!("paseo:{}", m.parent)])?;
             }
-            db.prepare_cached("UPDATE agents SET title=CASE WHEN title_source='import' AND ?2<>'' THEN ?2 ELSE title END,
+            let updated = db.prepare_cached("UPDATE agents SET title=CASE WHEN title_source='import' AND ?2<>'' THEN ?2 ELSE title END,
                 cwd=coalesce(nullif(?3,''),cwd),model=coalesce(?4,model),effort=coalesce(?5,effort),created=min(created,coalesce(?6,created))
                 WHERE id=?1 AND state='idle' AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=?1)
                 AND NOT EXISTS(SELECT 1 FROM import_moves WHERE agent=?1)")?
                 .execute(params![agent,m.title,m.cwd,(!m.model.is_empty()).then(|| model(&m.model)),
                     (!m.effort.is_empty()).then(|| effort(&m.effort)),timestamp(&db,&m.created)?])?;
+            if updated > 0
+                && let Some(usd) = m.cost_usd
+            {
+                db.prepare_cached("INSERT INTO events(agent,kind,body,time,data,key)
+                    VALUES(?1,'import_cost','',?2,json_object('usd',?3),'i:'||?1||':paseo:cost')
+                    ON CONFLICT(key) DO UPDATE SET time=excluded.time,data=excluded.data WHERE data IS NOT excluded.data")?
+                    .execute(params![agent,m.updated,usd])?;
+            }
         }
         db.commit()?;
         Ok(())
@@ -145,7 +154,7 @@ pub(super) fn import_agent(id: &str) -> Result<Value> {
     }
     let (home, paseo) = roots(None)?;
     store.paseo(&paseo.join("agents"));
-    store.meta.retain(|_, m| m.id == id && !m.archived);
+    Arc::make_mut(&mut store.meta).retain(|_, m| m.id == id && !m.archived);
     let mut owners = store.meta.iter().filter(|(k, m)| **k == m.key);
     let (_, owner) = owners
         .next()

@@ -1,4 +1,6 @@
 use super::*;
+mod pause;
+pub(super) use pause::pause;
 use std::{
     collections::{BTreeMap, HashSet},
     io::{BufRead, BufReader, Write},
@@ -63,7 +65,7 @@ fn summaries(
     } else {
         ""
     };
-    let mut q=db.prepare(&format!("SELECT conversation_id,coalesce(title,''),coalesce(workspace_uris,'[]'),coalesce(parent_conversation_id,''),coalesce(agent_name,''),step_count,CAST(round((julianday(last_modified_time)-2440587.5)*86400000) AS INTEGER),{live} FROM conversation_summaries{filter}"))?;
+    let mut q=db.prepare(&format!("SELECT conversation_id,coalesce(title,''),coalesce(nullif(workspace_uris,''),'[]'),coalesce(parent_conversation_id,''),coalesce(agent_name,''),step_count,CAST(round((julianday(last_modified_time)-2440587.5)*86400000) AS INTEGER),{live} FROM conversation_summaries{filter}"))?;
     let mut rows = q.query(rusqlite::params_from_iter(id))?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
@@ -156,8 +158,13 @@ pub(super) fn accounts(
                         .meta
                         .get(&format!("agy:{id}"))
                         .is_some_and(|m| m.provider == "agy2");
-                    if (item.file.is_some(), item.updated, secondary)
-                        > (original.file.is_some(), original.updated, false)
+                    if (item.file.is_some(), item.updated, item.running, secondary)
+                        > (
+                            original.file.is_some(),
+                            original.updated,
+                            original.running,
+                            false,
+                        )
                     {
                         first.items.remove(id);
                         true
@@ -338,6 +345,18 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
             continue;
         }
         let meta = store.meta.get(&format!("agy:{id}"));
+        if store.db.prepare_cached("SELECT 1 FROM agents a WHERE source='agy' AND external_id=? AND
+            (state!='idle' OR EXISTS(SELECT 1 FROM inbox WHERE agent=a.id) OR EXISTS(SELECT 1 FROM import_moves WHERE agent=a.id))")?.exists([&id])? {
+            store.report.unchanged+=1;
+            continue;
+        }
+        if item.running || (!single && meta.is_some_and(|m| m.status == "running")) {
+            store.report.error(
+                &key,
+                "Antigravity session active. Import after it stops or use Live & recent.",
+            );
+            continue;
+        }
         if item.cwd.is_empty()
             && let Some(m) = meta
         {
@@ -390,6 +409,11 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
                 }
             }
         }
+        let usage = if let Some(path) = &item.file {
+            crate::desktop::agy_usage::from_file(path, i64::MAX)?
+        } else {
+            None
+        };
         let tx = store
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -418,6 +442,16 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
         }
         if item.steps != Some(0) {
             session.events=tx.prepare_cached("INSERT INTO events(agent,kind,body,data,time,key) SELECT ?1,kind,body,data,coalesce(time,?2),'i:'||?1||':agy:'||rowid FROM replay WHERE true ORDER BY rowid ON CONFLICT(key) DO NOTHING")?.execute(params![session.id,item.updated])? as u64;
+        }
+        if let Some(usage) = usage {
+            let data =
+                json!({"source":"agy","auxiliary":true,"model":usage["model"],"usage":usage});
+            tx.prepare_cached(
+                "INSERT INTO events(agent,kind,body,time,data,key)
+              VALUES(?1,'import_usage','',?2,?3,'i:'||?1||':agy:usage')
+              ON CONFLICT(key) DO UPDATE SET time=excluded.time,data=excluded.data",
+            )?
+            .execute(params![session.id, item.updated, data.to_string()])?;
         }
         remember(&tx, &key, &stamp)?;
         let count = session.finish(&tx, "")?;

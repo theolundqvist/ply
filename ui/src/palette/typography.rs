@@ -13,6 +13,7 @@ impl Slider {
     pub fn new(page: Page) -> Option<Self> {
         let (min, max, step) = match page {
             Font => (12, 32, 1),
+            PreferredContext => (10, 1000, 10),
             LineSpacing => (100, 250, 5),
             Colour(_) => (0, 255, 1),
             _ => return None,
@@ -55,6 +56,11 @@ impl Palette {
         let value = self.input.read(cx).value().trim();
         match self.page {
             Font => value.parse().ok().filter(|v| (1..=256).contains(v)),
+            PreferredContext => value
+                .trim_end_matches(['k', 'K'])
+                .parse()
+                .ok()
+                .filter(|&n| n > 0),
             Colour(_) => Some(((self.hex(cx)? >> self.slider.as_ref()?.shift()) & 255) as u16),
             LineSpacing => {
                 let n = value.parse::<f32>().ok()?;
@@ -86,8 +92,9 @@ impl Palette {
 
     pub(super) fn nudge(&self, forward: bool, pref: &Preferences, cx: &mut App) {
         let slider = self.slider.as_ref().unwrap();
-        let value = self.typed(cx).unwrap_or(match self.page {
+        let value = self.typed(cx).unwrap_or_else(|| match self.page {
             Font => pref.font,
+            PreferredContext => slider.min,
             Colour(i) => ((pref.colours.0[i] >> slider.shift()) & 255) as u16,
             _ => pref.spacing,
         });
@@ -98,6 +105,7 @@ impl Palette {
         };
         if (self.page == Font && (1..=256).contains(&value))
             || (self.page == LineSpacing && (50..=1000).contains(&value))
+            || (self.page == PreferredContext && value > 0)
             || (matches!(self.page, Colour(_)) && value <= 255)
         {
             self.set(value, cx);
@@ -149,6 +157,22 @@ impl Preview {
         match menu.page {
             Colour(_) => self.settings.colours = self.preview_colours(cx),
             Font => self.settings.font = n,
+            PreferredContext => {
+                if self
+                    .tx
+                    .send((
+                        live::CONTEXT_LIMIT,
+                        json!({"op":"preferred-context","thousands":n}),
+                    ))
+                    .is_err()
+                {
+                    self.error = Some("Server disconnected".into());
+                    return;
+                }
+                self.panel = None;
+                self.refocus(w, cx);
+                return;
+            }
             _ => self.settings.spacing = n,
         }
         if let Err(e) = self.settings.save() {
@@ -245,7 +269,13 @@ impl Preview {
             .gap(unit(4.))
             .px(unit(8.))
             .py(unit(4.))
-            .w(unit(if colour { 110. } else { 84. }))
+            .w(unit(if menu.page == PreferredContext {
+                128.
+            } else if colour {
+                110.
+            } else {
+                84.
+            }))
             .min_w_0()
             .rounded(unit(5.))
             .bg(rgb(BG))
@@ -260,6 +290,8 @@ impl Preview {
             )
             .child(div().text_color(rgb(DIM)).child(if colour {
                 ""
+            } else if menu.page == PreferredContext {
+                "k tokens"
             } else if menu.page == Font {
                 "px"
             } else {
@@ -269,7 +301,7 @@ impl Preview {
             .id("typography")
             .text_color(rgb(FG))
             .occlude()
-            .w(unit(if colour { 556. } else { 502. }))
+            .w(unit(if menu.page==PreferredContext {628.} else if colour { 556. } else { 502. }))
             .max_w(relative(0.96))
             .bg(rgb(0x252525))
             .rounded(unit(11.))
@@ -327,6 +359,9 @@ impl Preview {
                     .child(track)
                     .child(field),
             )
+            .when(menu.page==PreferredContext, |d|d.child(div().text_size(unit(13.)).text_color(rgb(DIM)).child(
+                typed.map_or_else(||"Enter a positive number of thousands.".to_owned(),|v|format!("Advisory · At {} tokens, aim below {} while keeping user messages and key facts.",u32::from(v)*900,u32::from(v)*1000/3))
+            )))
             .child(
                 div()
                     .flex()
@@ -337,6 +372,8 @@ impl Preview {
                     .child(if typed.is_none() {
                         if colour {
                             "Enter #RRGGBB"
+                        } else if menu.page==PreferredContext {
+                            "Enter a whole number"
                         } else if menu.page == Font {
                             "Enter 1–256 px"
                         } else {

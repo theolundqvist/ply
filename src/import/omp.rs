@@ -143,7 +143,7 @@ pub(super) fn files(
 
 pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Path>) -> Result<()> {
     let files = files(store, home, paseo, root)?;
-    if files.is_empty() {
+    if files.is_empty() && !store.paseo_only {
         store
             .report
             .error(root.unwrap_or(home).display(), "no OMP session files found");
@@ -161,11 +161,14 @@ pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Pa
                 continue;
             }
         };
-        if store.unchanged(&key, &signature)? {
+        let version = format!("usage:{signature}");
+        if store.unchanged(&key, &version)? {
             continue;
         }
         let before = store.report.errors.len();
-        let result = if file.extension().is_some_and(|x| x == "jsonl") {
+        let sessions = store.report.sessions;
+        let loose = file.extension().is_some_and(|x| x == "jsonl");
+        let result = if loose {
             fs::File::open(&file).map_err(Into::into).and_then(|f| {
                 store.parse(f.metadata()?.len() >= 4 << 20, |s| {
                     journal(s, &file, false, modified(&file), f)
@@ -183,9 +186,11 @@ pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Pa
                 return Err(e);
             }
             store.report.error(&key, e);
-        } else if before == store.report.errors.len() {
+        } else if before == store.report.errors.len()
+            && (!store.paseo_only || (loose && store.report.sessions > sessions))
+        {
             if stamp(&file).ok().as_ref() == Some(&signature) {
-                remember(&store.db, &key, &signature)?;
+                remember(&store.db, &key, &version)?;
             } else {
                 store
                     .report
@@ -194,6 +199,25 @@ pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Pa
         }
     }
     Ok(())
+}
+pub(super) fn member_path(file: &Path, member: &Path, raw: bool) -> Result<Option<PathBuf>> {
+    if raw {
+        return Ok(Some(file.with_extension("")));
+    }
+    if member.extension().is_none_or(|x| x != "jsonl") || !supported(member) {
+        return Ok(None);
+    }
+    if member
+        .components()
+        .any(|c| !matches!(c, Component::CurDir | Component::Normal(_)))
+    {
+        return Err(format!("invalid member path {}", member.display()).into());
+    }
+    Ok(Some(
+        file.parent()
+            .unwrap()
+            .join(member.strip_prefix(".").unwrap_or(member)),
+    ))
 }
 fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
     let raw = file
@@ -205,25 +229,13 @@ fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
     let mtime = modified(file);
     let large = file.metadata()?.len() >= 1 << 20;
     while let Some(member) = archive.next()? {
-        let path = if raw {
-            file.with_extension("")
-        } else {
-            if member.extension().is_none_or(|x| x != "jsonl") || !supported(&member) {
+        let path = match member_path(file, &member, raw) {
+            Ok(Some(path)) => path,
+            Ok(None) => continue,
+            Err(e) => {
+                store.report.error(file.display(), e);
                 continue;
             }
-            if member
-                .components()
-                .any(|c| !matches!(c, Component::CurDir | Component::Normal(_)))
-            {
-                store.report.error(
-                    file.display(),
-                    format!("invalid member path {}", member.display()),
-                );
-                continue;
-            }
-            file.parent()
-                .unwrap()
-                .join(member.strip_prefix(".").unwrap_or(&member))
         };
         found = true;
         let nested = !raw && path.parent() != file.parent();
@@ -333,6 +345,9 @@ pub(super) fn journal(
     let mut line = 0;
     let (header, mut slot) = header(&mut reader, &mut buf, &mut line)?;
     let external = text(&header, "id");
+    if store.paseo_only && store.owner("omp", external, path).is_none() {
+        return Ok(());
+    }
     let db = store
         .db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -448,6 +463,15 @@ pub(super) fn journal(
                 if !body.is_empty() || kind != "assistant" || data.get("attachments").is_some() {
                     session.event(&db, &key, kind, &body, &data, time)?;
                     recorded = true;
+                } else {
+                    session.event(
+                        &db,
+                        &format!("{key}:usage"),
+                        "import_usage",
+                        "",
+                        &data,
+                        time,
+                    )?;
                 }
                 for call in items
                     .iter()
@@ -471,6 +495,18 @@ pub(super) fn journal(
                         time,
                     )?;
                 }
+            }
+            "model_usage" if v["usage"].is_object() => {
+                let data = json!({"model":v["model"],"provider":v["provider"],
+                    "usage":v["usage"],"auxiliary":true});
+                session.event(
+                    &db,
+                    &format!("{key}:usage"),
+                    "import_usage",
+                    "",
+                    &data,
+                    time,
+                )?;
             }
             "session_init" => {
                 if session.title.is_empty() {

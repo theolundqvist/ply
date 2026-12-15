@@ -75,6 +75,7 @@ const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' 
                 CASE WHEN kind='user' AND json_extract(data,'$.sender') IS NOT NULL THEN
                     CASE WHEN json_extract(data,'$.sender') LIKE 'job:%' THEN 'Job'
                          WHEN json_extract(data,'$.sender') LIKE 'schedule:%' THEN 'Schedule'
+                         WHEN json_extract(data,'$.sender')='server' THEN 'Server'
                          ELSE coalesce((SELECT title FROM agents WHERE id=json_extract(events.data,'$.sender')), 'Agent')
                     END END sender,
                 CASE WHEN kind='assistant' THEN json_array_length(data,'$.calls') END calls,
@@ -124,8 +125,6 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
     reply["sessions"] = rows(
         &tx,
         "SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.updated,
-            (SELECT count(*) FROM inbox q JOIN events m ON m.seq=q.seq
-                WHERE q.agent=a.id AND q.state='pending' AND json_extract(m.data,'$.sender') IS NULL) queued,
             CASE WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
             CASE WHEN a.state='running' THEN coalesce((
                 SELECT CASE
@@ -158,6 +157,28 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
     let mut refresh_usage = directory;
     for (id, cursor) in opened.as_object().ok_or("expected open sessions")? {
         let cursor = cursor.as_i64().ok_or("invalid cursor")?;
+        let mut pending=tx.prepare_cached("SELECT substr(m.body,1,160),q.state FROM inbox q JOIN events m ON m.seq=q.seq
+            WHERE q.agent=? AND q.state IN ('pending','held') AND json_extract(m.data,'$.sender') IS NULL ORDER BY q.seq")?;
+        let mut queue = pending.query([id])?;
+        while let Some(row) = queue.next()? {
+            let text = row.get_ref(0)?.as_str()?;
+            let label = if row.get_ref(1)?.as_str()? == "held" {
+                "Paused"
+            } else {
+                "Queued"
+            };
+            let text = if text.trim().is_empty() {
+                "Attachment"
+            } else {
+                text.trim()
+            };
+            let line = Value::String(format!("{label} · {}", text.replace(['\n', '\r'], " ")));
+            if let Some(lines) = reply["queued"][id].as_array_mut() {
+                lines.push(line);
+            } else {
+                reply["queued"][id] = Value::Array(vec![line]);
+            }
+        }
         let events = if cursor == 0 && req["windowed"] == true {
             let mut page = transcript::page(&tx, id, &Value::Null)?;
             reply["older"][id] = page["older"].take();

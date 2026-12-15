@@ -190,7 +190,7 @@ impl Imports {
                     .text_right(),
             )
             .child(
-                quiet("Rescan")
+                quiet("Rescan  ⌘R")
                     .id("import-scan")
                     .when(self.editable(), |d| {
                         d.cursor_pointer()
@@ -228,7 +228,7 @@ impl Imports {
                     })),
             );
         }
-        let sessions = small("Sessions  ↗", SOFT)
+        let sessions = small("Sessions  ⌘S", SOFT)
             .id("import-sessions")
             .cursor_pointer()
             .hover(|d| d.text_color(rgb(FG)))
@@ -239,7 +239,7 @@ impl Imports {
         div()
             .child(title)
             .child(rule())
-            .child(tabs.child(space()).child(sessions))
+            .child(tabs.child(small("Tab", DIM)).child(space()).child(sessions))
             .child(rule())
     }
     fn errors(&self, cx: &Context<Preview>) -> Div {
@@ -260,9 +260,9 @@ impl Imports {
             )
             .child(
                 quiet(if self.error.is_some() || self.history {
-                    "Retry"
+                    "Retry  ⌘T"
                 } else {
-                    "Rescan"
+                    "Rescan  ⌘R"
                 })
                 .id("import-retry")
                 .cursor_pointer()
@@ -277,12 +277,15 @@ impl Imports {
         let compact = width < 820.;
         let sources = &self.status.sources;
         let total = self.sources().count();
-        let new = self.sources().map(Source::new_count).sum::<usize>();
-        let matched = self
-            .sources()
-            .filter(|s| s.id != "paseo")
-            .map(|s| s.matched)
-            .sum::<usize>();
+        let paseo = self.sources().find(|s| s.id == "paseo");
+        let (overlap, imported) = if paseo.is_some() {
+            self.sources()
+                .fold((0, 0), |(n, m), s| (n + s.overlap, m + s.overlap_imported))
+        } else {
+            (0, 0)
+        };
+        let new = self.sources().map(Source::new_count).sum::<usize>() - (overlap - imported);
+        let matched = self.sources().map(|s| s.matched).sum::<usize>() - imported;
         let max = sources
             .iter()
             .map(Source::new_count)
@@ -303,12 +306,7 @@ impl Imports {
                     .min_w_0()
                     .when(self.editable(), |d| {
                         d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
-                            let i = &mut v.imports;
-                            i.excluded.clear();
-                            if all {
-                                i.excluded
-                                    .extend(i.status.sources.iter().map(|s| s.id.clone()));
-                            }
+                            v.imports.toggle_all();
                             cx.notify();
                         }))
                     })
@@ -327,6 +325,7 @@ impl Imports {
             );
         let mut list = div()
             .id("import-sources")
+            .track_scroll(&self.source_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
@@ -380,12 +379,14 @@ impl Imports {
                 .child(
                     row()
                         .id(("import-source", index))
+                        .when(self.source_focus == Some(index), |d| d.bg(rgb(0x304536)))
                         .h(unit(54.))
                         .px(unit(12.))
                         .when(self.editable(), |d| {
                             d.cursor_pointer()
                                 .hover(|d| d.bg(rgb(0x2a2a2a)))
                                 .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.imports.source_focus = Some(index);
                                     v.imports.toggle(index);
                                     cx.notify();
                                 }))
@@ -399,10 +400,7 @@ impl Imports {
                                 inline()
                                     .w(unit(240.))
                                     .justify_end()
-                                    .when(n > 0, |d| d.child(meter))
-                                    .when(source.id == "paseo", |d| {
-                                        d.child(small("Metadata only", GOLD))
-                                    }),
+                                    .when(n > 0, |d| d.child(meter)),
                             )
                         })
                         .child(
@@ -415,11 +413,30 @@ impl Imports {
                 )
                 .child(rule().bg(rgb(0x303030)));
         }
-        if let Some(paseo) = self.sources().find(|s| s.id == "paseo") {
-            list = list.child(row().min_h(unit(54.)).gap(unit(10.)).px(unit(12.))
-                .child(small("Paseo", GOLD).font_weight(FontWeight::SEMIBOLD))
-                .child(div().flex_1().text_size(unit(13.)).text_color(rgb(TEXT)).child(format!(
-                    "Titles and workspaces will be added to {} matching sessions without creating duplicates.", number(paseo.matched)))));
+        if let Some(paseo) = paseo {
+            let mut note = String::new();
+            if overlap > 0 {
+                note = format!(
+                    "{} shared with other selected sources, counted once. ",
+                    number(overlap)
+                );
+            }
+            if paseo.missing > 0 {
+                note.push_str(&format!(
+                    "{} without a local transcript.",
+                    number(paseo.missing)
+                ));
+            }
+            if !note.is_empty() {
+                list = list.child(
+                    row()
+                        .min_h(unit(46.))
+                        .gap(unit(10.))
+                        .px(unit(12.))
+                        .child(small("Paseo", FG).font_weight(FontWeight::SEMIBOLD))
+                        .child(small(note, TEXT).flex_1()),
+                );
+            }
         }
         let summary = format!(
             "{} new session{}",
@@ -446,7 +463,7 @@ impl Imports {
                     .when(!all, |d| d.child(small(selection, DIM)))
             })
             .child(action(
-                "Import history",
+                "Import history  ⌘↵",
                 "history",
                 self.editable() && total > 0,
                 cx,
@@ -455,7 +472,7 @@ impl Imports {
             .child(col().h(unit(if compact { 93. } else { 83. })).flex_none().justify_center().gap(unit(4.))
                 .child(heading("Import session history"))
                 .child(div().text_color(rgb(TEXT)).text_size(unit(14.)).child(
-                    "Search titles and messages across models in Sessions. Importing history won’t pause live sessions.")))
+                    "↑↓ Navigate    ↵ Toggle source    ⌘A All / none    ·    History leaves running sessions alone.")))
             .child(header).child(rule()).child(list).child(rule()).child(footer)
     }
     fn session_row(
@@ -590,11 +607,12 @@ impl Imports {
                             })
                     }),
                 )
+                .child(small("← Switch", DIM).ml(unit(5.)))
         } else {
             inline().child(bold(title))
         };
         let body = if n == 0 {
-            "Click a step count to preview a conversation.".into()
+            "↑↓ Navigate    ↵ Select    → Preview".into()
         } else if width < 700. {
             format!("Pause {running} running  ·  Final sync for {n} selected")
         } else if running == 0 {
@@ -612,9 +630,9 @@ impl Imports {
         };
         let button = action(
             if n > 0 {
-                format!("Move {n} session{plural}")
+                format!("Move {n} session{plural}  ⌘↵")
             } else {
-                "Move sessions".into()
+                "Move sessions  ⌘↵".into()
             },
             "move",
             self.editable() && n > 0,
@@ -676,6 +694,9 @@ impl Imports {
             .gap(unit(12.))
             .child(heading("Move sessions"))
             .when(width >= 640., |d| d.child(small(counts, DIM)))
+            .when(width >= 840. && !self.selected.is_empty(), |d| {
+                d.child(small("↑↓ Navigate   ↵ Select   → Preview", DIM))
+            })
             .child(space())
             .child(search(input, cx).w(unit((width - 164.).min(308.))));
         let head = row()
@@ -752,7 +773,7 @@ impl Preview {
         let p = &reading.pane;
         if p.history.newer {
             head = head.child(
-                quiet("Latest ↓")
+                quiet("Latest  End")
                     .id("import-latest")
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(RULE)))
@@ -767,9 +788,9 @@ impl Preview {
         } else if p.history.older || p.history.error.is_some() {
             head = head.child(
                 quiet(if p.history.error.is_some() {
-                    "Retry"
+                    "Retry  ↵"
                 } else {
-                    "Load older"
+                    "Load older  ↵"
                 })
                 .id("import-older")
                 .cursor_pointer()

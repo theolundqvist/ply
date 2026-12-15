@@ -53,17 +53,11 @@ pub fn run(args: &[String]) -> Result<Value> {
         [p] if Path::new(p).exists() => ("all", Some(p)),
         [s, p] if known(s) => (s.as_str(), Some(p)),
         _ => {
-            return Err(
-                "usage: plywake import [omp|claude|codex|agy|agy2|paseo|all] [PATH]".into(),
-            );
+            return Err("usage: ply import [omp|claude|codex|agy|agy2|paseo|all] [PATH]".into());
         }
     };
     let path = path.map(fs::canonicalize).transpose()?;
-    let selected = if source == "all" {
-        SOURCES
-    } else {
-        &[source, "paseo"]
-    };
+    let selected = if source == "all" { SOURCES } else { &[source] };
     history(selected, path.as_deref(), false)
 }
 
@@ -74,25 +68,46 @@ fn history(selected: &[&str], path: Option<&Path>, desktop: bool) -> Result<Valu
     let mut store = Store::open()?;
     store.desktop = desktop;
     store.paseo(&paseo.join("agents"));
-    let metadata = selected.contains(&"paseo");
+    let paseo_selected = selected.contains(&"paseo");
+    let explicit = !desktop && selected.len() == 1 && !paseo_selected;
+    let include = |source: &'static str| {
+        selected.contains(&source)
+            || (paseo_selected
+                && store.meta.keys().any(|key| {
+                    key.split_once(':')
+                        .is_some_and(|(p, _)| p == catalog::provider(source))
+                }))
+    };
+    let providers: Vec<_> = ["omp", "claude", "codex", "agy", "agy2"]
+        .into_iter()
+        .filter(|s| include(s))
+        .collect();
     let mut result = json!({"omissions":std::mem::take(&mut store.report.errors)});
     if desktop {
         control::errors(&result["omissions"]);
     }
     let mut imported = 0;
-    let mut accounts = agy::accounts(&mut store, &home, path, selected)?;
-    for &source in ["omp", "claude", "codex", "agy", "agy2"]
-        .iter()
-        .filter(|s| selected.contains(s))
-    {
+    let mut accounts = if paseo_selected && providers.contains(&"agy") {
+        agy::accounts(&mut store, &home, path, SOURCES)?
+    } else {
+        agy::accounts(&mut store, &home, path, selected)?
+    };
+    for source in providers {
+        store.paseo_only = !selected.contains(&source);
         store.progress(source, 0, 0)?;
         match source {
             "omp" => omp::run(&mut store, &home, &paseo, path)?,
-            "claude" | "codex" => {
-                native::run(&mut store, source, &home, path, selected.len() <= 2)?
-            }
+            "claude" | "codex" => native::run(&mut store, source, &home, path, explicit)?,
             _ => {
-                if let Some(account) = accounts.remove(source) {
+                if let Some(mut account) = accounts.remove(source) {
+                    if store.paseo_only {
+                        account
+                            .items
+                            .retain(|id, _| store.meta.contains_key(&format!("agy:{id}")));
+                        if account.items.is_empty() {
+                            continue;
+                        }
+                    }
                     agy::run(&mut store, &home, source, account)?;
                 }
             }
@@ -104,7 +119,7 @@ fn history(selected: &[&str], path: Option<&Path>, desktop: bool) -> Result<Valu
         imported += report.sessions;
         result[source] = report.value();
     }
-    if metadata {
+    if paseo_selected || !desktop {
         store.apply_meta()?;
     }
     store.link()?;
@@ -251,6 +266,7 @@ struct Meta {
     cwd: String,
     created: Value,
     provider: String,
+    cost_usd: Option<f64>,
     key: String,
     handle: String,
     path: PathBuf,
@@ -260,7 +276,8 @@ struct Meta {
 }
 struct Store {
     db: Connection,
-    meta: HashMap<String, Arc<Meta>>,
+    meta: Arc<HashMap<String, Arc<Meta>>>,
+    paseo_only: bool,
     duplicates: HashSet<String>,
     report: Report,
     desktop: bool,
@@ -277,7 +294,8 @@ impl Store {
         db.execute_batch("PRAGMA temp_store=FILE")?;
         Ok(Self {
             db,
-            meta: HashMap::new(),
+            meta: Arc::default(),
+            paseo_only: false,
             duplicates: HashSet::new(),
             report: Report::default(),
             desktop: false,
@@ -291,14 +309,27 @@ impl Store {
         Self::new(db)
     }
 
+    fn owner(&self, source: &str, external: &str, path: &Path) -> Option<&Arc<Meta>> {
+        self.meta
+            .get(&format!("{source}:{external}"))
+            .or_else(|| self.meta.get(&format!("{source}:{}", path.display())))
+    }
+
     fn parse(&mut self, large: bool, load: impl FnOnce(&mut Store) -> Result<()>) -> Result<()> {
         if !large {
             return load(self);
         }
         // Keep decompression, parsing and branch reconstruction outside the daemon's writer lock.
         let mut scratch = Self::scratch()?;
+        if self.paseo_only {
+            scratch.meta = self.meta.clone();
+            scratch.paseo_only = true;
+        }
         load(&mut scratch)?;
         self.report.errors.append(&mut scratch.report.errors);
+        if scratch.report.sessions == 0 {
+            return Ok(());
+        }
         let (staged, source, external): (String, String, String) =
             scratch
                 .db
@@ -384,7 +415,7 @@ fn available(db: &Connection, agent: &str) -> Result<()> {
         )?
         .exists([agent])?
     {
-        return Err("Session already continued or active in Plywake".into());
+        return Err("Session already continued or active in Ply".into());
     }
     Ok(())
 }

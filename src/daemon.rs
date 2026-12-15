@@ -71,6 +71,14 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
         detail,
         Some(&json!({"seq":seq,"state":state})),
     )?;
+    if state == "interrupted"
+        && tx
+            .prepare("SELECT 1 FROM settings WHERE key='update_after'")?
+            .exists([])?
+    {
+        tx.commit()?;
+        return Ok(());
+    }
     let mut s =
         tx.prepare("DELETE FROM subscriptions WHERE target=? AND after_seq<? RETURNING owner")?;
     let owners = s
@@ -159,6 +167,33 @@ fn recover(c: &mut Connection) -> Result<()> {
         )?;
     }
     jobs::recover()?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(after) = tx
+        .query_row(
+            "DELETE FROM settings WHERE key='update_after' RETURNING CAST(value AS INTEGER)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        let mut stmt=tx.prepare("SELECT e.agent,max(e.seq) FROM events e JOIN agents a ON a.id=e.agent
+            WHERE e.seq>? AND e.kind='end' AND json_extract(e.data,'$.state')='interrupted' AND a.state='interrupted'
+            GROUP BY e.agent")?;
+        for row in stmt.query_map([after], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (id, seq) = row?;
+            enqueue(
+                &tx,
+                &id,
+                "The server updated during your turn. Continue from the latest user instructions. Check what finished before repeating any interrupted action.",
+                "steer",
+                &format!("update:{seq}"),
+                Some("server"),
+            )?;
+        }
+    }
+    tx.commit()?;
     let mut s = c.prepare("SELECT id FROM agents WHERE state='killing'")?;
     for id in s.query_map([], |r| r.get::<_, String>(0))? {
         agents::finish_kill(c, &id?)?;
@@ -181,8 +216,19 @@ fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Resu
     };
     match q["op"].as_str() {
         Some("hello") => Ok(
-            json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
+            json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
         ),
+        Some("preferred-context") => {
+            let value = q["thousands"]
+                .as_u64()
+                .filter(|n| (1..=65535).contains(n))
+                .ok_or("Expected a positive context preference in thousands of tokens")?;
+            c.execute(
+                "INSERT OR REPLACE INTO settings VALUES('preferred_context',?)",
+                [value.to_string()],
+            )?;
+            Ok(value.into())
+        }
         Some("workspace") => {
             if let Some(state) = q.get("state") {
                 let text = state.as_str().ok_or("expected workspace snapshot")?;

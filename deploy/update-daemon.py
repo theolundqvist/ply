@@ -52,22 +52,10 @@ def connected(pid):
         return json.loads(client.makefile('rb').readline()).get('ok', {}).get('protocol') == 1
 
 
-def wait_for_idle(db, lock):
-    # Hold the same locks as live imports and turn dispatch until the old server stops.
-    for _ in range(900):
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            pass
-        else:
-            db.execute('BEGIN IMMEDIATE')
-            if not db.execute("""SELECT EXISTS(SELECT 1 FROM agents WHERE state IN ('running','killing'))
-                                OR EXISTS(SELECT 1 FROM inbox WHERE state IN ('pending','running'))""").fetchone()[0]:
-                return
-            db.rollback()
-            fcntl.flock(lock, fcntl.LOCK_UN)
-        time.sleep(2)
-    raise SystemExit('Daemon busy for 30 min · retry when idle')
+def mark_upgrade(db):
+    db.execute("""INSERT OR REPLACE INTO settings(key,value)
+                  SELECT 'update_after',coalesce(max(seq),0) FROM events""")
+    db.commit()
 
 
 def install(binary, built, pid, original):
@@ -80,8 +68,10 @@ def install(binary, built, pid, original):
     try:
         run(*admin, 'install', '-m755', built, stage / 'new')
         with (state / 'import.lock').open('a') as lock, sqlite3.connect(state / 'sessions.db') as db:
-            print('Waiting for idle agents and imports…')
-            wait_for_idle(db, lock)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit('An import is committing. Run Update daemon after it finishes.')
             if (int(property_of_service('MainPID')) != pid or service_binary(pid) != binary
                     or not os.path.samestat(original, binary.stat()) or not connected(pid)):
                 raise SystemExit('Daemon changed · run Update daemon again')
@@ -89,8 +79,8 @@ def install(binary, built, pid, original):
             run(*admin, 'ln', binary, stage / 'previous')
             run(*admin, 'mv', '-T', stage / 'new', binary)
             try:
-                run(*service, 'restart', 'plywake.service')
-                db.rollback()
+                mark_upgrade(db)
+                run(*service, 'restart', 'plywake.service', timeout=120)
                 for _ in range(50):
                     try:
                         current = int(property_of_service('MainPID'))
@@ -102,7 +92,8 @@ def install(binary, built, pid, original):
                 raise RuntimeError('No response from new daemon')
             except Exception:
                 traceback.print_exc()
-                db.rollback()
+                db.execute("DELETE FROM settings WHERE key='update_after'")
+                db.commit()
                 run(*admin, 'mv', '-T', stage / 'previous', binary)
                 run(*service, 'restart', 'plywake.service')
                 raise SystemExit('Update failed · restored previous daemon')

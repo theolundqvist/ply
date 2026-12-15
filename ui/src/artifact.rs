@@ -279,6 +279,18 @@ impl Artifact {
                         } else {
                             width.min(PREVIEW_HEIGHT * ratio)
                         };
+                        if thumbnail {
+                            return card
+                                .w(gpui::px(preview_width + 2.))
+                                .max_w(gpui::relative(1.))
+                                .h(gpui::px(preview_width / ratio + 2.))
+                                .child(
+                                    img(image.clone())
+                                        .id(("media", id))
+                                        .size_full()
+                                        .object_fit(gpui::ObjectFit::Contain),
+                                );
+                        }
                         card.max_w(gpui::px(preview_width.max(160.) + 2.)).child(
                             div()
                                 .relative()

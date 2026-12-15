@@ -61,7 +61,12 @@ pub(super) fn run(
     path: Option<&Path>,
     explicit: bool,
 ) -> Result<()> {
-    let files = files(source, home, path, explicit, &mut store.report);
+    let mut files = files(source, home, path, explicit, &mut store.report);
+    if store.paseo_only {
+        files.retain(|path| {
+            identity(source, path).is_ok_and(|(id, _)| store.owner(source, &id, path).is_some())
+        });
+    }
     let total = files.len();
     if explicit && total == 0 {
         store.report.error(source, "No session journals found");
@@ -71,14 +76,15 @@ pub(super) fn run(
         let key = format!("{source}:{}", file.display());
         let result = (|| -> Result<()> {
             let signature = stamp(&file)?;
-            if !store.unchanged(&key, &signature)? {
+            let version = format!("usage:{signature}");
+            if !store.unchanged(&key, &version)? {
                 store.parse(file.metadata()?.len() >= 4 << 20, |s| {
                     journal(s, source, &file)
                 })?;
                 if stamp(&file)? != signature {
                     return Err("Journal changed during import; rescan to sync".into());
                 }
-                remember(&store.db, &key, &signature)?;
+                remember(&store.db, &key, &version)?;
             }
             Ok(())
         })();
@@ -203,6 +209,38 @@ pub(super) fn replacement(summary: &str, history: &Value, data: &mut Value) {
     }
 }
 
+fn codex_counts(u: &Value) -> Option<[u64; 4]> {
+    Some([
+        u["input_tokens"].as_u64()?,
+        u["cached_input_tokens"].as_u64().unwrap_or_default(),
+        u["output_tokens"].as_u64()?,
+        u["cache_write_input_tokens"].as_u64().unwrap_or_default(),
+    ])
+}
+
+fn codex_usage(info: &Value, previous: &mut Option<[u64; 4]>) -> Option<Value> {
+    let total = codex_counts(&info["total_token_usage"]);
+    // Rate-limit updates can repeat the last completed request.
+    if total.is_some() && total == *previous {
+        return None;
+    }
+    let prior = *previous;
+    if total.is_some() {
+        *previous = total;
+    }
+    let [input, cached, output, written] =
+        codex_counts(&info["last_token_usage"]).or_else(|| {
+            let mut delta = total?;
+            if let Some(prior) = prior {
+                for (count, before) in delta.iter_mut().zip(prior) {
+                    *count = count.checked_sub(before)?;
+                }
+            }
+            Some(delta)
+        })?;
+    Some(json!({"input":input,"cached":cached,"output":output,"cache_write":written}))
+}
+
 pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> Result<()> {
     let (id, header) = identity(source, path)?;
     let mut reader = BufReader::with_capacity(64 * 1024, fs::File::open(path)?);
@@ -226,6 +264,10 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
     let mut messages = 0;
     let mut boundary = false;
     let mut previous = None;
+    let mut codex_total = None;
+    if source == "codex" {
+        session.model = text(&header, "model").into();
+    }
     while let Some(v) = omp::next(&mut reader, &mut buf, &mut line)? {
         let time = timestamp(&tx, &v["timestamp"])?.unwrap_or(session.updated);
         session.updated = session.updated.max(time);
@@ -258,6 +300,13 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
             .or_else(|| msg["thread_name"].as_str())
         {
             session.title = name.into();
+        }
+        if source == "codex" && typ == "event_msg" && msg["type"] == "token_count" {
+            if let Some(usage) = codex_usage(&msg["info"], &mut codex_total) {
+                let data = json!({"model":session.model,"usage":usage});
+                session.event(&tx, &key, "import_usage", "", &data, time)?;
+            }
+            continue;
         }
         let mut data = json!({"source":source});
         for field in [
@@ -339,6 +388,15 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
             session.event(&tx, &key, role, &body, &data, time)?;
             previous = Some((line, None));
             messages += 1;
+        } else if source == "claude" && role == "assistant" && data["usage"].is_object() {
+            session.event(
+                &tx,
+                &format!("{key}:usage"),
+                "import_usage",
+                "",
+                &data,
+                time,
+            )?;
         }
         for (i, part) in msg["content"].as_array().into_iter().flatten().enumerate() {
             let sub = format!("{key}:{i}");

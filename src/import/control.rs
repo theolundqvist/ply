@@ -63,7 +63,8 @@ fn selection(req: &Value, key: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-const CONTINUE: &str = "Moved to Plywake, continue.";
+const CONTINUE: &str = "Moved to Ply, continue.";
+const LEGACY_CONTINUE: &str = "Moved to Plywake, continue.";
 
 fn paseo_id(key: &str) -> Option<&str> {
     key.strip_prefix("move:paseo:")?
@@ -73,9 +74,9 @@ fn paseo_id(key: &str) -> Option<&str> {
 
 const PEERS: &str = "Identify the agents actively talking to you, including any active coordinator \
     and subagents. Verify recipients first. Tell each to stop messaging the old Paseo session \
-    and use the Plywake command below for future updates, even if they stay in Paseo. \
+    and use the Ply command below for future updates, even if they stay in Paseo. \
     Use `paseo send --behavior queue --no-wait PEER_ID 'notice'` for Paseo peers or \
-    `plywake agent send PEER_ID -- 'notice'` for Plywake peers. Do not broadcast, interrupt, \
+    `plywake agent send PEER_ID -- 'notice'` for Ply peers. Do not broadcast, interrupt, \
     close sessions or change automation.";
 
 pub(crate) fn handoff(
@@ -87,7 +88,7 @@ pub(crate) fn handoff(
     let Some(id) = paseo_id(key) else {
         return Ok(None);
     };
-    if body != CONTINUE
+    if !matches!(body, CONTINUE | LEGACY_CONTINUE)
         || !db
             .prepare("SELECT 1 FROM import_moves WHERE agent=? AND key=? AND acked=0")?
             .exists((agent, key))?
@@ -95,7 +96,7 @@ pub(crate) fn handoff(
         return Ok(None);
     }
     Ok(Some(format!(
-        "You moved from Paseo {id} to Plywake. You now own the task. Plywake is asking the old \
+        "You moved from Paseo {id} to Ply. You now own the task. Ply is asking the old \
          session to forward follow-ups and notify active collaborators. Check its report and \
          cover only missed contacts; do not duplicate notices or message the old session. \
          For any gaps: {PEERS} Reply address on this host: `plywake agent send {agent} -- 'message'`. \
@@ -118,7 +119,7 @@ pub(crate) fn notify_source(db: &Connection, agent: &str, seq: i64) -> Result<()
         return Ok(());
     };
     let notice = format!(
-        "Live handoff: this Paseo session {id} moved to Plywake {agent}. Do not resume the task \
+        "Live handoff: this Paseo session {id} moved to Ply {agent}. Do not resume the task \
          here. Forward any pending or future follow-ups to the new agent, preserving the sender \
          and context, and redirect each sender there. {PEERS} Use this command on this host: \
          `plywake agent send {agent} -- 'message'`. Send a brief handoff report there with \
@@ -131,7 +132,7 @@ pub(crate) fn notify_source(db: &Connection, agent: &str, seq: i64) -> Result<()
             db,
             agent,
             "user",
-            "Plywake could not confirm delivery to the old Paseo session. Forwarding is unconfirmed. \
+            "Ply could not confirm delivery to the old Paseo session. Forwarding is unconfirmed. \
              Tell the user, check for existing notices and redirect active collaborators yourself.",
             None,
         )?;
@@ -158,8 +159,8 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
         let keys = selection(req, "ids")?;
         db.execute("UPDATE import_moves SET acked=1 WHERE key IN (SELECT value FROM json_each(?))
             AND EXISTS(SELECT 1 FROM events e WHERE e.key=import_moves.key AND e.agent=import_moves.agent
-                AND e.kind='user' AND (e.body=? OR json_extract(e.data,'$.paseoHandoff')=1))",
-            params![serde_json::to_string(&keys)?, CONTINUE])?;
+                AND e.kind='user' AND (e.body IN (?,?) OR json_extract(e.data,'$.paseoHandoff')=1))",
+            params![serde_json::to_string(&keys)?, CONTINUE,LEGACY_CONTINUE])?;
     }
     let mut state = STATE.lock().unwrap();
     let job = match action {
@@ -210,11 +211,11 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
         .into();
         state.errors.clear();
         if let Err(e) = thread::Builder::new().name("import".into()).spawn(move || {
-            let outcome = std::panic::catch_unwind(|| worker(&action, &ids, index.as_deref()));
+            let outcome = std::panic::catch_unwind(|| worker(&action, &ids, index));
             let mut state = STATE.lock().unwrap();
             match outcome {
                 Ok(Ok((new, message))) => {
-                    state.index = Some(Arc::new(new));
+                    state.index = Some(new);
                     state.progress = message;
                 }
                 other => {
@@ -253,8 +254,10 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
     if state.job != "move" {
         status["moved"] = crate::agents::rows(
             db,
-            "SELECT m.agent,a.title,a.cwd,m.key FROM import_moves m JOIN agents a ON a.id=m.agent WHERE m.acked=0 ORDER BY m.rowid",
-            [],
+            "SELECT m.agent,a.title,a.cwd,m.key,coalesce(json_extract(r.request,'$[2][2]'),?1) AS message
+             FROM import_moves m JOIN agents a ON a.id=m.agent LEFT JOIN receipts r ON r.key=m.key
+             WHERE m.acked=0 ORDER BY m.rowid",
+            [CONTINUE],
         )?;
     }
     drop(state);
@@ -265,7 +268,7 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
     Ok(status)
 }
 
-fn worker(action: &str, ids: &[String], index: Option<&Index>) -> Result<(Index, String)> {
+fn worker(action: &str, ids: &[String], index: Option<Arc<Index>>) -> Result<(Arc<Index>, String)> {
     let message = match action {
         "history" => {
             let selected: Vec<_> = ids.iter().map(String::as_str).collect();
@@ -277,9 +280,11 @@ fn worker(action: &str, ids: &[String], index: Option<&Index>) -> Result<(Index,
             let mut dest = Store::open()?;
             let (_, paseo) = roots(None)?;
             dest.paseo(&paseo.join("agents"));
+            let mut current = index.unwrap();
+            let index = Arc::make_mut(&mut current);
             let mut moved = 0;
             for (n, id) in ids.iter().enumerate() {
-                let item = &index.unwrap().items[id];
+                let item = &index.items[id];
                 progress(format!(
                     "Moving {} of {} · {}",
                     n + 1,
@@ -288,22 +293,42 @@ fn worker(action: &str, ids: &[String], index: Option<&Index>) -> Result<(Index,
                 ));
                 space()?;
                 match migrate(&dest, item) {
-                    Ok(()) => moved += 1,
+                    Ok(()) => {
+                        moved += 1;
+                        if !item.imported {
+                            for row in &mut index.sources {
+                                let own = row["id"] == item.source;
+                                if own || (item.owner.is_some() && row["id"] == "paseo") {
+                                    row["matched"] = (row["matched"].as_u64().unwrap() + 1).into();
+                                    if own && item.owner.is_some() {
+                                        row["overlap_imported"] =
+                                            (row["overlap_imported"].as_u64().unwrap_or_default()
+                                                + 1)
+                                            .into();
+                                    }
+                                }
+                            }
+                        }
+                        index.items.remove(id);
+                    }
                     Err(e) => error(format!("{}: {e}", item.title)),
                 }
             }
             dest.link()?;
-            format!("Moved {moved} of {} sessions", ids.len())
+            index
+                .sessions
+                .retain(|row| index.items.contains_key(text(row, "id")));
+            return Ok((current, format!("Moved {moved} of {} sessions", ids.len())));
         }
         _ => "Scanned just now".into(),
     };
-    Ok((catalog::scan()?, message))
+    Ok((Arc::new(catalog::scan()?), message))
 }
 
 pub(super) fn stage(item: &Item) -> Result<(Connection, String)> {
     let mut store = Store::scratch()?;
     if let Some(m) = &item.owner {
-        store.meta.insert(m.key.clone(), m.clone());
+        Arc::make_mut(&mut store.meta).insert(m.key.clone(), m.clone());
     }
     match item.source {
         "omp" => omp::journal(
@@ -379,7 +404,26 @@ pub(super) fn signature(item: &Item) -> Result<String> {
         if current.running {
             return Err("Antigravity still reports activity".into());
         }
-        agy::signature(current)
+        // ACP updates SQLite bookkeeping during replay. Compare the append-only step tail instead.
+        use sha2::{Digest, Sha256};
+        let db = Connection::open_with_flags(
+            agy::journal_path(&item.path, &item.external),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(db.query_row(
+            "SELECT idx,status,step_payload FROM steps ORDER BY idx DESC LIMIT 1",
+            [],
+            |row| {
+                let payload = row.get_ref(2)?.as_bytes_or_null()?.unwrap_or_default();
+                Ok(format!(
+                    "{:?}:{}:{}:{:x}",
+                    current.steps,
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    Sha256::digest(payload)
+                ))
+            },
+        )?)
     } else {
         stamp(&item.path)
     }
@@ -414,8 +458,34 @@ fn migrate(dest: &Store, item: &Item) -> Result<()> {
     {
         return Err("Source ownership changed. Rescan before moving.".into());
     }
+    if source == "agy" {
+        let path = agy::journal_path(&item.path, &item.external);
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if !db.prepare("SELECT 1 FROM steps LIMIT 1")?.exists([])? {
+            return Err("No transcript to move".into());
+        }
+    }
     let Some(owner) = owner else {
-        if item.running {
+        if source == "agy" {
+            let other = if item.source == "agy" { "agy2" } else { "agy" };
+            let root = item.path.with_file_name(if other == "agy2" {
+                "antigravity-cli-2"
+            } else {
+                "antigravity-cli"
+            });
+            if root.join("conversation_summaries.db").is_file()
+                && agy::journal_path(&root, &item.external)
+                    == agy::journal_path(&item.path, &item.external)
+                && agy::one(&root, &item.external)?.items[&item.external].running
+            {
+                let mut live = item.clone();
+                live.path = root;
+                live.source = other;
+                agy::pause(&live.path, &live.external)?;
+                return finish_move(dest, &live, existing.as_deref(), None);
+            }
+            agy::pause(&item.path, &item.external)?;
+        } else if item.running {
             return Err("Pause the source first and rescan".into());
         }
         return finish_move(dest, item, existing.as_deref(), None);
@@ -425,13 +495,7 @@ fn migrate(dest: &Store, item: &Item) -> Result<()> {
     let paused = if let Some(stamp) = idle {
         stamp
     } else {
-        if source == "agy" {
-            let path = agy::journal_path(&item.path, &item.external);
-            let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            if !db.prepare("SELECT 1 FROM steps LIMIT 1")?.exists([])? {
-                return Err("No transcript to move".into());
-            }
-        } else {
+        if source != "agy" {
             // Validate the full journal and its referenced blobs before interrupting the source.
             drop(stage(item)?);
         }
@@ -452,9 +516,43 @@ fn finish_move(
     existing: Option<&str>,
     paused: Option<String>,
 ) -> Result<()> {
+    let source = provider(item.source);
     let version = signature(item)?;
-    if paused.is_none() && version != item.version {
+    if paused.is_none() && source != "agy" && version != item.version {
         return Err("Session changed after scanning. Rescan before moving.".into());
+    }
+    let cached = if let Some(id) = existing.filter(|_| item.owner.is_none()) {
+        let (key, stamp) = match source {
+            "agy" => (
+                format!("agy:{}:{}", item.path.display(), item.external),
+                agy::signature(&agy::one(&item.path, &item.external)?.items[&item.external])?,
+            ),
+            "omp" => (
+                item.path.to_string_lossy().into_owned(),
+                format!("usage:{version}"),
+            ),
+            _ => (
+                format!("{source}:{}", item.path.display()),
+                format!("usage:{version}"),
+            ),
+        };
+        dest.db
+            .prepare_cached(
+                "SELECT 1 FROM import_files WHERE path=? AND stamp=? AND EXISTS(
+             SELECT 1 FROM events WHERE agent=? AND kind IN ('user','assistant','tool_call'))",
+            )?
+            .exists((key, stamp, id))?
+    } else {
+        false
+    };
+    if cached {
+        let id = existing.unwrap();
+        let mut db = crate::db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        available(&tx, id)?;
+        claim(&tx, "", id, item, &version)?;
+        tx.commit()?;
+        return Ok(());
     }
     let (mut stage, staged) = stage(item)?;
     if signature(item)? != version {
@@ -494,7 +592,7 @@ pub(super) fn publish(
         )?
         .exists([agent])?
     {
-        return Err("Session is already active in Plywake".into());
+        return Err("Session is already active in Ply".into());
     }
     tx.execute("INSERT INTO ply.agents(id,title,title_source,cwd,model,effort,source,external_id,created,updated)
         SELECT ?1,title,title_source,cwd,model,effort,source,external_id,created,updated FROM main.agents WHERE id=?2
@@ -520,46 +618,51 @@ pub(super) fn publish(
         [agent],
     )?;
     if let Some((item, version)) = movement {
-        if provider(item.source) == "agy"
-            && (item.source != "agy2"
-                || !agy::journal_path(&item.path, &item.external).starts_with(&item.path))
-        {
-            let profile = item.source;
-            if profile == "agy2" {
-                tx.execute(
-                    "UPDATE ply.agents SET model='agy2/gemini-4-neon' WHERE id=? AND model='neon'",
-                    [agent],
-                )?;
-            }
-            // The Paseo relay still writes to the original Antigravity conversation.
-            if item.owner.is_none() {
-                tx.execute(
-                    "INSERT INTO ply.events(agent,kind,body,time,data)
-                    SELECT id,'session',external_id,?2,json_object('profile',?3,'imported',json('true'))
-                    FROM ply.agents WHERE id=?1 AND (model='neon' OR model='agy2/gemini-4-neon')",
-                    params![agent, crate::now(), profile],
-                )?;
-            }
-        }
-        let key = match &item.owner {
-            Some(owner) => {
-                let id = owner.id.as_str();
-                let safe = id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-                format!("move:paseo:{}:{}", if safe { id } else { "" }, crate::id())
-            }
-            None => format!("move:{}", crate::id()),
-        };
-        tx.execute(
-            "INSERT INTO ply.import_moves(agent,key) VALUES(?,?)",
-            params![agent, key],
-        )?;
-        if signature(item)? != version {
-            return Err("Source changed during final sync. Rescan and retry.".into());
-        }
+        claim(&tx, "ply.", agent, item, version)?;
     }
     space()?;
     tx.commit()?;
     Ok(count as u64)
+}
+
+fn claim(tx: &Connection, schema: &str, agent: &str, item: &Item, version: &str) -> Result<()> {
+    if provider(item.source) == "agy"
+        && (item.source != "agy2"
+            || !agy::journal_path(&item.path, &item.external).starts_with(&item.path))
+    {
+        let profile = item.source;
+        if profile == "agy2" {
+            tx.execute(
+                    &format!("UPDATE {schema}agents SET model='agy2/gemini-4-neon' WHERE id=? AND model='neon'"),
+                    [agent],
+                )?;
+        }
+        // The Paseo relay still writes to the original Antigravity conversation.
+        if item.owner.is_none() {
+            tx.execute(
+                    &format!("INSERT INTO {schema}events(agent,kind,body,time,data)
+                    SELECT id,'session',external_id,?2,json_object('profile',?3,'imported',json('true'))
+                    FROM {schema}agents WHERE id=?1 AND (model='neon' OR model='agy2/gemini-4-neon')"),
+                    params![agent, crate::now(), profile],
+                )?;
+        }
+    }
+    let key = match &item.owner {
+        Some(owner) => {
+            let id = owner.id.as_str();
+            let safe = id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            format!("move:paseo:{}:{}", if safe { id } else { "" }, crate::id())
+        }
+        None => format!("move:{}", crate::id()),
+    };
+    tx.execute(
+        &format!("INSERT INTO {schema}import_moves(agent,key) VALUES(?,?)"),
+        params![agent, key],
+    )?;
+    if signature(item)? != version {
+        return Err("Source changed during final sync. Rescan and retry.".into());
+    }
+    Ok(())
 }

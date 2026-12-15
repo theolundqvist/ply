@@ -124,7 +124,7 @@ struct Pane {
     resolved_effort: Option<String>,
     state: String,
     activity: String,
-    queued: u64,
+    queued: Vec<SharedString>,
     smooth: Option<std::time::Instant>,
     following: bool,
     expanded: std::collections::BTreeSet<i64>,
@@ -265,6 +265,33 @@ impl Pane {
                     .inset_0(),
                 )
             })
+            .when(!self.queued.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id(("queued", id))
+                        .flex_none()
+                        .max_h(unit(116.))
+                        .overflow_y_scroll()
+                        .px(unit(14.))
+                        .py(unit(4.))
+                        .text_size(unit(14.))
+                        .text_color(rgb(FG))
+                        .opacity(0.65)
+                        .children(self.queued.iter().map(|message| {
+                            div().flex().justify_end().child(
+                                div()
+                                    .max_w(relative(0.85))
+                                    .truncate()
+                                    .rounded(unit(8.))
+                                    .bg(rgb(0x343434))
+                                    .px(unit(10.))
+                                    .py(unit(3.))
+                                    .mb(unit(3.))
+                                    .child(message.clone()),
+                            )
+                        })),
+                )
+            })
             .children(self.outbox.status(id, cx))
             .child(input)
     }
@@ -331,6 +358,7 @@ struct Preview {
     strip: ScrollHandle,
     tx: std::sync::mpsc::Sender<remote::Request>,
     online: bool,
+    preferred_context: u16,
     polling: bool,
     initial: bool,
     refocus_needed: bool,
@@ -364,6 +392,7 @@ impl Preview {
         let view = Self {
             tx,
             online: false,
+            preferred_context: 300,
             polling: false,
             initial: true,
             workspace: Default::default(),
@@ -630,6 +659,16 @@ impl Preview {
         } else if terminal {
             self.terminal_key(id, stroke);
             return true;
+        } else if m.control
+            && !m.platform
+            && !m.shift
+            && !m.alt
+            && key == "c"
+            && self.panes[&id].state == "running"
+            && (cfg!(target_os = "macos")
+                || self.panes[&id].input.read(cx).selection().0.is_empty())
+        {
+            Stop
         } else if m.control && matches!(key, "u" | "d") {
             Jump(key == "d")
         } else if !cmd

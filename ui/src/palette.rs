@@ -95,6 +95,7 @@ impl Preview {
                 .to_owned()
                 .into(),
             Font => self.settings.font.to_string().into(),
+            PreferredContext => self.preferred_context.to_string().into(),
             Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
             LineSpacing => format!("{:.2}", self.settings.spacing as f32 / 100.).into(),
             Title => p.title.clone(),
@@ -275,6 +276,11 @@ impl Preview {
                         p.working_directory(t).to_owned(),
                         Folder,
                     ),
+                    (
+                        PreferredContext.title(),
+                        format!("{}k tokens", self.preferred_context),
+                        PreferredContext,
+                    ),
                     (Font.title(), format!("{} px", pref.font), Font),
                     (Colours.title(), "Customise".into(), Colours),
                     (
@@ -300,7 +306,7 @@ impl Preview {
                     return out;
                 }
             }
-            Grid | Model | DefaultModel | Font | LineSpacing | Colour(_) => {}
+            Grid | Model | DefaultModel | Font | LineSpacing | PreferredContext | Colour(_) => {}
             Colours => {
                 for (i, &name) in colours::NAMES.iter().enumerate() {
                     out.push(Entry::new(
@@ -646,6 +652,7 @@ impl Preview {
         [
             DefaultModel,
             DefaultEffort,
+            PreferredContext,
             Folder,
             Font,
             LineSpacing,

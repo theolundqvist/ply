@@ -8,6 +8,7 @@ pub(super) struct Meter {
     pub(super) writes_by_ttl: Value,
     totals: [Option<u64>; 5],
     window: Option<u64>,
+    pub(super) preferred: u64,
     route_cost: Value,
     model: String,
     cost: Option<f64>,
@@ -34,6 +35,11 @@ pub(super) fn catalog(model: &str) -> Option<(u64, &'static str)> {
 }
 
 impl Meter {
+    pub(super) fn near_limit(&self) -> bool {
+        self.last["input"]
+            .as_u64()
+            .is_some_and(|n| n >= self.preferred * 9 / 10)
+    }
     pub fn new(db: &rusqlite::Connection, model: &str) -> crate::Result<Self> {
         let rates = match fs::read(home().join("pricing.json")) {
             Ok(bytes) => {
@@ -59,8 +65,10 @@ impl Meter {
                 route_cost = entry["cost"].take();
             }
         }
+        let preferred = u64::from(super::preferred_context(db)?) * 1000;
         Ok(Self {
             window,
+            preferred: preferred.min(window.unwrap_or(u64::MAX)),
             model: model.into(),
             route_cost,
             rates,
@@ -178,6 +186,10 @@ impl Meter {
         let mut report = json!({"model":model, "last":self.last, "total":totals, "steps":self.steps,
             "elapsed_ms":now().saturating_sub(self.started),"context_window":self.window,
             "remaining_at_last_request":self.remaining()});
+        report["preferred_max_context"] = self.preferred.into();
+        if self.near_limit() {
+            report["context_reminder"]=format!("Compact redundant history toward <{} tokens. Keep all user messages, objectives, key facts and open work.",self.preferred/3).into();
+        }
         if let Some(price) = self.cache_price() {
             report["cache_price"] = price.into();
         }

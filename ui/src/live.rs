@@ -7,6 +7,7 @@ pub const JOBS: usize = usize::MAX - 2;
 pub const SESSIONS: usize = usize::MAX - 7;
 pub const QUOTA: usize = usize::MAX - 8;
 pub const CATALOG: usize = usize::MAX - 6;
+pub const CONTEXT_LIMIT: usize = usize::MAX - 12;
 pub fn rows(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
@@ -168,7 +169,7 @@ impl Pane {
             input: cx.new(TextInput::composer),
             state: "idle".into(),
             activity: String::new(),
-            queued: 0,
+            queued: Vec::new(),
             smooth: None,
             following: true,
             expanded: Default::default(),
@@ -291,6 +292,9 @@ impl Preview {
             Update::Connected(mut info) => {
                 self.online = true;
                 self.error = None;
+                if let Some(n) = info["preferred_context"].as_u64() {
+                    self.preferred_context = n as u16;
+                }
                 self.models.extend(info["models"].take());
                 self.filter_models(cx);
                 if self.workspace.loaded {
@@ -355,6 +359,12 @@ impl Preview {
                     return;
                 }
                 let data = &mut reply["ok"];
+                if id == CONTEXT_LIMIT {
+                    if let Some(n) = data.as_u64() {
+                        self.preferred_context = n as u16;
+                    }
+                    return;
+                }
                 if id == QUOTA {
                     if data.is_object() {
                         self.quota.data = data.take();
@@ -439,7 +449,18 @@ impl Preview {
                         p.state = s(&row["state"]).into();
                         p.started = row["started"].as_u64();
                         p.activity = s(&row["activity"]).into();
-                        p.queued = row["queued"].as_u64().unwrap_or_default();
+                        let waiting = rows(&data["queued"][&p.agent]);
+                        if !p
+                            .queued
+                            .iter()
+                            .map(SharedString::as_str)
+                            .eq(waiting.iter().map(s))
+                        {
+                            p.queued = waiting
+                                .iter()
+                                .map(|v| SharedString::from(s(v).to_owned()))
+                                .collect();
+                        }
                         p.parent = row["parent"].is_string();
                         if p.agent_cwd.as_deref() != row["cwd"].as_str() {
                             p.agent_cwd = row["cwd"].as_str().map(str::to_owned);

@@ -16,7 +16,7 @@ pub(super) fn provider(source: &'static str) -> &'static str {
     if source == "agy2" { "agy" } else { source }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Item {
     pub source: &'static str,
     pub external: String,
@@ -30,6 +30,7 @@ pub(super) struct Item {
     pub model: String,
     pub steps: i64,
     pub version: String,
+    pub imported: bool,
 }
 
 impl Item {
@@ -54,7 +55,7 @@ impl Item {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Index {
     pub sources: Vec<Value>,
     pub sessions: Vec<Value>,
@@ -190,25 +191,44 @@ pub(super) fn scan() -> Result<Index> {
         }
     }
     for &source in SOURCES {
-        let (detail, found, matched) = if source == "paseo" {
-            let count = store.meta.iter().filter(|(k, m)| **k == m.key).count();
-            ("Session titles and workspaces", count, scan.matched.len())
+        let owned = scan.known.get("paseo");
+        let ids = scan.known.get(source);
+        let missing = if source == "paseo" {
+            store
+                .meta
+                .iter()
+                .filter(|(k, m)| **k == m.key && !scan.matched.contains(&m.id))
+                .count()
         } else {
-            let Some(ids) = scan.known.get(source) else {
-                continue;
-            };
-            let detail = match source {
-                "omp" => "Claude, Codex and Gemini",
-                "claude" => "Local projects and subagents",
-                "codex" => "Sessions and archives",
-                "agy" => "AGY",
-                _ => "AGY2",
-            };
-            (detail, ids.len(), ids.intersection(&scan.existing).count())
+            0
         };
-        if found > 0 {
-            scan.index.sources.push(json!({"id":source,"name":name(source),"detail":detail,"found":found,"matched":matched}));
+        if ids.is_none() && missing == 0 {
+            continue;
         }
+        let detail = match source {
+            "omp" => "Claude, Codex and Gemini",
+            "claude" => "Local projects and subagents",
+            "codex" => "Sessions and archives",
+            "agy" => "AGY",
+            "agy2" => "AGY2",
+            _ => "Chats and workspaces",
+        };
+        let found = ids.map_or(0, HashSet::len);
+        let matched = ids.map_or(0, |s| s.intersection(&scan.existing).count());
+        let mut row = json!({"id":source,"name":name(source),"detail":detail,"found":found,"matched":matched});
+        if source == "paseo" {
+            row["missing"] = missing.into();
+        } else if let (Some(ids), Some(owned)) = (ids, owned) {
+            let mut overlap = 0;
+            let mut imported = 0;
+            for key in ids.intersection(owned) {
+                overlap += 1;
+                imported += usize::from(scan.existing.contains(key));
+            }
+            row["overlap"] = overlap.into();
+            row["overlap_imported"] = imported.into();
+        }
+        scan.index.sources.push(row);
     }
     let mut sessions: Vec<_> = scan.index.items.values().collect();
     sessions.sort_by(|a, b| {
@@ -229,9 +249,11 @@ impl Scan {
             .entry(item.source)
             .or_default()
             .insert(key.clone());
+        item.imported = self.existing.contains(&key);
         let path_key = format!("{}:{}", provider(item.source), item.path.display());
-        let meta = store.meta.get(&key).or_else(|| store.meta.get(&path_key));
+        let meta = store.owner(provider(item.source), &item.external, &item.path);
         if let Some(m) = meta {
+            self.known.entry("paseo").or_default().insert(key.clone());
             self.matched.insert(m.id.clone());
             if m.archived {
                 return false;
@@ -270,7 +292,7 @@ impl Scan {
     }
 
     fn add(&mut self, mut item: Item) {
-        if item.running && item.owner.is_none() {
+        if item.running && item.owner.is_none() && provider(item.source) != "agy" {
             item.blocked = Some(format!(
                 "Pause this session in {} first, then rescan",
                 name(item.source)
@@ -313,23 +335,39 @@ impl Scan {
                     let api = archive::Api::load()?;
                     let raw = filename.contains(".jsonl.");
                     let mut bundle = api.open(file, raw)?;
-                    while let Some(path) = bundle.next()? {
-                        if raw
-                            || (path.extension().is_some_and(|s| s == "jsonl")
-                                && omp::supported(&path))
-                        {
-                            let (v, _) = omp::header(
-                                &mut BufReader::new(&mut bundle),
-                                &mut Vec::new(),
-                                &mut 0,
-                            )?;
-                            item.external = text(&v, "id").into();
-                            break;
-                        }
+                    let mut found = false;
+                    while let Some(member) = bundle.next()? {
+                        let Some(path) = omp::member_path(file, &member, raw)? else {
+                            continue;
+                        };
+                        let (v, _) =
+                            omp::header(&mut BufReader::new(&mut bundle), &mut Vec::new(), &mut 0)?;
+                        let mut journal = Item {
+                            source,
+                            path,
+                            external: text(&v, "id").into(),
+                            ..Item::default()
+                        };
+                        self.register(store, &mut journal, false);
+                        found = true;
                     }
-                    if item.external.is_empty() {
+                    if !found {
                         return Err("Archive has no session journal".into());
                     }
+                    return Ok(());
+                }
+                if let Some(stem) = [
+                    ".tar.zst",
+                    ".tar.gz",
+                    ".tar",
+                    ".tgz",
+                    ".jsonl.zst",
+                    ".jsonl.gz",
+                ]
+                .into_iter()
+                .find_map(|ext| filename.strip_suffix(ext))
+                {
+                    item.path = file.with_file_name(format!("{stem}.jsonl"));
                 }
                 self.register(store, &mut item, false);
                 return Ok(());

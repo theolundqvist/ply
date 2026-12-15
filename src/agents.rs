@@ -401,7 +401,7 @@ fn kill(c: &Connection, id: &str) -> Result<Vec<String>> {
             (now(), target),
         )?;
         c.execute(
-            "UPDATE inbox SET state='cancelled' WHERE agent=? AND state='pending'",
+            "UPDATE inbox SET state='cancelled' WHERE agent=? AND state IN ('pending','held')",
             [target],
         )?;
         c.execute(
@@ -560,6 +560,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         }
         "stop" => {
             let id = target()?;
+            c.execute("UPDATE inbox SET state='held' WHERE agent=?1 AND state='pending' AND EXISTS(SELECT 1 FROM agents WHERE id=?1 AND state='running')",[&id])?;
             interrupt = Some(id.clone());
             json!({"stopping":id})
         }
@@ -570,6 +571,10 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         "resume" => {
             let id = target()?;
             if c.execute("UPDATE agents SET state='idle',updated=? WHERE id=? AND state IN ('killed','error','interrupted') AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=? AND state='running')",params![now(),id,id])?==0{return Err("not stopped or cleanup still running".into())}
+            c.execute(
+                "UPDATE inbox SET state='pending' WHERE agent=? AND state='held'",
+                [&id],
+            )?;
             json!({"id":id})
         }
         "detach" => {

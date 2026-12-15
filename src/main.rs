@@ -169,6 +169,12 @@ fn deliver(
         params![agent, body, encoded, t, key],
     )?;
     let seq = c.last_insert_rowid();
+    if data["sender"].is_null() {
+        c.execute(
+            "UPDATE inbox SET state='pending' WHERE agent=? AND state='held'",
+            [agent],
+        )?;
+    }
     c.execute(
         "INSERT INTO inbox(seq,agent,mode) VALUES(?,?,?)",
         (seq, agent, mode),

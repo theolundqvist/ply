@@ -1,6 +1,6 @@
-# Plywake
+# Ply
 
-I got tired of bloated coding harnesses with a hundred features neither my agents nor I ever used. So I built Plywake.
+I got tired of bloated coding harnesses with a hundred features neither my agents nor I ever used. So I built Ply.
 
 I borrowed the core idea from [Microsoft’s FreeHand](https://microsoft.github.io/FreeHand/): give the agent **one tool, Bash**, and let it decide how to work. Even managing its own context is just a shell command.
 
@@ -19,11 +19,19 @@ agent spawn -m astra -e high --notify 'Review the offline map changes.'
 agent tree
 ```
 
-The parent keeps working and gets notified when the review is done. You can also steer an agent mid-command without waiting for the command to finish.
+The parent keeps working and gets notified when the review is done. You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for its turn.
 
-Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `agent spawn` or `agent model`. Auto keeps your model and asks `typesafe/jev-latest` through the OMP gateway to choose low, medium, high or extra high once per turn. Only the first 16,000 characters of the incoming prompt go to Jev, not attachments, tools or earlier messages. Tool calls and steering keep that turn’s choice. If Jev is unavailable or takes more than two seconds, Plywake requests high, adjusted to the model’s supported levels. The session header changes from `auto` to the chosen level, for example `medium (auto)`, before generation starts. `agent logs ID` shows the requested level and its source in usage events. The default remains high.
+Large shell results show a preview, the number of characters left out and a path to the full output on the host. The agent can read just the part it needs.
+
+For a side-by-side comparison in chat, use `display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'`. Click a file to open it. Only the row and file counts go back to the model.
+
+Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `agent spawn` or `agent model`. Auto keeps your model and asks `typesafe/jev-latest` through the OMP gateway to choose low, medium, high or extra high once per turn. Only the first 16,000 characters of the incoming prompt go to Jev, not attachments, tools or earlier messages. Tool calls and steering keep that turn’s choice. If Jev is unavailable or takes more than two seconds, Ply requests high, adjusted to the model’s supported levels. The session header changes from `auto` to the chosen level, for example `medium (auto)`, before generation starts. `agent logs ID` shows the requested level and its source in usage events. The default remains high.
 
 `context meter` shows how much room is left and how much input came from cache. Agents can `context drop` and `context restore` messages without deleting the original conversation.
+
+`/compact` asks the agent to trim redundant context itself. `/compact soft` summarizes older turns with the current model and keeps the latest turn verbatim. Both leave the original transcript searchable.
+
+**Settings → Preferred max context** gives the model a target, not a hard limit. At 90% of the default 300k tokens, Ply asks it to trim redundant work toward less than 100k while preserving user messages, the objective and key facts. **Ctrl+C** stops the focused agent’s current turn.
 
 ## Desktop
 
@@ -46,9 +54,11 @@ Changing a tab’s project doesn’t move files, create worktrees, change existi
 | ⇧⌘T | Open a remote terminal |
 | ⌘W | Close pane |
 
-Use `/import` to bring over conversations from OMP, Claude Code, Codex and Antigravity, or move a running Paseo session. Search with `/sessions` and pick up where you left off with `/model`.
+Use `/import` to bring over conversations from Paseo, OMP, Claude Code, Codex and Antigravity. Selecting Paseo alone imports its local transcripts with their titles and workspaces. Overlapping sources count once. Use **Live & recent** to move a running session instead.
 
-**History** imports conversations without sending messages. In **Live & recent**, move one Paseo session at a time. When the first Plywake turn starts, Plywake sends the original Paseo agent a queued message asking it to stop work, forward follow-ups, and tell active collaborators where to reply. The new agent takes over and covers missed contacts. For Paseo-managed Antigravity sessions it starts a separate conversation with the imported history so the two agents do not write to the same conversation. Keep Paseo open for forwarding: it depends on the old agent receiving and acting on messages. Scheduled messages and other fixed routes are not redirected automatically.
+**History** imports conversations without sending messages. In **Live & recent**, move one Paseo session at a time. When the first Ply turn starts, Ply asks the original Paseo agent to stop work, forward follow-ups, and tell active collaborators where to reply. The new agent takes over and covers missed contacts. For Paseo-managed Antigravity sessions it starts a separate conversation with the imported history so the two agents do not write to the same conversation. Keep Paseo open for forwarding: it depends on the old agent receiving and acting on messages. Scheduled messages and other fixed routes are not redirected automatically.
+
+`/collapse` sets how much each pane shows: full tool calls, inputs only, one line per call, or grouped calls. Sending a message resets temporary expansions.
 
 Use `/effort` or click the model label while a chat is running to change reasoning effort. The next model request uses the new setting without interrupting the current request. For Antigravity, that means the next turn.
 
@@ -79,8 +89,8 @@ rustup toolchain install 1.100.1 --profile minimal
 ./deploy/install-updates.sh
 ```
 
-This installs `~/Applications/Plywake.app` and builds updates from `main`. Choose **Restart Plywake** from ⌘K to switch to the latest build.
+This installs Ply at `~/Applications/Plywake.app` and builds updates from `main`. Choose **Restart Ply** from ⌘K to switch to the latest build.
 
-**⌘K → Update daemon** updates the server, not the desktop. It builds `main` on the host in a separate directory, waits up to 30 minutes for agents and imports to finish, then restarts `plywake.service`. The desktop reconnects automatically. If the new daemon fails its health check, the updater restores the previous binary. Build logs are in `~/.cache/plywake/daemon/update.log` on the host.
+**⌘K → Update daemon** builds `main` on the host and restarts the server as soon as the build finishes. Interrupted agents get a continuation message. They check what finished before repeating work. The desktop reconnects automatically. If the health check fails, the updater restores the previous binary. Build logs are in `~/.cache/plywake/daemon/update.log` on the host.
 
 The [daemon updater](deploy/update-daemon.py) needs Python 3, Git, Cargo, and a running systemd service with `KillMode=process`. It supports a user service or the system service when connected as root. The binary must be `~/.local/bin/plywake` or `/usr/local/bin/plywake` (non-interactive sudo required if the latter directory is not writable).

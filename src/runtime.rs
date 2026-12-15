@@ -19,6 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn preferred_context(db: &Connection) -> Result<u16> {
+    Ok(db.query_row("SELECT coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key='preferred_context'),300)",[],|r|r.get(0))?)
+}
+
 pub fn capacity(model: &str) -> Option<u64> {
     meter::catalog(model).map(|(window, _)| window)
 }
@@ -204,8 +208,15 @@ fn run_loop(
             [agent],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        if req["cwd"] != cwd {
+        let near_limit = history.meter.near_limit();
+        if req["cwd"] != cwd || req["near_limit"] != near_limit {
+            req["near_limit"] = near_limit.into();
             let mut system = prompt::system(agent, Path::new(&cwd), auto, &history.model)?;
+            let limit = history.meter.preferred;
+            system.push_str(&format!("\nPreferred max context: {limit} tokens (advisory). Near {} tokens, compact toward less than {} tokens using context drop and replace on redundant outputs and superseded details. Preserve all user messages, the objective, important facts, constraints, decisions and open work even if that exceeds the target.\n",limit*9/10,limit/3));
+            if near_limit {
+                system.push_str("Your last request reached the advisory threshold. Review context now for safe reductions.\n");
+            }
             if let Some(price) = history.meter.cache_price() {
                 system.push_str(&format!(
                     "\nCache pricing for {}: {price}.\n",

@@ -152,15 +152,7 @@ impl Pane {
         id: usize,
         cx: &'a mut Context<Preview>,
     ) -> impl Iterator<Item = Div> + 'a {
-        let progress = if self.queued > 0 {
-            Some(if self.queued == 1 {
-                "Your message is queued".to_owned()
-            } else {
-                format!("{} messages queued", self.queued)
-            })
-        } else {
-            (!self.history.newer).then(|| self.progress()).flatten()
-        };
+        let progress = (!self.history.newer).then(|| self.progress()).flatten();
         let stream = (!self.history.newer)
             .then(|| self.stream.block())
             .flatten()
