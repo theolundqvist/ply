@@ -164,6 +164,7 @@ struct Pane {
     term: Option<terminal::Terminal>,
     view: Option<views::View>,
     started: Option<u64>,
+    created: i64,
     updated: i64,
     interrupt_scroll: bool,
 }
@@ -429,6 +430,7 @@ struct Preview {
     handles: Vec<Handle>,
     drag: Option<Handle>,
     sidebar: ScrollHandle,
+    history_at: Option<std::time::Instant>,
     tx: std::sync::mpsc::Sender<remote::Request>,
     online: bool,
     preferred_context: u16,
@@ -510,6 +512,7 @@ impl Preview {
             handles: vec![],
             drag: None,
             sidebar: ScrollHandle::new(),
+            history_at: None,
         };
         let weak = cx.weak_entity();
         let handle = window.window_handle();
@@ -717,13 +720,13 @@ impl Preview {
             return true;
         }
         let action = if let Some(number) = shortcuts::tab_number(stroke) {
-            let visible = self.sidebar_order();
-            if let Some(&i) = if number == 0 {
-                visible.last()
+            let entries = self.sidebar_entries();
+            if let Some(entry) = if number == 0 {
+                entries.last()
             } else {
-                visible.get(number - 1)
+                entries.get(number - 1)
             } {
-                self.select(i);
+                self.open_entry(entry, w, cx);
             }
             return true;
         } else if let Some(action) = binding.filter(|a| match a {
@@ -776,17 +779,18 @@ impl Preview {
             .overflow_y_scroll()
             .track_scroll(&self.sidebar);
         let current = self.tabs[self.current].project_path();
-        let mut visible = self.sidebar_order();
+        let visible = self.visible_tabs();
+        let mut entries = self.sidebar_entries();
         // Keep the text editor mounted even if a live status change hides its tab.
         if self.rename.is_some() && !visible.contains(&self.current) {
-            visible.insert(0, self.current);
+            entries.insert(0, rail::Entry::Tab(self.current));
         }
         let mixed = visible
             .iter()
             .any(|&i| self.tabs[i].project_path() != current);
         let now = rail::now();
-        for item in self.sidebar_rows(&visible) {
-            let i = match item {
+        for (n, item) in self.sidebar_rows(entries).into_iter().enumerate() {
+            let entry = match item {
                 rail::Row::Day(label) => {
                     list = list.child(
                         div()
@@ -800,10 +804,34 @@ impl Preview {
                     );
                     continue;
                 }
-                rail::Row::Tab(i) => i,
+                rail::Row::Entry(entry) => entry,
             };
-            let t = &self.tabs[i];
-            let active = i == self.current;
+            let (tab, title, indicator, updated, id) = match &entry {
+                rail::Entry::Tab(i) => {
+                    let t = &self.tabs[*i];
+                    let title = if t.zoom {
+                        format!("{} · zoom", t.title).into()
+                    } else {
+                        t.title.clone()
+                    };
+                    let id = ElementId::from(("tab", *i));
+                    (Some(t), title, self.tab_indicator(t), self.tab_updated(t), id)
+                }
+                rail::Entry::Session(agent) => {
+                    let Some(r) = self.session_row(agent) else {
+                        continue;
+                    };
+                    let title = SharedString::from(live::s(&r["title"]).to_owned());
+                    let updated = r["updated"].as_i64().unwrap_or(0);
+                    let id = ElementId::Name(format!("session-{agent}").into());
+                    (None, title, self.session_indicator(r), updated, id)
+                }
+            };
+            let index = match entry {
+                rail::Entry::Tab(i) => Some(i),
+                rail::Entry::Session(_) => None,
+            };
+            let active = index == Some(self.current);
             if active && let Some(input) = &self.rename {
                 list = list.child(
                     div()
@@ -817,53 +845,48 @@ impl Preview {
                 );
                 continue;
             }
-            let title = if t.zoom {
-                format!("{} · zoom", t.title).into()
-            } else {
-                t.title.clone()
-            };
-            let indicator = self.tab_indicator(t);
-            list = list.child(
-                div()
-                    .id(("tab", i))
-                    .flex_none()
-                    .h(row)
-                    .flex()
-                    .items_center()
-                    .gap(unit(10.))
-                    .px(unit(10.))
-                    .rounded(unit(8.))
-                    .cursor_pointer()
-                    .when(active || indicator.unread, |d| d.text_color(rgb(FG)))
-                    .when(active, |d| d.bg(rgb(rail::SELECTED)))
+            let item = div()
+                .id(id)
+                .flex_none()
+                .h(row)
+                .flex()
+                .items_center()
+                .gap(unit(10.))
+                .px(unit(10.))
+                .rounded(unit(8.))
+                .cursor_pointer()
+                .when(active || indicator.unread, |d| d.text_color(rgb(FG)))
+                .when(active, |d| d.bg(rgb(rail::SELECTED)))
+                .when(!active, |d| d.hover(|d| d.bg(rgb(rail::HOVER)).text_color(rgb(FG))))
+                .child(rail::marker(indicator, ("ring", n)))
+                .when_some(tab.filter(|t| mixed && t.project), |d, t| {
+                    d.child(self.settings.project_tile(&t.cwd, 16.))
+                })
+                .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(unit(12.))
+                        .text_color(rgb(rail::FAINT))
+                        .child(rail::age(updated, now)),
+                );
+            let item = match (index, tab) {
+                (Some(i), Some(t)) => item
                     .when(!active, |d| {
-                        d.hover(|d| d.bg(rgb(rail::HOVER)).text_color(rgb(FG)))
-                            .when(self.moving.is_some(), |d| {
-                                d.hover(|d| d.bg(rgb(RULE)).text_color(rgb(accent)))
-                            })
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, w, cx| {
-                                    if this.moving.is_some() {
-                                        this.move_to_tab(i, cx);
-                                        this.refocus(w, cx);
-                                        cx.stop_propagation();
-                                    }
-                                }),
-                            )
+                        d.when(self.moving.is_some(), |d| {
+                            d.hover(|d| d.bg(rgb(RULE)).text_color(rgb(accent)))
+                        })
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, w, cx| {
+                                if this.moving.is_some() {
+                                    this.move_to_tab(i, cx);
+                                    this.refocus(w, cx);
+                                    cx.stop_propagation();
+                                }
+                            }),
+                        )
                     })
-                    .child(rail::marker(indicator, i))
-                    .when(mixed && t.project, |d| {
-                        d.child(self.settings.project_tile(&t.cwd, 16.))
-                    })
-                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(unit(12.))
-                            .text_color(rgb(rail::FAINT))
-                            .child(rail::age(self.tab_updated(t), now)),
-                    )
                     .on_drag(
                         drag::TabDrag {
                             pane: t.focus,
@@ -876,16 +899,19 @@ impl Preview {
                     })
                     .on_drop(cx.listener(move |this, drag: &drag::TabDrag, _, cx| {
                         this.drop_tab(drag, i, cx);
-                    }))
-                    .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
-                        this.apply_name(cx);
-                        this.select(i);
-                        if e.click_count() >= 2 {
-                            this.rename(cx);
-                        }
-                        this.refocus(w, cx);
                     })),
-            )
+                _ => item,
+            };
+            list = list.child(item.on_click(cx.listener(
+                move |this, e: &ClickEvent, w, cx| {
+                    this.apply_name(cx);
+                    this.open_entry(&entry, w, cx);
+                    if e.click_count() >= 2 {
+                        this.rename(cx);
+                    }
+                    this.refocus(w, cx);
+                },
+            )));
         }
         // Only blank titlebar space should hand a press back to AppKit.
         let window_grip = || {

@@ -169,6 +169,7 @@ impl Pane {
             parent: None,
             last_reply: None,
             started: None,
+            created: rail::now(),
             updated: rail::now(),
             interrupt_scroll: false,
             agent: String::new(),
@@ -345,6 +346,11 @@ impl Preview {
                 }
             }
         }
+        for row in rows(&self.sessions) {
+            if row["parent"].is_null() && !indicators.contains(&&row["id"]) {
+                indicators.push(&row["id"]);
+            }
+        }
         let mut children = Vec::new();
         if self.shown(Field::Subagents) {
             children.extend(opened.as_object().unwrap().keys().map(String::as_str));
@@ -354,7 +360,10 @@ impl Preview {
         }
         let directory = self.initial
             || (!children.is_empty() && self.children.refresh_due())
-            || self.panel.as_ref().is_some_and(|p| p.page.directory());
+            || self.panel.as_ref().is_some_and(|p| p.page.directory())
+            || self
+                .history_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
         self.polling = self
             .tx
             .send((
@@ -362,6 +371,9 @@ impl Preview {
                 views::capabilities(json!({"op":"desktop","commands":true,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory})),
             ))
             .is_ok();
+        if directory {
+            self.history_at = Some(std::time::Instant::now());
+        }
     }
     fn update_live(&mut self, u: Update, cx: &mut Context<Self>) {
         match u {
@@ -567,6 +579,7 @@ impl Preview {
                         p.indicator = Indicator::session(&p.state, &row["updated"], info);
                         p.started = row["started"].as_u64();
                         p.updated = row["updated"].as_i64().unwrap_or(p.updated);
+                        p.created = rail::created(row);
                         p.activity = s(&row["activity"]).into();
                         let waiting = rows(&data["queued"][&p.agent]);
                         if !p

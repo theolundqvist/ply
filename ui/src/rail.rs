@@ -11,39 +11,102 @@ const WARNING: u32 = 0xdb932e;
 const DANGER: u32 = 0xf7796d;
 const UNREAD: u32 = 0x4c8dff;
 
+#[derive(Clone, PartialEq)]
+pub(super) enum Entry {
+    Tab(usize),
+    Session(String),
+}
+
 pub(super) enum Row {
     Day(String),
-    Tab(usize),
+    Entry(Entry),
 }
 
 impl Preview {
-    pub(super) fn tab_updated(&self, tab: &Tab) -> i64 {
+    fn tab_panes(&self, tab: &Tab) -> impl Iterator<Item = &Pane> {
         let mut ids = Vec::new();
         tab.tree.order(&mut ids);
-        ids.iter().map(|id| self.panes[id].updated).max().unwrap_or(0)
+        ids.into_iter().map(|id| &self.panes[&id])
     }
 
-    // Most recent first; ⌘1… follows this order.
-    pub(super) fn sidebar_order(&self) -> Vec<usize> {
-        let mut order = self.visible_tabs();
-        order.sort_by_cached_key(|&i| std::cmp::Reverse(self.tab_updated(&self.tabs[i])));
-        order
+    pub(super) fn tab_updated(&self, tab: &Tab) -> i64 {
+        self.tab_panes(tab).map(|p| p.updated).max().unwrap_or(0)
     }
 
-    pub(super) fn sidebar_rows(&self, order: &[usize]) -> Vec<Row> {
+    fn created(&self, entry: &Entry) -> i64 {
+        match entry {
+            Entry::Tab(i) => self.tab_panes(&self.tabs[*i]).map(|p| p.created).min().unwrap_or(0),
+            Entry::Session(id) => self.session_row(id).map_or(0, created),
+        }
+    }
+
+    pub(super) fn session_row(&self, id: &str) -> Option<&Value> {
+        live::rows(&self.sessions).iter().find(|r| r["id"] == id)
+    }
+
+    pub(super) fn session_indicator(&self, row: &Value) -> Indicator {
+        let id = live::s(&row["id"]);
+        let info = &self.indicators[id];
+        Indicator::session(live::s(&row["state"]), &row["updated"], info).unread(
+            self.workspace
+                .reads
+                .unread(id, info["notice"].as_i64().unwrap_or_default()),
+        )
+    }
+
+    // Chat history: open tabs plus every other top-level session, newest
+    // first by creation so rows never reshuffle. ⌘1… follows this order.
+    pub(super) fn sidebar_entries(&self) -> Vec<Entry> {
+        let tabs = self.visible_tabs();
+        let mut entries: Vec<Entry> = tabs.iter().map(|&i| Entry::Tab(i)).collect();
+        if self.filter.is_none() {
+            let open: std::collections::HashSet<&str> = self
+                .tabs
+                .iter()
+                .flat_map(|t| self.tab_panes(t).map(|p| p.agent.as_str()))
+                .collect();
+            entries.extend(
+                live::rows(&self.sessions)
+                    .iter()
+                    .filter(|r| r["parent"].is_null() && !open.contains(live::s(&r["id"])))
+                    .map(|r| Entry::Session(live::s(&r["id"]).to_owned())),
+            );
+        }
+        entries.sort_by_cached_key(|e| std::cmp::Reverse(self.created(e)));
+        entries
+    }
+
+    pub(super) fn sidebar_rows(&self, entries: Vec<Entry>) -> Vec<Row> {
         let today = Zoned::now().date();
-        let mut rows = Vec::with_capacity(order.len() + 4);
+        let mut rows = Vec::with_capacity(entries.len() + 4);
         let mut last = None;
-        for &i in order {
-            let label = day(self.tab_updated(&self.tabs[i]), today);
+        for entry in entries {
+            let label = day(self.created(&entry), today);
             if last.as_ref() != Some(&label) {
                 rows.push(Row::Day(label.clone()));
                 last = Some(label);
             }
-            rows.push(Row::Tab(i));
+            rows.push(Row::Entry(entry));
         }
         rows
     }
+
+    pub(super) fn open_entry(&mut self, entry: &Entry, w: &mut Window, cx: &mut Context<Self>) {
+        match entry {
+            Entry::Tab(i) => {
+                self.select(*i);
+                self.refocus(w, cx);
+            }
+            Entry::Session(id) => self.open(id, w, cx),
+        }
+    }
+}
+
+pub(super) fn created(row: &Value) -> i64 {
+    row["created"]
+        .as_i64()
+        .or_else(|| row["updated"].as_i64())
+        .unwrap_or(0)
 }
 
 fn day(ms: i64, today: jiff::civil::Date) -> String {
@@ -73,7 +136,7 @@ pub(super) fn now() -> i64 {
     std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64
 }
 
-pub(super) fn marker(indicator: Indicator, i: usize) -> AnyElement {
+pub(super) fn marker(indicator: Indicator, id: impl Into<ElementId>) -> AnyElement {
     let slot = div()
         .flex_none()
         .size(unit(14.))
@@ -83,7 +146,7 @@ pub(super) fn marker(indicator: Indicator, i: usize) -> AnyElement {
     match indicator.state {
         "working" => slot
             .with_animation(
-                ("ring", i),
+                id,
                 Animation::new(Duration::from_millis(900)).repeat(),
                 |d, delta| d.child(canvas(|_, _, _| (), move |b, _, w, _| ring(b, delta, w)).size_full()),
             )

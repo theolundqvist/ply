@@ -579,7 +579,7 @@ impl Preview {
                 }
             }
             Tabs | MoveTab => {
-                for (position, i) in self.sidebar_order().into_iter().enumerate() {
+                for (position, i) in self.visible_tabs().into_iter().enumerate() {
                     let tab = &self.tabs[i];
                     if page == MoveTab && i == self.current {
                         continue;
