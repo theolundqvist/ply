@@ -1274,8 +1274,6 @@ impl Preview {
                                     "Search commands, shortcuts or projects…"
                                 } else if page == ProjectIcon {
                                     "Paste an image or type a symbol…"
-                                } else if menu.session_parent.is_some() {
-                                    "Search subagents in this session…"
                                 } else if page == Sessions {
                                     "Search titles and messages (3+ chars), or title:…"
                                 } else if menu.models.is_some() {
