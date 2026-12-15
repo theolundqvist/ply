@@ -1,8 +1,30 @@
 # Plywake
 
-A native Rust desktop for running coding agents and terminals side by side. The Linux server owns the sessions, so you can close your laptop while agents work and reconnect to the same tabs, panes and drafts.
+**One tool: Bash.** A minimal coding agent harness inspired by [Microsoft’s FreeHand](https://microsoft.github.io/FreeHand/), with a native, GPU-accelerated desktop. The harness and UI are written entirely in Rust.
 
 ![Two agent panes comparing an offline map design with a regression test](docs/images/workspace.png)
+
+## Give the model a shell
+
+Plywake’s [native agent loop](src/runtime.rs) exposes exactly [one tool](src/runtime/bash.rs). To search a repository, the agent runs `rg`. To inspect a change, it runs `git diff`. To start a subagent, it runs the `agent` CLI in the same shell:
+
+```bash
+agent spawn -m astra -e high --notify \
+  'Review the offline map changes. Focus on interrupted downloads.'
+agent tree
+```
+
+The parent can keep working and get notified when the review finishes. No separate delegation tool, predefined roles or orchestration framework.
+
+The agent sets its own timeouts, batches independent commands in parallel and decides what to keep in context. `context meter` reports usage. `context drop` and `context restore` change what the model sees without deleting the original transcript. No automatic compaction.
+
+The optional Antigravity adapter runs the official `agy` harness. It receives the same shell instructions, but controls its own tool interface.
+
+## A fast desktop without a web stack
+
+**Zero web runtime dependencies in the UI.** [GPUI](https://www.gpui.rs/) renders directly on the GPU. No Electron, browser engine or JavaScript runtime. The [server](Cargo.toml) has seven direct Rust dependencies and doesn't pull in the [desktop stack](ui/Cargo.toml).
+
+Each active agent turn runs on its own OS thread. Idle sessions live in SQLite. The desktop uses Rust async tasks and background threads for work like SSH and media decoding, keeping that work off the UI thread. Close your laptop while agents work and reconnect to the same tabs, panes and drafts.
 
 ## Working in panes
 
@@ -41,7 +63,7 @@ Plywake has two Rust workspaces: the [Linux server and CLI](src/main.rs) and the
 
 ### Linux host
 
-Use a current Rust toolchain, SQLite with FTS5, and Fish at `/usr/bin/fish` for interactive terminals. From the repository root:
+Use a current Rust toolchain, Bash, SQLite with FTS5, and Fish at `/usr/bin/fish` for interactive terminals. From the repository root:
 
 ```sh
 cargo build --locked --release
