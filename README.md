@@ -21,31 +21,28 @@ agent tree
 
 The parent keeps working and gets notified when the review is done. You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for the current batch of tools to finish and joins the next model request without interrupting those tools. If the agent finishes its reply first, the message starts a new turn. Scheduled prompts and compaction requests always get their own turn.
 
-Ask an agent to “spawn a worker in a pane for each task.” It can add `--pane` to each `agent spawn` to tile the workers beside itself. For agents already running, use:
+Ask “Move the subagent working on tests into its own tab.” The agent can find that worker with `agent tree` and move just its ID. Agents and subagents use the same commands. `self` means the calling agent.
 
 ```bash
-agent pane --children                    # Tile direct children in the caller’s tab
-agent tab --title Reviews --children     # Move them into their own tab
-agent tab --title Tests ID1 ID2 ID3 ID4  # Pick four sessions for a 2×2 grid
+agent tab ID                      # Move only ID into a new tab
+agent split right ID2 --from ID   # Put ID2 to the right of ID
+agent split down ID3 --from ID2   # Put ID3 below ID2
+agent split down ID4              # Put ID4 below the caller
 ```
 
-To move the **main chat and workers together**, ask “Move this chat into a new tab and put each major subagent in its own pane.” The agent can pick the four relevant IDs or use `--children` for every direct child:
+`agent tab` and `agent split right` without IDs open blank panes. `agent spawn` accepts `--right` or `--down` to split as it starts a worker. `agent pane ID1 ID2` tiles selected workers alongside the caller.
+
+For a whole layout in one command, `|` puts panes side by side, `/` stacks them, and parentheses group splits. Quote the expression so the shell passes it through. Use actual agent IDs or unique prefixes in place of the letters:
 
 ```bash
-agent tab --layout grid ID1 ID2 ID3 ID4  # Main left, 2×2 workers right
-agent tab --layout stack --children       # Main left, workers in one column
-agent tab --layout row --children         # All chats side by side
+agent tab --title DB --layout '((A / B) | M1) / ((C / D) | M2)'
 ```
 
-For the same splits as ⌘N and ⇧⌘N, use `agent pane --right` or `agent pane --down`. Without an ID you get a blank pane. These commands split only the requested pane:
+This stacks two main agents, M1 above M2. Each has its own stack of workers on the left. The agent can use `agent list --all`, `agent search` and `agent tree ID` to choose sessions across projects and parents. Invalid expressions, duplicate agents and ambiguous IDs fail before anything moves.
 
-```bash
-agent spawn -m astra -e high --right 'Review the migration.'
-agent pane --down ID               # Move an existing worker below the caller
-agent pane --down --from ID1 ID2   # Put ID2 below ID1
-```
+For a main chat and four workers, `agent tab --layout grid self A B C D` puts the chat on the left and a 2×2 grid on the right. Replace `grid` with `stack` for one column of workers or `row` for a single row of chats.
 
-`agent pane ID1 ID2` also works. `agent tab` alone creates a blank tab. The desktop keeps your focused pane and moves open panes with their drafts intact. Requests wait for the desktop if it’s offline. Moving a session doesn't restart it or change its parent. `--children` includes completed workers but skips detached or killed ones.
+The desktop keeps your focused pane and moves open panes with their drafts intact. Requests wait for the desktop if it’s offline. Moving a session doesn't restart it or change its parent.
 
 Large shell results show a preview, the number of characters left out and a path to the full output on the host. The agent can read just the part it needs.
 

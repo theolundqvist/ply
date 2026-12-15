@@ -94,6 +94,55 @@ impl Drop for Host {
 }
 
 #[test]
+fn tab_moves_only_named_sessions_and_validates_the_entire_layout() {
+    let host = Host::new("selected-pane");
+    let root = host.root();
+    let spawn = |parent: &str| {
+        host.call(&["spawn", "-m", "astra", "-e", "high"], Some(parent))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let m = host.root();
+    let n = host.root();
+    let a = spawn(&m);
+    let b = spawn(&m);
+    let c = spawn(&n);
+    let d = spawn(&n);
+    spawn(&n);
+    let tab = host.call(&["tab", &b], Some(&root));
+    assert_eq!(tab["agents"], json!([b]));
+    let expr = format!("(({a} / {b}) | {m}) / (({c} / {d}) | {n})");
+    let tab = host.call(&["tab", "--title", "DB", "--layout", &expr], Some(&root));
+    assert_eq!(tab["agents"], json!([a, b, m, c, d, n]));
+    assert_eq!(tab["layout"]["horizontal"], false);
+    assert_eq!(
+        tab["layout"]["parts"][1],
+        json!({"horizontal":true,"parts":[{"horizontal":false,"parts":[3,4]},5]})
+    );
+    for expr in [
+        "self | self",
+        "self /",
+        "(self",
+        "self | missing",
+        "self | other / self",
+    ] {
+        let bad =
+            host.request(&json!({"op":"tab","key":"bad","caller":root,"args":["--layout",expr]}));
+        assert!(bad["error"].is_string());
+    }
+    let bad = host.request(&json!({"op":"tab","key":"bad","caller":root,"args":["--children"]}));
+    assert!(bad["error"].is_string());
+    assert_eq!(
+        host.db()
+            .query_row("SELECT count(*) FROM placements", [], |r| r
+                .get::<_, usize>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
 fn directional_panes_and_main_chat_layouts_keep_ownership() {
     let host = Host::new("splits");
     let root = host.root();
@@ -106,12 +155,12 @@ fn directional_panes_and_main_chat_layouts_keep_ownership() {
     );
     let id = worker["id"].as_str().unwrap();
     assert_eq!(host.call(&["show", id], None)["parent"], root);
-    host.call(&["pane", "--down", id], Some(&root));
-    host.call(&["pane", "--right"], Some(&root));
+    host.call(&["split", "down", id, "--from", &anchor], Some(&root));
+    host.call(&["split", "right"], Some(&root));
     let bad = host.request(&json!({"op":"pane","key":"bad","args":["--right","--down"]}));
     assert!(bad["error"].is_string());
     let tab = host.call(
-        &["tab", "--title", "Review", "--layout", "grid", "--children"],
+        &["tab", "--title", "Review", "--layout", "grid", "self", id],
         Some(&root),
     );
     assert_eq!(tab["agents"], json!([root, id]));
@@ -122,6 +171,7 @@ fn directional_panes_and_main_chat_layouts_keep_ownership() {
     assert_eq!(requests[0]["data"]["direction"], "right");
     assert_eq!(requests[0]["data"]["caller"], anchor);
     assert_eq!(requests[1]["data"]["direction"], "down");
+    assert_eq!(requests[1]["data"]["caller"], anchor);
     assert_eq!(requests[1]["data"]["agents"], json!([id]));
     assert_eq!(requests[2]["data"]["agents"], json!([]));
     assert_eq!(requests[3]["data"]["layout"], "grid");
@@ -137,12 +187,13 @@ fn pane_requests_follow_spawns_and_survive_until_workspace_save() {
     };
     let a = spawn("--pane");
     let b = spawn("--notify");
-    spawn("--detach");
+    spawn("--notify");
     let args = [
         "tab",
         "--title",
         "Workers",
-        "--children",
+        a.as_str().unwrap(),
+        b.as_str().unwrap(),
         "--key",
         "workers",
     ];

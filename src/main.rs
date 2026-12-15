@@ -6,6 +6,7 @@ mod hub;
 mod import;
 mod jobs;
 mod media;
+mod pane_layout;
 mod provider;
 mod quota;
 mod runtime;
@@ -342,10 +343,11 @@ ply models [--enable astra,opus,... --default astra]
 ply catalog  List available provider/model IDs
 ply quota | refresh-usage  Read quota history or request a fresh account sample
 agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]
-agent pane (ID... | --children)  Tile in the caller’s tab
-agent pane (--right | --down) [--from ID] [ID... | --children]  Split the caller or specified agent; omit IDs for a blank pane
-agent tab [--title TITLE] [ID... | --children]  Create a desktop tab
-agent tab --layout grid|stack|row [--title TITLE] [ID... | --children]  Move this chat to the left, workers to the right
+agent tab [--title TITLE] [ID...]  New tab with only the listed agents; self means the caller
+agent tab --layout 'A | (B / C)'  Side by side with |, stack with /, group with parentheses
+agent split right|down [ID...] [--from ID]  Split the caller or specified agent; omit IDs for a blank pane
+agent pane ID...  Tile in the caller’s tab
+agent tab --layout grid|stack|row MAIN_ID [ID...]  First agent on the left, others on the right
 agent cwd [DIR]  Print or change the current agent’s directory for future commands
 agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
 agent states [ID] [--limit N] [--local]  Infer session states outside the daemon
@@ -370,6 +372,15 @@ fn run() -> Result<Value> {
     }
     if args.first().is_some_and(|s| s == "agent") {
         args.remove(0);
+    }
+    if args.first().is_some_and(|s| s == "split") {
+        let direction = match args.get(1).map(String::as_str) {
+            Some("right") => "--right",
+            Some("down") => "--down",
+            _ => return Err("expected agent split right|down [ID...] [--from ID]".into()),
+        };
+        args[0] = "pane".into();
+        args[1] = direction.into();
     }
     let Some((op, rest)) = args.split_first() else {
         return Ok(HELP.into());
