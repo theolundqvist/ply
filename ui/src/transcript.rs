@@ -101,7 +101,7 @@ impl Pane {
 
     fn progress(&self) -> Option<String> {
         if self.state != "running" {
-            return if self.pending.is_some() {
+            return if self.pending() {
                 Some("Sending…".into())
             } else {
                 (self.activity == "Queued").then(|| "Queued".into())

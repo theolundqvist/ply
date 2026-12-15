@@ -82,6 +82,7 @@ pub struct Sync {
     pub loaded: bool,
     saving: bool,
     quitting: bool,
+    warned_quit: Option<std::time::Instant>,
     restarting: bool,
     last: String,
     cached: std::collections::BTreeSet<String>,
@@ -229,7 +230,7 @@ impl Preview {
         if ids.len() == 1 && self.tabs.len() == 1 && p.term.is_none() {
             return;
         }
-        if p.pending.is_some() || p.term.as_ref().is_some_and(|t| t.job.is_empty()) {
+        if p.pending() || p.term.as_ref().is_some_and(|t| t.job.is_empty()) {
             self.error = Some("Waiting for server receipt".into());
             return;
         }
@@ -388,7 +389,7 @@ impl Preview {
             return;
         }
         if self.panes.values().any(|p| {
-            p.pending.is_some()
+            p.pending()
                 || p.term
                     .as_ref()
                     .is_some_and(|t| t.job.is_empty() || t.closing)
@@ -507,6 +508,17 @@ impl Preview {
     }
     pub fn quit(&mut self, cx: &mut Context<Self>) {
         if !self.workspace.loaded || !self.online || self.initial {
+            if self.panes.values().any(|p| !p.outbox.is_empty())
+                && self
+                    .workspace
+                    .warned_quit
+                    .is_none_or(|t| t.elapsed().as_secs() >= 5)
+            {
+                self.workspace.warned_quit = Some(std::time::Instant::now());
+                self.error = Some("Messages queued · quit again within 5s to abandon them".into());
+                cx.notify();
+                return;
+            }
             cx.quit();
             return;
         }

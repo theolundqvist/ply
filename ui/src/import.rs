@@ -333,7 +333,7 @@ impl Preview {
                 } else {
                     let input = previous.input.read(cx);
                     let preserve = previous.term.is_some()
-                        || previous.pending.is_some()
+                        || previous.pending()
                         || !input.value().is_empty()
                         || !input.files.is_empty();
                     let mut tab = original;
@@ -408,7 +408,7 @@ impl Preview {
         }
         for (item, id) in moved.into_iter().zip(ids) {
             let p = self.panes.get_mut(&id).unwrap();
-            if p.pending.is_some() {
+            if p.pending() {
                 self.imports.error = Some(format!(
                     "{}: wait for the pending message, then retry.",
                     p.title
@@ -418,7 +418,7 @@ impl Preview {
             let q = json!({"op":"send","key":item.key,"args":[item.agent,"--",MESSAGE]});
             match remote::send(&self.tx, CONTINUE, q, &[]) {
                 Ok(()) => {
-                    p.pending = Some(MESSAGE.into());
+                    p.continuing = true;
                     self.imports.sending.push_back((id, item.key));
                 }
                 Err(error) => self.imports.error = Some(error),
@@ -431,7 +431,7 @@ impl Preview {
         let (id, key) = self.imports.sending.pop_front().unwrap();
         let data = &reply["ok"];
         if let Some(p) = self.panes.get_mut(&id) {
-            p.pending = None;
+            p.continuing = false;
             if data["accepted"] == true && data["key"] == key && data["id"] == p.agent {
                 p.state = "running".into();
                 self.imports.accepted.push(key);

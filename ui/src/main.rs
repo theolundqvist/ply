@@ -12,6 +12,7 @@ mod chat;
 mod history;
 mod import;
 mod live;
+mod outbox;
 mod quota;
 mod remote;
 mod selection;
@@ -122,7 +123,8 @@ struct Pane {
     history: history::History,
     blocks: Vec<Block>,
     stream: transcript::Stream,
-    pending: Option<String>,
+    continuing: bool,
+    outbox: outbox::Outbox,
     page: Option<i64>,
     input: Entity<TextInput>,
     scroll: ScrollHandle,
@@ -133,6 +135,9 @@ struct Pane {
     interrupt_scroll: bool,
 }
 impl Pane {
+    fn pending(&self) -> bool {
+        self.continuing || !self.outbox.is_empty()
+    }
     fn draw(
         &self,
         id: usize,
@@ -167,7 +172,7 @@ impl Pane {
             )
             .child(
                 div()
-                    .when(self.state != "running" && self.pending.is_none(), |label| {
+                    .when(self.state != "running" && !self.pending(), |label| {
                         label.flex_none()
                     })
                     .min_w_0()
@@ -249,6 +254,7 @@ impl Pane {
                     .inset_0(),
                 )
             })
+            .children(self.outbox.status(id, cx))
             .child(input)
     }
 }

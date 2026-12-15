@@ -143,7 +143,8 @@ impl Pane {
             history: Default::default(),
             blocks: vec![],
             stream: Default::default(),
-            pending: None,
+            continuing: false,
+            outbox: Default::default(),
             scroll: ScrollHandle::new(),
             input: cx.new(TextInput::composer),
             state: "idle".into(),
@@ -214,6 +215,9 @@ impl Preview {
                     let mut terminal = false;
                     if v.online {
                         for (id, p) in &mut v.panes {
+                            if !p.continuing {
+                                p.outbox.pump(&v.tx, *id, &p.agent);
+                            }
                             if let Some(t) = &mut p.term
                                 && t.active()
                             {
@@ -225,7 +229,7 @@ impl Preview {
                     let active = v
                         .panes
                         .values()
-                        .any(|p| p.state == "running" || p.pending.is_some());
+                        .any(|p| p.state == "running" || p.pending());
                     if last.elapsed() >= Duration::from_millis(if active { 150 } else { 1200 }) {
                         v.poll();
                         last = std::time::Instant::now();
@@ -280,6 +284,17 @@ impl Preview {
                 self.online = false;
                 self.error = Some(e.into());
             }
+            Update::Delivery(id, request, reply) => {
+                if let Some(p) = self.panes.get_mut(&id)
+                    && let Some(agent) = p.outbox.receive(request, reply)
+                {
+                    p.agent = agent;
+                    p.state = "running".into();
+                    p.latest(id, cx);
+                    p.outbox.pump(&self.tx, id, &p.agent);
+                    self.poll();
+                }
+            }
             Update::Reply(id, mut reply) => {
                 if matches!(id, import::STATUS | import::CONTINUE) {
                     self.import_reply(id, reply, cx);
@@ -303,7 +318,6 @@ impl Preview {
                 if let Some(err) = reply["error"].as_str() {
                     self.error = Some(err.to_string().into());
                     if let Some(p) = self.panes.get_mut(&id) {
-                        p.pending = None;
                         if let Some(t) = &mut p.term {
                             t.failed();
                             if t.job.is_empty() {
@@ -360,15 +374,6 @@ impl Preview {
                     }
                     self.error = None;
                     if let Some(p) = self.panes.get_mut(&id) {
-                        if data["accepted"] == true {
-                            p.agent = s(&data["id"]).into();
-                            p.state = "running".into();
-                            if p.pending.take().as_deref() == Some(p.input.read(cx).value()) {
-                                p.input = cx.new(TextInput::composer);
-                                self.refocus_needed = true;
-                            }
-                            p.latest(id, cx);
-                        }
                         if let Some(m) = data["model"].as_str() {
                             p.model = m.to_owned();
                         }
@@ -385,7 +390,7 @@ impl Preview {
                             .find(|r| r["parent"].is_null() && r["state"] != "killed")
                         && let Some(p) = self.panes.get_mut(&0)
                         && p.agent.is_empty()
-                        && p.pending.is_none()
+                        && !p.pending()
                         && p.input.read(cx).value().is_empty()
                     {
                         p.agent = s(&row["id"]).into();
@@ -436,12 +441,9 @@ impl Preview {
             }
         }
     }
-    pub(super) fn submit(&mut self, cx: &App) {
+    pub(super) fn submit(&mut self, cx: &mut Context<Self>) {
         let id = self.tabs[self.current].focus;
         let p = self.panes.get_mut(&id).unwrap();
-        if p.pending.is_some() {
-            return;
-        }
         let draft = p.input.read(cx);
         let message = draft.value();
         if message.trim().is_empty() {
@@ -459,10 +461,14 @@ impl Preview {
         } else {
             json!({"op":"send","key":key,"args":[p.agent,"--steer","--",message]})
         };
-        match remote::send(&self.tx, id, q, &draft.files) {
-            Ok(()) => p.pending = Some(message.to_owned()),
-            Err(e) => self.error = Some(e.into()),
+        p.outbox.push(q, draft.files.clone());
+        p.input.update(cx, |field, cx| {
+            field.restore(String::new(), 0..0, false, vec![], cx)
+        });
+        if self.online && !p.continuing {
+            p.outbox.pump(&self.tx, id, &p.agent);
         }
+        cx.notify();
     }
     pub fn paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let id = self.tabs[self.current].focus;
@@ -477,13 +483,12 @@ impl Preview {
             Ok(files) if files.is_empty() => {
                 p.input.update(cx, |field, cx| field.paste_text(w, cx))
             }
-            Ok(mut files) if p.pending.is_none() => p.input.update(cx, |field, cx| {
+            Ok(mut files) => p.input.update(cx, |field, cx| {
                 for file in &mut files {
                     file.prepare(cx);
                 }
                 field.attach(files, w, cx);
             }),
-            Ok(_) => self.error = Some("Wait for the current upload to finish".into()),
             Err(e) => self.error = Some(e.into()),
         }
     }

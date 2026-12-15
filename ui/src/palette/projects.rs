@@ -101,7 +101,7 @@ impl Pane {
     }
 
     pub(super) fn can_set_directory(&self) -> bool {
-        self.agent.is_empty() && self.term.is_none() && self.pending.is_none()
+        self.agent.is_empty() && self.term.is_none() && !self.pending()
     }
 }
 

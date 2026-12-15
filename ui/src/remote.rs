@@ -12,6 +12,7 @@ pub enum Update {
     Connected(Value),
     Offline(String),
     Reply(usize, Value),
+    Delivery(usize, Value, Value),
 }
 struct Bridge {
     child: Child,
@@ -239,7 +240,7 @@ pub fn send(
         .spawn(move || {
             match upload(&files) {
                 Ok(items) => q["attachments"] = Value::Array(items),
-                Err(error) => q = json!({"error":error}),
+                Err(error) => q["error"] = error.into(),
             }
             let _ = tx.send((pane, q));
         })
@@ -303,12 +304,6 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                                 });
                                 continue;
                             }
-                            Ok((pane, reply)) if reply["error"].is_string() => {
-                                if send.send_blocking(Update::Reply(pane, reply)).is_err() {
-                                    return Ok(());
-                                }
-                                continue;
-                            }
                             Ok(q) => q,
                             Err(RecvTimeoutError::Disconnected) => return Ok(()),
                             Err(RecvTimeoutError::Timeout) => {
@@ -320,7 +315,12 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                         });
                     }
                     let (pane, request) = pending.as_ref().unwrap();
-                    let reply = match bridge.call(request) {
+                    let result = if request["error"].is_string() {
+                        Ok(json!({"error":request["error"]}))
+                    } else {
+                        bridge.call(request)
+                    };
+                    let reply = match result {
                         Ok(v) => v,
                         Err(e) => {
                             if request["key"].is_null() {
@@ -333,10 +333,17 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                             return Err(e);
                         }
                     };
-                    if send.send_blocking(Update::Reply(*pane, reply)).is_err() {
+                    let (pane, request) = pending.take().unwrap();
+                    let update = if pane != crate::import::CONTINUE
+                        && matches!(request["op"].as_str(), Some("send" | "spawn"))
+                    {
+                        Update::Delivery(pane, request, reply)
+                    } else {
+                        Update::Reply(pane, reply)
+                    };
+                    if send.send_blocking(update).is_err() {
                         return Ok(());
                     }
-                    pending = None;
                 }
             })();
             match result {
