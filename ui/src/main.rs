@@ -431,7 +431,21 @@ impl Preview {
             return true;
         }
         if !self.workspace.loaded && self.settings.reopen {
-            return true;
+            if cmd && key == "v" {
+                self.paste(w, cx);
+                return true;
+            }
+            if key == "enter" && !self.panes[&id].input.read(cx).composing() {
+                if m.shift {
+                    self.panes[&id]
+                        .input
+                        .update(cx, |field, cx| field.insert("\n", w, cx));
+                } else {
+                    self.error = Some("Still connecting · press Enter once connected".into());
+                }
+                return true;
+            }
+            return false;
         }
         if (m.platform && key == "k" && !m.shift)
             || (m.control && m.shift && key == "p")
@@ -789,9 +803,8 @@ fn main() {
             w.set_window_title("Plywake");
             cx.new(|cx| Preview::new(w, cx))
         });
-        cx.spawn(async move |cx| match opening.await {
-            Ok(_) => cx.update(|cx| cx.activate(true)),
-            Err(e) => {
+        cx.spawn(async move |cx| {
+            if let Err(e) = opening.await {
                 eprintln!("Plywake: {e:#}");
                 cx.update(|cx| cx.quit());
             }

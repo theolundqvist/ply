@@ -221,9 +221,24 @@ impl Preview {
             panes.insert(id, view.open(&self.settings, cx)?);
         }
         self.next = ordered.last().unwrap() + 1;
+        let mut current = snap.current;
+        let draft = &self.panes[&self.tabs[self.current].focus].input;
+        if !draft.read(cx).value().is_empty() {
+            let focused = panes.get_mut(&tabs[current].focus).unwrap();
+            if focused.term.is_none() && focused.input.read(cx).value().is_empty() {
+                focused.input = draft.clone();
+            } else {
+                let mut pane = Pane::new(&self.settings, cx);
+                pane.input = draft.clone();
+                panes.insert(self.next, pane);
+                current = tabs.len();
+                tabs.push(Tab::new("Draft", self.next));
+                self.next += 1;
+            }
+        }
         self.panes = panes;
         self.tabs = tabs;
-        self.select(snap.current);
+        self.select(current);
         self.initial = false;
         self.refocus_needed = true;
         Ok(())
@@ -309,13 +324,20 @@ impl Preview {
                 self.workspace.last = s.into();
             }
             self.workspace.loaded = true;
+            self.error = None;
             if self.settings.reopen {
                 let keep = self
                     .panes
                     .values()
                     .flat_map(|p| p.input.read(cx).files.iter().map(|a| a.token.clone()))
                     .collect::<std::collections::BTreeSet<_>>();
-                self.workspace.cached = keep;
+                self.workspace.cached = keep
+                    .into_iter()
+                    .filter(|id| {
+                        let local = Attachment::cache_dir().join(id);
+                        local.is_file() || local.with_extension("path").is_file()
+                    })
+                    .collect();
                 if let Ok(files) = fs::read_dir(Attachment::cache_dir()) {
                     for f in files.flatten() {
                         let path = f.path();
