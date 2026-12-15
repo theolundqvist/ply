@@ -174,22 +174,41 @@ fn deliver(db: &Connection, agent: &str, seq: i64) -> Result<()> {
     Ok(())
 }
 
-fn drain(db: &mut Connection, agent: &str, notifications: bool) -> Result<usize> {
+#[derive(Clone, Copy, PartialEq)]
+enum Drain {
+    Notifications,
+    Steers,
+    AfterTools,
+}
+
+fn drain(db: &mut Connection, agent: &str, when: Drain, notification: &mut bool) -> Result<usize> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let sql = if notifications {
-        "UPDATE inbox SET state='done' WHERE agent=? AND state='pending' AND mode='queue'
-         AND EXISTS (SELECT 1 FROM events e WHERE e.seq=inbox.seq AND json_extract(e.data,'$.sender') NOT LIKE 'schedule:%'
-                     AND json_extract(e.data,'$.compact') IS NULL) RETURNING seq"
-    } else {
-        "UPDATE inbox SET state='done' WHERE agent=? AND mode='steer' AND state='pending' RETURNING seq"
-    };
-    let mut inputs = tx
-        .prepare_cached(sql)?
-        .query_map([agent], |r| r.get::<_, i64>(0))?
+    let inputs = tx
+        .prepare_cached(
+            "SELECT i.seq, i.mode='steer' OR json_extract(e.data,'$.sender') IS NULL
+         FROM inbox i JOIN events e ON e.seq=i.seq
+         WHERE i.agent=?1 AND i.state='pending' AND (
+             (i.mode='steer' AND ?2) OR
+             (i.mode='queue' AND ?3 AND json_extract(e.data,'$.compact') IS NULL
+              AND json_extract(e.data,'$.paseoHandoff') IS NULL
+              AND coalesce(json_extract(e.data,'$.sender') NOT LIKE 'schedule:%',?4))
+         ) ORDER BY i.seq",
+        )?
+        .query_map(
+            (
+                agent,
+                when != Drain::Notifications,
+                when != Drain::Steers,
+                when == Drain::AfterTools,
+            ),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    inputs.sort_unstable();
-    for &seq in &inputs {
+    for &(seq, needs_reply) in &inputs {
+        tx.prepare_cached("UPDATE inbox SET state='done' WHERE seq=?")?
+            .execute([seq])?;
         deliver(&tx, agent, seq)?;
+        *notification &= !needs_reply;
     }
     tx.commit()?;
     Ok(inputs.len())
@@ -231,12 +250,10 @@ fn run_loop(
     req["tools"] = Value::Array(vec![bash::schema()]);
     let mut fresh = 1;
     if notification {
-        fresh += drain(&mut db, agent, true)?;
+        fresh += drain(&mut db, agent, Drain::Notifications, &mut notification)?;
     }
     if acp && !soft {
-        let steers = drain(&mut db, agent, false)?;
-        fresh += steers;
-        notification &= steers == 0;
+        fresh += drain(&mut db, agent, Drain::Steers, &mut notification)?;
     }
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -337,8 +354,13 @@ fn run_loop(
             tools.execute(&db, calls, group, &history)?;
         }
         let completed = tools.collect(&db, answered)?;
-        fresh = drain(&mut db, agent, false)?;
-        notification &= fresh == 0;
+        // Deliver queued updates only between tool batches, never by cancelling a running command.
+        let when = if answered {
+            Drain::Steers
+        } else {
+            Drain::AfterTools
+        };
+        fresh = drain(&mut db, agent, when, &mut notification)?;
         if answered && !completed && fresh == 0 {
             return Ok(());
         }

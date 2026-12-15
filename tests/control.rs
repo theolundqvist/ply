@@ -921,3 +921,56 @@ esac
         assert_eq!(requests(), attempts, "{scenario}");
     }
 }
+
+#[test]
+fn queued_messages_reach_the_next_model_step_without_interrupting_a_running_tool() {
+    let host = Host::new("queued-at-tool");
+    let agent = host.root();
+    let peer = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLYWAKE_HOME"
+if [ ! -f first ]; then
+    cat > first
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"touch running; while [ ! -f release ]; do sleep .01; done; echo completed","timeout":8}]}}]}}'
+else
+    cat >> later
+    echo >> later
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}'
+fi
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let snapshot = || host.request(&json!({"op":"desktop","opened":{(agent.as_str()):0}}));
+    host.call(&["send", &agent, "start"], None);
+    let end = Instant::now() + Duration::from_secs(8);
+    while !host.dir.join("running").exists() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    host.call(&["send", &agent, "--queue", "alert"], None);
+    host.call(&["send", &agent, "peer update"], Some(&peer));
+    assert_eq!(
+        snapshot()["ok"]["queued"][&agent],
+        json!(["Queued · alert"])
+    );
+    fs::write(host.dir.join("release"), "").unwrap();
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert!(snapshot()["ok"]["queued"][&agent].is_null());
+    let later = fs::read_to_string(host.dir.join("later")).unwrap();
+    let next: Value = serde_json::from_str(later.lines().next().unwrap()).unwrap();
+    let messages = &next["context"]["messages"];
+    assert_eq!(messages[2]["role"], "toolResult");
+    assert!(
+        messages[2]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("completed")
+    );
+    assert_eq!(messages[3]["content"][0]["text"], "alert");
+    assert_eq!(
+        messages[4]["content"][0]["text"],
+        format!("[From {peer}]\npeer update")
+    );
+    assert_eq!(later.lines().count(), 1);
+}

@@ -19,7 +19,7 @@ agent spawn -m astra -e high --notify 'Review the offline map changes.'
 agent tree
 ```
 
-The parent keeps working and gets notified when the review is done. You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for its turn.
+The parent keeps working and gets notified when the review is done. You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for the current batch of tools to finish and joins the next model request without interrupting those tools. If the agent finishes its reply first, the message starts a new turn. Scheduled prompts and compaction requests always get their own turn.
 
 Large shell results show a preview, the number of characters left out and a path to the full output on the host. The agent can read just the part it needs.
 
