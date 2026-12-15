@@ -21,9 +21,33 @@ fn needs_directory(parent: Option<&str>, data: &Value) -> bool {
     parent.is_some() && data.get("parent").is_none()
 }
 
+// Render the last unfiltered first page synchronously on every keystroke.
+// A filtered page is never used as the cache: backspace must widen the results.
+pub(super) fn recent_matches(recent: &Value, request: &Value) -> Value {
+    let q = s(&request["query"]);
+    let term = q
+        .strip_prefix("title:")
+        .unwrap_or(q)
+        .trim()
+        .to_ascii_lowercase();
+    let hits: Vec<_> = rows(&recent["rows"])
+        .iter()
+        .filter(|r| {
+            recent["parent"] == request["parent"]
+                && s(&r["title"]).to_ascii_lowercase().contains(&term)
+        })
+        .collect();
+    json!({"query":q,"parent":request["parent"],"rows":hits,"now":recent["now"],"partial":!q.is_empty()})
+}
+
 impl Preview {
     pub(crate) fn session_reply(&mut self, data: &mut Value, cx: &App) {
-        let Some(menu) = self.panel.as_mut().filter(|m| m.page == Sessions) else {
+        let Some(menu) = self
+            .panel
+            .as_mut()
+            .filter(|m| m.page == Sessions)
+            .or(self.background_search.as_mut())
+        else {
             return;
         };
         if needs_directory(menu.session_parent.as_deref(), data) {
@@ -32,12 +56,43 @@ impl Preview {
             self.poll();
             return;
         }
-        if data["parent"].as_str() != menu.session_parent.as_deref()
-            || data["query"] != query(menu.input.read(cx).value())
+        if data["parent"].as_str() != menu.session_parent.as_deref() {
+            return;
+        }
+        let q = query(menu.input.read(cx).value());
+        if data["query"] == "" && data["after"].is_null() && data["rows"].is_array() {
+            self.recent_sessions = data.clone();
+            // Typing can beat the initial page back from the host.
+            if !q.is_empty()
+                && self.session_results["partial"] == true
+                && rows(&self.session_results["rows"]).is_empty()
+            {
+                self.session_results = recent_matches(data, &self.session_results);
+            }
+        }
+        if data["query"] != q
+            || (data["partial"] == true
+                && (self.session_results["partial"] != true || data["error"].is_string()))
         {
             return;
         }
         if data["after"].is_null() {
+            if data["error"].is_string() {
+                self.session_results["partial"] = false.into();
+                self.session_results["error"] = data["error"].take();
+                return;
+            }
+            // Don't move Enter to a different session as snippets arrive.
+            if self.session_results["partial"] == true
+                && let Some(selected) = rows(&self.session_results["rows"]).get(menu.index)
+            {
+                menu.index = rows(&data["rows"])
+                    .iter()
+                    .position(|r| r["id"] == selected["id"])
+                    .unwrap_or(0);
+                menu.session_scroll
+                    .scroll_to_item(menu.index, ScrollStrategy::Top);
+            }
             self.session_results = data.take();
         } else if self.session_results["parent"] == data["parent"]
             && self.session_results["query"] == data["query"]
@@ -71,12 +126,15 @@ impl Preview {
         let body = div().p(unit(6.));
         if count == 0 {
             return body.child(div().py(unit(12.)).px(unit(12.)).child(
-                if self.session_results["parent"].as_str() != menu.session_parent.as_deref()
+                if self.session_results["partial"] == true
+                    || self.session_results["parent"].as_str() != menu.session_parent.as_deref()
                     || self.session_results["query"] != q
                 {
                     "Searching…"
                 } else if q.is_empty() && menu.session_parent.is_some() {
                     "None"
+                } else if self.session_results["error"].is_string() {
+                    "Search failed. Edit your query to retry."
                 } else if q.is_empty() {
                     "No sessions"
                 } else {
@@ -217,6 +275,20 @@ mod tests {
                 &json!({"parent":parent,"rows":[]})
             ));
         }
+    }
+
+    #[test]
+    fn recent_titles_are_immediate_scoped_and_never_page_the_unfiltered_list() {
+        let page = json!({"now":123,"rows":[{"title":"Open tracking"},{"title":"Open mail"}],"next":{"id":"b"}});
+        let find = |q, parent| {
+            super::recent_matches(&page, &session_request(q, serde_json::Value::Null, parent))
+        };
+        let hits = find("open TRACK", None);
+        assert_eq!(hits["rows"], json!([{"title":"Open tracking"}]));
+        assert_eq!(hits["partial"], true);
+        assert!(hits["next"].is_null());
+        assert_eq!(find("title:op", None)["rows"], page["rows"]);
+        assert_eq!(find("open", Some("parent"))["rows"], json!([]));
     }
 
     #[test]

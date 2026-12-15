@@ -139,6 +139,13 @@ impl Preview {
         self.apply_name(cx);
         self.leader = None;
         self.drag = None;
+        if page == Sessions
+            && let Some(saved) = self.background_search.take()
+            && (session_parent.is_none() || saved.session_parent == session_parent)
+        {
+            self.panel = Some(saved);
+            return;
+        }
         let p = &self.panes[&self.tabs[self.current].focus];
         let initial = match page {
             Folder => p
@@ -182,12 +189,22 @@ impl Preview {
                             Value::Null,
                             menu.session_parent.as_deref(),
                         );
+                        v.session_results = sessions::recent_matches(&v.recent_sessions, &request);
                         let tx = v.tx.clone();
+                        let executor = cx.background_executor().clone();
                         let wait = cx
                             .background_executor()
                             .timer(std::time::Duration::from_millis(100));
                         menu.search = Some(cx.background_executor().spawn(async move {
                             wait.await;
+                            let q = s(&request["query"]);
+                            if !q.is_empty() && !q.starts_with("title:") {
+                                let mut preview = request.clone();
+                                preview["query"] = format!("title:{q}").into();
+                                preview["preview_for"] = q.into();
+                                let _ = tx.send((live::SESSIONS, preview));
+                                executor.timer(std::time::Duration::from_millis(250)).await;
+                            }
                             let _ = tx.send((live::SESSIONS, request));
                         }));
                     }
@@ -891,7 +908,20 @@ impl Preview {
         }
     }
 
+    fn background_sessions(&mut self) -> bool {
+        if self.panel.as_ref().is_some_and(|p| p.page == Sessions)
+            && self.session_results["partial"] == true
+        {
+            self.background_search = self.panel.take();
+            return true;
+        }
+        false
+    }
+
     fn palette_back(&mut self, cx: &App) {
+        if self.background_sessions() {
+            return;
+        }
         self.panel = self
             .panel
             .take()
@@ -1329,9 +1359,17 @@ impl Preview {
                     .cursor_pointer()
                     .text_color(rgb(DIM))
                     .text_size(unit(12.))
-                    .child(if nested_mcp { "Back  Esc" } else { "Esc" })
+                    .child(
+                        if page == Sessions && self.session_results["partial"] == true {
+                            "Searching…   Background  Esc"
+                        } else if nested_mcp {
+                            "Back  Esc"
+                        } else {
+                            "Esc"
+                        },
+                    )
                     .on_click(cx.listener(move |v, _, w, cx| {
-                        if nested_mcp {
+                        if nested_mcp || page == Sessions {
                             v.palette_back(cx);
                         } else {
                             v.panel = None;
@@ -1531,7 +1569,9 @@ impl Preview {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|v, _, w, cx| {
-                            v.panel = None;
+                            if !v.background_sessions() {
+                                v.panel = None;
+                            }
                             v.refocus(w, cx);
                             cx.stop_propagation();
                         }),

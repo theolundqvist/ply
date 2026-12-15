@@ -385,6 +385,8 @@ struct Preview {
     running_revision: Option<String>,
     update_available: bool,
     session_results: Value,
+    recent_sessions: Value,
+    background_search: Option<palette::Palette>,
     extensions: extensions::Extensions,
     indicators: Value,
     children: Value,
@@ -445,6 +447,8 @@ impl Preview {
             running_revision,
             update_available: false,
             session_results: Value::Null,
+            recent_sessions: Value::Null,
+            background_search: None,
             extensions: extensions::Extensions::load(),
             indicators: Value::Null,
             children: Value::Null,
@@ -895,7 +899,15 @@ impl Preview {
             Page::Crons,
             Page::Commands,
         ] {
-            let name = if page == Page::Commands {
+            let name = if page == Page::Sessions && self.background_search.is_some() {
+                if self.session_results["partial"] == true {
+                    "Searching…".into()
+                } else if self.session_results["error"].is_string() {
+                    "Search failed".into()
+                } else {
+                    "Search ready".into()
+                }
+            } else if page == Page::Commands {
                 shortcuts::command(Action::Show(page)).hint(&self.settings)
             } else {
                 page.title().to_string()

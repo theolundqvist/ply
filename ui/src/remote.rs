@@ -276,10 +276,52 @@ pub fn key() -> io::Result<String> {
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))
 }
+// Separate persistent bridges keep a slow transcript search from holding up
+// title matches, sends, or polling. Only the newest queued query matters.
+fn search_worker(updates: async_channel::Sender<Update>) -> mpsc::Sender<Value> {
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        let mut bridge = None;
+        while let Ok(mut request) = rx.recv() {
+            for newer in rx.try_iter() {
+                request = newer;
+            }
+            let result = (|| -> io::Result<Value> {
+                if bridge.is_none() {
+                    bridge = Some(Bridge::connect()?);
+                }
+                bridge.as_mut().unwrap().call(&request)
+            })();
+            let mut reply = result.unwrap_or_else(|e| {
+                bridge = None;
+                json!({"error":e.to_string()})
+            });
+            if !reply["error"].is_null() {
+                reply["ok"] = request.clone();
+                reply["ok"]["error"] = reply["error"].take();
+            }
+            if let Some(q) = request["preview_for"].as_str() {
+                reply["ok"]["query"] = q.into();
+                reply["ok"]["partial"] = true.into();
+                reply["ok"]["next"] = Value::Null;
+            }
+            if updates
+                .send_blocking(Update::Reply(crate::live::SESSIONS, reply))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tx
+}
+
 pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
     let (tx, rx) = mpsc::channel::<Request>();
     let (send, recv) = async_channel::bounded(16);
     std::thread::spawn(move || {
+        let titles = search_worker(send.clone());
+        let messages = search_worker(send.clone());
         let mut pending = None;
         while !send.is_closed() {
             let result = (|| -> io::Result<()> {
@@ -294,6 +336,16 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                 loop {
                     if pending.is_none() {
                         pending = Some(match rx.recv_timeout(Duration::from_secs(2)) {
+                            Ok((crate::live::SESSIONS, request)) => {
+                                let q = crate::live::s(&request["query"]);
+                                let worker = if q.is_empty() || q.starts_with("title:") {
+                                    &titles
+                                } else {
+                                    &messages
+                                };
+                                let _ = worker.send(request);
+                                continue;
+                            }
                             Ok((id @ crate::live::CATALOG, request)) => {
                                 // Discovery must not block sends, stop requests, or polling.
                                 let updates = send.clone();
