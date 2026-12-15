@@ -118,6 +118,10 @@ fn infer(
     stream.flush()?;
     let mut usage = stream.usage.unwrap_or_else(|| json!({}));
     usage["model"] = req["model"].clone();
+    if let Some(source) = req.get("effort_source") {
+        usage["effort_source"] = source.clone();
+        usage["effort"] = req["effort"].clone();
+    }
     if acp {
         // ACP wraps a whole agent turn, not an observable individual inference.
         usage["agy_turn_ms"] = elapsed;
@@ -177,11 +181,21 @@ fn run_loop(
     crate::import::notify_source(&db, agent, seq)?;
     let acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"cwd":cwd,"model":history.model});
-    req["effort"] = if !acp && let Some(levels) = crate::catalog::thinking(&db, &history.model)? {
-        provider::effort(&effort, levels.iter().map(String::as_str)).into()
+    if effort == "auto" {
+        let levels = crate::catalog::thinking(&db, crate::catalog::route(&history.model))?;
+        let prompt: String = db.query_row(
+            "SELECT substr(body,1,16000) FROM events WHERE agent=? AND seq=?",
+            (agent, seq),
+            |r| r.get(0),
+        )?;
+        let (level, source) = provider::auto_effort(&prompt, levels.as_deref(), cancel);
+        req["effort"] = level.into();
+        req["effort_source"] = source.into();
+    } else if !acp && let Some(levels) = crate::catalog::thinking(&db, &history.model)? {
+        req["effort"] = provider::effort(&effort, levels.iter().map(String::as_str)).into();
     } else {
-        effort.into()
-    };
+        req["effort"] = effort.into();
+    }
     req["tools"] = Value::Array(vec![bash::schema()]);
     let mut system = prompt::system(agent, cwd, auto, &history.model)?;
     if let Some(price) = history.meter.cache_price() {

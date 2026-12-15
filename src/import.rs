@@ -202,6 +202,7 @@ fn model(s: &str) -> &'static str {
 }
 fn effort(s: &str) -> &'static str {
     match s {
+        "auto" => "auto",
         "low" | "minimal" | "none" | "off" => "low",
         "medium" => "medium",
         "xhigh" | "max" | "ultrathink" => "xhigh",

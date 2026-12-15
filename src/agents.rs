@@ -270,7 +270,7 @@ pub fn selection(c: &Connection, a: &Args, explicit: bool) -> Result<(String, St
     {
         return Err(format!("model not enabled: {model}").into());
     }
-    if !matches!(effort, "low" | "medium" | "high" | "xhigh") {
+    if !matches!(effort, "auto" | "low" | "medium" | "high" | "xhigh") {
         return Err("invalid effort".into());
     }
     Ok((model, effort.into()))

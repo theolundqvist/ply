@@ -234,7 +234,7 @@ agent schedule (--cron 'M H D M W'|--every 15m|--at EPOCH_MS) (--agent ID|-m MOD
 agent automations [--all|--by ID] | pause ID | enable ID | unschedule ID
 job run|pty|list|read|input|resize|attach|logs|wait|stop|detach|status
 context list|read|drop|replace|restore|meter | display FILE ... | mcp [SERVICE [TOOL [JSON|--help]]]
-Models: neon astra sol fable opus. Effort: low medium high xhigh. Use -- before literal arguments.
+Models: neon astra sol fable opus. Effort: auto low medium high xhigh. Use -- before literal arguments.
 Board: vb read CHANNEL | vb post CHANNEL TEXT | vb reply THREAD TEXT"#;
 fn run() -> Result<Value> {
     let mut a = env::args();

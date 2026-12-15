@@ -432,3 +432,69 @@ fn independent_shell_results_and_pipeline_failure() {
     assert!(h.dir.join("second").exists());
     assert!(result.to_string().contains("separate"));
 }
+
+#[test]
+fn auto_effort_persists_but_the_gateway_gets_a_concrete_level_per_turn() {
+    let host = Host::new("auto-effort");
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+case "$*" in
+  */v1/systemone*)
+    cat >> "$PLYWAKE_HOME/judgments"
+    echo >> "$PLYWAKE_HOME/judgments"
+    cat "$PLYWAKE_HOME/answer" ;;
+  */v1/pi/stream*)
+    cat >> "$PLYWAKE_HOME/requests"
+    echo >> "$PLYWAKE_HOME/requests"
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}' ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.db()
+        .execute(
+            "INSERT OR REPLACE INTO settings VALUES ('thinking',?)",
+            [json!({"openai-codex/gpt-6.3-astra":["low","high","max"]}).to_string()],
+        )
+        .unwrap();
+    let id = host.call(&["spawn", "-m", "astra", "-e", "auto"], None)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (prompt, choice) in [("rename", "low"), ("investigate", "max")] {
+        fs::write(
+            host.dir.join("answer"),
+            json!({"answers":{"effort":{"type":"choice","choice":choice}}}).to_string(),
+        )
+        .unwrap();
+        host.call(&["send", &id, prompt], None);
+        host.call(&["wait", &id], None);
+    }
+    assert_eq!(host.call(&["show", &id], None)["effort"], "auto");
+    host.call(&["model", &id, "-m", "astra", "-e", "medium"], None);
+    host.call(&["send", &id, "manual"], None);
+    host.call(&["wait", &id], None);
+    let read = |file: &str| {
+        fs::read_to_string(host.dir.join(file))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let judgments = read("judgments");
+    assert_eq!(judgments.len(), 2);
+    assert_eq!(judgments[1]["state"], json!({"request":"investigate"}));
+    let criteria = judgments[0]["questions"]["effort"]["criteria"]
+        .as_object()
+        .unwrap();
+    assert_eq!(criteria.keys().collect::<Vec<_>>(), ["high", "low"]);
+    let requests = read("requests");
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| &r["options"]["reasoning"])
+            .collect::<Vec<_>>(),
+        ["low", "high", "medium"]
+    );
+}
