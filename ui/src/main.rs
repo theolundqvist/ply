@@ -707,6 +707,19 @@ impl Preview {
                     .when(mixed && t.project, |d| {
                         d.child(self.settings.project_tile(&t.cwd, 16.))
                     })
+                    .on_drag(
+                        drag::TabDrag {
+                            pane: t.focus,
+                            title: title.clone(),
+                        },
+                        |drag, _, _, cx| cx.new(|_| drag.clone()),
+                    )
+                    .drag_over::<drag::TabDrag>(move |d, _, _, _| {
+                        d.bg(rgb(RULE)).text_color(rgb(accent))
+                    })
+                    .on_drop(cx.listener(move |this, drag: &drag::TabDrag, _, cx| {
+                        this.drop_tab(drag, i, cx);
+                    }))
                     .child(title)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.apply_name(cx);
@@ -719,6 +732,18 @@ impl Preview {
                     })),
             )
         }
+        // The empty space after the last tab is also a drop target.
+        bar = bar.child(
+            div()
+                .flex_1()
+                .h_full()
+                .drag_over::<drag::TabDrag>(move |d, _, _, _| {
+                    d.border_l_2().border_color(rgb(accent))
+                })
+                .on_drop(cx.listener(|this, drag: &drag::TabDrag, _, cx| {
+                    this.drop_tab(drag, this.tabs.len() - 1, cx);
+                })),
+        );
         let mut tools = div()
             .flex()
             .flex_none()

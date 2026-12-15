@@ -256,3 +256,72 @@ impl Preview {
         }
     }
 }
+
+#[derive(Clone)]
+pub(super) struct TabDrag {
+    pub pane: usize,
+    pub title: SharedString,
+}
+
+impl Render for TabDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .bg(rgb(RULE))
+            .text_color(rgb(Theme::current(cx).accent()))
+            .text_size(unit(13.))
+            .line_height(unit(ROW + 5.))
+            .px(unit(8.))
+            .rounded_sm()
+            .whitespace_nowrap()
+            .child(self.title.clone())
+    }
+}
+
+// Track tabs by pane, not title or project: both can repeat.
+fn reorder_tab(tabs: &mut Vec<Tab>, current: usize, pane: usize, target: usize) -> usize {
+    let Some(source) = tabs.iter().position(|t| t.tree.contains(pane)) else {
+        return current;
+    };
+    if source == target || target >= tabs.len() {
+        return current;
+    }
+    let active = tabs[current].focus;
+    let tab = tabs.remove(source);
+    tabs.insert(target, tab);
+    tabs.iter().position(|t| t.focus == active).unwrap()
+}
+
+impl Preview {
+    pub(super) fn drop_tab(&mut self, drag: &TabDrag, target: usize, cx: &mut Context<Self>) {
+        self.current = reorder_tab(&mut self.tabs, self.current, drag.pane, target);
+        self.strip.scroll_to_item(target);
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::{Tab, reorder_tab};
+
+    #[test]
+    fn reordering_keeps_the_same_project_and_panes_active() {
+        let mut tabs: Vec<_> = (0..4)
+            .map(|id| Tab::new("Tab", id, String::new()))
+            .collect();
+        tabs[1].tree.split(1, 4, true);
+        tabs[1].project = true;
+        let active = tabs[1].clone();
+        let current = reorder_tab(&mut tabs, 1, 0, 3);
+        assert_eq!(current, 0);
+        assert!(tabs[current] == active);
+        let current = reorder_tab(&mut tabs, current, 4, 2);
+        assert_eq!(current, 2);
+        assert!(tabs[current] == active);
+        let current = reorder_tab(&mut tabs, current, 0, 0);
+        assert_eq!(current, 3);
+        assert_eq!(
+            tabs.iter().map(|t| t.focus).collect::<Vec<_>>(),
+            [0, 2, 3, 1]
+        );
+    }
+}
