@@ -132,6 +132,10 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
                     WHEN e.kind IN ('delta','media') THEN 'Generating'
                     WHEN e.kind IN ('delivery','session','tool','tool_result') THEN 'Thinking'
                     WHEN e.kind='background' THEN 'Background tool'
+                    WHEN e.kind='activity' AND json_extract(e.data,'$.retryAt') IS NOT NULL THEN
+                        CASE WHEN json_extract(e.data,'$.retryAt')>?3
+                            THEN printf('Codex busy · retrying in %ds', (json_extract(e.data,'$.retryAt')-?3+999)/1000)
+                            ELSE 'Retrying Codex' END
                     WHEN e.kind='activity' AND json_extract(e.data,'$.sessionUpdate')='tool_call_update' THEN 'Running tool'
                     ELSE 'Working' END
                 FROM events e WHERE e.agent=a.id AND e.seq>=d.seq AND e.kind!='user'
@@ -149,7 +153,7 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
          ) END
          WHERE a.id IN (SELECT key FROM json_each(?1) UNION SELECT id FROM agents WHERE ?2 AND source IS NULL)
          ORDER BY a.updated DESC",
-        (&ids, directory),
+        (&ids, directory, crate::now()),
     )?;
     if directory {
         reply["crons"] = crate::schedule::list(&tx, None)?;

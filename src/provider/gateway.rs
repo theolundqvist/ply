@@ -1,8 +1,13 @@
 use super::{Emit, Result, check, field, media, messages, pipe::Pipe, previous_request, usage};
 use serde_json::{Value, json, to_writer};
 use std::{
-    collections::HashSet, env, ffi::OsString, path::PathBuf, process::Command,
+    collections::HashSet,
+    env,
+    ffi::OsString,
+    path::PathBuf,
+    process::Command,
     sync::atomic::AtomicBool,
+    time::{Duration, Instant},
 };
 
 // The gateway owns provider auth and wire translation. curl expands only the gateway
@@ -247,12 +252,61 @@ fn answer(message: Value, streamed: usize, emit: &mut Emit<'_>) -> Result<Value>
     Ok(result)
 }
 
+const MAX_RETRIES: u32 = 10;
+
+fn capacity_delay(detail: &str, retries: u32) -> Option<Duration> {
+    if retries >= MAX_RETRIES || !detail.contains("(code=turn_rate_limit_exceeded)") {
+        return None;
+    }
+    let ms = detail
+        .split_once("retry-after-ms=")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(1000 << retries);
+    Some(Duration::from_millis(ms))
+}
+
 pub(super) fn turn(
     model: &str,
     req: &Value,
     cancel: &AtomicBool,
     emit: &mut Emit<'_>,
 ) -> Result<Value> {
+    let mut retries = 0;
+    loop {
+        let mut started = false;
+        let result = attempt(model, req, cancel, &mut |kind, body, data| {
+            started |= kind != "usage";
+            emit(kind, body, data)
+        });
+        let Err(error) = &result else { return result };
+        if started || !model.starts_with("openai-codex/") {
+            return result;
+        }
+        let Some(delay) = capacity_delay(&error.to_string(), retries) else {
+            return result;
+        };
+        retries += 1;
+        let Some(until) = Instant::now().checked_add(delay) else {
+            return result;
+        };
+        let retry_at =
+            crate::now().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
+        emit(
+            "activity",
+            "Codex busy",
+            Some(&json!({"retryAt":retry_at,"retry":retries,"delayMs":delay.as_millis()})),
+        )?;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            check(cancel)?;
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+        check(cancel)?;
+    }
+}
+
+fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
     let body = request(model, req, cancel)?;
     let mut cmd = gateway("/v1/pi/stream", "Accept: text/event-stream")?;
     cmd.args(["--write-out", "\nplywake-http:%{http_code}:%{errormsg}\n"]);

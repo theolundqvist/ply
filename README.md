@@ -33,6 +33,8 @@ Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `a
 
 **Settings → Preferred max context** gives the model a target, not a hard limit. At 90% of the default 300k tokens, Ply asks it to trim redundant work toward less than 100k while preserving user messages, the objective and key facts. **Ctrl+C** stops the focused agent’s current turn.
 
+If Codex is temporarily at capacity before a reply starts, Ply shows a countdown and retries the same model request up to ten times. It uses `retry-after-ms` when provided, otherwise waits 1, 2, 4, 8 seconds and so on, doubling each time. Stop cancels the wait. Other errors and partial replies are surfaced instead of replayed.
+
 ## Desktop
 
 Press **⌘K** to find any command, setting or project, or type `/` in an empty composer.

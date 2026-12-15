@@ -742,3 +742,101 @@ fn agent_cwd_persists_across_shells_and_is_local_to_one_agent() {
     assert!(invalid["error"].is_string());
     assert_eq!(h.call(&["show", &id], None)["cwd"], json!(dir));
 }
+
+#[test]
+fn codex_capacity_retries_only_the_unanswered_request_and_stop_cancels_the_wait() {
+    let host = Host::new("capacity");
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLYWAKE_HOME"
+cat > latest
+cat latest >> requests
+echo >> requests
+busy() {
+    echo "data: {\"type\":\"error\",\"error\":{\"errorMessage\":\"Codex error event: Codex is at capacity, please try again later (code=turn_rate_limit_exceeded) retry-after-ms=$1\"}}"
+}
+case "$(cat scenario)" in
+  recover)
+    if [ ! -f first ]; then
+        mv latest first
+        busy 500
+    else
+        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"recovered"}]}}'
+    fi ;;
+  fallback)
+    case "$(wc -l < requests)" in
+      1) echo 'data: {"type":"error","error":{"errorMessage":"Codex is at capacity (code=turn_rate_limit_exceeded)"}}' ;;
+      2) busy invalid ;;
+      *) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}]}}' ;;
+    esac ;;
+  cancel) busy 26000 ;;
+  partial) echo 'data: {"type":"text_delta","delta":"partial"}'; busy 500 ;;
+  permanent) echo 'data: {"type":"error","error":{"errorMessage":"Input too long (code=context_length_exceeded)"}}' ;;
+  limited) busy 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let submit = |scenario: &str| {
+        fs::write(host.dir.join("scenario"), scenario).unwrap();
+        fs::write(host.dir.join("requests"), "").unwrap();
+        let agent = host.root();
+        host.call(&["send", &agent, "go"], None);
+        agent
+    };
+    let requests = || {
+        fs::read_to_string(host.dir.join("requests"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let agent = submit("recover");
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert_eq!(requests(), 2);
+    assert_eq!(
+        fs::read(host.dir.join("first")).unwrap(),
+        fs::read(host.dir.join("latest")).unwrap()
+    );
+    let logs = host.call(&["logs", &agent], None);
+    let log = logs.as_array().unwrap();
+    assert_eq!(log.iter().filter(|e| e["kind"] == "user").count(), 1);
+    assert!(
+        log.iter()
+            .any(|e| e["kind"] == "assistant" && e["body"] == "recovered")
+    );
+    assert!(!log.iter().any(|e| e["kind"] == "error"));
+    let delays = |id: &str| {
+        host.call(&["logs", id], None)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["data"]["delayMs"].as_u64())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(delays(&agent), [500]);
+    let agent = submit("fallback");
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert_eq!(delays(&agent), [1000, 2000]);
+    let agent = submit("cancel");
+    let end = Instant::now() + Duration::from_secs(8);
+    loop {
+        let snapshot = host.request(&json!({"op":"desktop","opened":{(agent.as_str()):0}}));
+        if snapshot["ok"]["sessions"][0]["activity"]
+            .as_str()
+            .is_some_and(|s| s.contains("retrying in"))
+        {
+            break;
+        }
+        assert!(Instant::now() < end, "{snapshot}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host.call(&["stop", &agent], None);
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "interrupted");
+    assert_eq!(requests(), 1);
+    assert_eq!(delays(&agent), [26000]);
+    for (scenario, attempts) in [("partial", 1), ("permanent", 1), ("limited", 11)] {
+        let agent = submit(scenario);
+        assert_eq!(host.call(&["wait", &agent], None)["state"], "error");
+        assert_eq!(requests(), attempts, "{scenario}");
+    }
+}
