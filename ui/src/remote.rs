@@ -1,3 +1,5 @@
+use crate::attachments::Attachment;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -14,6 +16,7 @@ pub enum Update {
 struct Bridge {
     child: Child,
     out: BufReader<ChildStdout>,
+    buf: Vec<u8>,
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
@@ -44,23 +47,101 @@ impl Bridge {
             .stdout(Stdio::piped())
             .spawn()?;
         let out = BufReader::new(child.stdout.take().unwrap());
-        Ok(Self { child, out })
+        Ok(Self {
+            child,
+            out,
+            buf: Vec::new(),
+        })
     }
     fn call(&mut self, q: &Value) -> io::Result<Value> {
         let input = self.child.stdin.as_mut().unwrap();
-        let mut buf = serde_json::to_vec(q)?;
-        buf.push(b'\n');
-        input.write_all(&buf)?;
-        buf.clear();
-        if self.out.read_until(b'\n', &mut buf)? == 0 {
+        self.buf.clear();
+        serde_json::to_writer(&mut self.buf, q)?;
+        self.buf.push(b'\n');
+        input.write_all(&self.buf)?;
+        self.buf.clear();
+        if self.out.read_until(b'\n', &mut self.buf)? == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "Bridge disconnected",
             ));
         }
-        Ok(serde_json::from_slice(&buf)?)
+        Ok(serde_json::from_slice(&self.buf)?)
+    }
+
+    fn upload(&mut self, file: &Attachment, chunk: &mut [u8]) -> io::Result<Value> {
+        file.with_reader(|reader, size| {
+            let mut q = json!({"op":"upload","name":file.name,"base64":""});
+            let mut offset = 0;
+            loop {
+                let len = (size - offset).min(chunk.len() as u64) as usize;
+                reader.read_exact(&mut chunk[..len])?;
+                if let Value::String(encoded) = &mut q["base64"] {
+                    encoded.clear();
+                    STANDARD.encode_string(&chunk[..len], encoded);
+                }
+                q["offset"] = offset.into();
+                offset += len as u64;
+                q["final"] = (offset == size).into();
+                let mut reply = self.call(&q)?;
+                if let Some(error) = reply["error"].as_str() {
+                    return Err(io::Error::other(error.to_owned()));
+                }
+                let result = &mut reply["ok"];
+                if offset == size {
+                    if !result["path"].is_string() {
+                        return Err(io::Error::other("Missing uploaded file path"));
+                    }
+                    return Ok(result.take());
+                }
+                if result["offset"] != offset || !result["token"].is_string() {
+                    return Err(io::Error::other("Invalid upload cursor"));
+                }
+                q["token"] = result["token"].take();
+            }
+        })
     }
 }
+
+fn upload(files: &[Attachment]) -> Result<Vec<Value>, String> {
+    let mut bridge = Bridge::connect().map_err(|e| format!("Upload connection: {e}"))?;
+    let mut chunk = vec![0; 384 * 1024];
+    files
+        .iter()
+        .map(|file| {
+            bridge
+                .upload(file, &mut chunk)
+                .map_err(|e| format!("Could not upload {}: {e}", file.name))
+        })
+        .collect()
+}
+
+pub fn send(
+    tx: &mpsc::Sender<Request>,
+    pane: usize,
+    mut q: Value,
+    files: &[Attachment],
+) -> Result<(), String> {
+    if files.is_empty() {
+        return tx.send((pane, q)).map_err(|_| "Bridge stopped".into());
+    }
+    // Keep polling and stop requests live during large transfers. Only enqueue the
+    // finished mutation so reconnects replay the same key and remote paths.
+    let tx = tx.clone();
+    let files = files.to_vec();
+    std::thread::Builder::new()
+        .name("upload".into())
+        .spawn(move || {
+            match upload(&files) {
+                Ok(items) => q["attachments"] = Value::Array(items),
+                Err(error) => q = json!({"error":error}),
+            }
+            let _ = tx.send((pane, q));
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 pub fn key() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -84,6 +165,12 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                 loop {
                     if pending.is_none() {
                         pending = Some(match rx.recv_timeout(Duration::from_secs(2)) {
+                            Ok((pane, reply)) if reply["error"].is_string() => {
+                                if send.send_blocking(Update::Reply(pane, reply)).is_err() {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
                             Ok(q) => q,
                             Err(RecvTimeoutError::Disconnected) => return Ok(()),
                             Err(RecvTimeoutError::Timeout) => {

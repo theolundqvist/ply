@@ -22,6 +22,7 @@ pub struct Handle {
     pub line: Rect,
 }
 
+#[derive(Clone)]
 pub enum Layout {
     Pane(usize),
     Split {

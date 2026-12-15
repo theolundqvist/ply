@@ -1,3 +1,10 @@
+mod attachments;
+mod cockpit;
+mod commands;
+mod drag;
+mod palette;
+mod terminal;
+use commands::{Action, Page, Preferences};
 mod chat;
 mod live;
 mod remote;
@@ -30,6 +37,13 @@ struct Pane {
     page: Option<usize>,
     input: Entity<TextInput>,
     scroll: ScrollHandle,
+    attachments: Vec<attachments::Attachment>,
+    last_reply: Option<String>,
+    parent: bool,
+    cwd: String,
+    term: Option<terminal::Terminal>,
+    started: Option<u64>,
+    interrupt_scroll: bool,
 }
 impl Pane {
     fn draw(
@@ -47,19 +61,26 @@ impl Pane {
             .h(px(ROW))
             .flex_none()
             .px(px(9.))
-            .text_size(px(13.))
+            .text_size(px(14.))
+            .line_height(px(ROW))
             .border_b_1()
             .border_color(rgb(RULE))
             .text_color(rgb(ink))
             .whitespace_nowrap()
             .overflow_hidden()
-            .child(self.title.clone())
+            .cursor(CursorStyle::OpenHand)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(relative(0.52))
+                    .truncate()
+                    .child(self.title.clone()),
+            )
             .child(details);
-        let lines = self.blocks.iter().enumerate().map(|(i, block)| {
-            block
-                .draw(i)
-                .when(self.page == Some(i), |d| d.bg(rgb(0x18232c)))
-        });
         let output = div()
             .id(("output", id))
             .flex_1()
@@ -68,10 +89,18 @@ impl Pane {
             .py(px(6.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .on_scroll(cx.listener(move |v, _, _, _| v.panes.get_mut(&id).unwrap().page = None))
-            .children(lines)
+            .on_scroll(cx.listener(move |v, _: &ScrollEvent, _, _| {
+                let p = v.panes.get_mut(&id).unwrap();
+                p.interrupt_scroll = false;
+                p.page = None;
+            }))
+            .children(self.blocks.iter().enumerate().map(|(i, block)| {
+                block
+                    .draw(i, id, cx)
+                    .when(self.page == Some(i), |d| d.bg(rgb(0x18232c)))
+            }))
             .when(!self.stream.is_empty(), |d| {
-                d.child(Block::new("assistant", &self.stream).draw(self.blocks.len()))
+                d.child(Block::new("assistant", &self.stream).draw(self.blocks.len(), id, cx))
             })
             .when(self.pending.is_some(), |d| {
                 d.child(div().text_color(rgb(DIM)).child("Sending…"))
@@ -111,6 +140,48 @@ impl Pane {
             )
             .child(title)
             .child(output)
+            .when(self.interrupt_scroll, |d| {
+                d.child(
+                    canvas(
+                        |_, _, _| (),
+                        |bounds, _, w, _| {
+                            w.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture
+                                    && bounds.contains(&e.position)
+                                    && e.delta.precise()
+                                    && e.touch_phase != TouchPhase::Started
+                                {
+                                    cx.stop_propagation();
+                                }
+                            })
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+            .when(!self.attachments.is_empty(), |d| {
+                d.child(div().flex().flex_wrap().px(px(10.)).gap(px(5.)).children(
+                    self.attachments.iter().enumerate().map(|(i, f)| {
+                        div()
+                            .id(("attachment", i))
+                            .cursor_pointer()
+                            .rounded(px(6.))
+                            .bg(rgb(0x24333f))
+                            .text_size(px(13.))
+                            .px(px(8.))
+                            .mb(px(5.))
+                            .child(format!("{}  ×", f.name))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let p = v.panes.get_mut(&id).unwrap();
+                                if p.pending.is_none() {
+                                    p.attachments.remove(i);
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+                ))
+            })
             .child(input)
     }
 }
@@ -154,7 +225,12 @@ struct Preview {
     polling: bool,
     initial: bool,
     refocus_needed: bool,
-    panel: Option<&'static str>,
+    panel: Option<palette::Palette>,
+    settings: Preferences,
+    jobs: Value,
+    pr_states: Value,
+    mcp: Value,
+    moving: Option<drag::Moving>,
     error: Option<SharedString>,
     models: Value,
     sessions: Value,
@@ -165,6 +241,8 @@ impl Preview {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = remote::start();
         Self::listen(rx, cx);
+        let settings = Preferences::load().expect("Read Plywake settings");
+        let primary = Pane::new(&settings, cx);
         let view = Self {
             tx,
             online: false,
@@ -177,7 +255,12 @@ impl Preview {
             sessions: Value::Null,
             crons: Value::Null,
             usage: Value::Null,
-            panes: BTreeMap::from([(0, Pane::new(cx))]),
+            panes: BTreeMap::from([(0, primary)]),
+            settings,
+            jobs: Value::Null,
+            pr_states: Value::Null,
+            mcp: Value::Null,
+            moving: None,
             next: 1,
             tabs: vec![Tab::new("Workspace", 0)],
             current: 0,
@@ -210,8 +293,10 @@ impl Preview {
     }
     fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self
-            .rename
+            .panel
             .as_ref()
+            .map(|m| &m.input)
+            .or(self.rename.as_ref())
             .unwrap_or(&self.panes[&self.tabs[self.current].focus].input);
         window.focus(&input.focus_handle(cx), cx);
         cx.notify();
@@ -231,10 +316,11 @@ impl Preview {
     fn new_pane(&mut self, cx: &mut App) -> usize {
         let id = self.next;
         self.next += 1;
-        self.panes.insert(id, Pane::new(cx));
+        self.panes.insert(id, Pane::new(&self.settings, cx));
         id
     }
     fn select(&mut self, i: usize) {
+        self.moving = None;
         self.current = i;
         self.strip.scroll_to_item(i);
         self.drag = None;
@@ -250,6 +336,35 @@ impl Preview {
         let key = stroke.key.as_str();
         let m = stroke.modifiers;
         let cmd = m.platform || (!cfg!(target_os = "macos") && m.control);
+        use Action::*;
+        let id = self.tabs[self.current].focus;
+        let terminal = self.panes[&id].term.is_some();
+        self.moving = None;
+        self.drag = None;
+        if cmd && key == "q" {
+            cx.quit();
+            return true;
+        }
+        if (m.platform && key == "k" && !m.shift)
+            || (m.control && m.shift && key == "p")
+            || cmd && key == ","
+            || cmd && key == "f"
+        {
+            let page = match key {
+                "," => Page::Settings,
+                "f" => Page::Find,
+                _ => Page::Commands,
+            };
+            if self.panel.as_ref().is_some_and(|p| p.page == page) {
+                self.panel = None;
+            } else {
+                self.show(page, cx);
+            }
+            return true;
+        }
+        if self.panel.is_some() {
+            return self.palette_key(key, w, cx);
+        }
         if self.rename.is_some() {
             match key {
                 "escape" => self.rename = None,
@@ -259,30 +374,17 @@ impl Preview {
             return true;
         }
         let leader = std::mem::take(&mut self.leader);
-        if self.panel.take().is_some() {
-            cx.notify();
-            if key == "escape" {
-                return true;
+        let action = if leader {
+            match key {
+                "z" => Zoom,
+                "," => Rename,
+                "c" => New,
+                "space" | " " => Columns,
+                "{" | "[" | "k" => Swap(true),
+                "}" | "]" | "j" => Swap(false),
+                _ => return true,
             }
-        }
-        let focused = self.tabs[self.current].focus;
-        if !leader && m.control && matches!(key, "u" | "d") {
-            self.panes.get_mut(&focused).unwrap().jump(key == "d");
-            return true;
-        }
-        if !leader && key == "enter" && !self.panes[&focused].input.read(cx).composing() {
-            self.submit(cx);
-            return true;
-        }
-        if cmd && key == "q" {
-            cx.quit();
-            return true;
-        }
-        if !leader && m.control && !m.shift && key == "b" {
-            self.leader = true;
-            return true;
-        }
-        if cmd
+        } else if cmd
             && !m.shift
             && let [digit @ b'1'..=b'9'] = key.as_bytes()
         {
@@ -291,80 +393,49 @@ impl Preview {
                 self.select(n);
             }
             return true;
-        }
-        if m.control && m.shift && matches!(key, "h" | "l") {
-            let len = self.tabs.len();
-            self.select((self.current + if key == "h" { len - 1 } else { 1 }) % len);
+        } else if m.control && !m.shift && key == "b" {
+            self.leader = true;
             return true;
-        }
-        if (cmd && key == "t") || (leader && key == "c") {
-            let id = self.new_pane(cx);
-            self.tabs.push(Tab::new("new", id));
-            self.select(self.tabs.len() - 1);
+        } else if m.control && m.shift && matches!(key, "h" | "l") {
+            Switch(key == "h")
+        } else if cmd && key == "t" && m.shift {
+            Terminal
+        } else if cmd && key == "t" {
+            New
+        } else if cmd && key == "w" {
+            Close
+        } else if cmd && key == "n" {
+            Split(!m.shift)
+        } else if (m.control || m.platform && m.shift) && matches!(key, "h" | "j" | "k" | "l") {
+            Direction(
+                match key {
+                    "h" => "h",
+                    "j" => "j",
+                    "k" => "k",
+                    _ => "l",
+                },
+                m.platform && m.shift,
+            )
+        } else if cmd && key == "v" {
+            Paste
+        } else if terminal {
+            self.terminal_key(id, stroke);
             return true;
-        }
-        if leader && key == "," {
-            self.rename(cx);
-            return true;
-        }
-        if cmd && key == "n" {
-            let id = self.new_pane(cx);
-            let tab = &mut self.tabs[self.current];
-            tab.tree.split(tab.focus, id, !m.shift);
-            tab.zoom = false;
-            tab.focus = id;
-            return true;
-        }
-        if !(leader || m.control || m.platform) {
+        } else if m.control && matches!(key, "u" | "d") {
+            Jump(key == "d")
+        } else if !cmd
+            && !m.alt
+            && (stroke.key_char.as_deref() == Some("/") || key == "/")
+            && self.panes[&id].input.read(cx).value().is_empty()
+        {
+            Show(Page::Slash)
+        } else if key == "enter" && !self.panes[&id].input.read(cx).composing() {
+            Send
+        } else {
             return false;
-        }
-        let area = self.area(w);
-        let tab = &mut self.tabs[self.current];
-        if leader && key == "z" {
-            tab.zoom = !tab.zoom;
-            return true;
-        }
-        self.rects.clear();
-        self.handles.clear();
-        tab.tree.arrange(area, &mut self.rects, &mut self.handles);
-        let pos = self.rects.iter().position(|p| p.0 == tab.focus).unwrap();
-        let count = self.rects.len();
-        if leader {
-            match key {
-                "space" | " " => tab.tree = Layout::columns(&self.rects),
-                "{" | "[" | "k" | "}" | "]" | "j" => {
-                    let prev = matches!(key, "{" | "[" | "k");
-                    let other = self.rects[(pos + if prev { count - 1 } else { 1 }) % count].0;
-                    tab.tree.swap(tab.focus, other);
-                }
-                _ => {}
-            }
-            return true;
-        }
-        if cmd && key == "w" {
-            if count > 1 {
-                self.panes.remove(&tab.focus);
-                tab.tree.close(tab.focus);
-                tab.focus = self.rects[if pos == 0 { 1 } else { pos - 1 }].0;
-                tab.zoom = false;
-            } else if self.tabs.len() > 1 {
-                let closed = self.tabs.remove(self.current);
-                self.panes.remove(&closed.focus);
-                self.select(self.current.min(self.tabs.len() - 1));
-            }
-            return true;
-        }
-        if matches!(key, "h" | "j" | "k" | "l") && (m.control || m.platform && m.shift) {
-            if let Some(other) = neighbor(&self.rects, tab.focus, key) {
-                if m.platform && m.shift {
-                    tab.tree.swap(tab.focus, other)
-                } else {
-                    tab.focus = other;
-                }
-            }
-            return true;
-        }
-        false
+        };
+        self.run_action(action, w, cx);
+        true
     }
     fn strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut bar = div()
@@ -436,17 +507,25 @@ impl Preview {
         } else if !self.online {
             tools = tools.child("Connecting…");
         }
-        for name in ["Sessions", "Subagents", "Crons"] {
+        for page in [Page::Sessions, Page::Subagents, Page::Crons, Page::Commands] {
+            let name = if page == Page::Commands {
+                "⌘K"
+            } else {
+                page.title()
+            };
             tools = tools.child(
                 div()
                     .id(name)
                     .cursor_pointer()
-                    .when(self.panel == Some(name), |d| d.text_color(rgb(CYAN)))
+                    .when(
+                        self.panel.as_ref().is_some_and(|menu| menu.page == page),
+                        |d| d.text_color(rgb(CYAN)),
+                    )
                     .hover(|d| d.text_color(rgb(FG)))
                     .child(name)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.toggle(name);
-                        cx.notify();
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.show(page, cx);
+                        v.refocus(w, cx);
                     })),
             );
         }
@@ -483,9 +562,13 @@ impl Render for Preview {
             .bg(rgb(BG))
             .text_color(rgb(FG))
             .font_family(UI)
-            .text_size(px(14.))
-            .line_height(px(ROW))
+            .text_size(px(self.settings.font as f32))
+            .line_height(px(self.settings.font as f32 * 1.65))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if this.moving.is_some() {
+                    this.move_drag(e, cx);
+                    return;
+                }
                 if let Some(h) = this.drag {
                     if e.pressed_button != Some(MouseButton::Left) {
                         this.drag = None;
@@ -503,11 +586,23 @@ impl Render for Preview {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.drag = None),
+                cx.listener(|this, _, _, cx| {
+                    this.drag = None;
+                    this.finish_drag(cx);
+                }),
             );
         for &(id, r) in &self.rects {
-            root =
-                root.child(self.panes[&id].draw(id, r, id == tab.focus, self.details(id, cx), cx));
+            if let Some(term) = self.panes.get_mut(&id).unwrap().term.as_mut() {
+                root = root.child(term.render(id, r, id == tab.focus, &self.tx, window, cx));
+            } else {
+                root = root.child(self.panes[&id].draw(
+                    id,
+                    r,
+                    id == tab.focus,
+                    self.details(id, r.size()[0], cx),
+                    cx,
+                ));
+            }
         }
         for &h in &self.handles {
             let mut hit = h.line;
@@ -530,7 +625,18 @@ impl Render for Preview {
             );
         }
         root.child(self.strip(cx))
-            .when_some(self.panel, |d, which| d.child(self.menu(which, cx)))
+            .when_some(self.drop_preview(), |d, r| {
+                d.child(
+                    at(r)
+                        .bg(rgba(0x64caff30))
+                        .border_2()
+                        .border_color(rgb(CYAN))
+                        .rounded(px(7.)),
+                )
+            })
+            .when_some(self.panel.as_ref(), |d, menu| {
+                d.child(self.palette(menu, window, cx))
+            })
     }
 }
 fn main() {

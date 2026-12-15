@@ -1,0 +1,757 @@
+use super::*;
+use commands::{COMMANDS, Page::*};
+use live::{rows, s, usage};
+
+pub struct Palette {
+    pub page: Page,
+    pub input: Entity<TextInput>,
+    index: usize,
+    scroll: ScrollHandle,
+    _watch: Subscription,
+}
+#[derive(Clone)]
+enum Pick {
+    Run(Action),
+    Session(String),
+    Tab(usize),
+    Pane(usize),
+    Choose(String),
+    Reopen,
+    Metrics,
+    Go(usize),
+    Tool(usize),
+    Link(String),
+    Attach(String),
+    Remove(usize),
+    Size(usize, f32),
+    Info,
+}
+struct Entry {
+    title: String,
+    detail: String,
+    hint: String,
+    pick: Pick,
+}
+impl Entry {
+    fn new(title: impl Into<String>, hint: impl Into<String>, pick: Pick) -> Self {
+        Self {
+            title: title.into(),
+            hint: hint.into(),
+            detail: String::new(),
+            pick,
+        }
+    }
+    fn detail(mut self, value: impl Into<String>) -> Self {
+        self.detail = value.into();
+        self
+    }
+}
+impl Preview {
+    pub fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.apply_name(cx);
+        self.leader = false;
+        self.drag = None;
+        let p = &self.panes[&self.tabs[self.current].focus];
+        let initial = match page {
+            Folder => self.settings.folder.clone().into(),
+            Title => p.title.clone(),
+            _ => SharedString::default(),
+        };
+        let input = cx.new(|cx| TextInput::new(initial, cx));
+        let watch = cx.observe(&input, |v, _, cx| {
+            if let Some(menu) = &mut v.panel {
+                menu.index = 0;
+                menu.scroll.scroll_to_item(0);
+                cx.notify();
+            }
+        });
+        self.panel = Some(Palette {
+            page,
+            input,
+            index: 0,
+            scroll: ScrollHandle::new(),
+            _watch: watch,
+        });
+        if page.directory() {
+            self.poll();
+        }
+        if page == Terminals {
+            let _ = self
+                .tx
+                .send((live::JOBS, json!({"op":"job","args":["list","--all"]})));
+        }
+        if page == Mcp {
+            let _ = self.tx.send((live::MCP, json!({"op":"services"})));
+        }
+        if page == Pulls {
+            self.refresh_prs(cx);
+        }
+    }
+    fn entries(&self, menu: &Palette, cx: &App) -> Vec<Entry> {
+        let mut out = vec![];
+        let page = menu.page;
+        let t = &self.tabs[self.current];
+        let p = &self.panes[&t.focus];
+        let input = menu.input.read(cx).value().trim();
+        let q = input.trim_start_matches('/').to_lowercase();
+        let pref = &self.settings;
+        let model_name = |id: &str| self.models["models"][id].as_str().unwrap_or(id).to_owned();
+        match page {
+            Commands | Slash => {
+                for c in COMMANDS {
+                    if (page == Slash && c.slash.is_empty()) || !self.available(c.action, cx) {
+                        continue;
+                    }
+                    let tag = if c.slash.is_empty() {
+                        String::new()
+                    } else {
+                        format!("/{}", c.slash)
+                    };
+                    let mut row = Entry::new(c.label, c.keys, Pick::Run(c.action));
+                    row.detail = tag;
+                    out.push(row);
+                }
+            }
+            Settings => {
+                for (label, value, sub) in [
+                    ("Default model", model_name(&pref.model), DefaultModel),
+                    (
+                        "Default reasoning effort",
+                        pref.effort.clone(),
+                        DefaultEffort,
+                    ),
+                    ("Working directory", pref.folder.clone(), Folder),
+                    ("Chat text size", format!("{} px", pref.font), Font),
+                    ("MCP servers", "View services".into(), Mcp),
+                ] {
+                    out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
+                }
+                for (label, on, pick) in [
+                    ("Reopen last session", pref.reopen, Pick::Reopen),
+                    ("Show context and cost", pref.metrics, Pick::Metrics),
+                ] {
+                    out.push(Entry::new(label, if on { "On" } else { "Off" }, pick));
+                }
+            }
+            Mcp => {
+                for item in rows(&self.mcp) {
+                    out.push(Entry::new(s(&item["name"]), s(&item["source"]), Pick::Info));
+                }
+            }
+            Grid => {}
+            Model | DefaultModel | Effort | DefaultEffort | Font => {
+                let current = match page {
+                    DefaultModel => pref.model.clone(),
+                    DefaultEffort => pref.effort.clone(),
+                    Model => p.model.clone(),
+                    Effort => p.effort.clone(),
+                    _ => pref.font.to_string(),
+                };
+                let mut add = |value: String, title: String| {
+                    let hint = if value == current { "Selected" } else { "" };
+                    out.push(Entry::new(title, hint, Pick::Choose(value)));
+                };
+                match page {
+                    Model | DefaultModel => {
+                        for m in rows(&self.models["enabled"]) {
+                            add(s(m).into(), model_name(s(m)));
+                        }
+                    }
+                    Font => {
+                        for n in 12..=26 {
+                            add(n.to_string(), format!("{n} px"));
+                        }
+                    }
+                    _ => {
+                        for (id, name) in [
+                            ("low", "Low"),
+                            ("medium", "Medium"),
+                            ("high", "High"),
+                            ("xhigh", "Extra high"),
+                        ] {
+                            add(id.into(), name.into());
+                        }
+                    }
+                }
+            }
+            Folder | Title => {
+                if !input.is_empty() && (page != Folder || input.starts_with('/')) {
+                    out.push(Entry::new(
+                        if page == Folder {
+                            "Save remote directory"
+                        } else {
+                            "Save session name"
+                        },
+                        "Enter",
+                        Pick::Choose(input.into()),
+                    ));
+                }
+            }
+            Sessions | Subagents => {
+                for r in rows(&self.sessions) {
+                    if (page == Sessions) != r["parent"].is_null() {
+                        continue;
+                    }
+                    let id = s(&r["id"]);
+                    out.push(
+                        Entry::new(s(&r["title"]), s(&r["state"]), Pick::Session(id.into()))
+                            .detail(format!(
+                                "{}  ·  {}",
+                                model_name(s(&r["model"])),
+                                usage(&self.usage, id, false)
+                            )),
+                    );
+                }
+            }
+            Crons => {
+                for r in rows(&self.crons) {
+                    let id = s(&r["id"]);
+                    let agent = r["target"].as_str().or_else(|| {
+                        rows(&self.usage)
+                            .iter()
+                            .filter(|u| u["cron"] == id)
+                            .max_by_key(|u| u["last"].as_i64())
+                            .map(|u| s(&u["agent"]))
+                    });
+                    let schedule = r["cron"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            r["interval_ms"]
+                                .as_u64()
+                                .map(|ms| format!("Every {}s", ms / 1000))
+                        })
+                        .unwrap_or_else(|| "Once".into());
+                    out.push(
+                        Entry::new(
+                            s(&r["prompt"]),
+                            if r["enabled"] == true {
+                                "Active"
+                            } else {
+                                "Paused"
+                            },
+                            agent.map_or(Pick::Info, |a| Pick::Session(a.into())),
+                        )
+                        .detail(format!("{schedule}  ·  {}", usage(&self.usage, id, true))),
+                    );
+                }
+            }
+            Tabs => {
+                for (i, tab) in self.tabs.iter().enumerate() {
+                    out.push(Entry::new(
+                        tab.title.to_string(),
+                        format!("Tab {}", i + 1),
+                        Pick::Tab(i),
+                    ));
+                }
+            }
+            Panes | Resize => {
+                let mut rects = vec![];
+                let mut handles = vec![];
+                t.tree.arrange(
+                    Rect {
+                        min: [0.; 2],
+                        max: [1000.; 2],
+                    },
+                    &mut rects,
+                    &mut handles,
+                );
+                if page == Panes {
+                    for (i, (id, _)) in rects.iter().enumerate() {
+                        out.push(Entry::new(
+                            self.panes[id].title.to_string(),
+                            format!("Pane {}", i + 1),
+                            Pick::Pane(*id),
+                        ));
+                    }
+                } else {
+                    for h in handles {
+                        let a = h.axis;
+                        let current = (h.line.min[a] - h.area.min[a]) / h.area.size()[a];
+                        for delta in [-0.05, 0.05] {
+                            let dir = match (a, delta < 0.) {
+                                (0, true) => "left",
+                                (0, false) => "right",
+                                (_, true) => "up",
+                                _ => "down",
+                            };
+                            out.push(Entry::new(
+                                format!("Move divider {} {dir}", h.index + 1),
+                                "5%",
+                                Pick::Size(h.index, current + delta),
+                            ));
+                        }
+                    }
+                }
+            }
+            Find | Tools => {
+                for (i, b) in p.blocks.iter().enumerate().rev() {
+                    if page == Tools && !b.is_tool() {
+                        continue;
+                    }
+                    let label = b.summary();
+                    if !q.is_empty() && !label.to_lowercase().contains(&q) {
+                        continue;
+                    }
+                    out.push(Entry::new(
+                        label
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(140)
+                            .collect::<String>(),
+                        if b.user {
+                            "You"
+                        } else if b.is_tool() {
+                            "Tool"
+                        } else {
+                            "Agent"
+                        },
+                        if page == Tools {
+                            Pick::Tool(i)
+                        } else {
+                            Pick::Go(i)
+                        },
+                    ));
+                }
+            }
+            Files => {
+                for (i, f) in p.attachments.iter().enumerate() {
+                    out.push(Entry::new(&f.name, "Remove", Pick::Remove(i)));
+                }
+            }
+            Terminals => {
+                for j in rows(&self.jobs)
+                    .iter()
+                    .filter(|j| j["pty"] == true && j["ended"].is_null())
+                {
+                    out.push(
+                        Entry::new(
+                            s(&j["cwd"]),
+                            s(&j["state"]),
+                            Pick::Attach(s(&j["id"]).into()),
+                        )
+                        .detail(format!(
+                            "{} · PID {}",
+                            s(&j["command"]),
+                            j["pid"]
+                        )),
+                    );
+                }
+            }
+            Pulls => {
+                for (key, url) in self.pr_links() {
+                    let state = &self.pr_states[&key];
+                    let title = state["title"].as_str().unwrap_or(&key);
+                    let status = [s(&state["state"]), s(&state["ci"])]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    out.push(Entry::new(title, status, Pick::Link(url)).detail(key));
+                }
+            }
+            Usage => {
+                out.push(
+                    Entry::new(model_name(&p.model), p.effort.clone(), Pick::Info).detail(usage(
+                        &self.usage,
+                        &p.agent,
+                        false,
+                    )),
+                );
+                for r in rows(&self.sessions)
+                    .iter()
+                    .filter(|r| r["parent"] == p.agent)
+                {
+                    let id = s(&r["id"]);
+                    out.push(
+                        Entry::new(s(&r["title"]), "Subagent", Pick::Session(id.into()))
+                            .detail(usage(&self.usage, id, false)),
+                    );
+                }
+            }
+        }
+        if page == Commands {
+            let mut settings = self.entries_for_settings();
+            out.append(&mut settings);
+        }
+        if !q.is_empty() && !page.editing() && !matches!(page, Find | Tools) {
+            out.retain(|e| {
+                let hay = format!("{} {} {}", e.title, e.detail, e.hint).to_lowercase();
+                q.split_whitespace().all(|word| hay.contains(word))
+            });
+            out.sort_by_key(|e| {
+                if e.detail.strip_prefix('/') == Some(q.as_str()) || e.title.to_lowercase() == q {
+                    0
+                } else if e.title.to_lowercase().starts_with(&q) {
+                    1
+                } else {
+                    2
+                }
+            });
+        }
+        out
+    }
+    fn entries_for_settings(&self) -> Vec<Entry> {
+        [DefaultModel, DefaultEffort, Folder, Font]
+            .into_iter()
+            .map(|p| Entry::new(p.title(), "Settings", Pick::Run(Action::Show(p))))
+            .chain([
+                Entry::new("Reopen last session", "Settings", Pick::Reopen),
+                Entry::new("Show context and cost", "Settings", Pick::Metrics),
+            ])
+            .collect()
+    }
+    fn apply_grid(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.arrange_grid(i % 6 + 1, i / 6 + 1, cx);
+        self.panel = None;
+        self.refocus(w, cx);
+    }
+    fn pick(&mut self, pick: Pick, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.panel.take() else {
+            return;
+        };
+        let id = self.tabs[self.current].focus;
+        let mut save = false;
+        match pick {
+            Pick::Run(action) => self.run_action(action, w, cx),
+            Pick::Session(agent) => self.open(&agent, w, cx),
+            Pick::Pane(i) => self.tabs[self.current].focus = i,
+            Pick::Tab(i) => self.select(i),
+            Pick::Size(index, value) => {
+                self.tabs[self.current].tree.resize(index, value);
+            }
+            Pick::Go(i) | Pick::Tool(i) => {
+                let p = self.panes.get_mut(&id).unwrap();
+                if matches!(pick, Pick::Tool(_)) {
+                    p.blocks[i].toggle();
+                }
+                p.seek(i);
+            }
+            Pick::Link(url) => cx.open_url(&url),
+            Pick::Attach(job) => self.terminal(Some(job), cx),
+            Pick::Remove(i) => {
+                self.panes.get_mut(&id).unwrap().attachments.remove(i);
+            }
+            Pick::Info => self.panel = Some(menu),
+            Pick::Reopen => {
+                self.settings.reopen = !self.settings.reopen;
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::Metrics => {
+                self.settings.metrics = !self.settings.metrics;
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::Choose(value) => {
+                let p = self.panes.get_mut(&id).unwrap();
+                match menu.page {
+                    Model | Effort => {
+                        let (model, effort) = if menu.page == Model {
+                            (value, p.effort.clone())
+                        } else {
+                            (p.model.clone(), value)
+                        };
+                        if p.agent.is_empty() {
+                            p.model = model;
+                            p.effort = effort;
+                        } else {
+                            let _ = self.tx.send((
+                                id,
+                                json!({"op":"model","args":[p.agent,"-m",model,"-e",effort]}),
+                            ));
+                        }
+                    }
+                    Title => {
+                        let _ = self.tx.send((
+                            id,
+                            json!({"op":"title","args":["--agent",p.agent,"--",value]}),
+                        ));
+                    }
+                    page => {
+                        match page {
+                            DefaultModel => self.settings.model = value,
+                            DefaultEffort => self.settings.effort = value,
+                            Folder => self.settings.folder = value,
+                            Font => self.settings.font = value.parse().unwrap(),
+                            _ => unreachable!(),
+                        }
+                        save = true;
+                        self.show(Settings, cx);
+                    }
+                }
+            }
+        }
+        if save && let Err(e) = self.settings.save() {
+            self.error = Some(e.to_string().into());
+        }
+        self.refocus(w, cx);
+    }
+    pub fn palette_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let menu = self.panel.as_ref().unwrap();
+        if menu.input.read(cx).composing() {
+            return false;
+        }
+        if menu.page == Grid && key != "escape" {
+            let i = menu.index;
+            if key == "enter" {
+                self.apply_grid(i, w, cx);
+                return true;
+            }
+            self.panel.as_mut().unwrap().index = match key {
+                "left" => i.saturating_sub(1),
+                "right" | "tab" => (i + 1) % 12,
+                "up" => i % 6,
+                "down" => i % 6 + 6,
+                _ => i,
+            };
+            return true;
+        }
+        match key {
+            "escape" => {
+                self.panel = None;
+            }
+            "up" | "down" | "tab" | "enter" => {
+                let list = self.entries(menu, cx);
+                if list.is_empty() {
+                    return true;
+                }
+                let menu = self.panel.as_mut().unwrap();
+                let len = list.len();
+                if key == "enter" {
+                    let selected = menu.index.min(len - 1);
+                    self.pick(list.into_iter().nth(selected).unwrap().pick, w, cx);
+                } else {
+                    menu.index = (menu.index + if key == "up" { len - 1 } else { 1 }) % len;
+                    menu.scroll.scroll_to_item(menu.index);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+    pub fn palette(
+        &self,
+        menu: &Palette,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let page = menu.page;
+        let rows = self.entries(menu, cx);
+        let active = menu.index.min(rows.len().saturating_sub(1));
+        let small = matches!(page, Model | Effort | DefaultModel | DefaultEffort | Font);
+        let height = f32::from(w.viewport_size().height);
+        let max_h = (height * 0.68 - 80.).max(96.);
+        let mut list = div()
+            .id("results")
+            .max_h(px(max_h))
+            .overflow_y_scroll()
+            .track_scroll(&menu.scroll)
+            .p(px(6.));
+        if rows.is_empty() {
+            list = list.child(div().py(px(20.)).px(px(12.)).text_color(rgb(DIM)).child(
+                if page == Folder {
+                    "Use an absolute path on scape-agent".to_owned()
+                } else if menu.input.read(cx).value().is_empty() {
+                    format!("No {}", page.title().to_lowercase())
+                } else {
+                    "No matches".into()
+                },
+            ));
+        }
+        for (i, e) in rows.into_iter().enumerate() {
+            let shortcut = matches!(page, Commands | Slash);
+            let selected = i == active && !matches!(e.pick, Pick::Info);
+            let mut line = div()
+                .id(("option", i))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .px(px(12.))
+                .py(px(if shortcut { 6. } else { 9. }))
+                .rounded(px(7.))
+                .when(selected, |d| d.bg(rgb(0x293d50)))
+                .when(!matches!(e.pick, Pick::Info), |d| {
+                    d.hover(|h| h.bg(rgb(0x293542))).cursor_pointer()
+                });
+            let mut label = div()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().child(e.title));
+            if shortcut || !e.detail.is_empty() {
+                if shortcut {
+                    let slash = div()
+                        .text_color(rgb(0x88bfdf))
+                        .text_size(px(13.))
+                        .child(e.detail);
+                    line = line.child(slash.w(px(100.)));
+                } else {
+                    label = label.child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(0xa2adba))
+                            .truncate()
+                            .child(e.detail),
+                    );
+                }
+            }
+            let hint = div()
+                .text_size(px(13.))
+                .text_color(rgb(
+                    if e.hint == "Selected" || e.hint == "On" || e.hint == "running" {
+                        CYAN
+                    } else {
+                        0xb1bdcb
+                    },
+                ))
+                .when(shortcut && !e.hint.is_empty(), |d| {
+                    d.px(px(6.)).rounded(px(4.)).bg(rgba(0xffffff12))
+                })
+                .max_w(relative(0.55))
+                .truncate()
+                .child(e.hint);
+            list = list.child(
+                line.child(label)
+                    .child(hint)
+                    .on_click(cx.listener(move |v, _, w, cx| v.pick(e.pick.clone(), w, cx))),
+            );
+        }
+        let header = div()
+            .flex()
+            .items_center()
+            .px(px(18.))
+            .py(px(13.))
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(rgb(0x353c47))
+            .child(
+                div()
+                    .text_color(rgb(CYAN))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(page.title()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .relative()
+                    .when(
+                        menu.input.read(cx).value().is_empty() && !page.editing(),
+                        |d| {
+                            d.child(div().absolute().left_0().text_color(rgb(0x86919f)).child(
+                                if page == Commands {
+                                    "What would you like to do?"
+                                } else {
+                                    "Filter…"
+                                },
+                            ))
+                        },
+                    )
+                    .child(menu.input.clone()),
+            )
+            .child(
+                div()
+                    .id("dismiss")
+                    .cursor_pointer()
+                    .text_color(rgb(DIM))
+                    .text_size(px(12.))
+                    .child("Esc")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.panel = None;
+                        v.refocus(w, cx);
+                    })),
+            );
+        let card_body = if page == Grid {
+            let i = menu.index;
+            let mut ids = vec![];
+            self.tabs[self.current].tree.order(&mut ids);
+            let mut grid = div()
+                .p(px(18.))
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .child(format!("{} columns × {} rows", i % 6 + 1, i / 6 + 1));
+            for y in 0..2 {
+                let mut line = div().flex().gap(px(7.));
+                for x in 0..6 {
+                    let n = y * 6 + x;
+                    line = line.child(
+                        div()
+                            .id(("cell", n))
+                            .flex_1()
+                            .h(px(48.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgb(RULE))
+                            .bg(rgb(0x242b33))
+                            .when(x <= i % 6 && y <= i / 6, |d| {
+                                d.bg(rgb(0x29536a)).border_color(rgb(CYAN))
+                            })
+                            .on_hover(cx.listener(move |v, hover: &bool, _, cx| {
+                                if *hover && let Some(m) = &mut v.panel {
+                                    m.index = n;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |v, _, w, cx| v.apply_grid(n, w, cx))),
+                    );
+                }
+                grid = grid.child(line);
+            }
+            let capacity = (i % 6 + 1) * (i / 6 + 1);
+            grid.child(div().text_color(rgb(DIM)).text_size(px(13.)).child(
+                if capacity < ids.len() {
+                    format!("{} extra panes move to a new tab", ids.len() - capacity)
+                } else if capacity > ids.len() {
+                    format!("Adds {} empty panes", capacity - ids.len())
+                } else {
+                    "Keeps every pane".into()
+                },
+            ))
+            .into_any_element()
+        } else {
+            div().child(header).child(list).into_any_element()
+        };
+        let card = div()
+            .id("palette")
+            .occlude()
+            .w(px(if small { 440. } else { 620. }))
+            .max_w(relative(0.94))
+            .bg(rgb(0x191e25))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(rgb(0x424b58))
+            .overflow_hidden()
+            .shadow_xl()
+            .text_color(rgb(0xe6ecf2))
+            .text_size(px(15.))
+            .line_height(px(22.))
+            .child(card_body);
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px((height * 0.12).min(106.)))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x04070c80))
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _, w, cx| {
+                            v.panel = None;
+                            v.refocus(w, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(card)
+    }
+}

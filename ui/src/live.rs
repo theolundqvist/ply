@@ -2,13 +2,16 @@ use super::*;
 use remote::Update;
 use std::time::Duration;
 const SNAPSHOT: usize = usize::MAX;
-fn rows(v: &Value) -> &[Value] {
+pub const FORK: usize = usize::MAX - 1;
+pub const JOBS: usize = usize::MAX - 2;
+pub const MCP: usize = usize::MAX - 3;
+pub fn rows(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
-fn s(v: &Value) -> &str {
+pub fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
-fn usage(data: &Value, id: &str, cron: bool) -> String {
+pub fn usage(data: &Value, id: &str, cron: bool) -> String {
     let mut cost = Some(0.);
     let mut last = 0;
     let mut tokens = None;
@@ -31,17 +34,24 @@ fn usage(data: &Value, id: &str, cron: bool) -> String {
     format!(
         "{} context  ·  {price}",
         tokens
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| if last == 0 { "0" } else { "—" }.into())
+            .map(|n| format!("{:.1}K", n as f64 / 1000.))
+            .unwrap_or_else(|| if last == 0 { "0K" } else { "—" }.into())
     )
 }
 impl Pane {
-    pub(super) fn new(cx: &mut App) -> Self {
+    pub(super) fn new(settings: &Preferences, cx: &mut App) -> Self {
         Self {
+            attachments: vec![],
+            term: None,
+            parent: false,
+            cwd: settings.folder.clone(),
+            last_reply: None,
+            started: None,
+            interrupt_scroll: false,
             agent: String::new(),
             title: "New agent".into(),
-            model: "astra".into(),
-            effort: "high".into(),
+            model: settings.model.clone(),
+            effort: settings.effort.clone(),
             cursor: 0,
             blocks: vec![],
             stream: String::new(),
@@ -71,7 +81,24 @@ impl Pane {
                         self.stream.clear();
                     }
                     if !body.trim().is_empty() {
-                        self.blocks.push(Block::new(kind, body));
+                        if kind == "assistant" {
+                            self.last_reply = Some(body.to_owned());
+                        }
+                        if kind == "output"
+                            && let Some(last) = self.blocks.last_mut().filter(|b| b.is_output())
+                        {
+                            last.append_output(body);
+                        } else if kind == "user" && !rows(&e["data"]).is_empty() {
+                            let files = rows(&e["data"])
+                                .iter()
+                                .filter_map(|v| v["name"].as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.blocks
+                                .push(Block::new(kind, &format!("{body}\n\nAttachments: {files}")));
+                        } else {
+                            self.blocks.push(Block::new(kind, body));
+                        }
                     }
                 }
             }
@@ -79,6 +106,12 @@ impl Pane {
         if follow {
             self.scroll.scroll_to_bottom();
         }
+    }
+    pub fn seek(&mut self, index: usize) {
+        self.interrupt_scroll = cfg!(target_os = "macos");
+        self.page = Some(index);
+        self.scroll = ScrollHandle::new();
+        self.scroll.scroll_to_top_of_item(index);
     }
     pub(super) fn jump(&mut self, next: bool) {
         let top = self.scroll.top_item();
@@ -96,10 +129,11 @@ impl Pane {
             (0..end).rev().find(|&i| self.blocks[i].user)
         };
         if let Some(i) = target {
-            self.page = Some(i);
-            self.scroll.scroll_to_top_of_item(i);
+            self.seek(i);
         } else if next {
+            self.interrupt_scroll = cfg!(target_os = "macos");
             self.page = None;
+            self.scroll = ScrollHandle::new();
             self.scroll.scroll_to_bottom();
         }
     }
@@ -110,8 +144,9 @@ impl Preview {
             while let Ok(update) = rx.recv().await {
                 if view
                     .update(cx, |v, cx| {
+                        let empty_read=matches!(&update,Update::Reply(_,r) if r["ok"]["base64"]=="" && r["ok"]["eof"]==false);
                         v.update_live(update, cx);
-                        cx.notify();
+                        if !empty_read{cx.notify();}
                     })
                     .is_err()
                 {
@@ -121,17 +156,32 @@ impl Preview {
         })
         .detach();
         cx.spawn(async move |view, cx| {
+            let mut last = std::time::Instant::now();
             loop {
                 let Ok(delay) = view.update(cx, |v, _| {
-                    v.poll();
-                    if v.panes
-                        .values()
-                        .any(|p| p.state == "running" || p.pending.is_some())
-                    {
-                        160
-                    } else {
-                        1300
+                    let mut terminal = false;
+                    if v.online {
+                        for (id, p) in &mut v.panes {
+                            if let Some(t) = &mut p.term
+                                && t.active()
+                            {
+                                terminal = true;
+                                t.request_read(&v.tx, *id);
+                            }
+                        }
                     }
+                    let active = v
+                        .panes
+                        .values()
+                        .any(|p| p.state == "running" || p.pending.is_some());
+                    if last.elapsed() >= Duration::from_millis(if active { 150 } else { 1200 }) {
+                        v.poll();
+                        last = std::time::Instant::now();
+                    }
+                    if terminal {
+                        return 65;
+                    }
+                    if active { 160 } else { 1300 }
                 }) else {
                     break;
                 };
@@ -142,7 +192,7 @@ impl Preview {
         })
         .detach();
     }
-    fn poll(&mut self) {
+    pub fn poll(&mut self) {
         if !self.online || self.polling {
             return;
         }
@@ -150,7 +200,7 @@ impl Preview {
         for p in self.panes.values().filter(|p| !p.agent.is_empty()) {
             opened[&p.agent] = json!(p.cursor);
         }
-        let directory = self.initial || self.panel.is_some();
+        let directory = self.initial || self.panel.as_ref().is_some_and(|p| p.page.directory());
         self.polling = self
             .tx
             .send((
@@ -179,16 +229,43 @@ impl Preview {
                     self.error = Some(err.to_string().into());
                     if let Some(p) = self.panes.get_mut(&id) {
                         p.pending = None;
+                        if let Some(t) = &mut p.term {
+                            t.failed();
+                        }
                     }
                     return;
                 }
                 let data = &mut reply["ok"];
+                if id == MCP {
+                    self.mcp = data.take();
+                    return;
+                }
+                if id == JOBS {
+                    self.jobs = data.take();
+                    return;
+                }
+                if id == FORK {
+                    let pane = self.new_pane(cx);
+                    self.panes.get_mut(&pane).unwrap().agent = s(&data["id"]).into();
+                    self.tabs.push(Tab::new("Fork", pane));
+                    self.select(self.tabs.len() - 1);
+                    self.refocus_needed = true;
+                    self.poll();
+                    return;
+                }
                 if id != SNAPSHOT {
+                    if let Some(t) = self.panes.get_mut(&id).and_then(|p| p.term.as_mut()) {
+                        if let Err(err) = t.reply(data, id, &self.tx) {
+                            self.error = Some(err.into());
+                        }
+                        return;
+                    }
                     self.error = None;
                     if let Some(p) = self.panes.get_mut(&id) {
                         if data["accepted"] == true {
                             p.agent = s(&data["id"]).into();
                             p.state = "running".into();
+                            p.attachments.clear();
                             if p.pending.take().as_deref() == Some(p.input.read(cx).value()) {
                                 p.input = cx.new(|cx| TextInput::new(SharedString::default(), cx));
                                 self.refocus_needed = true;
@@ -206,9 +283,10 @@ impl Preview {
                 let first = self.initial;
                 if self.initial {
                     self.initial = false;
-                    if let Some(row) = rows(&data["sessions"])
-                        .iter()
-                        .find(|r| r["parent"].is_null() && r["state"] != "killed")
+                    if self.settings.reopen
+                        && let Some(row) = rows(&data["sessions"])
+                            .iter()
+                            .find(|r| r["parent"].is_null() && r["state"] != "killed")
                         && let Some(p) = self.panes.get_mut(&0)
                         && p.agent.is_empty()
                         && p.pending.is_none()
@@ -226,6 +304,9 @@ impl Preview {
                         p.model = s(&row["model"]).into();
                         p.effort = s(&row["effort"]).into();
                         p.state = s(&row["state"]).into();
+                        p.started = row["started"].as_u64();
+                        p.parent = row["parent"].is_string();
+                        p.cwd = s(&row["cwd"]).into();
                     }
                     if let Some(events) = data["events"].get(&p.agent) {
                         p.append(events);
@@ -255,9 +336,21 @@ impl Preview {
             return;
         }
         let text = p.input.read(cx).value();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && p.attachments.is_empty() {
             return;
         }
+        let names;
+        let message = if text.trim().is_empty() {
+            names = p
+                .attachments
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            &names
+        } else {
+            text
+        };
         let key = match remote::key() {
             Ok(k) => k,
             Err(e) => {
@@ -266,25 +359,34 @@ impl Preview {
             }
         };
         let q = if p.agent.is_empty() {
-            json!({"op":"spawn","key":key,"cwd":"/root/dev","args":["-m",p.model,"-e",p.effort,"--",text]})
+            json!({"op":"spawn","key":key,"cwd":p.cwd,"args":["-m",p.model,"-e",p.effort,"--",message]})
         } else {
-            json!({"op":"send","key":key,"args":[p.agent,"--",text]})
+            json!({"op":"send","key":key,"args":[p.agent,"--",message]})
         };
-        if self.tx.send((id, q)).is_ok() {
-            p.pending = Some(text.to_owned());
-        } else {
-            self.error = Some("Bridge stopped".into());
+        match remote::send(&self.tx, id, q, &p.attachments) {
+            Ok(()) => p.pending = Some(text.to_owned()),
+            Err(e) => self.error = Some(e.into()),
         }
     }
-    pub(super) fn toggle(&mut self, what: &'static str) {
-        self.panel = if self.panel == Some(what) {
-            None
-        } else {
-            Some(what)
-        };
-        self.poll();
+    pub fn paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let id = self.tabs[self.current].focus;
+        if self.panes[&id].term.is_some() {
+            if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                self.term_input(id, text, true);
+            }
+            return;
+        }
+        let p = self.panes.get_mut(&id).unwrap();
+        match attachments::paste(cx) {
+            Ok(files) if files.is_empty() => {
+                p.input.update(cx, |field, cx| field.paste_text(w, cx))
+            }
+            Ok(files) if p.pending.is_none() => p.attachments.extend(files),
+            Ok(_) => self.error = Some("Wait for the current upload to finish".into()),
+            Err(e) => self.error = Some(e.into()),
+        }
     }
-    pub(super) fn details(&self, id: usize, cx: &mut Context<Self>) -> Div {
+    pub(super) fn details(&self, id: usize, width: f32, cx: &mut Context<Self>) -> Div {
         let p = &self.panes[&id];
         let name = s(&self.models["models"][&p.model]);
         let label = if name.is_empty() {
@@ -292,9 +394,11 @@ impl Preview {
         } else {
             name.to_owned()
         };
-        let metrics = usage(&self.usage, &p.agent, false);
+        let show_usage = self.settings.metrics && width >= 470.;
         div()
             .flex()
+            .min_w_0()
+            .overflow_hidden()
             .gap(px(10.))
             .items_center()
             .text_color(rgb(DIM))
@@ -303,14 +407,49 @@ impl Preview {
                     .id(("model", id))
                     .cursor_pointer()
                     .hover(|d| d.text_color(rgb(CYAN)))
-                    .child(format!("{label} · {}", p.effort))
+                    .child(if width < 400. {
+                        p.model.clone()
+                    } else {
+                        format!("{label} · {}", p.effort)
+                    })
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.tabs[v.current].focus = id;
-                        v.toggle("Model");
+                        v.show(Page::Model, cx);
+                        v.refocus_needed = true;
                         cx.notify();
                     })),
             )
-            .child(metrics)
+            .when(show_usage, |d| d.child(usage(&self.usage, &p.agent, false)))
+            .when(
+                width >= 520. && p.blocks.iter().any(|b| !b.pr_links().is_empty()),
+                |d| {
+                    d.child(
+                        div()
+                            .id(("prs", id))
+                            .cursor_pointer()
+                            .text_color(rgb(0x00b4ff))
+                            .child("PRs")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.tabs[v.current].focus = id;
+                                v.show(Page::Pulls, cx);
+                                v.refocus(w, cx);
+                            })),
+                    )
+                },
+            )
+            .when_some(p.started, |d, start| {
+                let elapsed = (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64)
+                    .saturating_sub(start)
+                    / 1000;
+                d.child(div().text_color(rgb(CYAN)).child(format!(
+                    "{}:{:02}",
+                    elapsed / 60,
+                    elapsed % 60
+                )))
+            })
             .when(p.state == "running", |d| {
                 d.child(
                     div()
@@ -325,149 +464,27 @@ impl Preview {
                 )
             })
     }
-    pub(super) fn menu(
-        &self,
-        which: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let mut menu = div()
-            .id("directory")
-            .absolute()
-            .top(px(27.))
-            .right(px(5.))
-            .max_h(relative(0.76))
-            .w(px(480.))
-            .max_w_full()
-            .p(px(7.))
-            .bg(rgb(0x1d2126))
-            .border_1()
-            .border_color(rgb(RULE))
-            .overflow_y_scroll()
-            .occlude();
-        let focus = self.tabs[self.current].focus;
-        let mut count = 0usize;
-        if which == "Model" {
-            for (i, m) in rows(&self.models["enabled"]).iter().enumerate() {
-                let model = s(m).to_owned();
-                let label = s(&self.models["models"][&model]).to_owned();
-                let mut row = div()
-                    .flex()
-                    .gap(px(10.))
-                    .px(px(6.))
-                    .py(px(4.))
-                    .child(div().flex_1().child(label));
-                for (j, effort) in ["low", "medium", "high", "xhigh"].into_iter().enumerate() {
-                    let m = model.clone();
-                    row = row.child(
-                        div()
-                            .id(("choice", i * 4 + j))
-                            .cursor_pointer()
-                            .text_color(rgb(
-                                if self.panes[&focus].model == m
-                                    && self.panes[&focus].effort == effort
-                                {
-                                    CYAN
-                                } else {
-                                    DIM
-                                },
-                            ))
-                            .hover(|d| d.text_color(rgb(FG)))
-                            .child(effort)
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                let p = v.panes.get_mut(&focus).unwrap();
-                                if p.agent.is_empty() {
-                                    p.model = m.clone();
-                                    p.effort = effort.into();
-                                } else {
-                                    let _ = v.tx.send((
-                                        focus,
-                                        json!({"op":"model","args":[p.agent,"-m",m,"-e",effort]}),
-                                    ));
-                                }
-                                v.panel = None;
-                                v.refocus(w, cx);
-                            })),
-                    );
-                }
-                menu = menu.child(row);
+    pub fn focus_existing(&mut self, id: usize) {
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            let mut rects = vec![];
+            t.tree.arrange(
+                Rect {
+                    min: [0.; 2],
+                    max: [1.; 2],
+                },
+                &mut rects,
+                &mut vec![],
+            );
+            if rects.iter().any(|p| p.0 == id) {
+                t.focus = id;
+                self.select(i);
+                break;
             }
-            return menu;
         }
-        let cron = which == "Crons";
-        for row in rows(if cron { &self.crons } else { &self.sessions }) {
-            if !cron && (which == "Subagents") == row["parent"].is_null() {
-                continue;
-            }
-            let id = s(&row["id"]);
-            let metrics = usage(&self.usage, id, cron);
-            let label = if cron {
-                format!(
-                    "{}  ·  {}  ·  {}",
-                    if row["enabled"] == true {
-                        "Active"
-                    } else {
-                        "Paused"
-                    },
-                    s(&row["prompt"]),
-                    metrics
-                )
-            } else {
-                format!(
-                    "{}  ·  {}  ·  {}  ·  {}",
-                    s(&row["title"]),
-                    s(&row["model"]),
-                    s(&row["state"]),
-                    metrics
-                )
-            };
-            let target = if cron {
-                row["target"].as_str().or_else(|| {
-                    rows(&self.usage)
-                        .iter()
-                        .filter(|u| u["cron"] == id)
-                        .max_by_key(|u| u["last"].as_i64())
-                        .map(|u| s(&u["agent"]))
-                })
-            } else {
-                Some(id)
-            };
-            let mut item = div().id(("session", count)).p(px(6.)).child(label);
-            if let Some(target) = target {
-                let agent = target.to_owned();
-                item = item
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(RULE)))
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        v.panel = None;
-                        v.open(&agent, w, cx);
-                    }));
-            }
-            menu = menu.child(item);
-            count += 1;
-        }
-        if count == 0 {
-            menu = menu.child(format!("No {}", which.to_lowercase()));
-        }
-        menu
     }
-    fn open(&mut self, agent: &str, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(&mut self, agent: &str, w: &mut Window, cx: &mut Context<Self>) {
         if let Some((&id, _)) = self.panes.iter().find(|(_, p)| p.agent == agent) {
-            for (i, t) in self.tabs.iter_mut().enumerate() {
-                let mut rects = vec![];
-                t.tree.arrange(
-                    Rect {
-                        min: [0.; 2],
-                        max: [1.; 2],
-                    },
-                    &mut rects,
-                    &mut vec![],
-                );
-                if rects.iter().any(|p| p.0 == id) {
-                    t.focus = id;
-                    self.select(i);
-                    break;
-                }
-            }
+            self.focus_existing(id);
         } else {
             let id = self.new_pane(cx);
             self.panes.get_mut(&id).unwrap().agent = agent.into();
