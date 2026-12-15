@@ -140,6 +140,9 @@ impl Pane {
     }
 
     pub(super) fn jump(&mut self, next: bool) {
+        if next && self.at_bottom() {
+            return;
+        }
         let from = self.page.unwrap_or_else(|| self.top_block());
         let target = if next {
             (from + 1..self.blocks.len()).find(|&i| self.blocks[i].user)

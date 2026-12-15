@@ -816,8 +816,6 @@ impl Preview {
                 .into_any_element()
         } else if page == Grid {
             let i = menu.index;
-            let mut ids = vec![];
-            self.tabs[self.current].tree.order(&mut ids);
             let mut grid = div()
                 .p(unit(18.))
                 .flex()
@@ -853,13 +851,20 @@ impl Preview {
                 grid = grid.child(line);
             }
             let capacity = (i % 6 + 1) * (i / 6 + 1);
+            let plan = self.plan_grid(capacity, cx);
             grid.child(div().text_color(rgb(DIM)).text_size(unit(13.)).child(
-                if capacity < ids.len() {
-                    format!("{} extra panes move to a new tab", ids.len() - capacity)
-                } else if capacity > ids.len() {
-                    format!("Adds {} empty panes", capacity - ids.len())
+                if !plan.overflow.is_empty() {
+                    format!(
+                        "Longest running first · {} more in a new tab",
+                        plan.overflow.len()
+                    )
+                } else if capacity > plan.cells.len() {
+                    format!(
+                        "Longest running first · {} new panes",
+                        capacity - plan.cells.len()
+                    )
                 } else {
-                    "Keeps every pane".into()
+                    "Longest running first across open tabs".into()
                 },
             ))
             .into_any_element()

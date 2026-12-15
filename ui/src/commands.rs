@@ -276,7 +276,9 @@ impl Preview {
             Stack => {
                 let mut ids = vec![];
                 self.tabs[self.current].tree.order(&mut ids);
-                self.arrange_grid(1, ids.len(), cx);
+                let tab = &mut self.tabs[self.current];
+                tab.tree = Layout::grid(&ids, 1);
+                tab.zoom = false;
             }
             Collapse => {
                 let p = self.panes.get_mut(&focus).unwrap();

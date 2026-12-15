@@ -55,26 +55,99 @@ impl Layout {
         }
     }
 }
+impl Pane {
+    fn blank(&self, cx: &App) -> bool {
+        self.agent.is_empty()
+            && self.term.is_none()
+            && self.pending.is_none()
+            && self.input.read(cx).value().is_empty()
+            && self.input.read(cx).files.is_empty()
+    }
+}
+
+pub(super) struct Grid {
+    pub cells: Vec<usize>,
+    pub overflow: Vec<usize>,
+    discard: Vec<usize>,
+}
+
 impl Preview {
-    pub fn arrange_grid(&mut self, cols: usize, rows: usize, cx: &mut App) {
-        let mut ids = vec![];
-        let t = &self.tabs[self.current];
-        t.tree.order(&mut ids);
-        let capacity = cols * rows;
-        if let Some(pos) = ids.iter().position(|i| *i == t.focus)
-            && pos >= capacity
-        {
-            ids.swap(0, pos);
+    pub(super) fn plan_grid(&self, capacity: usize, cx: &App) -> Grid {
+        let mut current = vec![];
+        self.tabs[self.current].tree.order(&mut current);
+        let mut cells: Vec<_> = self
+            .panes
+            .iter()
+            .filter_map(|(&id, pane)| pane.started.map(|start| (start, id)))
+            .collect();
+        cells.sort_unstable();
+        let mut cells: Vec<_> = cells.into_iter().take(capacity).map(|(_, id)| id).collect();
+        let mut overflow = vec![];
+        let mut discard = vec![];
+        for id in current {
+            if cells.contains(&id) {
+                continue;
+            }
+            if self.panes[&id].blank(cx) {
+                discard.push(id);
+            } else if cells.len() < capacity {
+                cells.push(id);
+            } else {
+                overflow.push(id);
+            }
         }
-        while ids.len() < capacity {
-            ids.push(self.new_pane(cx));
+        let reuse = discard.len().min(capacity - cells.len());
+        cells.extend(discard.drain(..reuse));
+        Grid {
+            cells,
+            overflow,
+            discard,
+        }
+    }
+
+    pub fn arrange_grid(&mut self, cols: usize, rows: usize, cx: &mut App) {
+        let capacity = cols * rows;
+        let Grid {
+            mut cells,
+            overflow,
+            discard,
+        } = self.plan_grid(capacity, cx);
+        for id in discard {
+            self.panes.remove(&id);
+        }
+        for index in (0..self.tabs.len()).rev() {
+            if index == self.current {
+                continue;
+            }
+            let tab = &mut self.tabs[index];
+            for &id in &cells {
+                if matches!(tab.tree, Layout::Pane(only) if only == id) {
+                    self.tabs.remove(index);
+                    if index < self.current {
+                        self.current -= 1;
+                    }
+                    break;
+                }
+                if tab.tree.close(id) && tab.focus == id {
+                    let mut remaining = vec![];
+                    tab.tree.order(&mut remaining);
+                    tab.focus = remaining[0];
+                    tab.zoom = false;
+                }
+            }
+        }
+        while cells.len() < capacity {
+            cells.push(self.new_pane(cx));
         }
         let tab = &mut self.tabs[self.current];
-        tab.tree = Layout::grid(&ids[..capacity], cols);
+        tab.tree = Layout::grid(&cells, cols);
         tab.zoom = false;
-        if ids.len() > capacity {
-            let mut extra = Tab::new("More panes", ids[capacity]);
-            extra.tree = Layout::grid(&ids[capacity..], cols);
+        if !cells.contains(&tab.focus) {
+            tab.focus = cells[0];
+        }
+        if let Some(&first) = overflow.first() {
+            let mut extra = Tab::new("More panes", first);
+            extra.tree = Layout::grid(&overflow, cols);
             self.tabs.insert(self.current + 1, extra);
         }
     }
