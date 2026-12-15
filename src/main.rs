@@ -343,11 +343,7 @@ ply models [--enable astra,opus,... --default astra]
 ply catalog  List available provider/model IDs
 ply quota | refresh-usage  Read quota history or request a fresh account sample
 agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]
-Desktop (tmux-style, use agent IDs as pane targets; self = caller):
-agent break-pane [-n NAME] [-s ID]  Move one agent into a new tab
-agent join-pane [-h|-v] [-b] [-s ID] [-t ID]  Move source beside target (-h right, -v below, -b before)
-agent new-window [-n NAME] [ID] | agent split-window [-h|-v] [-b] [-t ID] [ID]  Omit ID for blank
-agent tab [--title TITLE] [ID...] | agent pane ID...  Tile selected agents in a new or current tab
+agent help layout  Desktop tabs, panes and tmux-style splits
 agent dashboard /absolute/path.json  Open a live read-only pane beside the caller
 agent cwd [DIR]  Print or change the current agent’s directory for future commands
 agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
@@ -388,7 +384,13 @@ fn run() -> Result<Value> {
         return Ok(HELP.into());
     };
     match op.as_str() {
-        "help" | "--help" | "-h" => Ok(HELP.into()),
+        "help" | "--help" | "-h" => match rest.first().map(String::as_str) {
+            Some(
+                "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
+                | "split-window" | "new-window" | "join-pane" | "break-pane",
+            ) => Ok(panes::HELP.into()),
+            _ => Ok(HELP.into()),
+        },
         "init" => {
             init()?;
             Ok(json!({"home":home(),"bin":home().join("bin")}))

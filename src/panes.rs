@@ -1,6 +1,23 @@
 //! Translate tmux's window/pane commands into the same queued requests as tab and pane.
 use crate::Result;
 
+pub const HELP: &str = r#"Desktop (tmux-style, use agent IDs as pane targets; self = caller):
+agent break-pane [-n NAME] [-s ID]  Move one agent into a new tab
+agent join-pane [-h|-v] [-b] [-s ID] [-t ID]  Move source beside target (-h right, -v below, -b before)
+agent new-window [-n NAME] [ID] | agent split-window [-h|-v] [-b] [-t ID] [ID]  Omit ID for blank
+agent tab [--title TITLE] [ID...] | agent pane ID...  Tile selected agents in a new or current tab
+agent spawn -m MODEL -e EFFORT [--pane | --right | --down] [--from ID] PROMPT
+
+Find IDs with agent tree, agent list --all or agent search QUERY. Unique ID prefixes work.
+-s source and -t target default to the caller. -h puts the source to the right, -v below (default).
+-b reverses the order: -bh left, -bv above. Commands queue in order and preserve existing chats.
+
+Examples (replace A, B and C with agent IDs):
+  agent break-pane -s A -n DB      Move A to a new tab named DB
+  agent join-pane -bh -s B -t A    Move B to the left of A
+  agent join-pane -v -s C -t B     Move C below B
+  agent tab self A B               Tile your chat with A and B in a new tab"#;
+
 pub fn normalize(args: &mut Vec<String>) -> Result<()> {
     let Some((command, rest)) = args.split_first() else {
         return Ok(());
