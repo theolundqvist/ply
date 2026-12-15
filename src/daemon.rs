@@ -180,6 +180,7 @@ fn request(c: &mut Connection, mut q: Value) -> Result<Value> {
         Some("hello") => Ok(
             json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
         ),
+        Some("desktop") => desktop::snapshot(c, &q),
         Some("upload" | "media") => media::transfer(&q),
         Some("mcp") => hub::handle(&args),
         Some("job") => {

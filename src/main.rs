@@ -1,5 +1,6 @@
 mod agents;
 mod daemon;
+mod desktop;
 mod hub;
 mod import;
 mod jobs;

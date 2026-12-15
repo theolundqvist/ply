@@ -1,3 +1,8 @@
+mod chat;
+mod live;
+mod remote;
+use chat::{Block, UI};
+use serde_json::{Value, json};
 mod input;
 mod layout;
 use gpui::{prelude::*, *};
@@ -13,29 +18,26 @@ const CYAN: u32 = 0x75cfdc;
 const ROW: f32 = 21.;
 
 struct Pane {
-    title: &'static str,
-    model: &'static str,
-    lines: &'static str,
+    agent: String,
+    title: SharedString,
+    model: String,
+    effort: String,
+    state: String,
+    cursor: i64,
+    blocks: Vec<Block>,
+    stream: String,
+    pending: Option<String>,
+    page: Option<usize>,
     input: Entity<TextInput>,
     scroll: ScrollHandle,
 }
 impl Pane {
-    fn new(title: &'static str, model: &'static str, lines: &'static str, cx: &mut App) -> Self {
-        let scroll = ScrollHandle::new();
-        scroll.scroll_to_bottom();
-        Self {
-            title,
-            model,
-            lines,
-            input: cx.new(|cx| TextInput::new(SharedString::default(), cx)),
-            scroll,
-        }
-    }
     fn draw(
         &self,
         id: usize,
         r: Rect,
         active: bool,
+        details: Div,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         let ink = if active { CYAN } else { DIM };
@@ -50,42 +52,42 @@ impl Pane {
             .border_color(rgb(RULE))
             .text_color(rgb(ink))
             .whitespace_nowrap()
-            .child(self.title)
-            .child(div().text_color(rgb(DIM)).child(self.model));
-        let lines = self.lines.lines().map(|line| {
-            let color = match line.as_bytes().first() {
-                Some(b'>') => CYAN,
-                Some(b'$' | b'|' | b':') => DIM,
-                Some(b'+') => 0x83cba0,
-                Some(b'-') => 0xe78b82,
-                _ => FG,
-            };
-            if line.is_empty() {
-                div().h(px(10.))
-            } else {
-                div().text_color(rgb(color)).child(line)
-            }
+            .overflow_hidden()
+            .child(self.title.clone())
+            .child(details);
+        let lines = self.blocks.iter().enumerate().map(|(i, block)| {
+            block
+                .draw(i)
+                .when(self.page == Some(i), |d| d.bg(rgb(0x18232c)))
         });
         let output = div()
             .id(("output", id))
             .flex_1()
             .min_h_0()
-            .px(px(9.))
-            .py(px(3.))
+            .px(px(14.))
+            .py(px(6.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .children(lines);
+            .on_scroll(cx.listener(move |v, _, _, _| v.panes.get_mut(&id).unwrap().page = None))
+            .children(lines)
+            .when(!self.stream.is_empty(), |d| {
+                d.child(Block::new("assistant", &self.stream).draw(self.blocks.len()))
+            })
+            .when(self.pending.is_some(), |d| {
+                d.child(div().text_color(rgb(DIM)).child("Sending…"))
+            });
         let input = div()
             .flex()
             .flex_none()
             .px(px(9.))
             .gap(px(9.))
-            .h(px(ROW + 2.))
-            .child(
-                div()
-                    .text_color(rgb(ink))
-                    .child(if self.model == "bash" { "$" } else { ">" }),
-            )
+            .mx(px(10.))
+            .mb(px(8.))
+            .py(px(6.))
+            .rounded(px(7.))
+            .bg(rgb(0x1d2127))
+            .border_1()
+            .border_color(rgb(if active { 0x406474 } else { RULE }))
             .child(
                 div()
                     .flex_1()
@@ -102,6 +104,7 @@ impl Pane {
                 MouseButton::Left,
                 cx.listener(move |this, _, w, cx| {
                     this.apply_name(cx);
+                    this.panel = None;
                     this.tabs[this.current].focus = id;
                     this.refocus(w, cx);
                 }),
@@ -142,61 +145,44 @@ struct Preview {
     current: usize,
     leader: bool,
     rename: Option<Entity<TextInput>>,
-    top: bool,
     rects: Vec<(usize, Rect)>,
     handles: Vec<Handle>,
     drag: Option<Handle>,
     strip: ScrollHandle,
+    tx: std::sync::mpsc::Sender<remote::Request>,
+    online: bool,
+    polling: bool,
+    initial: bool,
+    refocus_needed: bool,
+    panel: Option<&'static str>,
+    error: Option<SharedString>,
+    models: Value,
+    sessions: Value,
+    crons: Value,
+    usage: Value,
 }
 impl Preview {
-    fn new(window: &mut Window, cx: &mut Context<Self>, top: bool) -> Self {
-        let panes = BTreeMap::from([
-            (
-                0,
-                Pane::new("RECONNECT", "astra 6.3", include_str!("reconnect.txt"), cx),
-            ),
-            (
-                1,
-                Pane::new("SEARCH INDEX", "opus 5.5", include_str!("search.txt"), cx),
-            ),
-            (
-                2,
-                Pane::new("~/dev/plywake", "bash", include_str!("terminal.txt"), cx),
-            ),
-            (
-                3,
-                Pane::new(
-                    "SESSION IMPORT",
-                    "neon",
-                    "> Check the importer against an archived session.\n\nThe session and both child conversations are searchable.\nThe second import added no duplicate messages.",
-                    cx,
-                ),
-            ),
-            (
-                4,
-                Pane::new(
-                    "~/dev/scape",
-                    "bash",
-                    "$ git status -sb\n## staging...origin/staging",
-                    cx,
-                ),
-            ),
-        ]);
-        let mut main = Tab::new("plywake", 0);
-        main.tree = Layout::pair(
-            Layout::Pane(0),
-            Layout::pair(Layout::Pane(1), Layout::Pane(2), false, 0.57),
-            true,
-            0.56,
-        );
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (tx, rx) = remote::start();
+        Self::listen(rx, cx);
         let view = Self {
-            panes,
-            next: 5,
-            tabs: vec![main, Tab::new("imports", 3), Tab::new("scape", 4)],
+            tx,
+            online: false,
+            polling: false,
+            initial: true,
+            refocus_needed: false,
+            panel: None,
+            error: None,
+            models: Value::Null,
+            sessions: Value::Null,
+            crons: Value::Null,
+            usage: Value::Null,
+            panes: BTreeMap::from([(0, Pane::new(cx))]),
+            next: 1,
+            tabs: vec![Tab::new("Workspace", 0)],
             current: 0,
             leader: false,
             rename: None,
-            top,
             rects: vec![],
             handles: vec![],
             drag: None,
@@ -245,8 +231,7 @@ impl Preview {
     fn new_pane(&mut self, cx: &mut App) -> usize {
         let id = self.next;
         self.next += 1;
-        self.panes
-            .insert(id, Pane::new("NEW AGENT", "astra 6.3", "", cx));
+        self.panes.insert(id, Pane::new(cx));
         id
     }
     fn select(&mut self, i: usize) {
@@ -256,13 +241,12 @@ impl Preview {
     }
     fn area(&self, w: &Window) -> Rect {
         let size = w.viewport_size();
-        let top = if self.top { ROW } else { 0. };
         Rect {
-            min: [0., top],
-            max: [size.width.into(), f32::from(size.height) - ROW + top],
+            min: [0., ROW + 5.],
+            max: [size.width.into(), size.height.into()],
         }
     }
-    fn shortcut(&mut self, stroke: &Keystroke, w: &Window, cx: &mut Context<Self>) -> bool {
+    fn shortcut(&mut self, stroke: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let key = stroke.key.as_str();
         let m = stroke.modifiers;
         let cmd = m.platform || (!cfg!(target_os = "macos") && m.control);
@@ -275,6 +259,25 @@ impl Preview {
             return true;
         }
         let leader = std::mem::take(&mut self.leader);
+        if self.panel.take().is_some() {
+            cx.notify();
+            if key == "escape" {
+                return true;
+            }
+        }
+        let focused = self.tabs[self.current].focus;
+        if !leader && m.control && matches!(key, "u" | "d") {
+            self.panes.get_mut(&focused).unwrap().jump(key == "d");
+            return true;
+        }
+        if !leader && key == "enter" && !self.panes[&focused].input.read(cx).composing() {
+            self.submit(cx);
+            return true;
+        }
+        if cmd && key == "q" {
+            cx.quit();
+            return true;
+        }
         if !leader && m.control && !m.shift && key == "b" {
             self.leader = true;
             return true;
@@ -363,18 +366,15 @@ impl Preview {
         }
         false
     }
-    fn strip(&self, w: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut bar = div()
             .id("tabs")
             .absolute()
             .left_0()
-            .top(if self.top {
-                px(0.)
-            } else {
-                w.viewport_size().height - px(ROW)
-            })
+            .top_0()
             .w_full()
-            .h(px(ROW))
+            .h(px(ROW + 5.))
+            .line_height(px(ROW + 5.))
             .flex()
             .overflow_x_scroll()
             .track_scroll(&self.strip)
@@ -394,7 +394,12 @@ impl Preview {
                 );
                 continue;
             }
-            let label = format!("{}:{}{}", i + 1, t.title, if t.zoom { " [Z]" } else { "" });
+            let label = format!(
+                "{}   {}{}",
+                i + 1,
+                t.title,
+                if t.zoom { " · zoom" } else { "" }
+            );
             bar = bar.child(
                 div()
                     .id(("tab", i))
@@ -403,10 +408,9 @@ impl Preview {
                     .whitespace_nowrap()
                     .px(px(8.))
                     .cursor_pointer()
-                    .when(active && self.top, |d| {
+                    .when(active, |d| {
                         d.text_color(rgb(CYAN)).border_b_1().border_color(rgb(CYAN))
                     })
-                    .when(active && !self.top, |d| d.bg(rgb(CYAN)).text_color(rgb(BG)))
                     .child(label)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.apply_name(cx);
@@ -419,13 +423,50 @@ impl Preview {
                     })),
             )
         }
-        bar.when(self.leader, |b| {
-            b.child(div().ml_auto().px(px(8.)).text_color(rgb(CYAN)).child("^B"))
-        })
+        let mut tools = div()
+            .flex()
+            .flex_none()
+            .px(px(9.))
+            .gap(px(14.))
+            .text_size(px(13.))
+            .text_color(rgb(DIM))
+            .when(self.leader, |d| d.child("^B"));
+        if let Some(error) = &self.error {
+            tools = tools.child(div().text_color(rgb(0xff9285)).child(error.clone()));
+        } else if !self.online {
+            tools = tools.child("Connecting…");
+        }
+        for name in ["Sessions", "Subagents", "Crons"] {
+            tools = tools.child(
+                div()
+                    .id(name)
+                    .cursor_pointer()
+                    .when(self.panel == Some(name), |d| d.text_color(rgb(CYAN)))
+                    .hover(|d| d.text_color(rgb(FG)))
+                    .child(name)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.toggle(name);
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .absolute()
+            .top_0()
+            .flex()
+            .w_full()
+            .h(px(ROW + 5.))
+            .line_height(px(ROW + 5.))
+            .bg(rgb(0x1d2126))
+            .child(bar.relative().flex_1().min_w_0())
+            .child(tools)
     }
 }
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.refocus_needed) {
+            self.refocus(window, cx);
+        }
         let area = self.area(window);
         let tab = &self.tabs[self.current];
         self.rects.clear();
@@ -441,7 +482,7 @@ impl Render for Preview {
             .overflow_hidden()
             .bg(rgb(BG))
             .text_color(rgb(FG))
-            .font_family("JetBrains Mono")
+            .font_family(UI)
             .text_size(px(14.))
             .line_height(px(ROW))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
@@ -465,7 +506,8 @@ impl Render for Preview {
                 cx.listener(|this, _, _, _| this.drag = None),
             );
         for &(id, r) in &self.rects {
-            root = root.child(self.panes[&id].draw(id, r, id == tab.focus, cx));
+            root =
+                root.child(self.panes[&id].draw(id, r, id == tab.focus, self.details(id, cx), cx));
         }
         for &h in &self.handles {
             let mut hit = h.line;
@@ -487,11 +529,11 @@ impl Render for Preview {
                     ),
             );
         }
-        root.child(self.strip(window, cx))
+        root.child(self.strip(cx))
+            .when_some(self.panel, |d, which| d.child(self.menu(which, cx)))
     }
 }
 fn main() {
-    let top = std::env::args().nth(1).as_deref() == Some("top");
     gpui_platform::application().run(move |cx| {
         cx.text_system()
             .add_fonts(vec![Cow::Borrowed(
@@ -514,7 +556,7 @@ fn main() {
         };
         let opening = cx.open_window(options, move |w, cx| {
             w.set_window_title("Plywake");
-            cx.new(|cx| Preview::new(w, cx, top))
+            cx.new(|cx| Preview::new(w, cx))
         });
         cx.spawn(async move |cx| match opening.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),

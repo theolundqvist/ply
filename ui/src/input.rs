@@ -67,6 +67,9 @@ pub struct TextInput {
 }
 
 impl TextInput {
+    pub fn composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
     pub fn new(content: SharedString, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
