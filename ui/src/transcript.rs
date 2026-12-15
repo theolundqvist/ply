@@ -50,9 +50,10 @@ impl Pane {
         let mut hidden = false;
         self.blocks.iter().enumerate().flat_map(move |(i, block)| {
             let mut header = None;
-            let filtered =
-                self.history.hide_activity && block.background && self.page != Some(block.seq);
-            if !filtered && self.tool_view == ToolView::Grouped && block.work && i >= end {
+            let filtered = self.tool_view == ToolView::Quiet
+                && block.background
+                && self.page != Some(block.seq);
+            if !filtered && self.tool_view.grouped() && block.work && i >= end {
                 end = i;
                 let mut tools = 0;
                 let mut running = false;
@@ -124,17 +125,7 @@ impl Pane {
             };
         }
         let label = match self.activity.as_str() {
-            "Running tool" | "Background tool" => {
-                if self
-                    .blocks
-                    .iter()
-                    .rev()
-                    .any(|b| b.running_start(self.started).is_some())
-                {
-                    return None;
-                }
-                "Thinking"
-            }
+            "Running tool" | "Background tool" => "Working",
             "" | "Queued" | "Thinking" => "Thinking",
             other => other,
         };
@@ -155,7 +146,7 @@ impl Pane {
         cx: &'a mut Context<Preview>,
     ) -> impl Iterator<Item = Div> + 'a {
         let progress = (!self.history.newer).then(|| self.progress()).flatten();
-        let quiet = self.history.hide_activity
+        let quiet = self.tool_view == ToolView::Quiet
             && self.history.automated
             && "NO_REPLY".starts_with(self.stream.text.trim());
         let stream = (!self.history.newer && !quiet)
@@ -243,6 +234,9 @@ impl Pane {
             .chain(stream)
             .chain(progress.map(|status| {
                 div()
+                    .flex_none()
+                    .h(unit(26.))
+                    .truncate()
                     .px(unit(6.))
                     .py(unit(2.))
                     .text_size(unit(14.))

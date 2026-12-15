@@ -122,6 +122,13 @@ enum ToolView {
     Calls,
     #[default]
     Grouped,
+    Quiet,
+}
+
+impl ToolView {
+    fn grouped(self) -> bool {
+        matches!(self, Self::Grouped | Self::Quiet)
+    }
 }
 
 struct Pane {

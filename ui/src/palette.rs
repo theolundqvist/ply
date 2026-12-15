@@ -372,11 +372,7 @@ impl Preview {
                     {
                         continue;
                     }
-                    let mut entry = Entry::command(c, pref);
-                    if c.action == Action::ToggleActivity {
-                        entry.title = p.activity_label().into();
-                    }
-                    out.push(entry);
+                    out.push(Entry::command(c, pref));
                 }
             }
             Projects | ProjectPath | ProjectName | ProjectRename | ProjectIcon => {
@@ -460,6 +456,10 @@ impl Preview {
                     (ToolView::Inputs, "2   Show inputs only"),
                     (ToolView::Calls, "3   One row per tool call"),
                     (ToolView::Grouped, "4   Group tool calls into one row"),
+                    (
+                        ToolView::Quiet,
+                        "5   Group tools and hide agent, job and schedule activity",
+                    ),
                 ] {
                     out.push(Entry::new(
                         label,
@@ -467,11 +467,6 @@ impl Preview {
                         Pick::Visibility(level),
                     ));
                 }
-                out.push(Entry::new(
-                    p.activity_label(),
-                    "/activity",
-                    Pick::Run(Action::ToggleActivity),
-                ));
             }
             Effort | DefaultEffort => {
                 let current = if page == DefaultEffort {
@@ -781,11 +776,11 @@ impl Preview {
                 self.panel = Some(menu);
                 save = true;
             }
-            Pick::Visibility(level) => {
-                let p = self.panes.get_mut(&id).unwrap();
-                p.tool_view = level;
-                p.reset_tools();
-            }
+            Pick::Visibility(level) => self
+                .panes
+                .get_mut(&id)
+                .unwrap()
+                .set_tool_view(level, id, cx),
             Pick::Project(action) => save = self.pick_project(menu, action, cx),
             Pick::Breakdown => {
                 let mut menu = menu;

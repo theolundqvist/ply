@@ -24,7 +24,6 @@ pub(super) struct History {
     pub newer: bool,
     pub polled: i64,
     pub result_seq: i64,
-    pub hide_activity: bool,
     pub automated: bool,
     pub loading: Option<Task<()>>,
     pub error: Option<(String, Fetch)>,
@@ -172,18 +171,10 @@ impl Pane {
         }
     }
 
-    pub(super) fn activity_label(&self) -> &'static str {
-        if self.history.hide_activity {
-            "Show agent, job and schedule activity"
-        } else {
-            "Hide agent, job and schedule activity"
-        }
-    }
-
-    pub(super) fn toggle_activity(&mut self, id: usize, cx: &mut Context<Preview>) {
+    pub(super) fn set_tool_view(&mut self, level: ToolView, id: usize, cx: &mut Context<Preview>) {
         let anchor = (!self.at_bottom()).then(|| self.anchor()).flatten();
-        self.history.hide_activity = !self.history.hide_activity;
-        self.history.scrolling.set(false);
+        self.tool_view = level;
+        self.reset_tools();
         self.page = None;
         self.smooth = None;
         if let Some(anchor) = anchor {
@@ -195,7 +186,7 @@ impl Pane {
     }
 
     fn fill_hidden(&mut self, id: usize, cx: &mut Context<Preview>) {
-        if self.history.hide_activity
+        if self.tool_view == ToolView::Quiet
             && self.history.older
             && self.history.loading.is_none()
             && self.visible_rows().next().is_none()
@@ -215,7 +206,7 @@ impl Pane {
             let kind = s(&e["kind"]);
             match kind {
                 "delta" if tail => {
-                    if self.stream.working && self.tool_view == ToolView::Grouped {
+                    if self.stream.working && self.tool_view.grouped() {
                         self.reset_tools();
                     }
                     self.stream.push_str(body);
@@ -247,7 +238,7 @@ impl Pane {
                     if tail {
                         if self.stream.working
                             && !body.trim().is_empty()
-                            && self.tool_view == ToolView::Grouped
+                            && self.tool_view.grouped()
                         {
                             self.reset_tools();
                         }
@@ -285,7 +276,7 @@ impl Pane {
             e["kind"] == "assistant"
                 && e["calls"].as_u64().unwrap_or(0) == 0
                 && !s(&e["body"]).trim().is_empty()
-                && !(self.history.hide_activity && s(&e["body"]).trim() == "NO_REPLY")
+                && !(self.tool_view == ToolView::Quiet && s(&e["body"]).trim() == "NO_REPLY")
         }) {
             self.last_reply = Some(s(&e["body"]).to_owned());
         }

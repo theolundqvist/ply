@@ -156,7 +156,7 @@ impl Preview {
             Show(Tools) => {
                 p.history.older || p.history.newer || p.blocks.iter().any(Block::is_tool)
             }
-            Show(Collapse) | ToggleActivity => p.is_chat(),
+            Show(Collapse) => p.is_chat(),
             Paste if p.is_view() => false,
             Show(Model | Effort | SessionUsage) if !p.is_chat() => false,
             Show(Title) | Fork | CurrentSubagents => !p.agent.is_empty(),
@@ -193,11 +193,6 @@ impl Preview {
                 self.show_scoped(Sessions, Some(self.panes[&focus].agent.clone()), cx)
             }
             Quit => self.quit(cx),
-            ToggleActivity => self
-                .panes
-                .get_mut(&focus)
-                .unwrap()
-                .toggle_activity(focus, cx),
             ToggleReopen | ToggleMetrics => {
                 if a == ToggleReopen {
                     self.settings.reopen = !self.settings.reopen;

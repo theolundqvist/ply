@@ -127,8 +127,8 @@ struct View {
     anchor: Option<history::Anchor>,
     #[serde(default)]
     tool_view: ToolView,
-    #[serde(default)]
-    hide_activity: bool,
+    #[serde(default, skip_serializing, rename = "hide_activity")]
+    legacy_hide_activity: bool,
     expanded: std::collections::BTreeSet<i64>,
     page: Option<i64>,
 }
@@ -168,7 +168,7 @@ impl View {
                     .flatten()
             }),
             tool_view: p.tool_view,
-            hide_activity: p.history.hide_activity,
+            legacy_hide_activity: false,
             expanded: p.expanded.clone(),
             page: p.page,
         }
@@ -182,8 +182,11 @@ impl View {
         p.restore_offset = self.offset;
         p.history.restore = self.anchor;
         p.following = self.offset.is_none() && self.anchor.is_none();
-        p.tool_view = self.tool_view;
-        p.history.hide_activity = self.hide_activity;
+        p.tool_view = if self.legacy_hide_activity {
+            ToolView::Quiet
+        } else {
+            self.tool_view
+        };
         p.expanded = self.expanded;
         p.page = self.page;
         if let Some(path) = self.dashboard {
