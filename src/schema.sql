@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS transcript ON events(agent,seq);
 CREATE INDEX IF NOT EXISTS deliveries ON events(agent,seq) WHERE kind='delivery';
 CREATE INDEX IF NOT EXISTS responses ON events(agent,seq) WHERE kind='assistant';
+CREATE INDEX IF NOT EXISTS native_sessions ON events(agent,seq) WHERE kind='session';
+CREATE INDEX IF NOT EXISTS completed_streams ON events(agent,seq) WHERE kind IN ('assistant','error','end');
+CREATE INDEX IF NOT EXISTS replay_markers ON events(agent,seq) WHERE kind IN ('compaction','reset_boundary','context');
+CREATE INDEX IF NOT EXISTS tool_finishes ON events(agent,coalesce(json_extract(data,'$.toolCallId'),json_extract(data,'$.id')),seq) WHERE kind IN ('shell_end','tool_result');
 CREATE INDEX IF NOT EXISTS activity ON events(agent,seq) WHERE kind IN ('user','assistant','shell','tool_call','error');
 CREATE VIEW IF NOT EXISTS searchable AS SELECT seq,body FROM events WHERE kind IN ('user','assistant','shell','tool_call') AND body<>'';
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(body,content='searchable',content_rowid='seq',tokenize='trigram');

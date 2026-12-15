@@ -76,7 +76,7 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
             .items
             .get(text(req, "id"))
             .ok_or("Session no longer available")?;
-        return preview(item, req["before"].as_i64().unwrap_or(i64::MAX));
+        return preview(item, req);
     }
     if action == "ack" {
         let keys = selection(req, "ids")?;
@@ -270,22 +270,23 @@ struct Preview {
     agent: String,
 }
 static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
-fn preview(item: &Item, before: i64) -> Result<Value> {
+fn preview(item: &Item, req: &Value) -> Result<Value> {
     if item.source == "paseo" {
         return Err("No provider journal is available to preview".into());
     }
     if provider(item.source) == "agy" {
-        return agy::preview(&item.path, &item.external, before);
+        return agy::preview(&item.path, &item.external, req);
     }
     let key = item.key();
     let mut cache = PREVIEW.lock().unwrap();
-    if before == i64::MAX || cache.as_ref().is_none_or(|p| p.key != key) {
+    let initial = req["before"].is_null() && req["after"].is_null() && req["tool"].is_null();
+    if initial || cache.as_ref().is_none_or(|p| p.key != key) {
         let (db, agent) = stage(item)?;
         *cache = Some(Preview { key, db, agent });
     }
     let preview = cache.as_ref().unwrap();
-    let page = crate::desktop::preview(&preview.db, &preview.agent, before)?;
-    if page["more"] == false {
+    let page = crate::desktop::preview(&preview.db, &preview.agent, req)?;
+    if req["windowed"] != true && page["more"] == false {
         *cache = None;
     }
     Ok(page)
@@ -336,15 +337,19 @@ fn migrate(dest: &Store, item: &Item) -> Result<()> {
     {
         return Err("Source ownership changed. Rescan before moving.".into());
     }
-    if item.running {
-        if item.owner.is_none() {
+    let Some(owner) = owner else {
+        if item.running {
             return Err("Pause the source first and rescan".into());
         }
+        return finish_move(dest, item, existing.as_deref(), None);
+    };
+    let idle = paseo::inspect(&dest.db, owner)?;
+    let stopped = idle.is_none();
+    let paused = if let Some(stamp) = idle {
+        stamp
+    } else {
         if source == "agy" {
-            let path = item
-                .path
-                .join("conversations")
-                .join(format!("{}.db", item.external));
+            let path = agy::journal_path(&item.path, &item.external);
             let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             if !db.prepare("SELECT 1 FROM steps LIMIT 1")?.exists([])? {
                 return Err("No transcript to move".into());
@@ -353,15 +358,11 @@ fn migrate(dest: &Store, item: &Item) -> Result<()> {
             // Validate the full journal and its referenced blobs before interrupting the source.
             drop(stage(item)?);
         }
-    }
-    let paused = item
-        .owner
-        .as_ref()
-        .map(|m| paseo::confirm(&dest.db, m, item.running))
-        .transpose()?;
-    let result = finish_move(dest, item, existing.as_deref(), paused);
+        paseo::stop(&dest.db, owner)?
+    };
+    let result = finish_move(dest, item, existing.as_deref(), Some(paused));
     match result {
-        Err(e) if item.running => {
+        Err(e) if stopped => {
             Err(format!("Paseo paused, but the session was not moved: {e}").into())
         }
         other => other,
@@ -375,7 +376,7 @@ fn finish_move(
     paused: Option<String>,
 ) -> Result<()> {
     let version = signature(item)?;
-    if !item.running && version != item.version {
+    if paused.is_none() && version != item.version {
         return Err("Session changed after scanning. Rescan before moving.".into());
     }
     let (mut stage, staged) = stage(item)?;
@@ -383,7 +384,7 @@ fn finish_move(
         return Err("Source changed during final sync. Rescan and retry.".into());
     }
     if let Some(m) = &item.owner
-        && Some(paseo::confirm(&dest.db, m, false)?) != paused
+        && paseo::inspect(&dest.db, m)? != paused
     {
         return Err("Paseo activity changed during final sync".into());
     }
@@ -442,6 +443,24 @@ pub(super) fn publish(
         [agent],
     )?;
     if let Some((item, version)) = movement {
+        if provider(item.source) == "agy"
+            && (item.source != "agy2"
+                || !agy::journal_path(&item.path, &item.external).starts_with(&item.path))
+        {
+            let profile = item.source;
+            if profile == "agy2" {
+                tx.execute(
+                    "UPDATE ply.agents SET model='agy2/gemini-4-neon' WHERE id=? AND model='neon'",
+                    [agent],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO ply.events(agent,kind,body,time,data)
+                SELECT id,'session',external_id,?2,json_object('profile',?3,'imported',json('true'))
+                FROM ply.agents WHERE id=?1 AND (model='neon' OR model='agy2/gemini-4-neon')",
+                params![agent, crate::now(), profile],
+            )?;
+        }
         tx.execute(
             "INSERT INTO ply.import_moves(agent,key) VALUES(?,?)",
             params![agent, format!("move:{}", crate::id())],

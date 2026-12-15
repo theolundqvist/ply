@@ -229,11 +229,30 @@ fn collect(
             }
         });
     }
+    if root.file_name().is_some_and(|s| s == "antigravity-cli-2") {
+        for (id, item) in &mut items {
+            let shared = journal_path(&root, id);
+            if shared.is_file() {
+                item.file = Some(shared);
+            }
+        }
+    }
     Ok(Some(Account {
         root,
         items,
         single: single.is_some(),
     }))
+}
+
+pub(super) fn journal_path(root: &Path, id: &str) -> PathBuf {
+    let path = Path::new("conversations").join(format!("{id}.db"));
+    if root.file_name().is_some_and(|s| s == "antigravity-cli-2") {
+        let shared = root.with_file_name("antigravity-cli").join(&path);
+        if shared.is_file() {
+            return shared;
+        }
+    }
+    root.join(path)
 }
 
 pub(super) fn one(root: &Path, id: &str) -> Result<Account> {
@@ -254,7 +273,33 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
         single,
     } = account;
     let discover = items.is_empty();
-    let mut acp = match Acp::start(home, &root) {
+    let shared = source == "agy2"
+        && root == home.join(".gemini/antigravity-cli-2")
+        && items
+            .values()
+            .any(|c| c.file.as_ref().is_some_and(|f| !f.starts_with(&root)));
+    if shared
+        && items
+            .values()
+            .any(|c| c.file.as_ref().is_some_and(|f| f.starts_with(&root)))
+    {
+        let local = items
+            .extract_if(.., |_, c| {
+                c.file.as_ref().is_some_and(|f| f.starts_with(&root))
+            })
+            .collect();
+        run(
+            store,
+            home,
+            source,
+            Account {
+                root: root.clone(),
+                items: local,
+                single,
+            },
+        )?;
+    }
+    let mut acp = match Acp::start(home, &root, shared) {
         Ok(a) => Some(a),
         Err(e) => {
             store.report.error(root.display(), e);
@@ -383,18 +428,25 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
     Ok(())
 }
 
-pub(super) fn preview(root: &Path, id: &str, before: i64) -> Result<Value> {
+pub(super) fn preview(root: &Path, id: &str, req: &Value) -> Result<Value> {
+    let before = req["before"].as_i64().unwrap_or(i64::MAX);
+    let after = req["after"].as_i64();
     // Loading an ACP session can take ownership; preview the provider's read-only message index.
     let db = Connection::open_with_flags(
         root.join("conversation_summaries.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    let mut stmt = db.prepare(
+    let order = if after.is_some() {
+        "chunk_last_step>=?2 ORDER BY chunk_first_step"
+    } else {
+        "chunk_first_step<?2 ORDER BY chunk_first_step DESC"
+    };
+    let mut stmt = db.prepare(&format!(
         "SELECT cast(user_step_byte_offsets AS TEXT),user_body,
         cast(agent_step_byte_offsets AS TEXT),agent_body FROM conversations_fts
-        WHERE conversation_id=?1 AND chunk_first_step<?2 ORDER BY chunk_first_step DESC",
-    )?;
-    let mut chunks = stmt.query(params![id, before])?;
+        WHERE conversation_id=?1 AND {order}",
+    ))?;
+    let mut chunks = stmt.query(params![id, after.unwrap_or(before)])?;
     let mut events = BTreeMap::new();
     while let Some(row) = chunks.next()? {
         for (i, kind) in [(0, "user"), (2, "assistant")] {
@@ -409,7 +461,7 @@ pub(super) fn preview(root: &Path, id: &str, before: i64) -> Result<Value> {
                     .get(start..end)
                     .ok_or("Invalid Antigravity message offsets")?
                     .trim_end_matches('\n');
-                if step + 1 < before && !text.is_empty() {
+                if step + 1 < before && step + 1 > after.unwrap_or_default() && !text.is_empty() {
                     events.insert(step + 1, json!({"seq":step + 1,"kind":kind,"body":text}));
                 }
                 end = start;
@@ -419,11 +471,23 @@ pub(super) fn preview(root: &Path, id: &str, before: i64) -> Result<Value> {
             break;
         }
     }
-    if before == i64::MAX && events.is_empty() {
+    if before == i64::MAX && after.is_none() && events.is_empty() {
         return Err("Antigravity has no indexed messages for this conversation".into());
     }
-    let skip = events.len().saturating_sub(100);
-    Ok(json!({"more":skip>0,"events":events.into_values().skip(skip).collect::<Vec<_>>()}))
+    let older = after.is_some() || events.len() > 100;
+    let newer = if after.is_some() {
+        events.len() > 100
+    } else {
+        before != i64::MAX
+    };
+    let skip = if after.is_some() {
+        0
+    } else {
+        events.len().saturating_sub(100)
+    };
+    Ok(
+        json!({"more":older,"older":older,"newer":newer,"events":events.into_values().skip(skip).take(100).collect::<Vec<_>>()}),
+    )
 }
 
 #[derive(Default)]
@@ -519,15 +583,15 @@ struct Acp {
     buffer: Vec<u8>,
 }
 impl Acp {
-    fn start(home: &Path, root: &Path) -> Result<Self> {
-        let mut cmd = Command::new("agy");
+    fn start(home: &Path, root: &Path, shared: bool) -> Result<Self> {
+        let mut cmd = Command::new(if shared { "agy2" } else { "agy" });
         cmd.args([
             "acp",
             "--stdio",
             "--disable-telemetry",
             "--include-default-customizations=false",
         ]);
-        if root != home.join(".gemini/antigravity-cli") {
+        if !shared && root != home.join(".gemini/antigravity-cli") {
             let parent = root.parent().ok_or("invalid AGY application directory")?;
             cmd.arg("--gemini-dir")
                 .arg(parent.strip_prefix(home).unwrap_or(parent))

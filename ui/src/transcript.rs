@@ -29,10 +29,11 @@ impl Stream {
     }
 }
 
-enum Row {
+pub(super) enum Row {
     Block(usize),
     Work {
         start: usize,
+        end: usize,
         tools: usize,
         open: bool,
     },
@@ -40,11 +41,10 @@ enum Row {
 
 impl Pane {
     pub(super) fn at_bottom(&self) -> bool {
-        self.following && self.page.is_none()
+        self.following && self.page.is_none() && !self.history.newer
     }
 
-    // Only the projection folds. Search and prompt navigation keep stable block indices.
-    fn visible_rows(&self) -> impl Iterator<Item = Row> + '_ {
+    pub(super) fn visible_rows(&self) -> impl Iterator<Item = Row> + '_ {
         let mut end = 0;
         let mut hidden = false;
         self.blocks.iter().enumerate().flat_map(move |(i, block)| {
@@ -58,12 +58,15 @@ impl Pane {
                     running |= b.running_since(self.started);
                     end += 1;
                 }
-                let active = self.state == "running"
+                let active = !self.history.newer
+                    && self.state == "running"
                     && (running || end == self.blocks.len() && self.stream.working);
-                hidden = !active && !self.expanded.contains(&i);
+                let group = block.seq..=self.blocks[end - 1].seq;
+                hidden = !active && self.expanded.range(group).next().is_none();
                 if !active {
                     header = Some(Row::Work {
                         start: i,
+                        end,
                         tools,
                         open: !hidden,
                     });
@@ -75,10 +78,6 @@ impl Pane {
         })
     }
 
-    pub(super) fn row_count(&self) -> usize {
-        self.visible_rows().count()
-    }
-
     pub(super) fn top_block(&self) -> usize {
         match self.visible_rows().nth(self.scroll.top_item()) {
             Some(Row::Block(i) | Row::Work { start: i, .. }) => i,
@@ -87,16 +86,7 @@ impl Pane {
     }
 
     pub(super) fn inspect(&mut self, index: usize) {
-        let start = self.blocks[..=index]
-            .iter()
-            .enumerate()
-            .rev()
-            .take_while(|(_, b)| b.work || b.is_media())
-            .filter(|(_, b)| b.work)
-            .last()
-            .unwrap()
-            .0;
-        self.expanded.insert(start);
+        self.expanded.insert(self.blocks[index].seq);
         self.blocks[index].expand();
     }
 
@@ -148,17 +138,26 @@ impl Pane {
         id: usize,
         cx: &'a mut Context<Preview>,
     ) -> impl Iterator<Item = Div> + 'a {
-        let progress = self.progress();
-        let stream = self
-            .stream
-            .block()
+        let progress = (!self.history.newer).then(|| self.progress()).flatten();
+        let stream = (!self.history.newer)
+            .then(|| self.stream.block())
+            .flatten()
             .map(|b| b.draw(self.blocks.len(), id, None, cx));
         self.visible_rows()
             .map(move |row| match row {
                 Row::Block(i) => self.blocks[i]
                     .draw(i, id, self.started, cx)
-                    .when(self.page == Some(i), |d| d.bg(rgb(0x303030))),
-                Row::Work { start, tools, open } => {
+                    .when(self.page == Some(self.blocks[i].seq), |d| {
+                        d.bg(rgb(0x303030))
+                    }),
+                Row::Work {
+                    start,
+                    end,
+                    tools,
+                    open,
+                } => {
+                    let first = self.blocks[start].seq;
+                    let last = self.blocks[end - 1].seq;
                     let label = match tools {
                         0 => "Work".into(),
                         1 => "1 tool call".into(),
@@ -183,11 +182,11 @@ impl Pane {
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 let p = v.transcript_pane(id);
                                 p.smooth = None;
-                                p.page = (!open).then_some(start);
+                                p.page = (!open).then_some(first);
                                 if open {
-                                    p.expanded.remove(&start);
+                                    p.expanded.retain(|seq| !(first..=last).contains(seq));
                                 } else {
-                                    p.expanded.insert(start);
+                                    p.expanded.insert(first);
                                 }
                                 cx.notify();
                             })),

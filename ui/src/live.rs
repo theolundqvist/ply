@@ -139,6 +139,7 @@ impl Pane {
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             cursor: 0,
+            history: Default::default(),
             blocks: vec![],
             stream: Default::default(),
             pending: None,
@@ -151,110 +152,6 @@ impl Pane {
             expanded: Default::default(),
             restore_offset: None,
             page: None,
-        }
-    }
-    pub(super) fn append(&mut self, events: &Value, mut unmatched: impl FnMut(&Value)) {
-        let follow = self.at_bottom();
-        let previous = self.cursor;
-        for e in rows(events) {
-            let seq = e["seq"].as_i64().unwrap();
-            if seq <= self.cursor {
-                continue;
-            }
-            self.cursor = seq;
-            let body = s(&e["body"]);
-            let kind = s(&e["kind"]);
-            match kind {
-                "delta" => self.stream.push_str(body),
-                "end" => self.stream.clear(),
-                "media" => self.blocks.push(Block::media(&e["data"], false)),
-                "shell" | "tool_call" => {
-                    self.stream.working = true;
-                    self.blocks.push(Block::tool(e, body));
-                }
-                "output" | "shell_end" | "tool_result" | "tool" => {
-                    if !self
-                        .blocks
-                        .iter_mut()
-                        .rev()
-                        .any(|b| b.append_result(e, body))
-                    {
-                        unmatched(e);
-                    }
-                }
-                "user" => {
-                    let files = rows(&e["data"]);
-                    let sent = e["sender"].is_null();
-                    if !sent {
-                        self.blocks.push(Block::tool(e, body));
-                    } else if !body.trim().is_empty() {
-                        self.blocks.push(Block::new(kind, body));
-                    }
-                    self.blocks
-                        .extend(files.iter().map(|file| Block::media(file, sent)));
-                }
-                "assistant" | "error" => {
-                    self.stream.clear();
-                    self.stream.working = e["calls"].as_u64().is_some_and(|n| n > 0);
-                    if !body.trim().is_empty() {
-                        if kind == "assistant" && !self.stream.working {
-                            self.last_reply = Some(body.to_owned());
-                        }
-                        let mut block = Block::new(kind, body);
-                        block.work = self.stream.working;
-                        self.blocks.push(block);
-                    }
-                }
-                _ => (),
-            }
-        }
-        if follow && self.cursor != previous {
-            if previous == 0
-                || self.scroll.bounds().size.height == px(0.)
-                || rows(events).len() == 200
-            {
-                self.smooth = None;
-                self.scroll.scroll_to_bottom();
-            } else {
-                self.smooth = Some(std::time::Instant::now());
-            }
-        }
-    }
-
-    pub fn seek(&mut self, index: usize) {
-        self.interrupt_scroll = cfg!(target_os = "macos");
-        self.smooth = None;
-        self.page = Some(index);
-        self.following = false;
-        let row = self.reveal(index);
-        self.scroll = ScrollHandle::new();
-        self.scroll.scroll_to_top_of_item(row);
-    }
-
-    pub(super) fn jump(&mut self, next: bool) {
-        if next && self.at_bottom() {
-            return;
-        }
-        let from = self.page.unwrap_or_else(|| self.top_block());
-        let target = if next {
-            (from + 1..self.blocks.len()).find(|&i| self.blocks[i].user)
-        } else {
-            let end = if self.at_bottom() {
-                self.blocks.len()
-            } else {
-                from
-            };
-            (0..end).rev().find(|&i| self.blocks[i].user)
-        };
-        if let Some(i) = target {
-            self.seek(i);
-        } else if next {
-            self.interrupt_scroll = cfg!(target_os = "macos");
-            self.smooth = None;
-            self.page = None;
-            self.following = true;
-            self.scroll = ScrollHandle::new();
-            self.scroll.scroll_to_bottom();
         }
     }
 }
@@ -351,7 +248,8 @@ impl Preview {
             return;
         }
         let mut opened = json!({});
-        for p in self.panes.values().filter(|p| !p.agent.is_empty()) {
+        for p in self.panes.values_mut().filter(|p| !p.agent.is_empty()) {
+            p.history.polled = p.cursor;
             opened[&p.agent] = json!(p.cursor);
         }
         let directory = self.initial || self.panel.as_ref().is_some_and(|p| p.page.directory());
@@ -359,7 +257,7 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                json!({"op":"desktop","opened":opened,"directory":directory}),
+                json!({"op":"desktop","windowed":true,"opened":opened,"directory":directory}),
             ))
             .is_ok();
     }
@@ -466,9 +364,7 @@ impl Preview {
                                 p.input = cx.new(TextInput::composer);
                                 self.refocus_needed = true;
                             }
-                            p.page = None;
-                            p.following = true;
-                            p.scroll.scroll_to_bottom();
+                            p.latest(id, cx);
                         }
                         if let Some(m) = data["model"].as_str() {
                             p.model = m.to_owned();
@@ -492,7 +388,7 @@ impl Preview {
                         p.agent = s(&row["id"]).into();
                     }
                 }
-                for p in self.panes.values_mut() {
+                for (&id, p) in &mut self.panes {
                     if p.agent.is_empty() {
                         continue;
                     }
@@ -506,16 +402,7 @@ impl Preview {
                         p.parent = row["parent"].is_string();
                         p.cwd = s(&row["cwd"]).into();
                     }
-                    if let Some(events) = data["events"].get(&p.agent) {
-                        p.append(events, |_| {});
-                        if rows(events).len() < 200
-                            && let Some(y) = p.restore_offset.take()
-                        {
-                            p.smooth = None;
-                            p.scroll = ScrollHandle::new();
-                            p.scroll.set_offset(point(px(0.), px(y)));
-                        }
-                    }
+                    p.snapshot(id, data, cx);
                 }
                 if data["events"].as_object().is_some_and(|events| {
                     events.values().any(|batch| {
@@ -607,6 +494,21 @@ impl Preview {
             .gap(unit(if compact { 6. } else { 10. }))
             .items_center()
             .text_color(rgb(DIM));
+        if p.history.loading.is_some() {
+            details = details.child("Loading…");
+        } else if !p.at_bottom() {
+            details = details.child(
+                div()
+                    .id(("latest", id))
+                    .text_color(rgb(ACCENT))
+                    .cursor_pointer()
+                    .child("Latest ↓")
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.panes.get_mut(&id).unwrap().latest(id, cx);
+                        cx.notify();
+                    })),
+            );
+        }
         if running {
             details = details.child(
                 div()

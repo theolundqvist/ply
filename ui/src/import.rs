@@ -1,5 +1,4 @@
 use super::*;
-use live::rows;
 use serde::Deserialize;
 use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -67,6 +66,8 @@ pub(super) struct Imports {
     live: bool,
     excluded: BTreeSet<String>,
     selected: BTreeSet<String>,
+    current_pane: bool,
+    destination: Option<usize>,
     visible: Vec<usize>,
     scroll: UniformListScrollHandle,
     focus: Option<usize>,
@@ -112,47 +113,15 @@ impl Imports {
         if !set.remove(id) {
             set.insert(id.clone());
         }
+        if self.live {
+            self.current_pane = false;
+        }
     }
 }
 
 pub(super) struct Reading {
-    id: String,
     title: String,
-    pane: Pane,
-    before: Option<i64>,
-    more: bool,
-    loading: Option<Task<()>>,
-    error: Option<String>,
-    unmatched: Value,
-}
-impl Reading {
-    fn receive(&mut self, data: &Value) {
-        let events = &data["events"];
-        let pane = &mut self.pane;
-        let old_rows = pane.row_count();
-        let newer = std::mem::take(&mut pane.blocks);
-        let stream = std::mem::take(&mut pane.stream);
-        pane.cursor = 0;
-        let mut pending = Vec::new();
-        pane.append(events, |e| pending.push(e.clone()));
-        // A result can arrive on the page after its call. Only retain unpaired results.
-        pane.append(&self.unmatched, |e| pending.push(e.clone()));
-        self.unmatched = Value::Array(pending);
-        if self.before.is_some() {
-            pane.stream = stream;
-            let added = pane.blocks.len();
-            pane.expanded = pane.expanded.iter().map(|i| i + added).collect();
-            pane.page = pane.page.map(|i| i + added);
-            pane.blocks.extend(newer);
-            let boundary = pane.row_count().saturating_sub(old_rows);
-            pane.scroll
-                .scroll_to_top_of_item(boundary.saturating_sub(1));
-        } else {
-            pane.scroll.scroll_to_bottom();
-        }
-        self.before = rows(events).first().and_then(|e| e["seq"].as_i64());
-        self.more = data["more"] == true && self.before.is_some();
-    }
+    pub(super) pane: Pane,
 }
 
 fn grid(ids: &[usize]) -> Layout {
@@ -235,6 +204,8 @@ impl Preview {
         if self.tx.send((STATUS, q)).is_ok() {
             if matches!(action, "scan" | "history" | "move") {
                 i.history = action == "history";
+                i.destination = (action == "move" && i.current_pane && i.selected.len() == 1)
+                    .then(|| self.tabs[self.current].focus);
             }
             i.request = Some(action);
         } else {
@@ -315,6 +286,7 @@ impl Preview {
             self.open_moved(moved, cx);
         } else if !i.busy() && i.status.moved.is_empty() {
             i.grouped = false;
+            i.destination = None;
             if was_busy && let Some(p) = self.panel.as_ref().filter(|m| m.page == Page::Sessions) {
                 let query = p.input.read(cx).value().trim();
                 let _ = self
@@ -323,6 +295,51 @@ impl Preview {
             }
         }
         self.refresh_filter(cx);
+    }
+    fn place_import(&mut self, target: usize, id: usize, cx: &mut Context<Self>) {
+        if id != target {
+            let mut swapped = false;
+            let mut members = Vec::new();
+            for tab in &mut self.tabs {
+                members.clear();
+                tab.tree.order(&mut members);
+                swapped |= members.contains(&id);
+                tab.tree.swap(target, id);
+                if tab.focus == id {
+                    tab.focus = target;
+                }
+                if let Layout::Pane(p) = tab.tree
+                    && p != members[0]
+                    && (tab.title == self.panes[&members[0]].title
+                        || matches!(tab.title.as_ref(), "New session" | "New tab"))
+                {
+                    tab.title = self.panes[&p].title.clone();
+                }
+            }
+            if !swapped {
+                let previous = &self.panes[&target];
+                if previous.blank(cx) {
+                    self.panes.remove(&target);
+                } else {
+                    let input = previous.input.read(cx);
+                    let preserve = previous.term.is_some()
+                        || previous.pending.is_some()
+                        || !input.value().is_empty()
+                        || !input.files.is_empty();
+                    let mut tab = Tab::new("Draft", target);
+                    if !previous.title.is_empty() {
+                        tab.title = previous.title.clone();
+                    }
+                    self.tabs.push(tab);
+                    if !preserve {
+                        self.close_pane(target, false, cx);
+                    }
+                }
+            }
+        }
+        self.focus_existing(id);
+        self.refocus_needed = true;
+        self.imports.grouped = true;
     }
     fn open_moved(&mut self, moved: Vec<Moved>, cx: &mut Context<Self>) {
         self.apply_name(cx);
@@ -342,7 +359,15 @@ impl Preview {
             };
             ids.push(id);
         }
-        if group {
+        if let Some(target) = self
+            .imports
+            .destination
+            .take()
+            .filter(|target| ids.len() == 1 && self.panes.contains_key(target))
+        {
+            self.place_import(target, ids[0], cx);
+            self.imports.current_pane = false;
+        } else if group {
             // Reparent only the chosen agents, retaining their unsent drafts and scroll state.
             let mut members = Vec::new();
             for index in (0..self.tabs.len()).rev() {
@@ -409,55 +434,34 @@ impl Preview {
             self.poll();
         }
     }
-    pub(super) fn transcript_pane(&mut self, id: usize) -> &mut Pane {
+    pub(super) fn chat_pane(&mut self, id: usize) -> Option<&mut Pane> {
         if id == PREVIEW {
-            &mut self.panel.as_mut().unwrap().reading.as_mut().unwrap().pane
+            Some(&mut self.panel.as_mut()?.reading.as_mut()?.pane)
         } else {
-            self.panes.get_mut(&id).unwrap()
+            self.panes.get_mut(&id)
         }
+    }
+    pub(super) fn transcript_pane(&mut self, id: usize) -> &mut Pane {
+        self.chat_pane(id).unwrap()
     }
     fn preview_session(&mut self, index: usize, cx: &mut Context<Self>) {
         let row = &self.imports.status.sessions[index];
         let mut pane = Pane::new(&self.settings, cx);
-        pane.following = false;
+        pane.agent.clone_from(&row.id);
+        pane.request(PREVIEW, history::Fetch::Latest, cx);
         self.panel.as_mut().unwrap().reading = Some(Box::new(Reading {
-            id: row.id.clone(),
             title: row.title.clone(),
             pane,
-            before: None,
-            more: true,
-            loading: None,
-            error: None,
-            unmatched: Value::Null,
         }));
-        self.preview_page(cx);
     }
     fn preview_page(&mut self, cx: &mut Context<Self>) {
-        let reading = self.panel.as_mut().unwrap().reading.as_mut().unwrap();
-        if reading.loading.is_some() || !reading.more {
-            return;
-        }
-        let mut q = json!({"op":"import","action":"preview","id":reading.id});
-        if let Some(before) = reading.before {
-            q["before"] = before.into();
-        }
-        reading.error = None;
-        let target = reading.pane.input.entity_id();
-        reading.loading = Some(cx.spawn(async move |view, cx| {
-            let page = remote::metadata(q).await;
-            let _ = view.update(cx, |v, cx| {
-                if let Some(reading) = v.panel.as_mut().and_then(|m| m.reading.as_mut())
-                    && reading.pane.input.entity_id() == target
-                {
-                    reading.loading = None;
-                    match page {
-                        Ok(data) => reading.receive(&data),
-                        Err(error) => reading.error = Some(error),
-                    }
-                    cx.notify();
-                }
-            });
-        }));
+        let p = self.transcript_pane(PREVIEW);
+        let fetch = p
+            .history
+            .error
+            .as_ref()
+            .map_or(history::Fetch::Earlier, |e| e.1);
+        p.request(PREVIEW, fetch, cx);
     }
     fn import_tab(&mut self, live: bool) {
         self.panel.as_mut().unwrap().reading = None;
@@ -471,7 +475,7 @@ impl Preview {
         cx: &mut Context<Self>,
     ) -> bool {
         let menu = self.panel.as_mut().unwrap();
-        if let Some(reading) = &menu.reading {
+        if let Some(reading) = &mut menu.reading {
             let scroll = &reading.pane.scroll;
             match key {
                 "escape" => menu.reading = None,
@@ -483,8 +487,11 @@ impl Preview {
                         44. * self.settings.scale()
                     };
                     let mut offset = scroll.offset();
-                    offset.y += px(if key.ends_with("up") { dy } else { -dy });
+                    let down = key.ends_with("down");
+                    offset.y += px(if down { -dy } else { dy });
+                    offset.y = offset.y.clamp(-scroll.max_offset().y, px(0.));
                     scroll.set_offset(offset);
+                    reading.pane.edge(PREVIEW, down, cx);
                 }
                 _ => (),
             }
@@ -494,6 +501,9 @@ impl Preview {
         match key {
             "escape" => self.panel = None,
             "tab" => i.live = !i.live,
+            "p" if cmd && i.live && i.editable() && i.selected.len() == 1 => {
+                i.current_pane = !i.current_pane;
+            }
             "enter" if cmd => {
                 self.import_request(if self.imports.live { "move" } else { "history" })
             }

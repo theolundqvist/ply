@@ -568,6 +568,31 @@ impl Imports {
         } else {
             format!("1 new tab  ·  {n} pane{plural}")
         };
+        let destination = if n == 1 {
+            inline()
+                .gap(unit(4.))
+                .children(
+                    [("New tab", false), ("Current pane", true)].map(|(name, current)| {
+                        let active = self.current_pane == current;
+                        small(name, if active { ACCENT } else { FG })
+                            .id(name)
+                            .line_height(unit(24.))
+                            .px(unit(9.))
+                            .rounded(unit(5.))
+                            .bg(rgb(if active { 0x304536 } else { 0x323232 }))
+                            .when(self.editable(), |d| {
+                                d.cursor_pointer().hover(|d| d.bg(rgb(0x424242))).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.imports.current_pane = current;
+                                        cx.notify();
+                                    }),
+                                )
+                            })
+                    }),
+                )
+        } else {
+            inline().child(bold(title))
+        };
         let body = if n == 0 {
             "Click a step count to preview a conversation.".into()
         } else if width < 700. {
@@ -604,7 +629,7 @@ impl Imports {
                 .h(unit(102.))
                 .justify_center()
                 .gap(unit(4.))
-                .child(row().child(bold(title)).child(space()).child(button))
+                .child(row().child(destination).child(space()).child(button))
                 .child(small(body, TEXT))
                 .child(message);
         }
@@ -618,7 +643,7 @@ impl Imports {
                 col()
                     .gap(unit(2.))
                     .flex_1()
-                    .child(bold(title))
+                    .child(destination)
                     .child(label(body, TEXT).text_size(unit(14.)).truncate())
                     .child(message),
             )
@@ -717,11 +742,24 @@ impl Preview {
             .gap(unit(14.))
             .child(back)
             .child(bold(reading.title.clone()).flex_1().min_w_0().truncate());
-        if reading.loading.is_some() {
-            head = head.child(small("Loading…", DIM));
-        } else if reading.more {
+        let p = &reading.pane;
+        if p.history.newer {
             head = head.child(
-                quiet(if reading.error.is_some() {
+                quiet("Latest ↓")
+                    .id("import-latest")
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(RULE)))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.transcript_pane(PREVIEW).latest(PREVIEW, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        if p.history.loading.is_some() {
+            head = head.child(small("Loading…", DIM));
+        } else if p.history.older || p.history.error.is_some() {
+            head = head.child(
+                quiet(if p.history.error.is_some() {
                     "Retry"
                 } else {
                     "Load older"
@@ -736,7 +774,6 @@ impl Preview {
             );
         }
         let (font, line) = self.chat_type(cx);
-        let p = &reading.pane;
         let output = div()
             .id("import-transcript")
             .flex_1()
@@ -744,14 +781,17 @@ impl Preview {
             .py(unit(8.))
             .overflow_y_scroll()
             .track_scroll(&p.scroll)
+            .on_scroll(cx.listener(|v, event: &ScrollEvent, w, cx| {
+                v.scroll_chat(PREVIEW, event, w, cx);
+            }))
             .text_size(unit(font))
             .line_height(unit(line))
             .children(p.transcript(PREVIEW, cx))
             .when(
-                p.blocks.is_empty() && reading.loading.is_none() && reading.error.is_none(),
+                p.blocks.is_empty() && p.history.loading.is_none() && p.history.error.is_none(),
                 |d| {
                     d.child(label(
-                        if reading.more {
+                        if p.history.older {
                             "Load older steps to see more."
                         } else {
                             "No messages to preview."
@@ -765,7 +805,7 @@ impl Preview {
             .w_full()
             .child(head)
             .child(rule())
-            .when_some(reading.error.as_ref(), |d, error| {
+            .when_some(p.history.error.as_ref(), |d, (error, _)| {
                 d.child(
                     div()
                         .py(unit(8.))

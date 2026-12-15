@@ -285,6 +285,42 @@ pub(super) fn header(
     }
 }
 
+struct Node {
+    id: String,
+    parent: Option<String>,
+    parts: usize,
+    reset: bool,
+    shell: bool,
+    recorded: bool,
+}
+
+fn keep<'a>(tree: &'a [Node], mut parent: Option<&'a str>, target: &str, after: bool) -> &'a str {
+    if target.is_empty() {
+        return "";
+    }
+    let mut first = "";
+    for node in tree.iter().rev() {
+        if parent != Some(node.id.as_str()) {
+            continue;
+        }
+        if node.reset {
+            break;
+        }
+        if node.id == target {
+            return if !after && node.recorded {
+                &node.id
+            } else {
+                first
+            };
+        }
+        if node.recorded {
+            first = &node.id;
+        }
+        parent = node.parent.as_deref();
+    }
+    ""
+}
+
 pub(super) fn journal(
     store: &mut Store,
     path: &Path,
@@ -317,7 +353,7 @@ pub(super) fn journal(
             session.parent = format!("omp:{}", p.display());
         }
     }
-    let mut tree = Vec::new();
+    let mut tree: Vec<Node> = Vec::new();
     let mut branched = false;
     let mut prev: Option<String> = None;
     while let Some(v) = next(&mut reader, &mut buf, &mut line)? {
@@ -345,6 +381,7 @@ pub(super) fn journal(
         session.updated = session.updated.max(time);
         let mut data = json!({"id":id,"parentId":parent,"type":typ});
         let mut parts = 0;
+        let mut recorded = false;
         match typ {
             "message" => {
                 let role = text(message, "role");
@@ -410,6 +447,7 @@ pub(super) fn journal(
                 }
                 if !body.is_empty() || kind != "assistant" || data.get("attachments").is_some() {
                     session.event(&db, &key, kind, &body, &data, time)?;
+                    recorded = true;
                 }
                 for call in items
                     .iter()
@@ -477,29 +515,52 @@ pub(super) fn journal(
                         data[field] = x.clone();
                     }
                 }
+                if typ == "compaction" {
+                    if !data["firstKeptEntryId"].is_string()
+                        && let Some(entry) = v["firstKeptEntryIndex"]
+                            .as_u64()
+                            .and_then(|i| i.checked_sub(1))
+                            .and_then(|i| tree.get(i as usize))
+                    {
+                        data["firstKeptEntryId"] = entry.id.as_str().into();
+                    }
+                    let remote = &v["preserveData"]["openaiRemoteCompaction"]["replacementHistory"];
+                    let target = if remote.is_array() {
+                        native::replacement(&body, remote, &mut data);
+                        text(&v, "providerReplayThroughEntryId")
+                    } else {
+                        text(&data, "firstKeptEntryId")
+                    };
+                    let first = keep(&tree, parent.as_deref(), target, remote.is_array());
+                    if remote.is_array() || first != target {
+                        data["plywakeKeep"] = first.into();
+                    }
+                }
+                recorded = matches!(typ, "custom_message" | "branch_summary");
                 session.event(&db, &key, typ, &body, &data, time)?;
             }
             _ => {}
         }
-        tree.push((
+        tree.push(Node {
             id,
             parent,
             parts,
-            typ == "reset_boundary",
-            text(message, "role") == "bashExecution",
-        ));
+            reset: typ == "reset_boundary",
+            shell: text(message, "role") == "bashExecution",
+            recorded: recorded || parts > 0,
+        });
     }
     // OMP stores a tree in append order. Keep every alternate branch searchable,
     // but only replay the final leaf's ancestry, stopping at the last /clear.
     if branched {
         let mut cursor = prev;
         let mut mark=db.prepare_cached("UPDATE events SET data=json_set(data,'$.plywakeInactive',json(?)) WHERE key=? AND coalesce(json_extract(data,'$.plywakeInactive'),0)<>?")?;
-        for (id, parent, parts, reset, shell) in tree.into_iter().rev() {
-            let inactive = cursor.as_ref() != Some(&id);
+        for node in tree.into_iter().rev() {
+            let inactive = cursor.as_ref() != Some(&node.id);
             if !inactive {
-                cursor = if reset { None } else { parent };
+                cursor = if node.reset { None } else { node.parent };
             }
-            let key = format!("i:{}:{id}", session.id);
+            let key = format!("i:{}:{}", session.id, node.id);
             let mut update = |key: &str| {
                 mark.execute(params![
                     if inactive { "true" } else { "false" },
@@ -508,10 +569,10 @@ pub(super) fn journal(
                 ])
             };
             update(&key)?;
-            for i in 1..=parts {
+            for i in 1..=node.parts {
                 update(&format!("{key}:{i}"))?;
             }
-            if shell {
+            if node.shell {
                 update(&format!("{key}:call"))?;
             }
         }

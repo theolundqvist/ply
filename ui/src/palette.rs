@@ -19,6 +19,7 @@ pub struct Palette {
     pub(super) reading: Option<Box<import::Reading>>,
     _watch: Subscription,
     search: Option<Task<()>>,
+    hits: Option<(usize, Value)>,
     slider: Option<typography::Slider>,
     account: String,
     pr_filter: usize,
@@ -40,8 +41,8 @@ enum Pick {
     RetryMcp,
     SignIn(&'static str),
     ResetColours,
-    Go(usize),
-    Tool(usize),
+    Go(usize, i64),
+    Search(Option<i64>),
     Link(String),
     Attach(String),
     Remove(usize),
@@ -101,6 +102,8 @@ impl Preview {
                     v.filter_models(cx);
                 } else if menu.page == Import {
                     v.filter_import(cx);
+                } else if matches!(menu.page, Find | Tools) {
+                    v.find_page(None, cx);
                 } else {
                     menu.scroll.scroll_to_item(0);
                     if menu.page == Sessions {
@@ -130,6 +133,7 @@ impl Preview {
             reading: None,
             _watch: watch,
             search: None,
+            hits: None,
             slider: typography::Slider::new(page),
             account: String::new(),
             pr_filter: 0,
@@ -144,6 +148,9 @@ impl Preview {
         }
         if page == Sessions {
             let _ = self.tx.send((live::SESSIONS, json!({"op":"sessions"})));
+        }
+        if matches!(page, Find | Tools) {
+            self.find_page(None, cx);
         }
         if page == Import {
             self.show_import(cx);
@@ -162,6 +169,48 @@ impl Preview {
         if page == Pulls {
             self.refresh_prs(cx);
         }
+    }
+    fn find_page(&mut self, before: Option<i64>, cx: &mut Context<Self>) {
+        let id = self.tabs[self.current].focus;
+        let pane = &self.panes[&id];
+        let menu = self.panel.as_mut().unwrap();
+        if pane.agent.is_empty() {
+            return;
+        }
+        let query = menu.input.read(cx).value().trim();
+        let mut q = pane.query(id);
+        q["query"] = query.into();
+        q["tools"] = (menu.page == Tools).into();
+        if let Some(seq) = before {
+            q["before"] = seq.into();
+        }
+        let target = menu.input.entity_id();
+        let wait = (!query.is_empty() && before.is_none()).then(|| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+        });
+        menu.hits = None;
+        menu.index = 0;
+        menu.scroll.scroll_to_item(0);
+        menu.search = Some(cx.spawn(async move |view, cx| {
+            if let Some(wait) = wait {
+                wait.await;
+            }
+            let result = remote::metadata(q).await;
+            let _ = view.update(cx, |v, cx| {
+                if let Some(menu) = &mut v.panel
+                    && menu.input.entity_id() == target
+                    && v.tabs[v.current].focus == id
+                {
+                    menu.search = None;
+                    match result {
+                        Ok(hits) => menu.hits = Some((id, hits)),
+                        Err(error) => v.error = Some(error.into()),
+                    }
+                    cx.notify();
+                }
+            });
+        }));
     }
     fn entries(&self, menu: &Palette, cx: &App) -> Vec<Entry> {
         let mut out = vec![];
@@ -405,34 +454,38 @@ impl Preview {
                 }
             }
             Find | Tools => {
-                for (i, b) in p.blocks.iter().enumerate().rev() {
-                    if page == Tools && !b.is_tool() {
+                let Some((id, data)) = &menu.hits else {
+                    return out;
+                };
+                let hits = rows(&data["hits"]);
+                for hit in hits {
+                    let body = s(&hit["body"]);
+                    let kind = s(&hit["kind"]);
+                    if body.trim().is_empty() && matches!(kind, "assistant" | "error") {
                         continue;
                     }
-                    let label = b.summary();
-                    if !q.is_empty() && !label.to_lowercase().contains(&q) {
-                        continue;
-                    }
+                    let hint = match kind {
+                        "user" if hit["sender"].is_null() => "You",
+                        "shell" | "tool_call" => "Tool",
+                        _ => "Agent",
+                    };
                     out.push(Entry::new(
-                        label
-                            .lines()
-                            .next()
-                            .unwrap_or_default()
-                            .chars()
-                            .take(140)
-                            .collect::<String>(),
-                        if b.user {
-                            "You"
-                        } else if b.is_tool() {
-                            "Tool"
+                        if body.trim().is_empty() {
+                            "Attachment".into()
                         } else {
-                            "Agent"
+                            body.replace(['\r', '\n'], " ")
                         },
-                        if page == Tools {
-                            Pick::Tool(i)
-                        } else {
-                            Pick::Go(i)
-                        },
+                        hint,
+                        Pick::Go(*id, hit["seq"].as_i64().unwrap()),
+                    ));
+                }
+                if data["older"] == true
+                    && let Some(hit) = hits.last()
+                {
+                    out.push(Entry::new(
+                        "Older matches",
+                        "",
+                        Pick::Search(hit["seq"].as_i64()),
                     ));
                 }
             }
@@ -623,7 +676,15 @@ impl Preview {
             Pick::Size(index, value) => {
                 self.tabs[self.current].tree.resize(index, value);
             }
-            Pick::Go(i) | Pick::Tool(i) => self.panes.get_mut(&id).unwrap().seek(i),
+            Pick::Go(target, seq) => {
+                if id == target {
+                    self.panes.get_mut(&id).unwrap().seek(id, seq, cx);
+                }
+            }
+            Pick::Search(before) => {
+                self.panel = Some(menu);
+                self.find_page(before, cx);
+            }
             Pick::Link(url) => cx.open_url(&url),
             Pick::Attach(job) => self.terminal(Some(job), cx),
             Pick::Remove(i) => {
@@ -876,7 +937,9 @@ impl Preview {
                     .py(unit(20.))
                     .px(unit(12.))
                     .text_color(rgb(DIM))
-                    .child(if page == Folder {
+                    .child(if matches!(page, Find | Tools) && menu.search.is_some() {
+                        "Searching…".to_owned()
+                    } else if page == Folder {
                         "Use an absolute path on scape-agent".to_owned()
                     } else if menu.input.read(cx).value().is_empty() {
                         if page == Mcp {

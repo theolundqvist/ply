@@ -214,6 +214,104 @@ fn nested_ownership_and_independent_terminal() {
 }
 
 #[test]
+fn long_session_opens_at_tail_and_finds_distant_tool_results() {
+    let h = Host::new("scroll");
+    let agent = h.root();
+    let mut db = h.db();
+    let tx = db.transaction().unwrap();
+    let add = |kind: &str, body: &str, data: Value| {
+        tx.execute(
+            "INSERT INTO events(agent,kind,body,time,data) VALUES(?,?,?,1,?)",
+            (&agent, kind, body, data.to_string()),
+        )
+        .unwrap();
+        tx.last_insert_rowid()
+    };
+    let prompt = add("user", "Original question", json!({}));
+    let shell = add("shell", "inspect", json!({"id":"batch","index":0}));
+    add("shell", "other", json!({"id":"batch","index":1}));
+    for n in 0..350 {
+        add("delta", "intermediate", json!({}));
+        add("assistant", &format!("Answer {n}"), json!({}));
+    }
+    add("output", "not mine", json!({"id":"batch","index":1}));
+    add(
+        "output",
+        "zebra checkpoint",
+        json!({"id":"batch","index":0}),
+    );
+    let head = add(
+        "shell_end",
+        "",
+        json!({"id":"batch","index":0,"elapsed_ms":420}),
+    );
+    tx.commit().unwrap();
+    let mut snapshot =
+        h.request(&json!({"op":"desktop","opened":{(agent.as_str()):0},"windowed":true}));
+    let mut page = snapshot["ok"]["events"][&agent].take();
+    assert_eq!(snapshot["ok"]["head"][&agent], head);
+    assert_eq!(snapshot["ok"]["older"][&agent], true);
+    assert_eq!(
+        page.as_array().unwrap().last().unwrap()["body"],
+        "Answer 349"
+    );
+    let request = |mut q: Value| {
+        q["op"] = "transcript".into();
+        q["agent"] = agent.as_str().into();
+        let mut reply = h.request(&q);
+        assert!(reply["error"].is_null(), "{reply}");
+        reply["ok"].take()
+    };
+    let mut answers = Vec::new();
+    loop {
+        answers.extend(
+            page.as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .filter(|e| e["kind"] == "assistant")
+                .map(|e| e["body"].as_str().unwrap().to_owned()),
+        );
+        if page[0]["seq"] == prompt {
+            break;
+        }
+        let first = page[0]["seq"].as_i64().unwrap();
+        page = request(json!({"before":first}))["events"].take();
+        assert!(page[0]["seq"].as_i64().unwrap() < first);
+    }
+    assert_eq!(
+        answers,
+        (0..350)
+            .rev()
+            .map(|n| format!("Answer {n}"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        request(json!({"after":prompt}))["events"][0]["tool_ms"],
+        420
+    );
+    assert_eq!(
+        request(json!({"prompt":true,"before":head}))["prompt"],
+        prompt
+    );
+    assert_eq!(
+        request(json!({"query":"Zebra","tools":true}))["hits"][0]["seq"],
+        shell
+    );
+    let result = request(json!({"tool":shell}));
+    assert_eq!(result["events"][0]["body"], "zebra checkpoint");
+    assert_eq!(result["events"][1]["kind"], "shell_end");
+    db.execute(
+        "INSERT INTO events(agent,kind,body,time) VALUES(?,'user','Follow up',2)",
+        [&agent],
+    )
+    .unwrap();
+    let new = db.last_insert_rowid();
+    let live = h.request(&json!({"op":"desktop","opened":{(agent.as_str()):head},"windowed":true}));
+    assert_eq!(live["ok"]["events"][&agent][0]["seq"], new);
+}
+
+#[test]
 fn independent_shell_results_and_pipeline_failure() {
     let h = Host::new("batch");
     let id = h.root();

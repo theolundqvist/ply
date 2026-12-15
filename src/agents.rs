@@ -123,35 +123,33 @@ pub fn resolve(c: &Connection, x: &str) -> Result<String> {
 }
 pub fn rows(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Value> {
     let mut stmt = c.prepare_cached(sql)?;
-    let names = stmt
-        .column_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
     let mut rs = stmt.query(p)?;
     let mut out = vec![];
     while let Some(r) = rs.next()? {
-        let mut fields = serde_json::Map::new();
-        for (i, name) in names.iter().enumerate() {
-            use rusqlite::types::ValueRef as V;
-            let value = match r.get_ref(i)? {
-                V::Integer(n)
-                    if matches!(name.as_str(), "attention" | "enabled" | "detached" | "pty") =>
-                {
-                    (n != 0).into()
-                }
-                V::Integer(n) => n.into(),
-                V::Real(n) => n.into(),
-                V::Text(t) if name == "data" => serde_json::from_slice(t)?,
-                V::Text(t) => std::str::from_utf8(t)?.into(),
-                V::Null => Value::Null,
-                V::Blob(_) => return Err("unexpected binary column".into()),
-            };
-            fields.insert(name.clone(), value);
-        }
-        out.push(Value::Object(fields));
+        out.push(row_value(r)?);
     }
     Ok(Value::Array(out))
+}
+
+pub(crate) fn row_value(r: &rusqlite::Row<'_>) -> Result<Value> {
+    let mut fields = serde_json::Map::new();
+    for i in 0..r.as_ref().column_count() {
+        let name = r.as_ref().column_name(i)?;
+        use rusqlite::types::ValueRef as V;
+        let value = match r.get_ref(i)? {
+            V::Integer(n) if matches!(name, "attention" | "enabled" | "detached" | "pty") => {
+                (n != 0).into()
+            }
+            V::Integer(n) => n.into(),
+            V::Real(n) => n.into(),
+            V::Text(t) if name == "data" => serde_json::from_slice(t)?,
+            V::Text(t) => std::str::from_utf8(t)?.into(),
+            V::Null => Value::Null,
+            V::Blob(_) => return Err("unexpected binary column".into()),
+        };
+        fields.insert(name.into(), value);
+    }
+    Ok(Value::Object(fields))
 }
 const SUMMARY:&str="a.id,a.title,a.cwd,a.model,a.effort,a.parent,a.creator,a.state,a.status,a.attention,a.updated,a.created,a.source,
  (SELECT count(*) FROM agents b WHERE b.parent=a.id AND b.state='running') running_children,

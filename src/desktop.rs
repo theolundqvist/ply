@@ -2,6 +2,8 @@ use crate::{Connection, Result, Value, agents::rows, json};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{io::Read, path::Path};
 
+mod transcript;
+pub(crate) use transcript::transcript;
 mod usage;
 pub use usage::Usage;
 
@@ -67,16 +69,7 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     Ok(json!({"query":query,"rows":result,"now":crate::now()}))
 }
 
-fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> {
-    let order = if older {
-        "<? ORDER BY seq DESC LIMIT 101"
-    } else {
-        ">? ORDER BY seq LIMIT 200"
-    };
-    rows(
-        db,
-        &format!(
-            "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' ELSE kind END kind,body,
+const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' ELSE kind END kind,body,
                 CASE WHEN kind='user' THEN json_extract(data,'$.attachments') WHEN kind='media' THEN data END data,
                 CASE WHEN kind='user' AND json_extract(data,'$.sender') IS NOT NULL THEN
                     CASE WHEN json_extract(data,'$.sender') LIKE 'job:%' THEN 'Job'
@@ -89,16 +82,31 @@ fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> 
                      WHEN kind='tool_result' THEN json_extract(data,'$.observed_tool_ms') END tool_ms,
                 CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.id')
                      WHEN kind IN ('tool_call','tool_result','tool') THEN json_extract(data,'$.toolCallId') END tool_id,
-                CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.index') END tool_index
-             FROM events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
+                CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.index') END tool_index";
+
+fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> {
+    let order = if older {
+        "<? ORDER BY seq DESC LIMIT 101"
+    } else {
+        ">? ORDER BY seq LIMIT 200"
+    };
+    rows(
+        db,
+        &format!(
+            "{EVENT_FIELDS} FROM events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
              OR (kind='tool' AND key GLOB 'i:*')) AND seq{order}"
         ),
         (id, cursor),
     )
 }
 
-pub(crate) fn preview(db: &Connection, id: &str, before: i64) -> Result<Value> {
-    let mut page = events(db, id, before, true)?;
+pub(crate) fn preview(db: &Connection, id: &str, req: &Value) -> Result<Value> {
+    if req["windowed"] == true || req["after"].is_i64() || req["tool"].is_i64() {
+        let mut page = transcript::page(db, id, req)?;
+        page["more"] = page["older"].clone();
+        return Ok(page);
+    }
+    let mut page = events(db, id, req["before"].as_i64().unwrap_or(i64::MAX), true)?;
     let rows = page.as_array_mut().unwrap();
     let more = rows.len() > 100;
     rows.truncate(100);
@@ -147,7 +155,14 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
     let mut refresh_usage = directory;
     for (id, cursor) in opened.as_object().ok_or("expected open sessions")? {
         let cursor = cursor.as_i64().ok_or("invalid cursor")?;
-        let events = events(&tx, id, cursor, false)?;
+        let events = if cursor == 0 && req["windowed"] == true {
+            let mut page = transcript::page(&tx, id, &Value::Null)?;
+            reply["older"][id] = page["older"].take();
+            reply["head"][id] = page["head"].take();
+            page["events"].take()
+        } else {
+            events(&tx, id, cursor, false)?
+        };
         if let Some(batch) = events.as_array().filter(|v| !v.is_empty()) {
             if !refresh_usage && (cursor == 0 || batch.iter().any(|e| e["kind"] == "assistant")) {
                 refresh_usage = true;
@@ -162,17 +177,21 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
     // Avoid a second SSH handshake for small SVGs without front-loading large previews.
     let mut budget = 64 * 1024;
     for batch in reply["events"].as_object_mut().unwrap().values_mut() {
-        for e in batch.as_array_mut().unwrap() {
-            if e["kind"] == "media" {
-                inline_small_media(&mut e["data"], &mut budget);
-            } else if e["kind"] == "user"
-                && let Some(files) = e["data"].as_array_mut()
-            {
-                for item in files {
-                    inline_small_media(item, &mut budget);
-                }
+        inline_media(batch.as_array_mut().unwrap(), &mut budget);
+    }
+    Ok(reply)
+}
+
+fn inline_media(events: &mut [Value], budget: &mut usize) {
+    for e in events {
+        if e["kind"] == "media" {
+            inline_small_media(&mut e["data"], budget);
+        } else if e["kind"] == "user"
+            && let Some(files) = e["data"].as_array_mut()
+        {
+            for item in files {
+                inline_small_media(item, budget);
             }
         }
     }
-    Ok(reply)
 }

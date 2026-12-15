@@ -105,8 +105,9 @@ struct View {
     selection: (Range<usize>, bool),
     files: Vec<(String, Range<usize>, String)>,
     offset: Option<f32>,
-    expanded: std::collections::BTreeSet<usize>,
-    page: Option<usize>,
+    anchor: Option<history::Anchor>,
+    expanded: std::collections::BTreeSet<i64>,
+    page: Option<i64>,
 }
 pub struct Closed {
     tab: Tab,
@@ -133,6 +134,11 @@ impl View {
             offset: p.restore_offset.or_else(|| {
                 (!p.at_bottom() && p.smooth.is_none()).then(|| p.scroll.offset().y.into())
             }),
+            anchor: p.history.restore.or_else(|| {
+                (!p.at_bottom() && p.smooth.is_none())
+                    .then(|| p.anchor())
+                    .flatten()
+            }),
             expanded: p.expanded.clone(),
             page: p.page,
         }
@@ -144,7 +150,8 @@ impl View {
         p.effort = self.effort;
         p.cwd = self.cwd;
         p.restore_offset = self.offset;
-        p.following = self.offset.is_none();
+        p.history.restore = self.anchor;
+        p.following = self.offset.is_none() && self.anchor.is_none();
         p.expanded = self.expanded;
         p.page = self.page;
         if let Some(job) = self.job {

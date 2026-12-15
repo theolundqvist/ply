@@ -280,7 +280,10 @@ impl Preview {
         let split = matches!(t.tree, Layout::Split { .. });
         match a {
             Show(Files) => !p.input.read(cx).files.is_empty(),
-            Show(Tools) | Collapse => p.blocks.iter().any(Block::is_tool),
+            Show(Tools) => {
+                p.history.older || p.history.newer || p.blocks.iter().any(Block::is_tool)
+            }
+            Collapse => p.blocks.iter().any(Block::is_tool),
             Show(Model | Effort | SessionUsage) if p.term.is_some() => false,
             Show(Title) | Fork => !p.agent.is_empty(),
             Show(Model | Effort) => p.state != "running" && p.pending.is_none(),
@@ -298,7 +301,9 @@ impl Preview {
             UndoClose => !self.closed.is_empty(),
             CheckUpdates => self.running_revision.is_some(),
             Switch(_) => self.tabs.len() > 1,
-            Jump(_) | Bottom | Show(Find) => !p.blocks.is_empty(),
+            Jump(_) | Bottom | Show(Find) => {
+                !p.blocks.is_empty() || p.history.older || p.history.newer
+            }
             _ => true,
         }
     }
@@ -329,7 +334,7 @@ impl Preview {
                 let p = self.panes.get_mut(&focus).unwrap();
                 p.expanded.clear();
                 if p.page
-                    .is_some_and(|i| p.blocks.get(i).is_some_and(|b| b.work))
+                    .is_some_and(|seq| p.blocks.iter().any(|b| b.seq == seq && b.work))
                 {
                     p.page = None;
                 }
@@ -381,14 +386,8 @@ impl Preview {
                 let t = &mut self.tabs[self.current];
                 t.zoom = !t.zoom;
             }
-            Jump(next) => self.panes.get_mut(&focus).unwrap().jump(next),
-            Bottom => {
-                let p = self.panes.get_mut(&focus).unwrap();
-                p.page = None;
-                p.following = true;
-                p.smooth = None;
-                p.scroll.scroll_to_bottom();
-            }
+            Jump(next) => self.panes.get_mut(&focus).unwrap().jump(focus, next, cx),
+            Bottom => self.panes.get_mut(&focus).unwrap().latest(focus, cx),
             Copy => {
                 if let Some(text) = &self.panes[&focus].last_reply {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));

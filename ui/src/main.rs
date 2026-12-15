@@ -9,6 +9,7 @@ mod terminal;
 use commands::{Action, Page, Preferences};
 mod artifact;
 mod chat;
+mod history;
 mod import;
 mod live;
 mod quota;
@@ -113,13 +114,14 @@ struct Pane {
     activity: String,
     smooth: Option<std::time::Instant>,
     following: bool,
-    expanded: std::collections::BTreeSet<usize>,
+    expanded: std::collections::BTreeSet<i64>,
     restore_offset: Option<f32>,
     cursor: i64,
+    history: history::History,
     blocks: Vec<Block>,
     stream: transcript::Stream,
     pending: Option<String>,
-    page: Option<usize>,
+    page: Option<i64>,
     input: Entity<TextInput>,
     scroll: ScrollHandle,
     last_reply: Option<String>,
@@ -181,18 +183,7 @@ impl Pane {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
-                let p = v.panes.get_mut(&id).unwrap();
-                p.interrupt_scroll = false;
-                p.smooth = None;
-                p.page = None;
-                p.following = false;
-                if event.delta.pixel_delta(w.line_height()).y < px(0.) {
-                    cx.on_next_frame(w, move |v, _, _| {
-                        if let Some(p) = v.panes.get_mut(&id) {
-                            p.following = p.scroll.max_offset().y + p.scroll.offset().y <= px(2.);
-                        }
-                    });
-                }
+                v.scroll_chat(id, event, w, cx);
             }))
             .children(self.transcript(id, cx));
         let input = div()
@@ -757,6 +748,9 @@ impl Render for Preview {
         window.set_rem_size(px(BASE_REM * self.settings.scale()));
         cx.global::<Selection>().begin_frame();
         self.follow_stream(window, cx);
+        if let Some(reading) = self.panel.as_ref().and_then(|m| m.reading.as_ref()) {
+            reading.pane.restore_anchor(window);
+        }
         if std::mem::take(&mut self.refocus_needed) {
             self.refocus(window, cx);
         }
@@ -828,6 +822,7 @@ impl Render for Preview {
         for &(id, r) in &self.rects {
             let pane = &self.panes[&id];
             if pane.term.is_none()
+                && !pane.restore_anchor(window)
                 && pane.smooth.is_none()
                 && pane.restore_offset.is_none()
                 && !pane.blocks.is_empty()

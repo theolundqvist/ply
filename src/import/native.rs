@@ -152,6 +152,57 @@ fn content(value: &Value, data: &mut Value) -> String {
     body
 }
 
+fn call_body(item: &Value, name: &str) -> String {
+    let input = item
+        .get("arguments")
+        .or_else(|| item.get("input"))
+        .unwrap_or(&item["action"]);
+    match input.as_str() {
+        Some(s) => format!("{name} {s}"),
+        None => format!("{name} {input}"),
+    }
+}
+
+pub(super) fn replacement(summary: &str, history: &Value, data: &mut Value) {
+    let Some(items) = history.as_array() else {
+        return;
+    };
+    let mut body = String::new();
+    let mut has_summary = false;
+    for item in items {
+        let (role, part) = match text(item, "type") {
+            "message" => (text(item, "role"), content(&item["content"], data)),
+            "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call" => {
+                let name = item["name"].as_str().unwrap_or(text(item, "type"));
+                ("tool_call", call_body(item, name))
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                ("tool", content(&item["output"], data))
+            }
+            "compaction_summary" => ("summary", text(item, "summary").to_owned()),
+            "compaction" if item["encrypted_content"].is_string() => (
+                "summary",
+                "The provider's encrypted compaction is unavailable here.".to_owned(),
+            ),
+            _ => continue,
+        };
+        if !part.is_empty() {
+            has_summary |= part == summary;
+            body.push('[');
+            body.push_str(role);
+            body.push_str("]\n");
+            body.push_str(&part);
+            body.push('\n');
+        }
+    }
+    if !body.is_empty() {
+        if !has_summary {
+            body.push_str(summary);
+        }
+        data["plywakeReplacement"] = body.into();
+    }
+}
+
 pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> Result<()> {
     let (id, header) = identity(source, path)?;
     let mut reader = BufReader::with_capacity(64 * 1024, fs::File::open(path)?);
@@ -173,6 +224,8 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
     }
     let (mut buf, mut line) = (Vec::new(), 0);
     let mut messages = 0;
+    let mut boundary = false;
+    let mut previous = None;
     while let Some(v) = omp::next(&mut reader, &mut buf, &mut line)? {
         let time = timestamp(&tx, &v["timestamp"])?.unwrap_or(session.updated);
         session.updated = session.updated.max(time);
@@ -225,7 +278,9 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
         }
         if source == "codex" {
             if typ == "compacted" {
-                session.event(&tx, &key, "compaction", text(msg, "message"), &data, time)?;
+                let summary = text(msg, "message");
+                replacement(summary, &msg["replacement_history"], &mut data);
+                session.event(&tx, &key, "compaction", summary, &data, time)?;
                 continue;
             }
             if typ != "response_item" {
@@ -235,15 +290,8 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
             match text(msg, "type") {
                 "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call" => {
                     let name = msg["name"].as_str().unwrap_or(text(msg, "type"));
-                    let input = msg
-                        .get("arguments")
-                        .or_else(|| msg.get("input"))
-                        .unwrap_or(&msg["action"]);
                     data["toolName"] = name.into();
-                    let body = match input.as_str() {
-                        Some(s) => format!("{name} {s}"),
-                        None => format!("{name} {input}"),
-                    };
+                    let body = call_body(msg, name);
                     session.event(&tx, &key, "tool_call", &body, &data, time)?;
                     continue;
                 }
@@ -258,8 +306,29 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
                 "message" => (),
                 _ => continue,
             }
-        } else if !matches!(typ, "user" | "assistant") {
-            continue;
+        } else {
+            let reset = typ == "system" && v["subtype"] == "compact_boundary";
+            if reset || (v["isCompactSummary"] == true && !boundary) {
+                if let Some((line, part)) = previous {
+                    let after = match part {
+                        Some(i) => format!("claude:{line}:{i}"),
+                        None => format!("claude:{line}"),
+                    };
+                    session.event(
+                        &tx,
+                        &format!("{key}:boundary"),
+                        "reset_boundary",
+                        "",
+                        &json!({"source":source,"plywakeAfter":after}),
+                        time,
+                    )?;
+                }
+                boundary = true;
+            }
+            if !matches!(typ, "user" | "assistant") {
+                continue;
+            }
+            boundary = false;
         }
         let role = msg["role"].as_str().unwrap_or(typ);
         if !matches!(role, "user" | "assistant") {
@@ -268,6 +337,7 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
         let body = content(&msg["content"], &mut data);
         if !body.is_empty() || data["attachments"].is_array() {
             session.event(&tx, &key, role, &body, &data, time)?;
+            previous = Some((line, None));
             messages += 1;
         }
         for (i, part) in msg["content"].as_array().into_iter().flatten().enumerate() {
@@ -284,12 +354,14 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
                         &call,
                         time,
                     )?;
+                    previous = Some((line, Some(i)));
                 }
                 "tool_result" => {
                     let mut result =
                         json!({"toolCallId":part["tool_use_id"],"isError":part["is_error"]});
                     let body = content(&part["content"], &mut result);
                     session.event(&tx, &sub, "tool", &body, &result, time)?;
+                    previous = Some((line, Some(i)));
                 }
                 _ => (),
             }

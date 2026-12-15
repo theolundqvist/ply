@@ -1,6 +1,6 @@
 use super::meter::Meter;
 use crate::{Result, catalog::route, db, emit, provider::acp_profile};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -11,9 +11,90 @@ use std::{
 // A queued input belongs where it was delivered, not where it was enqueued.
 const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind),coalesce(u.body,e.body),
     CASE WHEN u.seq IS NULL THEN e.data ELSE u.data END,e.time
-    FROM events e LEFT JOIN events u ON e.kind='delivery' AND u.seq=json_extract(e.data,'$.seq') AND u.agent=e.agent
-    WHERE e.agent=?1 AND e.seq>?2 AND e.kind IN ('delivery','user','assistant','tool_call','tool_result','tool','session','usage','context')
+    FROM events e LEFT JOIN events u ON u.seq=CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.seq') END AND u.agent=e.agent
+    WHERE e.agent=?1 AND e.seq>?2 AND e.kind IN ('delivery','user','assistant','tool_call','tool_result','tool','session','usage','context','branch_summary','custom_message')
+    AND (e.kind!='session' OR e.key IS NULL)
     AND (e.kind!='user' OR NOT EXISTS (SELECT 1 FROM inbox WHERE seq=e.seq)) ORDER BY e.seq";
+
+const BOUNDARY: &str = "SELECT seq,seq,kind,body,data,time,
+    CASE WHEN kind='reset_boundary' THEN json_extract(data,'$.plywakeAfter')
+         ELSE coalesce(json_extract(data,'$.plywakeKeep'),json_extract(data,'$.firstKeptEntryId')) END
+    FROM events WHERE agent=? AND kind IN ('compaction','reset_boundary','context')
+    AND kind!='context' AND NOT coalesce(json_extract(data,'$.plywakeInactive'),0)
+    ORDER BY seq DESC LIMIT 1";
+
+fn replay_start(db: &Connection, agent: &str, marker: &rusqlite::Row<'_>) -> Result<i64> {
+    let end = marker.get(0)?;
+    let Some(id) = marker
+        .get_ref(6)?
+        .as_str_or_null()?
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(end);
+    };
+    let lookup = |id: &str| {
+        db.prepare_cached(
+            "SELECT seq,coalesce(json_extract(data,'$.plywakeInactive'),0) FROM events
+             WHERE agent=?1 AND seq=coalesce((SELECT seq FROM events WHERE key=?2),
+                                              (SELECT seq FROM events WHERE key=?2||':1'))",
+        )?
+        .query_row((agent, format!("i:{agent}:{id}")), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
+        })
+        .optional()
+    };
+    let mut first = lookup(id)?;
+    if marker.get_ref(2)?.as_str()? == "reset_boundary" {
+        return Ok(first.map_or(end, |(seq, _)| seq));
+    }
+    // Older imports skipped settings entries, which OMP can name as the first kept entry.
+    if first.is_none()
+        && let Some(child) = db
+            .prepare_cached(
+                "SELECT json_extract(data,'$.id') FROM events WHERE agent=?1 AND seq<?2
+                 AND json_extract(data,'$.parentId')=?3 AND NOT coalesce(json_extract(data,'$.plywakeInactive'),0)
+                 ORDER BY seq DESC LIMIT 1",
+            )?
+            .query_row((agent, end, id), |r| r.get::<_, String>(0))
+            .optional()?
+    {
+        first = lookup(&child)?;
+    }
+    Ok(match first {
+        Some((seq, false)) if seq < end => seq - 1,
+        _ => end,
+    })
+}
+
+fn resume_start(db: &Connection, agent: &str, profile: &str) -> Result<i64> {
+    let Some(seq) = db
+        .prepare_cached(
+            "SELECT seq FROM events WHERE seq=(SELECT max(seq) FROM events WHERE agent=? AND kind='session')
+             AND key IS NULL AND body<>'' AND json_extract(data,'$.imported')=1
+             AND json_extract(data,'$.profile')=?",
+        )?
+        .query_row((agent, profile), |r| r.get::<_, i64>(0))
+        .optional()?
+    else {
+        return Ok(0);
+    };
+    let mut changes = db.prepare_cached(
+        "SELECT kind,json_extract(data,'$.model') FROM events
+         WHERE agent=? AND seq>? AND kind IN ('context','usage','assistant')",
+    )?;
+    let mut rows = changes.query((agent, seq))?;
+    while let Some(row) = rows.next()? {
+        if row.get_ref(0)?.as_str()? == "context"
+            || row
+                .get_ref(1)?
+                .as_str_or_null()?
+                .is_some_and(|m| acp_profile(m) != Some(profile))
+        {
+            return Ok(0);
+        }
+    }
+    Ok(seq - 1)
+}
 
 #[derive(Default)]
 struct Edits {
@@ -25,7 +106,8 @@ impl Edits {
     fn load(db: &Connection, agent: &str) -> Result<Self> {
         let mut edits = Self::default();
         let mut stmt = db.prepare_cached(
-            "SELECT data FROM events WHERE agent=? AND kind='context' ORDER BY seq",
+            "SELECT data FROM events WHERE agent=? AND kind IN ('compaction','reset_boundary','context')
+             AND kind='context' ORDER BY seq",
         )?;
         let mut rows = stmt.query([agent])?;
         while let Some(row) = rows.next()? {
@@ -167,6 +249,21 @@ impl History {
     }
 
     pub fn refresh(&mut self, db: &Connection, agent: &str, inspect: bool) -> Result<()> {
+        let profile = if inspect {
+            None
+        } else {
+            acp_profile(&self.model)
+        };
+        self.replay(db, agent, inspect, profile)
+    }
+
+    fn replay(
+        &mut self,
+        db: &Connection,
+        agent: &str,
+        inspect: bool,
+        profile: Option<&str>,
+    ) -> Result<()> {
         let tx = if db.is_autocommit() {
             Some(db.unchecked_transaction()?)
         } else {
@@ -174,28 +271,53 @@ impl History {
         };
         if self.cursor > 0
             && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE agent=? AND seq>? AND kind='context')",
+                "SELECT EXISTS(SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('compaction','reset_boundary','context'))",
                 (agent, self.cursor),
                 |r| r.get::<_, bool>(0),
             )?
         {
             *self = Self::new(db, agent)?;
         }
+        let (mut boundary, mut markers);
+        let mut summary = None;
+        let mut start = self.cursor;
         if self.cursor == 0 {
             self.edits = Edits::load(db, agent)?;
+            boundary = db.prepare_cached(BOUNDARY)?;
+            markers = boundary.query([agent])?;
+            if let Some(marker) = markers.next()? {
+                start = replay_start(db, agent, marker)?;
+                if marker.get_ref(2)?.as_str()? == "compaction" {
+                    summary = Some(marker);
+                } else {
+                    self.cursor = marker.get(0)?;
+                }
+            } else if let Some(profile) = profile {
+                start = resume_start(db, agent, profile)?;
+            }
         }
-        let profile = acp_profile(&self.model);
         let mut stmt = db.prepare_cached(EVENTS)?;
-        let mut rows = stmt.query((agent, self.cursor))?;
-        while let Some(row) = rows.next()? {
-            self.cursor = row.get(0)?;
+        let mut rows = stmt.query((agent, start))?;
+        while let Some(row) = if summary.is_some() {
+            summary.take()
+        } else {
+            rows.next()?
+        } {
+            let cursor = row.get(0)?;
+            self.cursor = self.cursor.max(cursor);
             let seq: i64 = row.get(1)?;
             let kind = row.get_ref(2)?.as_str()?;
             let mut data = match row.get_ref(4)?.as_bytes_or_null()? {
                 Some(bytes) => serde_json::from_slice::<Value>(bytes)?,
                 None => Value::Null,
             };
-            if data["plywakeInactive"] == true {
+            if data["plywakeInactive"] == true
+                || (kind == "custom_message"
+                    && matches!(
+                        data["customType"].as_str(),
+                        Some("prewalk-plan" | "vibe-mode-context")
+                    ))
+            {
                 continue;
             }
             if self.session.is_some()
@@ -227,9 +349,7 @@ impl History {
                 }
                 "tool" => self.pending_feedback = false,
                 "delivery" => return Err("missing delivered input".into()),
-                "user" if self.cursor != seq && data["mode"] != "steer" => {
-                    self.meter.start(row.get(5)?)
-                }
+                "user" if cursor != seq && data["mode"] != "steer" => self.meter.start(row.get(5)?),
                 _ => (),
             }
             let group = data["group"].as_i64().unwrap_or(seq);
@@ -242,6 +362,18 @@ impl History {
                 Some(text) => text.clone(),
                 None => row.get(3)?,
             };
+            if kind == "compaction" && !edited {
+                if let Some(Value::String(replacement)) = data.get_mut("plywakeReplacement") {
+                    body = std::mem::take(replacement);
+                }
+                if body.is_empty() && !data["attachments"].is_array() {
+                    body.push_str(
+                        "Earlier context was compacted; no readable summary is available.",
+                    );
+                }
+            } else if matches!(kind, "branch_summary" | "custom_message") && body.is_empty() {
+                continue;
+            }
             let mut msg = json!({});
             let mut media = if edited {
                 Vec::new()
@@ -333,7 +465,7 @@ impl History {
 
 pub fn fork(db: &Connection, from: &str, to: &str) -> Result<()> {
     let mut history = History::new(db, from)?;
-    history.refresh(db, from, false)?;
+    history.replay(db, from, false, None)?;
     history.interrupted();
     let mut group = 0;
     for mut msg in history.messages {

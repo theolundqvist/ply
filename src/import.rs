@@ -441,7 +441,14 @@ impl<'a> Session<'a> {
         if self.title.is_empty() && kind == "user" {
             self.title = title(body);
         }
-        self.events+=db.prepare_cached("INSERT INTO events(agent,kind,body,data,time,key) VALUES(?,?,?,?,?,?) ON CONFLICT(key) DO NOTHING")?.execute(params![self.id,kind,body,data.to_string(),time,key])? as u64;
+        self.events +=
+            db.prepare_cached(
+                "INSERT INTO events(agent,kind,body,data,time,key) VALUES(?,?,?,?,?,?)
+                 ON CONFLICT(key) DO UPDATE SET body=excluded.body,data=excluded.data
+                 WHERE kind='compaction' AND excluded.kind='compaction'
+                 AND (body<>excluded.body OR data IS NOT excluded.data)",
+            )?
+            .execute(params![self.id, kind, body, data.to_string(), time, key])? as u64;
         Ok(())
     }
     fn reference(&self, db: &Connection, key: &str) -> Result<()> {

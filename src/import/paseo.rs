@@ -150,7 +150,7 @@ fn field<'a>(v: &'a Value, upper: &str, lower: &str) -> &'a str {
     v[upper].as_str().unwrap_or_else(|| text(v, lower))
 }
 
-pub(super) fn confirm(db: &Connection, m: &Meta, pause: bool) -> Result<String> {
+pub(super) fn inspect(db: &Connection, m: &Meta) -> Result<Option<String>> {
     let current = read(db, &m.path)?;
     if current.id != m.id
         || current.key != m.key
@@ -176,23 +176,23 @@ pub(super) fn confirm(db: &Connection, m: &Meta, pause: bool) -> Result<String> 
         return Err("Resolve pending permissions in Paseo before moving".into());
     }
     match field(&v, "Status", "status") {
-        "idle" | "closed" => Ok(field(&v, "UpdatedAt", "updatedAt").to_owned()),
-        "running" if pause => {
-            let stopped = cli(&["stop", &m.id])?;
-            if stopped["agentIds"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| id.as_str() != Some(m.id.as_str())))
-            {
-                return Err("Paseo returned an unexpected agent while pausing".into());
-            }
-            let wait = cli(&["wait", &m.id, "--timeout", "15"])?;
-            if wait["status"].as_str().is_some_and(|state| state != "idle") {
-                return Err(
-                    format!("Paseo did not become idle ({})", text(&wait, "status")).into(),
-                );
-            }
-            confirm(db, m, false)
-        }
+        "idle" | "closed" => Ok(Some(field(&v, "UpdatedAt", "updatedAt").to_owned())),
+        "running" => Ok(None),
         state => Err(format!("Paseo did not confirm an idle session (state: {state})").into()),
     }
+}
+
+pub(super) fn stop(db: &Connection, m: &Meta) -> Result<String> {
+    let stopped = cli(&["stop", &m.id])?;
+    if stopped["agentIds"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id.as_str() != Some(m.id.as_str())))
+    {
+        return Err("Paseo returned an unexpected agent while pausing".into());
+    }
+    let wait = cli(&["wait", &m.id, "--timeout", "15"])?;
+    if wait["status"].as_str().is_some_and(|state| state != "idle") {
+        return Err(format!("Paseo did not become idle ({})", text(&wait, "status")).into());
+    }
+    inspect(db, m)?.ok_or_else(|| "Paseo is still running after stop".into())
 }

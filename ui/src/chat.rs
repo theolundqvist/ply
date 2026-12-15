@@ -539,11 +539,9 @@ impl Table {
                         .when(direction.is_some(), |d| d.bg(rgb(0x3c3c3c)))
                         .hover(|s| s.bg(rgb(0x414141)))
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            let blocks = &mut v.transcript_pane(pane).blocks;
-                            if let Some(Block {
-                                body: Body::Message { sections, .. },
-                                ..
-                            }) = blocks.get_mut(index)
+                            let p = v.transcript_pane(pane);
+                            if let Some(block) = p.index(index as i64)
+                                && let Body::Message(sections) = &mut p.blocks[block].body
                                 && let Some(Section::Table(table)) = sections.get_mut(part)
                             {
                                 table.sort(i);
@@ -631,6 +629,7 @@ enum ToolKind {
     Call,
     Notice,
 }
+const INLINE_OUTPUT: usize = 64 * 1024;
 struct Tool {
     kind: ToolKind,
     started: Option<u64>,
@@ -641,9 +640,21 @@ struct Tool {
     command_len: usize,
     preview: SharedString,
     breaks: usize,
-    detail: Option<OnceCell<Rich>>,
+    detail: Option<Box<OnceCell<Rich>>>,
+    lazy: bool,
+    through: i64,
+    loading: Option<Task<()>>,
+    pending: Vec<serde_json::Value>,
 }
 impl Tool {
+    fn defer_output(&mut self) {
+        self.body.truncate(self.command_len);
+        self.body.shrink_to_fit();
+        self.breaks = self.body.matches('\n').count();
+        self.through = 0;
+        self.lazy = true;
+    }
+
     fn preview(kind: ToolKind, body: &str) -> SharedString {
         fn first_line(text: &str) -> &str {
             let line = text.trim_start();
@@ -714,14 +725,17 @@ impl Tool {
             .hover(|s| s.bg(rgb(0x2b2b2b)))
             .on_click(cx.listener(move |v, _, _, cx| {
                 let p = v.transcript_pane(pane);
+                let seq = index as i64;
+                let Some(i) = p.index(seq) else { return };
                 p.smooth = None;
-                p.page = (!open).then_some(index);
+                p.page = (!open).then_some(seq);
                 if open {
-                    p.blocks[index].collapse();
-                } else if p.blocks[index].work {
-                    p.inspect(index);
+                    p.blocks[i].collapse();
+                } else if p.blocks[i].work {
+                    p.inspect(i);
+                    p.load_tool(pane, i, cx);
                 } else {
-                    p.blocks[index].expand();
+                    p.blocks[i].expand();
                 }
                 cx.notify();
             }))
@@ -748,6 +762,7 @@ impl Tool {
                     .text_color(rgb(DIM))
                     .child(self.preview.clone()),
             )
+            .when(self.loading.is_some(), |d| d.child("Loading…"))
             .when_some(elapsed, |d, ms| {
                 d.child(
                     div()
@@ -795,19 +810,58 @@ impl Tool {
 }
 
 enum Body {
-    Message {
-        sections: Vec<Section>,
-        summary: OnceCell<String>,
-    },
+    Message(Vec<Section>),
     Tool(Tool),
-    Media(super::artifact::Artifact, String, bool),
+    Media(super::artifact::Artifact, bool),
 }
 pub struct Block {
+    pub seq: i64,
+    pub bytes: usize,
     pub user: bool,
     pub work: bool,
     body: Body,
     prs: OnceCell<Vec<String>>,
 }
+impl super::Pane {
+    pub(super) fn load_tool(&mut self, id: usize, i: usize, cx: &mut Context<Preview>) {
+        if !matches!(&self.blocks[i].body, Body::Tool(t) if t.lazy && t.loading.is_none()) {
+            return;
+        }
+        let seq = self.blocks[i].seq;
+        let mut q = self.query(id);
+        q["tool"] = seq.into();
+        let Body::Tool(tool) = &mut self.blocks[i].body else {
+            unreachable!()
+        };
+        tool.loading = Some(cx.spawn(async move |view, cx| {
+            let result = super::remote::metadata(q).await;
+            let _ = view.update(cx, |v, cx| {
+                let Some(p) = v.chat_pane(id) else { return };
+                let Some(i) = p.index(seq) else { return };
+                let block = &mut p.blocks[i];
+                let Body::Tool(tool) = &mut block.body else {
+                    return;
+                };
+                tool.loading = None;
+                let pending = mem::take(&mut tool.pending);
+                match result {
+                    Ok(data) => {
+                        tool.lazy = false;
+                        for e in super::live::rows(&data["events"]).iter().chain(&pending) {
+                            block.append_result(e, super::live::s(&e["body"]));
+                        }
+                    }
+                    Err(error) => {
+                        tool.detail = None;
+                        v.error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+}
+
 impl Block {
     pub fn new(kind: &str, body: &str) -> Self {
         let sections = if kind != "error"
@@ -824,25 +878,22 @@ impl Block {
             vec![Section::Text(draft.finish())]
         };
         Self {
+            seq: 0,
+            bytes: body.len(),
             user: kind == "user",
             work: false,
-            body: Body::Message {
-                sections,
-                summary: OnceCell::new(),
-            },
+            body: Body::Message(sections),
             prs: OnceCell::new(),
         }
     }
 
     pub fn media(data: &serde_json::Value, sent: bool) -> Self {
-        let name = data["name"]
-            .as_str()
-            .or_else(|| data["path"].as_str())
-            .unwrap_or("Attachment");
         Self {
+            seq: 0,
+            bytes: data["data"].as_str().map_or(0, str::len),
             user: false,
             work: false,
-            body: Body::Media(super::artifact::Artifact::new(data), name.to_owned(), sent),
+            body: Body::Media(super::artifact::Artifact::new(data), sent),
             prs: OnceCell::new(),
         }
     }
@@ -856,12 +907,14 @@ impl Block {
             ToolKind::Call
         };
         Self {
+            seq: 0,
+            bytes: body.len(),
             user: false,
             work: kind != ToolKind::Notice,
             body: Body::Tool(Tool {
                 kind,
                 started: event["tool_started"].as_u64(),
-                elapsed: None,
+                elapsed: event["tool_ms"].as_u64(),
                 id: event["tool_id"].as_str().map(str::to_owned),
                 index: event["tool_index"].as_u64(),
                 body: body.to_owned(),
@@ -872,6 +925,10 @@ impl Block {
                 },
                 breaks: body.matches('\n').count(),
                 detail: None,
+                lazy: event["lazy"] == true,
+                through: 0,
+                loading: None,
+                pending: Vec::new(),
             }),
             prs: OnceCell::new(),
         }
@@ -900,11 +957,28 @@ impl Block {
         {
             return false;
         }
+        let seq = event["seq"].as_i64().unwrap();
+        if seq <= tool.through {
+            return true;
+        }
         if event["kind"] != "output" {
             tool.started = None;
             tool.elapsed = event["tool_ms"].as_u64();
         }
+        if tool.lazy {
+            if tool.loading.is_some() {
+                tool.pending.push(event.clone());
+            }
+            return true;
+        }
+        tool.through = seq;
         if text.is_empty() || (tool.kind == ToolKind::Call && text == tool.body) {
+            return true;
+        }
+        if tool.detail.is_none() && tool.body.len() - tool.command_len + text.len() > INLINE_OUTPUT
+        {
+            tool.defer_output();
+            self.prs.take();
             return true;
         }
         if tool.body.len() == tool.command_len && !tool.body.ends_with('\n') {
@@ -922,49 +996,16 @@ impl Block {
 
     pub fn expand(&mut self) {
         if let Body::Tool(tool) = &mut self.body {
-            tool.detail.get_or_insert_with(OnceCell::new);
+            tool.detail.get_or_insert_with(Default::default);
         }
     }
 
     pub fn collapse(&mut self) {
         if let Body::Tool(tool) = &mut self.body {
             tool.detail = None;
-        }
-    }
-
-    pub fn summary(&self) -> &str {
-        match &self.body {
-            Body::Tool(tool) => &tool.body,
-            Body::Media(_, name, _) => name,
-            Body::Message { sections, summary } => {
-                if let [Section::Text(text)] = sections.as_slice() {
-                    return &text.text;
-                }
-                summary.get_or_init(|| {
-                    let mut text = String::new();
-                    for section in sections {
-                        if !text.is_empty() {
-                            text.push('\n');
-                        }
-                        match section {
-                            Section::Text(rich) => text.push_str(&rich.text),
-                            Section::Table(table) => {
-                                for (i, row) in table.rows.iter().enumerate() {
-                                    if i > 0 {
-                                        text.push('\n');
-                                    }
-                                    for (j, cell) in row.iter().enumerate() {
-                                        if j > 0 {
-                                            text.push('\t');
-                                        }
-                                        text.push_str(&cell.text);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    text
-                })
+            if tool.body.len() - tool.command_len > INLINE_OUTPUT {
+                tool.defer_output();
+                self.prs.take();
             }
         }
     }
@@ -981,7 +1022,7 @@ impl Block {
                         }
                     }
                 }
-                Body::Message { sections, .. } => {
+                Body::Message(sections) => {
                     let mut collect = |rich: &Rich| {
                         if let Some(links) = &rich.links {
                             for (_, url) in links.iter() {
@@ -1023,12 +1064,17 @@ impl Block {
                     .px(unit(11.))
                     .py(unit(6.))
             });
+        let index = if self.seq == 0 {
+            usize::MAX
+        } else {
+            self.seq as usize
+        };
         let bubble = match &self.body {
-            Body::Media(artifact, _, sent) => bubble
+            Body::Media(artifact, sent) => bubble
                 .when(*sent, |d| d.flex().justify_end())
                 .child(artifact.draw(*sent, cx)),
             Body::Tool(tool) => bubble.child(tool.draw(index, pane, turn_start, cx)),
-            Body::Message { sections, .. } => bubble
+            Body::Message(sections) => bubble
                 .flex()
                 .flex_col()
                 .gap(unit(10.))
