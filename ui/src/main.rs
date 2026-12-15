@@ -16,6 +16,7 @@ mod outbox;
 mod quota;
 mod remote;
 mod selection;
+mod shortcuts;
 use selection::Selection;
 mod transcript;
 mod viewer;
@@ -510,8 +511,12 @@ impl Preview {
     fn shortcut(&mut self, stroke: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let key = stroke.key.as_str();
         let m = stroke.modifiers;
-        let cmd = m.platform || (!cfg!(target_os = "macos") && m.control);
-        if cmd && key == "c" && !m.alt && Selection::copy(cx) {
+        let cmd = shortcuts::primary(m);
+        if self.capture_shortcut(stroke, cx) {
+            return true;
+        }
+        let binding = self.settings.binding(stroke);
+        if cmd && key == "c" && !m.alt && !m.shift && Selection::copy(cx) {
             return true;
         }
         if !matches!(key, "cmd" | "shift" | "ctrl" | "alt") {
@@ -522,24 +527,10 @@ impl Preview {
         let terminal = self.panes[&id].term.is_some();
         self.moving = None;
         self.drag = None;
-        if cmd
-            && !m.alt
+        if let Some(action @ (ZoomIn | ZoomOut | ResetZoom | Quit)) = binding
             && !(key == "0" && self.panel.as_ref().is_some_and(|p| p.page == Page::Pulls))
         {
-            let zoom = match key {
-                "+" | "=" | "plus" | "add" => Some(ZoomIn),
-                "-" | "_" | "minus" | "subtract" => Some(ZoomOut),
-                "0" => Some(ResetZoom),
-                _ if stroke.key_char.as_deref() == Some("+") => Some(ZoomIn),
-                _ => None,
-            };
-            if let Some(action) = zoom {
-                self.run_action(action, w, cx);
-                return true;
-            }
-        }
-        if cmd && key == "q" {
-            self.quit(cx);
+            self.run_action(action, w, cx);
             return true;
         }
         if self.viewer.is_some() {
@@ -550,7 +541,7 @@ impl Preview {
             return true;
         }
         if !self.workspace.loaded && self.settings.reopen {
-            if cmd && key == "v" {
+            if binding == Some(Paste) {
                 self.paste(w, cx);
                 return true;
             }
@@ -566,21 +557,34 @@ impl Preview {
             }
             return false;
         }
-        if (m.platform && key == "k" && !m.shift)
-            || (m.control && m.shift && key == "p")
-            || cmd && key == ","
-            || cmd && key == "f"
-        {
-            let page = match key {
-                "," => Page::Settings,
-                "f" => Page::Find,
-                _ => Page::Commands,
-            };
+        if let Some(Show(page @ (Page::Commands | Page::Settings | Page::Find))) = binding {
             if self.panel.as_ref().is_some_and(|p| p.page == page) {
                 self.panel = None;
             } else {
                 self.show(page, cx);
             }
+            return true;
+        }
+        if self.panel.is_none()
+            && self.rename.is_none()
+            && !self.leader
+            && let Some(action) = binding
+            && self.settings.overridden(action)
+        {
+            if self.available(action, cx)
+                && !(action == Send && self.panes[&id].input.read(cx).composing())
+            {
+                self.run_action(action, w, cx);
+            }
+            return true;
+        }
+        // Do not let the text input's own paste binding revive a replaced shortcut.
+        if self.panel.is_none()
+            && self.rename.is_none()
+            && cmd
+            && key == "v"
+            && self.settings.overridden(Paste)
+        {
             return true;
         }
         if (m.alt || m.platform)
@@ -632,45 +636,22 @@ impl Preview {
         } else if m.control && !m.shift && key == "b" {
             self.leader = true;
             return true;
-        } else if m.control && m.shift && matches!(key, "h" | "l") {
-            Switch(key == "h")
-        } else if cmd && key == "t" && m.shift {
-            Terminal
-        } else if cmd && key == "t" {
-            New
-        } else if cmd && key == "w" {
-            Close
-        } else if cmd && key == "z" && !m.shift && !self.closed.is_empty() {
-            UndoClose
-        } else if cmd && key == "n" {
-            Split(!m.shift)
-        } else if (m.control || m.platform && m.shift) && matches!(key, "h" | "j" | "k" | "l") {
-            Direction(
-                match key {
-                    "h" => "h",
-                    "j" => "j",
-                    "k" => "k",
-                    _ => "l",
-                },
-                m.platform && m.shift,
-            )
-        } else if cmd && key == "v" {
-            Paste
+        } else if let Some(action) = binding.filter(|a| match a {
+            Stop => {
+                !terminal
+                    && self.panes[&id].state == "running"
+                    && (cfg!(target_os = "macos")
+                        || self.panes[&id].input.read(cx).selection().0.is_empty())
+            }
+            Send => !terminal && !self.panes[&id].input.read(cx).composing(),
+            Jump(_) => !terminal,
+            UndoClose => !self.closed.is_empty(),
+            _ => true,
+        }) {
+            action
         } else if terminal {
             self.terminal_key(id, stroke);
             return true;
-        } else if m.control
-            && !m.platform
-            && !m.shift
-            && !m.alt
-            && key == "c"
-            && self.panes[&id].state == "running"
-            && (cfg!(target_os = "macos")
-                || self.panes[&id].input.read(cx).selection().0.is_empty())
-        {
-            Stop
-        } else if m.control && matches!(key, "u" | "d") {
-            Jump(key == "d")
         } else if !cmd
             && !m.alt
             && (stroke.key_char.as_deref() == Some("/") || key == "/")
@@ -678,17 +659,16 @@ impl Preview {
         {
             Show(Page::Slash)
         } else if key == "enter" && !self.panes[&id].input.read(cx).composing() {
-            if m.shift {
-                self.panes[&id]
-                    .input
-                    .update(cx, |field, cx| field.insert("\n", w, cx));
-                return true;
-            }
-            Send
+            self.panes[&id]
+                .input
+                .update(cx, |field, cx| field.insert("\n", w, cx));
+            return true;
         } else {
             return false;
         };
-        self.run_action(action, w, cx);
+        if !leader || !self.settings.overridden(action) {
+            self.run_action(action, w, cx);
+        }
         true
     }
     fn strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -859,13 +839,13 @@ impl Preview {
             Page::Commands,
         ] {
             let name = if page == Page::Commands {
-                "⌘K"
+                shortcuts::command(Action::Show(page)).hint(&self.settings)
             } else {
-                page.title()
+                page.title().to_string()
             };
             tools = tools.child(
                 div()
-                    .id(name)
+                    .id(page.title())
                     .cursor_pointer()
                     .when(
                         self.panel.as_ref().is_some_and(|menu| menu.page == page),

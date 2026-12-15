@@ -26,6 +26,7 @@ pub struct Palette {
     account: String,
     pr_filter: usize,
     breakdown: bool,
+    capture: Option<(&'static commands::Command, Option<String>)>,
 }
 #[derive(Clone)]
 enum Pick {
@@ -36,8 +37,6 @@ enum Pick {
     Tab(usize),
     Pane(usize),
     Choose(String),
-    Reopen,
-    Metrics,
     Account(String),
     AccountUpdate(Value),
     RefreshAccounts,
@@ -147,6 +146,7 @@ impl Preview {
             account: String::new(),
             pr_filter: 0,
             breakdown: false,
+            capture: None,
         });
         if matches!(page, Model | DefaultModel) {
             self.models.request(&self.tx);
@@ -238,7 +238,9 @@ impl Preview {
         match page {
             Commands | Slash => {
                 for c in COMMANDS {
-                    if (page == Slash && c.slash.is_empty()) || !self.available(c.action, cx) {
+                    if (page == Slash && c.slash.is_empty())
+                        || (!self.available(c.action, cx) && (page == Slash || q.is_empty()))
+                    {
                         continue;
                     }
                     let tag = if c.slash.is_empty() {
@@ -246,7 +248,7 @@ impl Preview {
                     } else {
                         format!("/{}", c.slash)
                     };
-                    let mut row = Entry::new(c.label, c.keys, Pick::Run(c.action));
+                    let mut row = Entry::new(c.label, c.hint(pref), Pick::Run(c.action));
                     row.detail = tag;
                     out.push(row);
                 }
@@ -294,8 +296,16 @@ impl Preview {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
                 }
                 for (label, on, pick) in [
-                    ("Reopen workspace", pref.reopen, Pick::Reopen),
-                    ("Show context and cost", pref.metrics, Pick::Metrics),
+                    (
+                        "Reopen workspace",
+                        pref.reopen,
+                        Pick::Run(Action::ToggleReopen),
+                    ),
+                    (
+                        "Show context and cost",
+                        pref.metrics,
+                        Pick::Run(Action::ToggleMetrics),
+                    ),
                 ] {
                     out.push(Entry::new(label, if on { "On" } else { "Off" }, pick));
                 }
@@ -622,8 +632,6 @@ impl Preview {
         }
         if page == Commands {
             out.extend(self.project_choices());
-            let mut settings = self.entries_for_settings();
-            out.append(&mut settings);
         }
         if !q.is_empty() && !page.editing() && !matches!(page, Find | Tools | Sessions) {
             out.retain(|e| {
@@ -647,24 +655,6 @@ impl Preview {
             });
         }
         out
-    }
-    fn entries_for_settings(&self) -> Vec<Entry> {
-        [
-            DefaultModel,
-            DefaultEffort,
-            PreferredContext,
-            Folder,
-            Font,
-            LineSpacing,
-            Colours,
-        ]
-        .into_iter()
-        .map(|p| Entry::new(p.title(), "Settings", Pick::Run(Action::Show(p))))
-        .chain([
-            Entry::new("Reopen workspace", "Settings", Pick::Reopen),
-            Entry::new("Show context and cost", "Settings", Pick::Metrics),
-        ])
-        .collect()
     }
     fn apply_grid(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.arrange_grid(i % 6 + 1, i / 6 + 1, cx);
@@ -690,8 +680,14 @@ impl Preview {
                 self.panel = Some(menu);
             }
             Pick::Run(action) => {
+                if menu.page == Commands && !self.available(action, cx) {
+                    self.panel = Some(menu);
+                    return;
+                }
                 self.run_action(action, w, cx);
-                if let Some(child) = &mut self.panel {
+                if matches!(action, Action::ToggleReopen | Action::ToggleMetrics) {
+                    self.panel = Some(menu);
+                } else if let Some(child) = &mut self.panel {
                     child.parent = Some(Box::new(menu));
                 }
             }
@@ -770,16 +766,6 @@ impl Preview {
                     .update(cx, |field, cx| field.remove_file(i, w, cx));
             }
             Pick::Info => self.panel = Some(menu),
-            Pick::Reopen => {
-                self.settings.reopen = !self.settings.reopen;
-                self.panel = Some(menu);
-                save = true;
-            }
-            Pick::Metrics => {
-                self.settings.metrics = !self.settings.metrics;
-                self.panel = Some(menu);
-                save = true;
-            }
             Pick::Choose(value) => {
                 let p = self.panes.get_mut(&id).unwrap();
                 match menu.page {
@@ -846,6 +832,50 @@ impl Preview {
             .map(|parent| *parent);
     }
 
+    pub fn capture_shortcut(&mut self, stroke: &Keystroke, cx: &App) -> bool {
+        let Some(menu) = &self.panel else {
+            return false;
+        };
+        let key = stroke.key.as_str();
+        if let Some((command, _)) = menu.capture {
+            if matches!(key, "cmd" | "shift" | "ctrl" | "alt" | "fn" | "super") {
+                return true;
+            }
+            let menu = self.panel.as_mut().unwrap();
+            if key == "escape" {
+                menu.capture = None;
+                return true;
+            }
+            let previous = self.settings.shortcuts.clone();
+            let result = self
+                .settings
+                .rebind(command, stroke)
+                .and_then(|_| self.settings.save().map_err(|e| e.to_string()));
+            menu.capture = result.err().map(|error| {
+                self.settings.shortcuts = previous;
+                (command, Some(error))
+            });
+            return true;
+        }
+        if menu.page == Commands
+            && shortcuts::primary(stroke.modifiers)
+            && !stroke.modifiers.shift
+            && !stroke.modifiers.alt
+            && key == "b"
+            && !menu.input.read(cx).composing()
+        {
+            let rows = self.entries(menu, cx);
+            if let Some(Entry {
+                pick: Pick::Run(action),
+                ..
+            }) = rows.get(menu.index.min(rows.len().saturating_sub(1)))
+            {
+                self.panel.as_mut().unwrap().capture = Some((shortcuts::command(*action), None));
+            }
+            return true;
+        }
+        false
+    }
     pub fn palette_key(
         &mut self,
         key: &str,
@@ -1066,7 +1096,10 @@ impl Preview {
             }
             let shortcut = matches!(page, Commands | Slash) && !matches!(e.pick, Pick::Project(_));
             let selected = i == active && !matches!(e.pick, Pick::Info);
+            let unavailable = page == Commands
+                && matches!(e.pick, Pick::Run(action) if !self.available(action,cx));
             let mut line = div()
+                .when(unavailable, |d| d.text_color(rgb(DIM)))
                 .id(("option", i))
                 .flex()
                 .items_center()
@@ -1142,6 +1175,29 @@ impl Preview {
                 .truncate()
                 .child(e.hint);
             line = line.child(label);
+            if selected
+                && page == Commands
+                && let Pick::Run(action) = e.pick
+            {
+                line = line.child(
+                    div()
+                        .id("bind-shortcut")
+                        .text_size(unit(12.))
+                        .text_color(rgb(ACCENT))
+                        .child(if cfg!(target_os = "macos") {
+                            "⌘B  Bind"
+                        } else {
+                            "Ctrl+B  Bind"
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(menu) = &mut v.panel {
+                                menu.capture = Some((shortcuts::command(action), None));
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
             if let Pick::Link(url) = &e.pick
                 && let Some(badge) = cockpit::Badge::for_url(url, cx)
             {
@@ -1214,7 +1270,37 @@ impl Preview {
                         v.refocus(w, cx);
                     })),
             );
-        let card_body = if let Some(models) = &menu.models {
+        let card_body = if let Some((command, error)) = &menu.capture {
+            let current = if self.settings.overridden(command.action) {
+                command.hint(&self.settings)
+            } else {
+                command.default_keys().into()
+            };
+            div()
+                .p(unit(20.))
+                .flex()
+                .flex_col()
+                .gap(unit(10.))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(command.label))
+                .child(format!(
+                    "Current: {current}     Default: {}",
+                    command.default_keys()
+                ))
+                .child(
+                    div().text_color(rgb(ACCENT)).child(
+                        error
+                            .clone()
+                            .unwrap_or_else(|| "Press a new shortcut…".into()),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_size(unit(13.))
+                        .text_color(rgb(DIM))
+                        .child("Backspace  Restore default      Esc  Cancel"),
+                )
+                .into_any_element()
+        } else if let Some(models) = &menu.models {
             div()
                 .child(header)
                 .child(self.model_list(models, max_h, cx))

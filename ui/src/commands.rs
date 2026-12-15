@@ -119,6 +119,8 @@ pub enum Action {
     ZoomIn,
     ZoomOut,
     ResetZoom,
+    ToggleReopen,
+    ToggleMetrics,
     Columns,
     Swap(bool),
     Direction(&'static str, bool),
@@ -148,12 +150,19 @@ pub enum Action {
 use Action::*;
 use Page::*;
 pub struct Command {
+    pub id: &'static str,
     pub action: Action,
     pub label: &'static str,
     pub slash: &'static str,
     pub keys: &'static str,
 }
-macro_rules! commands {($(($action:expr,$label:literal,$slash:literal,$keys:literal)),*$(,)?)=>{pub const COMMANDS:&[Command]=&[$(Command{action:$action,label:$label,slash:$slash,keys:$keys}),*];}}
+macro_rules! commands {
+    ($(($action:expr,$label:literal,$slash:literal,$keys:literal)),*$(,)?) => {
+        pub const COMMANDS: &[Command] = &[$(Command {
+            id: stringify!($action), action: $action, label: $label, slash: $slash, keys: $keys,
+        }),*];
+    };
+}
 commands![
     (New, "New session in a tab", "new", "⌘T"),
     (Show(Projects), "Change project", "project", ""),
@@ -238,11 +247,27 @@ commands![
     (Restart, "Restart Ply", "", ""),
     (Send, "Send draft", "", "Enter"),
     (Show(Commands), "Browse all commands", "help", "⌘K"),
-    (Quit, "Quit Ply", "", "⌘Q")
+    (Quit, "Quit Ply", "", "⌘Q"),
+    (Show(DefaultModel), "Default model", "", "Settings"),
+    (Show(DefaultEffort), "Default effort", "", "Settings"),
+    (
+        Show(PreferredContext),
+        "Preferred max context",
+        "",
+        "Settings"
+    ),
+    (Show(Folder), "Working directory", "", "Settings"),
+    (Show(Font), "Font size", "", "Settings"),
+    (Show(LineSpacing), "Line spacing", "", "Settings"),
+    (Show(Colours), "Colours", "", "Settings"),
+    (ToggleReopen, "Reopen workspace", "", "Settings"),
+    (ToggleMetrics, "Show context and cost", "", "Settings"),
 ];
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Preferences {
+    #[serde(default)]
+    pub shortcuts: BTreeMap<String, String>,
     pub model: String,
     #[serde(default = "default_favorites")]
     pub favorites: Vec<SharedString>,
@@ -286,6 +311,7 @@ impl Preferences {
         match fs::read(Self::path()) {
             Ok(data) => Ok(serde_json::from_slice(&data)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
+                shortcuts: Default::default(),
                 model: "astra".into(),
                 favorites: default_favorites(),
                 effort: "high".into(),
@@ -351,6 +377,17 @@ impl Preview {
         match a {
             Show(page) => self.show(page, cx),
             Quit => self.quit(cx),
+            ToggleReopen | ToggleMetrics => {
+                let setting = if a == ToggleReopen {
+                    &mut self.settings.reopen
+                } else {
+                    &mut self.settings.metrics
+                };
+                *setting = !*setting;
+                if let Err(e) = self.settings.save() {
+                    self.error = Some(e.to_string().into());
+                }
+            }
             CheckUpdates => self.check_updates(cx),
             UpdateDaemon => self.update_daemon(cx),
             Restart => self.restart(cx),
