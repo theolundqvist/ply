@@ -224,6 +224,7 @@ plywake models [--enable astra,opus,... --default astra]
 plywake catalog  List available provider/model IDs
 plywake quota | refresh-usage  Read quota history or request a fresh account sample
 agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [PROMPT]
+agent cwd [DIR]  Print or change the current agent’s directory for future commands
 agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
 agent search QUERY [--by ID] [--kind user|assistant|tool_call|title] [--limit N] [--offset N]
 agent logs ID [--after SEQ|--before SEQ] [--limit N] | wait ID | watch ID

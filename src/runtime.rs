@@ -170,17 +170,11 @@ fn run_loop(
     tools: &mut tools::Tools<'_, '_>,
 ) -> Result<()> {
     let mut db = db()?;
-    let (cwd, auto): (String, bool) = db.query_row(
-        "SELECT cwd,title_source='auto' FROM agents WHERE id=?",
-        [agent],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let cwd = Path::new(&cwd);
     let mut history = History::new(&db, agent)?;
     deliver(&db, agent, seq)?;
     crate::import::notify_source(&db, agent, seq)?;
     let acp = provider::acp_profile(&history.model).is_some();
-    let mut req = json!({"agent":agent,"cwd":cwd,"model":history.model});
+    let mut req = json!({"agent":agent,"model":history.model});
     let mut automatic: Option<(Value, &str)> = None;
     let levels = if acp {
         None
@@ -188,23 +182,27 @@ fn run_loop(
         crate::catalog::thinking(&db, &history.model)?
     };
     req["tools"] = Value::Array(vec![bash::schema()]);
-    let mut system = prompt::system(agent, cwd, auto, &history.model)?;
-    if let Some(price) = history.meter.cache_price() {
-        system.push_str(&format!(
-            "\nCache pricing for {}: {price}.\n",
-            history.model
-        ));
-    }
-    req["system"] = system.into();
     let mut fresh = 1;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("interrupted".into());
         }
-        let effort: String =
-            db.query_row("SELECT effort FROM agents WHERE id=?", [agent], |r| {
-                r.get(0)
-            })?;
+        let (effort, cwd, auto): (String, String, bool) = db.query_row(
+            "SELECT effort,cwd,title_source='auto' FROM agents WHERE id=?",
+            [agent],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if req["cwd"] != cwd {
+            let mut system = prompt::system(agent, Path::new(&cwd), auto, &history.model)?;
+            if let Some(price) = history.meter.cache_price() {
+                system.push_str(&format!(
+                    "\nCache pricing for {}: {price}.\n",
+                    history.model
+                ));
+            }
+            req["system"] = system.into();
+            req["cwd"] = cwd.into();
+        }
         if effort == "auto" {
             if let Some((level, source)) = &automatic {
                 req["effort"] = level.clone();
@@ -263,7 +261,7 @@ fn run_loop(
         let answered = calls.as_ref().is_none_or(|c| c.is_empty());
         if let Some(calls) = calls.filter(|c| !c.is_empty()) {
             history.refresh(&db, agent, false)?;
-            tools.execute(&db, cwd, calls, group, &history)?;
+            tools.execute(&db, calls, group, &history)?;
         }
         let completed = tools.collect(&db, answered)?;
         fresh = steer(&mut db, agent)?;
@@ -293,7 +291,6 @@ pub fn shell(args: &[String]) -> Result<Value> {
     let db = db()?;
     let agent = env::var("PLYWAKE_AGENT")?;
     let id = id();
-    let cwd = env::current_dir()?;
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         unsafe {
             libc::signal(signal, interrupt as *const () as libc::sighandler_t);
@@ -303,7 +300,6 @@ pub fn shell(args: &[String]) -> Result<Value> {
     let batch = Batch {
         db: &db,
         agent: &agent,
-        cwd: &cwd,
         cancel: &CLI_CANCEL,
         id: &id,
     };

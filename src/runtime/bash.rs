@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -30,7 +29,6 @@ pub(super) fn schema() -> Value {
 pub(super) struct Batch<'a> {
     pub db: &'a Connection,
     pub agent: &'a str,
-    pub cwd: &'a Path,
     pub cancel: &'a AtomicBool,
     pub id: &'a str,
 }
@@ -175,8 +173,15 @@ impl Running {
                 std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?,
             );
         }
+        // An earlier command, even in this same batch, may have run `agent cwd`.
+        let cwd: String =
+            batch
+                .db
+                .query_row("SELECT cwd FROM agents WHERE id=?", [batch.agent], |r| {
+                    r.get(0)
+                })?;
         cmd.args(["-eo", "pipefail", "-c", command])
-            .current_dir(batch.cwd)
+            .current_dir(cwd)
             .process_group(0)
             .env("PLYWAKE_AGENT", batch.agent)
             .env("PLYWAKE_HOME", home())

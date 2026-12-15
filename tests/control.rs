@@ -559,3 +559,26 @@ fi
     assert_eq!(first["modelId"], second["modelId"]);
     assert_eq!(second["context"]["messages"][2]["role"], "toolResult");
 }
+
+#[test]
+fn agent_cwd_persists_across_shells_and_is_local_to_one_agent() {
+    let h = Host::new("cwd");
+    let id = h.root();
+    let other = h.root();
+    let dir = h.dir.join("new dir");
+    fs::create_dir(&dir).unwrap();
+    let batch = json!({"commands":[{"command":"agent cwd 'new dir'"},{"command":"pwd"}]});
+    let result = h.call(&["shell", &batch.to_string()], Some(&id));
+    assert_eq!(
+        result["results"][1]["stdout"],
+        format!("{}\n", dir.display())
+    );
+    assert_eq!(
+        h.call(&["cwd"], Some(&id)).as_str().unwrap().trim(),
+        dir.to_str().unwrap()
+    );
+    assert_eq!(h.call(&["show", &other], None)["cwd"], json!(h.dir));
+    let invalid = h.request(&json!({"op":"cwd","caller":id,"args":[h.dir.join("sessions.db")]}));
+    assert!(invalid["error"].is_string());
+    assert_eq!(h.call(&["show", &id], None)["cwd"], json!(dir));
+}

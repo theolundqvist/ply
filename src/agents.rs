@@ -568,6 +568,26 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             }
             json!({"id":id,"model":m,"effort":e})
         }
+        "cwd" => {
+            let agent = caller.ok_or("agent cwd must run inside an agent")?;
+            match a.words.as_slice() {
+                [] => Value::String(c.query_row(
+                    "SELECT cwd FROM agents WHERE id=?",
+                    [agent],
+                    |r| r.get(0),
+                )?),
+                [path] => {
+                    let path = PathBuf::from(cwd).join(path).canonicalize()?;
+                    if !path.is_dir() {
+                        return Err("expected a working directory".into());
+                    }
+                    let path = path.to_str().ok_or("directory path must be UTF-8")?;
+                    c.execute("UPDATE agents SET cwd=? WHERE id=?", (path, agent))?;
+                    path.into()
+                }
+                _ => return Err("usage: agent cwd [DIR]".into()),
+            }
+        }
         "title" | "status" => {
             let id = resolve(c, a.get("agent").or(caller).ok_or("supply --agent ID")?)?;
             let text = a.text(0)?;

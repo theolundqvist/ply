@@ -3,7 +3,6 @@ use crate::{Result, daemon, db, emit};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
-    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
@@ -71,10 +70,9 @@ impl<'s, 'env> Tools<'s, 'env> {
         Ok(pending)
     }
 
-    fn start(&self, cwd: &Path, id: String, args: Value, group: i64) -> Result<Pending> {
+    fn start(&self, id: String, args: Value, group: i64) -> Result<Pending> {
         let agent = self.agent;
         let cancel = self.shutdown;
-        let cwd = cwd.to_owned();
         let (tx, rx) = mpsc::channel();
         let call_id = id.clone();
         thread::Builder::new()
@@ -87,7 +85,6 @@ impl<'s, 'env> Tools<'s, 'env> {
                         Batch {
                             db: &db,
                             agent,
-                            cwd: &cwd,
                             cancel,
                             id: &call_id,
                         }
@@ -103,7 +100,6 @@ impl<'s, 'env> Tools<'s, 'env> {
     pub fn execute(
         &mut self,
         c: &Connection,
-        cwd: &Path,
         calls: &mut [Value],
         group: i64,
         history: &History,
@@ -120,7 +116,7 @@ impl<'s, 'env> Tools<'s, 'env> {
             } else if self.steering(c)? {
                 json!({"isError":true,"status":"skipped","reason":"A new user message arrived before this call started."})
             } else {
-                let worker = self.start(cwd, id, call["arguments"].take(), group)?;
+                let worker = self.start(id, call["arguments"].take(), group)?;
                 loop {
                     match worker.rx.recv_timeout(Duration::from_millis(30)) {
                         Ok(out) => {
