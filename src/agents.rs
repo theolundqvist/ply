@@ -26,7 +26,7 @@ impl Args {
             };
             let v = match flag {
                 "steer" | "interrupt" | "queue" | "detach" | "attention" | "all" | "auto"
-                | "notify" | "mine" | "unread" => String::new(),
+                | "pane" | "children" | "notify" | "mine" | "unread" => String::new(),
                 "key" | "title" | "by" | "agent" | "cron" | "every" | "at" | "kind" | "model"
                 | "effort" | "cwd" | "after" | "before" | "limit" | "offset" | "image"
                 | "enable" | "default" | "cursor" => iter
@@ -421,6 +421,21 @@ pub fn finish_kill(c: &Connection, target: &str) -> Result<()> {
     )?;
     Ok(())
 }
+fn place(
+    c: &Connection,
+    caller: Option<&str>,
+    cwd: &str,
+    tab: Option<&str>,
+    ids: &[String],
+) -> Result<Value> {
+    if tab.is_some_and(|t| t.trim().is_empty() || t.chars().any(char::is_control)) {
+        return Err("invalid tab title".into());
+    }
+    let data = json!({"caller":caller,"cwd":cwd,"tab":tab,"agents":ids});
+    c.execute("INSERT INTO placements(data) VALUES(?)", [data.to_string()])?;
+    Ok(json!({"queued":c.last_insert_rowid(),"agents":ids,"tab":tab}))
+}
+
 pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Result<Value> {
     let c = &*connection;
     let op = req["op"].as_str().ok_or("missing operation")?;
@@ -474,7 +489,10 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let c = &*tx;
     let key = a.get("key").or(req["key"].as_str());
-    let stored = matches!(op, "send" | "spawn" | "fork" | "schedule" | "compact");
+    let stored = matches!(
+        op,
+        "send" | "spawn" | "pane" | "tab" | "fork" | "schedule" | "compact"
+    );
     let mut signature = String::new();
     if stored {
         let key = key.ok_or("mutation requires a stable key")?;
@@ -501,6 +519,40 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let mut interrupt = None;
     let result = match op {
         "models" => models(c, &a)?,
+        "tab" | "pane" => {
+            let tab = (op == "tab").then(|| a.get("title").unwrap_or("New tab"));
+            if a.flags.keys().any(|k| {
+                !matches!(k.as_str(), "key" | "children") && !(op == "tab" && k == "title")
+            }) {
+                return Err("expected agent pane (ID... | --children) or agent tab [--title TITLE] [ID... | --children]".into());
+            }
+            let mut ids = Vec::new();
+            if a.has("children") {
+                if !a.words.is_empty() {
+                    return Err("choose IDs or --children".into());
+                }
+                let mut stmt = c.prepare("SELECT id FROM agents WHERE parent=? AND state NOT IN ('killing','killed') ORDER BY created,rowid")?;
+                ids = stmt
+                    .query_map([caller.ok_or("--children requires a caller")?], |r| {
+                        r.get(0)
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                if ids.is_empty() {
+                    return Err("no attached children".into());
+                }
+            } else {
+                for name in &a.words {
+                    let id = resolve(c, name)?;
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            if tab.is_none() && ids.is_empty() {
+                return Err("expected agent pane ID... or --children".into());
+            }
+            place(c, caller, cwd, tab, &ids)?
+        }
         "spawn" => {
             let (model, effort) = selection(c, &a, caller.is_some())?;
             let id = create(
@@ -512,6 +564,9 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                 a.get("title"),
                 a.has("detach"),
             )?;
+            if a.has("pane") {
+                place(c, caller, cwd, None, std::slice::from_ref(&id))?;
+            }
             if a.has("notify") {
                 subscribe(c, caller.ok_or("--notify requires a parent")?, &id)?;
             }

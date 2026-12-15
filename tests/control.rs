@@ -94,6 +94,51 @@ impl Drop for Host {
 }
 
 #[test]
+fn pane_requests_follow_spawns_and_survive_until_workspace_save() {
+    let mut host = Host::new("placements");
+    let root = host.root();
+    let spawn = |extra: &str| {
+        host.call(&["spawn", "-m", "astra", "-e", "high", extra], Some(&root))["id"].clone()
+    };
+    let a = spawn("--pane");
+    let b = spawn("--notify");
+    spawn("--detach");
+    let args = [
+        "tab",
+        "--title",
+        "Workers",
+        "--children",
+        "--key",
+        "workers",
+    ];
+    let tab = host.call(&args, Some(&root));
+    assert_eq!(tab["agents"], json!([a, b]));
+    assert_eq!(host.call(&args, Some(&root)), tab);
+    let pane = host.call(
+        &["pane", b.as_str().unwrap(), b.as_str().unwrap()],
+        Some(&root),
+    );
+    assert_eq!(pane["agents"], json!([b]));
+    host.crash();
+    host.start();
+    let poll = |after: i64| {
+        host.request(&json!({"op":"desktop","opened":{},"placement_after":after}))["ok"]["placements"].take()
+    };
+    let all = poll(0);
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert_eq!(all[0]["data"]["caller"], root);
+    assert_eq!(all[0]["data"]["agents"], json!([a]));
+    assert_eq!(all[1]["data"]["tab"], "Workers");
+    assert_eq!(poll(tab["queued"].as_i64().unwrap()), json!([all[2]]));
+    host.request(&json!({"op":"workspace","state":"{}","placement_ack":tab["queued"]}));
+    assert_eq!(poll(0), json!([all[2]]));
+    assert_eq!(
+        host.call(&["show", a.as_str().unwrap()], None)["parent"],
+        root
+    );
+}
+
+#[test]
 fn exact_paseo_history_import_waits_and_links_a_closed_child_without_starting_it() {
     let host = Host::new("exact");
     let agents = host.dir.join("paseo-home/agents");

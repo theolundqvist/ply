@@ -119,6 +119,13 @@ pub(crate) fn preview(db: &Connection, id: &str, req: &Value) -> Result<Value> {
 pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     let mut reply = json!({"sessions":[],"events":{}});
+    if let Some(after) = req["placement_after"].as_i64() {
+        reply["placements"] = rows(
+            &tx,
+            "SELECT seq,data FROM placements WHERE seq>? ORDER BY seq LIMIT 64",
+            [after],
+        )?;
+    }
     let directory = req["directory"].as_bool() == Some(true);
     let opened = &req["opened"];
     let ids = serde_json::to_string(opened)?;

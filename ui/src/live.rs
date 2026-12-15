@@ -283,7 +283,7 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                json!({"op":"desktop","windowed":true,"opened":opened,"directory":directory}),
+                json!({"op":"desktop","placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
             ))
             .is_ok();
     }
@@ -484,7 +484,8 @@ impl Preview {
                     self.crons = data["crons"].take();
                     self.sessions = data["sessions"].take();
                 }
-                if first
+                if self.apply_placements(rows(&data["placements"]), cx)
+                    || first
                     || data["events"]
                         .as_object()
                         .is_some_and(|map| map.values().any(|events| rows(events).len() == 200))

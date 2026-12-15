@@ -80,6 +80,7 @@ pub fn instance() -> io::Result<Option<fs::File>> {
 #[derive(Default)]
 pub struct Sync {
     pub loaded: bool,
+    pub placement: i64,
     saving: bool,
     quitting: bool,
     warned_quit: Option<std::time::Instant>,
@@ -89,6 +90,8 @@ pub struct Sync {
 }
 #[derive(Serialize, Deserialize)]
 struct Workspace {
+    #[serde(default)]
+    placement: i64,
     tabs: Vec<(String, Layout, usize, bool)>,
     current: usize,
     panes: BTreeMap<usize, View>,
@@ -266,17 +269,7 @@ impl Preview {
     }
 
     pub(super) fn remove_from_tab(&mut self, index: usize, id: usize, ids: &[usize]) {
-        if ids.len() == 1 {
-            self.tabs.remove(index);
-        } else {
-            let t = &mut self.tabs[index];
-            let pos = ids.iter().position(|&i| i == id).unwrap();
-            t.tree.close(id);
-            if t.focus == id {
-                t.focus = ids[if pos == 0 { 1 } else { pos - 1 }];
-                t.zoom = false;
-            }
-        }
+        remove_from_tab(&mut self.tabs, index, id, ids);
     }
     pub fn undo_close(&mut self, cx: &mut Context<Self>) {
         let Some(Closed { tab, index, pane }) = self.closed.pop() else {
@@ -376,6 +369,7 @@ impl Preview {
                 self.next += 1;
             }
         }
+        self.workspace.placement = snap.placement;
         self.panes = panes;
         self.tabs = tabs;
         self.select(current);
@@ -383,6 +377,84 @@ impl Preview {
         self.refocus_needed = true;
         Ok(())
     }
+    pub(super) fn apply_placements(&mut self, requests: &[Value], cx: &mut App) -> bool {
+        if requests.is_empty()
+            || self.drag.is_some()
+            || self.moving.is_some()
+            || self.panel.is_some()
+            || self.rename.is_some()
+            || self.workspace.quitting
+        {
+            return false;
+        }
+        for request in requests {
+            let Some(seq) = request["seq"]
+                .as_i64()
+                .filter(|&n| n > self.workspace.placement)
+            else {
+                continue;
+            };
+            let data = &request["data"];
+            let active = self.tabs[self.current].focus;
+            let caller = data["caller"].as_str();
+            let anchor = caller.and_then(|agent| self.agent_pane(agent));
+            let title = data["tab"].as_str();
+            let mut ids = Vec::new();
+            // A hidden caller gets its own tab instead of rearranging an unrelated tab.
+            if title.is_none()
+                && anchor.is_none()
+                && let Some(agent) = caller
+            {
+                ids.push(self.ensure_pane(agent, cx));
+            }
+            for agent in live::rows(&data["agents"]).iter().filter_map(Value::as_str) {
+                let id = self.ensure_pane(agent, cx);
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            if ids.is_empty() {
+                ids.push(self.new_pane(cx));
+            }
+            let target = if title.is_some() || (caller.is_some() && anchor.is_none()) {
+                let mut tab = anchor
+                    .and_then(|id| self.tabs.iter().find(|t| t.tree.contains(id)))
+                    .map(|t| t.sibling("New tab", ids[0]))
+                    .unwrap_or_else(|| Tab::new("New tab", ids[0], live::s(&data["cwd"]).into()));
+                tab.title = title.unwrap_or("Agents").to_owned().into();
+                self.tabs.push(tab);
+                self.tabs.len() - 1
+            } else {
+                anchor
+                    .and_then(|id| self.tabs.iter().position(|t| t.tree.contains(id)))
+                    .unwrap_or(self.current)
+            };
+            tile_agents(&mut self.tabs, target, &ids);
+            self.current = self
+                .tabs
+                .iter()
+                .position(|t| t.tree.contains(active))
+                .unwrap();
+            self.tabs[self.current].focus = active;
+            self.workspace.placement = seq;
+        }
+        true
+    }
+
+    fn agent_pane(&self, agent: &str) -> Option<usize> {
+        self.panes
+            .iter()
+            .find_map(|(&id, p)| (p.agent == agent).then_some(id))
+    }
+
+    fn ensure_pane(&mut self, agent: &str, cx: &mut App) -> usize {
+        self.agent_pane(agent).unwrap_or_else(|| {
+            let id = self.new_pane(cx);
+            self.panes.get_mut(&id).unwrap().agent = agent.into();
+            id
+        })
+    }
+
     pub fn save_workspace(&mut self, cx: &mut Context<Self>) {
         if !self.workspace.loaded
             || self.workspace.saving
@@ -410,7 +482,9 @@ impl Preview {
                 panes.insert(id, View::capture(&self.panes[&id], tab, cx));
             }
         }
+        let placement = self.workspace.placement;
         let state = serde_json::to_string(&Workspace {
+            placement,
             tabs: self
                 .tabs
                 .iter()
@@ -448,7 +522,7 @@ impl Preview {
         cx.background_executor()
             .spawn(async move {
                 let q = match files.iter().try_for_each(Attachment::persist) {
-                    Ok(()) => json!({"op":"workspace","state":state}),
+                    Ok(()) => json!({"op":"workspace","state":state,"placement_ack":placement}),
                     Err(e) => json!({"error":e.to_string()}),
                 };
                 let _ = tx.send((SAVE, q));
@@ -638,5 +712,63 @@ impl Preview {
             });
         })
         .detach();
+    }
+}
+
+fn remove_from_tab(tabs: &mut Vec<Tab>, index: usize, id: usize, ids: &[usize]) {
+    if ids.len() == 1 {
+        tabs.remove(index);
+    } else {
+        let t = &mut tabs[index];
+        let pos = ids.iter().position(|&i| i == id).unwrap();
+        t.tree.close(id);
+        if t.focus == id {
+            t.focus = ids[if pos == 0 { 1 } else { pos - 1 }];
+            t.zoom = false;
+        }
+    }
+}
+fn tile_agents(tabs: &mut Vec<Tab>, target: usize, ids: &[usize]) {
+    // Move the existing pane itself, including its draft, scroll and pending sends.
+    let tab = &mut tabs[target];
+    let mut cells = vec![];
+    tab.tree.order(&mut cells);
+    for &id in ids {
+        if !cells.contains(&id) {
+            cells.push(id);
+        }
+    }
+    tab.tree = Layout::grid(&cells, (cells.len() as f64).sqrt().ceil() as usize);
+    tab.zoom = false;
+    for index in (0..tabs.len()).rev().filter(|&i| i != target) {
+        let mut source = vec![];
+        tabs[index].tree.order(&mut source);
+        for &id in ids {
+            if source.contains(&id) {
+                remove_from_tab(tabs, index, id, &source);
+                source.retain(|&p| p != id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{Layout, Tab, tile_agents};
+    #[test]
+    fn moving_workers_reuses_panes_and_leaves_valid_tabs() {
+        let mut tabs = vec![
+            Tab::new("Parent", 1, "/".into()),
+            Tab::new("Other", 3, "/".into()),
+        ];
+        tabs[0].tree = Layout::grid(&[0, 1, 2], 2);
+        tabs.push(Tab::new("Workers", 1, "/".into()));
+        tile_agents(&mut tabs, 2, &[1, 2, 3, 4]);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].focus, 0);
+        assert!(tabs[0].tree == Layout::Pane(0));
+        assert!(tabs[1].tree == Layout::grid(&[1, 2, 3, 4], 2));
+        tile_agents(&mut tabs, 1, &[1, 2, 3, 4]);
+        assert!(tabs[1].tree == Layout::grid(&[1, 2, 3, 4], 2));
     }
 }

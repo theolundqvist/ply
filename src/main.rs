@@ -341,7 +341,9 @@ ply import paseo --agent ID  Copy one conversation without starting it
 ply models [--enable astra,opus,... --default astra]
 ply catalog  List available provider/model IDs
 ply quota | refresh-usage  Read quota history or request a fresh account sample
-agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [PROMPT]
+agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane] [PROMPT]
+agent pane (ID... | --children)  Tile in the caller’s tab
+agent tab [--title TITLE] [ID... | --children]  Create a desktop tab
 agent cwd [DIR]  Print or change the current agent’s directory for future commands
 agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
 agent states [ID] [--limit N] [--local]  Infer session states outside the daemon
@@ -434,7 +436,7 @@ fn run() -> Result<Value> {
             let mut q = json!({"op":op,"args":rest,"caller":env::var("PLYWAKE_AGENT").ok(),"cwd":env::current_dir()?});
             if matches!(
                 op.as_str(),
-                "spawn" | "send" | "fork" | "schedule" | "compact"
+                "spawn" | "pane" | "tab" | "send" | "fork" | "schedule" | "compact"
             ) {
                 q["key"] = id().into();
             }

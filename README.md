@@ -21,6 +21,16 @@ agent tree
 
 The parent keeps working and gets notified when the review is done. You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for the current batch of tools to finish and joins the next model request without interrupting those tools. If the agent finishes its reply first, the message starts a new turn. Scheduled prompts and compaction requests always get their own turn.
 
+Ask an agent to “spawn a worker in a pane for each task.” It can add `--pane` to each `agent spawn` to tile the workers beside itself. For agents already running, use:
+
+```bash
+agent pane --children                    # Tile direct children in the caller’s tab
+agent tab --title Reviews --children     # Move them into their own tab
+agent tab --title Tests ID1 ID2 ID3 ID4  # Pick four sessions for a 2×2 grid
+```
+
+`agent pane ID1 ID2` also works. `agent tab` alone creates a blank tab. The desktop keeps your focused pane and moves open panes with their drafts intact. Requests wait for the desktop if it’s offline. Moving a session doesn't restart it or change its parent. `--children` includes completed workers but skips detached or killed ones.
+
 Large shell results show a preview, the number of characters left out and a path to the full output on the host. The agent can read just the part it needs.
 
 For a side-by-side comparison in chat, use `display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'`. Click a file to open it. Only the row and file counts go back to the model.

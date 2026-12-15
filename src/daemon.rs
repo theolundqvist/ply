@@ -260,7 +260,13 @@ fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Resu
         Some("workspace") => {
             if let Some(state) = q.get("state") {
                 let text = state.as_str().ok_or("expected workspace snapshot")?;
-                c.execute("INSERT INTO workspace VALUES(1,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state",[text])?;
+                let tx = c.transaction()?;
+                tx.execute("INSERT INTO workspace VALUES(1,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state",[text])?;
+                // A crash before saving must replay the requests on the next desktop.
+                if let Some(seq) = q["placement_ack"].as_i64() {
+                    tx.execute("DELETE FROM placements WHERE seq<=?", [seq])?;
+                }
+                tx.commit()?;
                 return Ok(Value::Bool(true));
             }
             Ok(
