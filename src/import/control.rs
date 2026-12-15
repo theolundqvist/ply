@@ -3,6 +3,7 @@ use catalog::{Index, Item, provider};
 use std::{
     sync::{LazyLock, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -573,15 +574,45 @@ pub(super) fn publish(
     existing: Option<&str>,
     movement: Option<(&Item, &str)>,
 ) -> Result<u64> {
-    let agent = existing.unwrap_or(staged);
     space()?;
-    stage.busy_timeout(std::time::Duration::from_secs(10))?;
+    stage.busy_timeout(Duration::from_secs(10))?;
     stage.execute(
         "ATTACH DATABASE ? AS ply",
         [crate::home().join("sessions.db").to_string_lossy()],
     )?;
     stage.execute_batch("PRAGMA ply.synchronous=FULL; PRAGMA foreign_keys=ON")?;
+    // Parsing is offline. Bound the atomic copy and FTS indexing, which
+    // monopolize the live database's only writer even in WAL mode.
+    publish_transaction(stage, Duration::from_secs(120), |tx| {
+        copy_session(tx, staged, existing, movement)
+    })
+}
+
+fn publish_transaction(
+    stage: &mut Connection,
+    budget: Duration,
+    copy: impl FnOnce(&Connection) -> Result<u64>,
+) -> Result<u64> {
     let tx = stage.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let deadline = Instant::now() + budget;
+    tx.progress_handler(10_000, Some(move || Instant::now() >= deadline));
+    let result = copy(&tx);
+    tx.progress_handler(0, None::<fn() -> bool>);
+    if Instant::now() >= deadline {
+        return Err("Import took too long to publish; session rolled back. Retry when the host is less busy.".into());
+    }
+    let count = result?;
+    tx.commit()?;
+    Ok(count)
+}
+
+fn copy_session(
+    tx: &Connection,
+    staged: &str,
+    existing: Option<&str>,
+    movement: Option<(&Item, &str)>,
+) -> Result<u64> {
+    let agent = existing.unwrap_or(staged);
     // Ownership, the final transcript, and the delivery key must commit together.
     if tx
         .prepare(
@@ -618,10 +649,9 @@ pub(super) fn publish(
         [agent],
     )?;
     if let Some((item, version)) = movement {
-        claim(&tx, "ply.", agent, item, version)?;
+        claim(tx, "ply.", agent, item, version)?;
     }
     space()?;
-    tx.commit()?;
     Ok(count as u64)
 }
 
@@ -665,4 +695,33 @@ fn claim(tx: &Connection, schema: &str, agent: &str, item: &Item, version: &str)
         return Err("Source changed during final sync. Rescan and retry.".into());
     }
     Ok(())
+}
+
+#[test]
+fn slow_publish_rolls_back_and_releases_the_writer() {
+    let mut stage = Connection::open_in_memory().unwrap();
+    stage
+        .execute_batch("ATTACH ':memory:' AS ply; CREATE TABLE ply.events(seq INTEGER)")
+        .unwrap();
+    let result = publish_transaction(&mut stage, Duration::ZERO, |tx| {
+        tx.execute("INSERT INTO ply.events VALUES(1)", [])?;
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO ply.events SELECT i FROM n",
+            [],
+        )?;
+        panic!("expired import should be interrupted during the copy");
+    });
+    assert!(result.unwrap_err().to_string().contains("rolled back"));
+    assert!(stage.is_autocommit());
+    assert!(
+        !stage
+            .prepare("SELECT 1 FROM ply.events")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    stage
+        .execute("INSERT INTO ply.events VALUES(2)", [])
+        .unwrap();
 }

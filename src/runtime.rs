@@ -209,7 +209,7 @@ fn run_loop(
     cancel: &AtomicBool,
     tools: &mut tools::Tools<'_, '_>,
 ) -> Result<()> {
-    let mut db = db()?;
+    let mut db = crate::daemon::worker_db()?;
     let mut history = History::new(&db, agent)?;
     deliver(&db, agent, seq)?;
     crate::import::notify_source(&db, agent, seq)?;

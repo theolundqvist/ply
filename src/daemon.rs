@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     os::unix::{fs::PermissionsExt, net::UnixListener},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -14,10 +14,35 @@ static ACTIVE: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = LazyLock::new
 static CHANGE: Condvar = Condvar::new();
 static REVISION: Mutex<u64> = Mutex::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
+static FAILURE: OnceLock<String> = OnceLock::new();
 static WORK: AtomicU64 = AtomicU64::new(1);
 extern "C" fn shutdown(_: i32) {
     STOP.store(true, Ordering::Relaxed)
 }
+fn fail(reason: String) {
+    let _ = FAILURE.set(reason);
+    STOP.store(true, Ordering::Release);
+    wake();
+}
+
+// An import can hold the WAL writer longer than an RPC's timeout. Wait for
+// SQLite to acquire the lock, not by replaying a turn or its tool calls.
+pub(crate) fn worker_db() -> Result<Connection> {
+    let c = db()?;
+    c.busy_handler(Some(|attempt| {
+        if attempt == 100 {
+            eprintln!("Waiting for the sessions database writer");
+        }
+        // Give concurrent finalizers a short grace period even during shutdown.
+        if attempt >= 50 && STOP.load(Ordering::Acquire) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis((attempt as u64 + 1).min(100)));
+        true
+    }))?;
+    Ok(c)
+}
+
 pub fn wake() {
     *REVISION.lock().unwrap() += 1;
     CHANGE.notify_all();
@@ -111,9 +136,8 @@ fn run_turn(agent: String, seq: i64, cancel: Arc<AtomicBool>) {
             Err(e) => ("error", e.to_string()),
         }
     };
-    if let Err(e) = db().and_then(|mut c| finish(&mut c, &agent, seq, state, &detail)) {
-        eprintln!("finalizing {agent}: {e}");
-        STOP.store(true, Ordering::Release);
+    if let Err(e) = worker_db().and_then(|mut c| finish(&mut c, &agent, seq, state, &detail)) {
+        fail(format!("finalizing {agent}: {e}"));
     }
     ACTIVE.lock().unwrap().remove(&agent);
     dispatch();
@@ -166,7 +190,7 @@ fn recover(c: &mut Connection) -> Result<()> {
             "Daemon stopped mid-turn. Check command effects before continuing.",
         )?;
     }
-    jobs::recover()?;
+    jobs::recover(c)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(after) = tx
         .query_row(
@@ -194,9 +218,13 @@ fn recover(c: &mut Connection) -> Result<()> {
         }
     }
     tx.commit()?;
-    let mut s = c.prepare("SELECT id FROM agents WHERE state='killing'")?;
-    for id in s.query_map([], |r| r.get::<_, String>(0))? {
-        agents::finish_kill(c, &id?)?;
+    // Drop the read snapshot before stop_owned writes via another connection.
+    let killing = c
+        .prepare("SELECT id FROM agents WHERE state='killing'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in killing {
+        agents::finish_kill(c, &id)?;
     }
     Ok(())
 }
@@ -340,14 +368,15 @@ pub fn serve() -> Result<()> {
     let lock = fs::File::create(home().join("instance.lock"))?;
     lock.try_lock()
         .map_err(|_| "another Ply daemon owns this home")?;
+    let mut c = worker_db()?;
+    init_schema(&c)?;
+    recover(&mut c)?;
     let socket = home().join("server.sock");
     if socket.exists() {
         fs::remove_file(&socket)?;
     }
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
-    let mut c = db()?;
-    recover(&mut c)?;
     // Install process-wide settings before creating any threads.
     unsafe {
         libc::signal(libc::SIGTERM, shutdown as *const () as libc::sighandler_t);
@@ -371,13 +400,11 @@ pub fn serve() -> Result<()> {
                         }
                     }
                     Err(e) => {
-                        eprintln!("listen: {e}");
-                        break;
+                        fail(format!("listen: {e}"));
+                        return;
                     }
                 }
             }
-            STOP.store(true, Ordering::Release);
-            wake();
         })?;
     let mut seen = 0;
     let mut check = std::time::Instant::now();
@@ -388,8 +415,16 @@ pub fn serve() -> Result<()> {
         let due = now() >= next;
         let tick = std::time::Instant::now() >= check;
         if due || tick || pending != seen {
-            next = schedule::fire(&mut c)?;
-            start_pending(&mut c)?;
+            match schedule::fire(&mut c).and_then(|due| {
+                start_pending(&mut c)?;
+                Ok(due)
+            }) {
+                Ok(due) => next = due,
+                Err(e) => {
+                    fail(format!("scheduling turns: {e}"));
+                    break;
+                }
+            }
             seen = pending;
             check = std::time::Instant::now() + Duration::from_secs(1);
         }
@@ -408,6 +443,9 @@ pub fn serve() -> Result<()> {
         let rev = *REVISION.lock().unwrap();
         changed(rev, Duration::from_millis(100));
         thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(reason) = FAILURE.get() {
+        return Err(reason.clone().into());
     }
     Ok(())
 }

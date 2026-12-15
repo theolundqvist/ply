@@ -1,5 +1,5 @@
 use super::{Batch, History};
-use crate::{Result, daemon, db, emit};
+use crate::{Result, daemon, emit};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
@@ -80,7 +80,7 @@ impl<'s, 'env> Tools<'s, 'env> {
             .spawn_scoped(self.scope, move || {
                 let start = Instant::now();
                 let mut media = Vec::new();
-                let mut result = db()
+                let mut result = daemon::worker_db()
                     .and_then(|db| {
                         Batch {
                             db: &db,

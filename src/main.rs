@@ -55,6 +55,10 @@ fn db() -> Result<Connection> {
     Ok(c)
 }
 fn init() -> Result<()> {
+    init_home()?;
+    init_schema(&db()?)
+}
+fn init_home() -> Result<()> {
     let bin = home().join("bin");
     fs::DirBuilder::new()
         .recursive(true)
@@ -74,15 +78,16 @@ fn init() -> Result<()> {
             fs::rename(temp, link)?;
         }
     }
-    let c = db()?;
+    Ok(())
+}
+fn init_schema(c: &Connection) -> Result<()> {
     c.execute_batch("PRAGMA journal_mode=WAL;")?;
     c.execute_batch(include_str!("schema.sql"))?;
     if !c.column_exists(None, "agents", "resolved_effort")? {
         c.execute_batch("ALTER TABLE agents ADD COLUMN resolved_effort TEXT")?;
     }
     c.execute_batch(quota::SCHEMA)?;
-    jobs::init(&c)?;
-    Ok(())
+    jobs::init(c)
 }
 fn emit(c: &Connection, agent: &str, kind: &str, body: &str, data: Option<&Value>) -> Result<i64> {
     let tx = if c.is_autocommit() {
@@ -197,6 +202,51 @@ fn transcript_fallback(request: &Value, response: &Value) -> Option<Result<Value
         )?;
         desktop::transcript(&db, request)
     })())
+}
+
+fn connect_bridge() -> io::Result<UnixStream> {
+    use std::process::{Command, Stdio};
+
+    let path = home().join("server.sock");
+    let unavailable = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        )
+    };
+    match UnixStream::connect(&path) {
+        Err(e) if unavailable(&e) && env::var_os("PLYWAKE_HOME").is_none() => {}
+        result => return result,
+    }
+
+    // The desktop reconnects by launching a fresh bridge. Ask the service
+    // manager to start its existing unit, never replace a running daemon or
+    // override a pending stop/restart. Don't consume bridge input or stdout.
+    let mut ctl = Command::new("systemctl");
+    let uid = unsafe { libc::geteuid() };
+    if uid != 0 {
+        ctl.arg("--user");
+        if env::var_os("XDG_RUNTIME_DIR").is_none() {
+            ctl.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+        }
+    }
+    let status = ctl
+        .args(["--no-block", "--job-mode=fail", "start", "plywake.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("Could not start plywake.service"));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match UnixStream::connect(&path) {
+            Err(e) if unavailable(&e) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn rpc(request: &Value) -> Result<Value> {
@@ -325,7 +375,7 @@ fn run() -> Result<Value> {
             Ok(json!({"home":home(),"bin":home().join("bin")}))
         }
         "serve" => {
-            init()?;
+            init_home()?;
             let paths = env::var_os("PATH").unwrap_or_default();
             let path = env::join_paths(
                 std::iter::once(home().join("bin")).chain(env::split_paths(&paths)),
@@ -339,7 +389,7 @@ fn run() -> Result<Value> {
             Ok(Value::Null)
         }
         "bridge" => {
-            let mut socket = UnixStream::connect(home().join("server.sock"))?;
+            let mut socket = connect_bridge()?;
             let mut reader = BufReader::new(socket.try_clone()?);
             let mut out = io::stdout().lock();
             let mut reply = Vec::new();

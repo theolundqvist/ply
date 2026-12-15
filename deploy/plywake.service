@@ -9,7 +9,7 @@ Environment=HOME=/root XDG_CONFIG_HOME=/root/.config PI_CONFIG_DIR=.config/omp
 Environment=PATH=/root/.local/bin:/root/.cargo/bin:/root/.bun/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PLYWAKE_GATEWAY_URL=http://127.0.0.1:46387
 ExecStart=/root/.local/bin/plywake serve
-Restart=on-failure
+Restart=always
 RestartSec=5s
 # Detached terminal supervisors reattach after a daemon restart.
 KillMode=process

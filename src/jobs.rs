@@ -196,13 +196,12 @@ fn reconcile(db: &Connection, id: &str, wait: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn recover() -> Result<()> {
-    let db = db()?;
+pub fn recover(db: &Connection) -> Result<()> {
     let ids = |sql: &str| -> rusqlite::Result<Vec<String>> {
         db.prepare(sql)?.query_map([], |r| r.get(0))?.collect()
     };
     for id in ids(&format!("SELECT id FROM jobs WHERE {ACTIVE}"))? {
-        reconcile(&db, &id, false)?;
+        reconcile(db, &id, false)?;
         if db.query_row(
             "SELECT stop_requested AND ended IS NULL FROM jobs WHERE id=?",
             [&id],
@@ -212,7 +211,7 @@ pub fn recover() -> Result<()> {
         }
     }
     for id in ids("SELECT id FROM jobs WHERE notified=0 AND ended IS NOT NULL")? {
-        notify(&db, &id)?;
+        notify(db, &id)?;
     }
     Ok(())
 }

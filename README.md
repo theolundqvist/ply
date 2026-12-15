@@ -84,6 +84,10 @@ plywake serve
 
 Claude and Codex use the [OMP auth gateway](deploy/plywake-gateway.service). Antigravity runs through the official `agy` harness. See the [server service file](deploy/plywake.service) for the environment I use.
 
+With the default `~/.plywake` home, reconnecting from the desktop asks systemd to start `plywake.service` if its socket is missing or refuses connections. It uses the user service (system service for root), never restarts a running daemon, and leaves custom `PLYWAKE_HOME` instances alone. Close the desktop before stopping the service for maintenance.
+
+If an import holds SQLite’s write lock, running turns wait to save their results without rerunning tools. A staged session that takes over two minutes to publish rolls back so other writers can proceed. Retry the import when the host is less busy.
+
 For a local Linux desktop, run `cargo run --locked --manifest-path ui/Cargo.toml` in another shell with `plywake` on `PATH`.
 
 On macOS, set up the SSH alias `scape-agent` so `ssh scape-agent plywake agent list` works without a password prompt. Then run:
@@ -97,4 +101,4 @@ This installs Ply at `~/Applications/Plywake.app` and builds updates from `main`
 
 **⌘K → Update daemon** builds `main` on the host and restarts the server as soon as the build finishes. Interrupted agents get a continuation message. They check what finished before repeating work. The desktop reconnects automatically. If the health check fails, the updater restores the previous binary. Build logs are in `~/.cache/plywake/daemon/update.log` on the host.
 
-The [daemon updater](deploy/update-daemon.py) needs Python 3, Git, Cargo, and a running systemd service with `KillMode=process`. It supports a user service or the system service when connected as root. The binary must be `~/.local/bin/plywake` or `/usr/local/bin/plywake` (non-interactive sudo required if the latter directory is not writable).
+The [daemon updater](deploy/update-daemon.py) needs Python 3, Git, Cargo, and a systemd service with `KillMode=process`. **Update daemon** can start a stopped service for the default home. It supports a user service or the system service when connected as root. The binary must be `~/.local/bin/plywake` or `/usr/local/bin/plywake` (non-interactive sudo required if the latter directory is not writable).

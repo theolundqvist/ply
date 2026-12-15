@@ -5,7 +5,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::PathBuf,
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -45,6 +45,13 @@ impl Host {
         let mut child = self.child.take().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+    fn wait_for_file(&self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !self.dir.join(name).exists() {
+            assert!(Instant::now() < deadline, "timed out waiting for {name}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     fn db(&self) -> Connection {
         Connection::open(self.dir.join("sessions.db")).unwrap()
@@ -404,6 +411,84 @@ fn nested_ownership_and_independent_terminal() {
 }
 
 #[test]
+fn writer_contention_preserves_the_turn_and_keeps_reads_live() {
+    let host = Host::new("writer");
+    let curl = host.dir.join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+case "$*" in */v1/pi/stream*) ;; *) exit 1 ;; esac
+cat >/dev/null
+echo request >> "$PLYWAKE_HOME/requests"
+while [ ! -f "$PLYWAKE_HOME/release" ]; do sleep 0.01; done
+touch "$PLYWAKE_HOME/sent"
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let agent = host.call(&["spawn", "-m", "astra", "--", "test"], None);
+    let id = agent["id"].as_str().unwrap();
+    host.wait_for_file("requests");
+    let db = host.db();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    fs::write(host.dir.join("release"), "").unwrap();
+    host.wait_for_file("sent");
+    // Exceed the RPC busy timeout while the provider response is being persisted.
+    std::thread::sleep(Duration::from_secs(11));
+    assert_eq!(host.call(&["show", id], None)["state"], "running");
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(host.call(&["wait", id], None)["state"], "idle");
+    assert_eq!(
+        fs::read_to_string(host.dir.join("requests")).unwrap(),
+        "request\n"
+    );
+    let log = host.call(&["logs", id], None);
+    assert!(
+        log.as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "assistant" && e["body"] == "ok")
+    );
+}
+
+#[test]
+fn desktop_bridge_starts_a_stopped_service_only_for_the_default_home() {
+    let mut host = Host::new("autostart");
+    host.crash();
+    let ctl = host.dir.join("systemctl");
+    fs::write(
+        &ctl,
+        "#!/bin/sh\necho \"$*\" >> starts\necho 'not part of the protocol'\n",
+    )
+    .unwrap();
+    fs::set_permissions(ctl, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!host.cmd().arg("bridge").output().unwrap().status.success());
+    assert!(!host.dir.join("starts").exists());
+    std::os::unix::fs::symlink(".", host.dir.join(".plywake")).unwrap();
+    let mut bridge = host
+        .cmd()
+        .env_remove("PLYWAKE_HOME")
+        .env("HOME", &host.dir)
+        .arg("bridge")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(bridge.stdin.take().unwrap(), "{}", json!({"op":"hello"})).unwrap();
+    host.wait_for_file("starts");
+    host.start();
+    let result = bridge.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let reply: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(reply["ok"]["protocol"], 1);
+    let starts = fs::read_to_string(host.dir.join("starts")).unwrap();
+    assert_eq!(starts.lines().count(), 1);
+    assert!(starts.ends_with(" start plywake.service\n"));
+    assert_eq!(starts.contains("--user"), unsafe { libc::geteuid() } != 0);
+}
+
+#[test]
 fn bridge_pages_history_when_the_running_daemon_predates_transcript() {
     let mut host = Host::new("legacy");
     let id = host.root();
@@ -630,11 +715,7 @@ esac
         .unwrap();
         host.call(&["send", &id, prompt], None);
         if prompt == "rename" {
-            let end = Instant::now() + Duration::from_secs(8);
-            while !host.dir.join("requests").exists() {
-                assert!(Instant::now() < end);
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            host.wait_for_file("requests");
             let live = session();
             assert_eq!(live["state"], "running");
             assert_eq!(live["effort"], "auto");

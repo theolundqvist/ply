@@ -52,6 +52,20 @@ def connected(pid):
         return json.loads(client.makefile('rb').readline()).get('ok', {}).get('protocol') == 1
 
 
+def wait_for_daemon(pid):
+    # A large sessions.db can take minutes to index before the socket is ready.
+    # Only give that grace period to the same process, not a crash loop.
+    deadline = time.monotonic() + 600
+    while pid > 0 and time.monotonic() < deadline and Path(f'/proc/{pid}/exe').exists():
+        try:
+            if connected(pid):
+                return
+        except OSError:
+            pass
+        time.sleep(1)
+    raise RuntimeError('No response from daemon')
+
+
 def mark_upgrade(db):
     db.execute("""INSERT OR REPLACE INTO settings(key,value)
                   SELECT 'update_after',coalesce(max(seq),0) FROM events""")
@@ -77,25 +91,25 @@ def install(binary, built, pid, original):
                 raise SystemExit('Daemon changed · run Update daemon again')
             print('Restarting daemon…')
             run(*admin, 'ln', binary, stage / 'previous')
+            # Don't swap binaries if we can't record the continuation marker.
+            db.execute('BEGIN IMMEDIATE')
             run(*admin, 'mv', '-T', stage / 'new', binary)
             try:
                 mark_upgrade(db)
                 run(*service, 'restart', 'plywake.service', timeout=120)
-                for _ in range(50):
-                    try:
-                        current = int(property_of_service('MainPID'))
-                        if os.path.samefile(f'/proc/{current}/exe', binary) and connected(current):
-                            return
-                    except OSError:
-                        pass
-                    time.sleep(.2)
-                raise RuntimeError('No response from new daemon')
+                current = int(property_of_service('MainPID'))
+                wait_for_daemon(current)
+                if not os.path.samefile(f'/proc/{current}/exe', binary):
+                    raise RuntimeError('Unexpected daemon binary')
             except Exception:
                 traceback.print_exc()
-                db.execute("DELETE FROM settings WHERE key='update_after'")
-                db.commit()
                 run(*admin, 'mv', '-T', stage / 'previous', binary)
-                run(*service, 'restart', 'plywake.service')
+                try:
+                    db.rollback()
+                    db.execute("DELETE FROM settings WHERE key='update_after'")
+                    db.commit()
+                finally:
+                    run(*service, 'restart', 'plywake.service')
                 raise SystemExit('Update failed · restored previous daemon')
     finally:
         run(*admin, 'rm', '-f', stage / 'new', stage / 'previous')
@@ -104,8 +118,15 @@ def install(binary, built, pid, original):
 
 def update():
     pid = int(property_of_service('MainPID'))
-    if pid < 1 or property_of_service('KillMode') != 'process':
-        raise SystemExit('Requires a running plywake.service with KillMode=process')
+    if property_of_service('KillMode') != 'process':
+        raise SystemExit('Requires plywake.service with KillMode=process')
+    if pid < 1 and state == home / '.plywake':
+        print('Starting daemon…')
+        run(*service, '--job-mode=fail', 'start', 'plywake.service')
+        pid = int(property_of_service('MainPID'))
+        wait_for_daemon(pid)
+    if pid < 1:
+        raise SystemExit('Requires a running plywake.service for a custom home')
     binary = service_binary(pid)
     original = binary.stat()
     if not connected(pid):
