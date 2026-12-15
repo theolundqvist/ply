@@ -142,7 +142,7 @@ commands![
     (Kill, "Kill agent and subagents", "kill", ""),
     (Resume, "Resume stopped session", "resume", ""),
     (Detach, "Detach from parent", "detach", ""),
-    (Show(Tabs), "Switch tab", "tabs", "⌘1–9"),
+    (Show(Tabs), "Switch tab", "tabs", "⌘1–9, ⌘⇧1–9, ⌘0"),
     (Show(MoveTab), "Move pane to tab", "move-tab", ""),
     (Rename, "Rename tab", "rename", "Ctrl B  ,"),
     (Switch(true), "Previous tab", "", "Ctrl ⇧ H"),
@@ -153,7 +153,7 @@ commands![
     (Zoom, "Toggle pane zoom", "zoom", "Ctrl B  Z"),
     (ZoomIn, "Zoom in", "", "⌘+"),
     (ZoomOut, "Zoom out", "", "⌘−"),
-    (ResetZoom, "Reset interface zoom", "", "⌘0"),
+    (ResetZoom, "Reset interface zoom", "", "⌘⇧0"),
     (Show(Resize), "Resize panes", "resize", ""),
     (
         Columns,

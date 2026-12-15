@@ -115,7 +115,57 @@ fn parse_stroke(mut rest: &str) -> Option<(Keystroke, &str)> {
     ))
 }
 
+// GPUI folds Shift+digit into punctuation on macOS. Ask AppKit for the
+// unshifted key instead of assuming a US keyboard layout.
+#[cfg(target_os = "macos")]
+pub fn shifted_digit(s: &Keystroke) -> Option<Keystroke> {
+    use objc2_app_kit::{NSApplication, NSEventModifierFlags as Flags, NSEventType};
+    if !s.modifiers.platform || s.modifiers.shift || s.modifiers.alt {
+        return None;
+    }
+    let app = NSApplication::sharedApplication(objc2::MainThreadMarker::new()?);
+    let event = app.currentEvent()?;
+    if event.r#type() != NSEventType::KeyDown || !event.modifierFlags().contains(Flags::Shift) {
+        return None;
+    }
+    let key = event
+        .charactersByApplyingModifiers(Flags::Command)?
+        .to_string();
+    if !matches!(key.as_bytes(), [b'0'..=b'9']) {
+        return None;
+    }
+    let mut stroke = s.clone();
+    stroke.key = key;
+    stroke.modifiers.shift = true;
+    Some(stroke)
+}
+
+pub fn tab_label(index: usize) -> String {
+    match index {
+        9..=17 => format!("⇧{}", index - 8),
+        _ => (index + 1).to_string(),
+    }
+}
+
+// One-based tab number, with zero reserved for the last tab.
+pub fn tab_number(s: &Keystroke) -> Option<usize> {
+    let m = s.modifiers;
+    if !primary(m) || m.alt || (m.platform && m.control) {
+        return None;
+    }
+    match s.key.as_bytes() {
+        [b'0'] if !m.shift => Some(0),
+        [d @ b'1'..=b'9'] => Some(usize::from(d - b'0') + if m.shift { 9 } else { 0 }),
+        _ => None,
+    }
+}
+
 pub fn shortcut_info(s: &Keystroke) -> String {
+    match tab_number(s) {
+        Some(0) => return "Switch to last tab".into(),
+        Some(n) => return format!("Switch to tab {n}"),
+        None => {}
+    }
     let m = s.modifiers;
     let plain = primary(m) && !m.shift && !m.alt;
     match s.key.as_str() {
@@ -123,7 +173,6 @@ pub fn shortcut_info(s: &Keystroke) -> String {
         "a" if plain => "Select all".into(),
         "x" if plain => "Cut".into(),
         "c" if plain => "Copy selection".into(),
-        n if plain && matches!(n.as_bytes(), [b'1'..=b'9']) => format!("Switch to tab {n}"),
         _ => "No command assigned".into(),
     }
 }
@@ -163,7 +212,7 @@ fn default_action(prefix: Option<&Keystroke>, s: &Keystroke) -> Option<Action> {
         "q" if plain_cmd => Quit,
         "+" | "=" | "plus" | "add" if cmd => ZoomIn,
         "-" | "_" | "minus" | "subtract" if cmd => ZoomOut,
-        "0" if plain_cmd => ResetZoom,
+        "0" if cmd && m.shift => ResetZoom,
         _ if cmd && s.key_char.as_deref() == Some("+") => ZoomIn,
         "h" | "l" if m.control && m.shift => Switch(key == "h"),
         "t" if cmd && m.shift => Terminal,
@@ -225,10 +274,8 @@ impl Preferences {
         if chord && pane_prefix(s) {
             return Ok(());
         }
-        if primary(m)
-            && !m.shift
-            && !m.alt
-            && (matches!(key, "a" | "x" | "c" | "b") || matches!(key.as_bytes(), [b'1'..=b'9']))
+        if primary(m) && !m.shift && !m.alt && matches!(key, "a" | "x" | "c" | "b")
+            || tab_number(s).is_some()
             || !chord && self.is_prefix(s)
         {
             return Err("Reserved shortcut · try another".into());
@@ -307,6 +354,28 @@ mod tests {
     }
     fn key(value: &'static str) -> Keystroke {
         Keystroke::parse(value).unwrap()
+    }
+
+    #[test]
+    fn numbered_tabs_and_zoom_have_distinct_shortcuts() {
+        let mut p = prefs();
+        for (stroke, number) in [
+            ("cmd-0", 0),
+            ("cmd-9", 9),
+            ("cmd-shift-1", 10),
+            ("cmd-shift-3", 12),
+            ("cmd-shift-9", 18),
+        ] {
+            let stroke = key(stroke);
+            assert_eq!(super::tab_number(&stroke), Some(number));
+            assert!(p.binding(None, &stroke).is_none());
+            assert!(p.rebind(command(New), None, &stroke).is_err());
+        }
+        assert_eq!(super::tab_label(8), "9");
+        assert_eq!(super::tab_label(11), "⇧3");
+        assert_eq!(super::tab_label(18), "19");
+        assert_eq!(super::tab_number(&key("cmd-shift-0")), None);
+        assert!(p.binding(None, &key("cmd-shift-0")) == Some(ResetZoom));
     }
 
     #[test]

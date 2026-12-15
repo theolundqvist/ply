@@ -556,6 +556,10 @@ impl Preview {
         }
     }
     fn shortcut(&mut self, stroke: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(target_os = "macos")]
+        let normalized = shortcuts::shifted_digit(stroke);
+        #[cfg(target_os = "macos")]
+        let stroke = normalized.as_ref().unwrap_or(stroke);
         let key = stroke.key.as_str();
         let m = stroke.modifiers;
         let cmd = shortcuts::primary(m);
@@ -588,9 +592,7 @@ impl Preview {
         let is_view = self.panes[&id].is_view();
         self.moving = None;
         self.drag = None;
-        if let Some(action @ (ZoomIn | ZoomOut | ResetZoom | Quit)) = binding
-            && !(key == "0" && self.panel.as_ref().is_some_and(|p| p.page == Page::Pulls))
-        {
+        if let Some(action @ (ZoomIn | ZoomOut | ResetZoom | Quit)) = binding {
             self.run_action(action, w, cx);
             return true;
         }
@@ -680,11 +682,8 @@ impl Preview {
             }
             return true;
         }
-        let action = if cmd
-            && !m.shift
-            && let [digit @ b'1'..=b'9'] = key.as_bytes()
-        {
-            let n = (digit - b'1') as usize;
+        let action = if let Some(number) = shortcuts::tab_number(stroke) {
+            let n = number.checked_sub(1).unwrap_or(self.tabs.len() - 1);
             if n < self.tabs.len() {
                 self.select(n);
             }
@@ -794,7 +793,7 @@ impl Preview {
                     .flex()
                     .items_center()
                     .gap(unit(if mixed { 5. } else { 10. }))
-                    .child((i + 1).to_string())
+                    .child(shortcuts::tab_label(i))
                     .when(mixed && t.project, |d| {
                         d.child(self.settings.project_tile(&t.cwd, 16.))
                     })
