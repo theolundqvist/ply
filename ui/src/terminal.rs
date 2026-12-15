@@ -1,6 +1,41 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use std::ops::Range;
 use vt100::Color;
+
+fn urls(line: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        while let Some(at) = line[offset..].find("http") {
+            let start = offset + at;
+            offset = start + 4;
+            let rest = &line[start..];
+            let Some(tail) = rest
+                .strip_prefix("https://")
+                .or_else(|| rest.strip_prefix("http://"))
+            else {
+                continue;
+            };
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '\\')
+                })
+                .unwrap_or(rest.len());
+            let mut url = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+                if url.ends_with(close) && url.matches(close).count() > url.matches(open).count() {
+                    url = &url[..url.len() - 1];
+                }
+            }
+            if url.len() > rest.len() - tail.len() {
+                offset = start + url.len();
+                return Some((start..offset, url));
+            }
+        }
+        None
+    })
+}
+
 #[derive(Default)]
 struct Responses(String);
 impl vt100::Callbacks for Responses {
@@ -242,7 +277,42 @@ impl Terminal {
                     }),
             );
         let (height, cols) = screen.size();
+        // Only soft wraps continue a URL. Click ranges use UTF-8 bytes, not terminal columns.
+        let mut lines = screen.rows(0, cols);
+        let mut logical = String::new();
+        let mut ends = Vec::new();
+        let mut links = Vec::new();
+        let mut start = 0;
+        let mut first = 0;
+        let link_color = Theme::current(cx).0[4];
         for row in 0..height {
+            if row == 0 || !screen.row_wrapped(row - 1) {
+                logical.clear();
+                ends.clear();
+                first = row;
+                start = 0;
+                for (n, line) in lines.by_ref().enumerate() {
+                    logical.push_str(&line);
+                    ends.push(logical.len());
+                    if !screen.row_wrapped(row + n as u16) {
+                        break;
+                    }
+                }
+                links.clear();
+                links.extend(
+                    urls(&logical).map(|(range, url)| (range, SharedString::from(url.to_owned()))),
+                );
+            }
+            let end = ends[usize::from(row - first)];
+            let mut spans = Vec::new();
+            let mut targets = Vec::new();
+            for (range, url) in &links {
+                if range.start < end && range.end > start {
+                    spans.push(range.start.saturating_sub(start)..range.end.min(end) - start);
+                    targets.push(url.clone());
+                }
+            }
+            start = end;
             let mut text = String::new();
             let mut runs = Vec::<TextRun>::new();
             for col in 0..cols {
@@ -266,13 +336,15 @@ impl Terminal {
                 } else {
                     cell.contents()
                 };
+                let linked = spans.iter().any(|span| span.contains(&text.len()));
                 text.push_str(s);
-                let color = rgb(fg).into();
+                let color = rgb(if linked { link_color } else { fg }).into();
                 let background_color = (bg != BG).then(|| rgb(bg).into());
-                if let Some(run) = runs
-                    .last_mut()
-                    .filter(|r| r.color == color && r.background_color == background_color)
-                {
+                if let Some(run) = runs.last_mut().filter(|r| {
+                    r.color == color
+                        && r.background_color == background_color
+                        && r.underline.is_some() == linked
+                }) {
                     run.len += s.len();
                 } else {
                     runs.push(TextRun {
@@ -280,11 +352,25 @@ impl Terminal {
                         font: face.clone(),
                         color,
                         background_color,
-                        underline: None,
+                        underline: linked.then(|| UnderlineStyle {
+                            thickness: px(1.),
+                            ..Default::default()
+                        }),
                         strikethrough: None,
                     });
                 }
             }
+            let body = StyledText::new(text).with_runs(runs);
+            let body = if spans.is_empty() {
+                body.into_any_element()
+            } else {
+                InteractiveText::new(("terminal-link", usize::from(row)), body)
+                    .on_click(spans, move |i, _, cx| {
+                        cx.stop_propagation();
+                        cx.open_url(&targets[i]);
+                    })
+                    .into_any_element()
+            };
             root = root.child(
                 div()
                     .pl(unit(8.))
@@ -292,7 +378,7 @@ impl Terminal {
                     .text_size(unit(16.))
                     .line_height(unit(ROW))
                     .whitespace_nowrap()
-                    .child(StyledText::new(text).with_runs(runs)),
+                    .child(body),
             );
         }
         root
