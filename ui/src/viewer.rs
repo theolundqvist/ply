@@ -3,7 +3,7 @@ use std::{io, sync::Arc};
 use tempfile::TempPath;
 
 pub enum Viewer {
-    Image(SharedString, Arc<RenderImage>, Zoom),
+    Image(Arc<RenderImage>, Zoom),
     Text(SharedString, SharedString),
     Player(SharedString, playback::Player),
 }
@@ -70,47 +70,64 @@ impl Viewer {
         ))
     }
     pub fn draw(&self, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
+        let overlay = div().absolute().inset_0().occlude();
         let (name, content) = match self {
-            Self::Image(name, image, zoom) => {
+            Self::Image(image, zoom) => {
                 let view = cx.weak_entity();
                 let origin = (1. - zoom.scale) * 0.5;
-                (
-                    name,
-                    div()
-                        .relative()
-                        .size_full()
-                        .child(
-                            canvas(
-                                move |bounds, _, cx| {
-                                    if let Some(view) = view.upgrade()
-                                        && let Some(Self::Image(_, _, zoom)) = &view.read(cx).viewer
-                                    {
-                                        zoom.bounds.set(bounds);
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        )
-                        .child(
-                            img(image.clone())
-                                .id("full-image")
-                                .absolute()
-                                .left(relative(origin + zoom.offset.x))
-                                .top(relative(origin + zoom.offset.y))
-                                .size(relative(zoom.scale))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                        .on_scroll(cx.listener(|v, e, _, cx| {
+                return overlay
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(0x00000080))
+                    .p(px(24.))
+                    .on_scroll(cx.listener(|v, e, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(Self::Image(image, zoom)) = &mut v.viewer {
+                            zoom.scroll(e, image);
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _, w, cx| {
                             cx.stop_propagation();
-                            if let Some(Self::Image(_, image, zoom)) = &mut v.viewer {
-                                zoom.scroll(e, image);
-                                cx.notify();
-                            }
-                        }))
-                        .into_any_element(),
-                )
+                            v.viewer = None;
+                            v.refocus(w, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .max_w(px(1000.))
+                            .max_h(px(1000.))
+                            .child(
+                                canvas(
+                                    move |bounds, _, cx| {
+                                        if let Some(view) = view.upgrade()
+                                            && let Some(Self::Image(_, zoom)) =
+                                                &view.read(cx).viewer
+                                        {
+                                            zoom.bounds.set(bounds);
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(
+                                img(image.clone())
+                                    .id("full-image")
+                                    .absolute()
+                                    .left(relative(origin + zoom.offset.x))
+                                    .top(relative(origin + zoom.offset.y))
+                                    .size(relative(zoom.scale))
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    );
             }
             Self::Text(name, text) => (
                 name,
@@ -124,16 +141,7 @@ impl Viewer {
             ),
             Self::Player(name, player) => (name, player.draw()),
         };
-        let image = matches!(self, Self::Image(..));
-        let preview = div()
-            .size_full()
-            .when(image, |d| {
-                d.max_w(px(1000.))
-                    .max_h(px(1000.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(RULE))
-            })
+        overlay
             .bg(rgb(0x101010))
             .flex()
             .flex_col()
@@ -173,16 +181,7 @@ impl Viewer {
                     .w_full()
                     .overflow_hidden()
                     .child(content),
-            );
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(image, |d| d.p(px(24.)).bg(rgba(0x00000080)))
-            .child(preview)
+            )
     }
 }
 

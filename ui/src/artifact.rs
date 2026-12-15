@@ -247,19 +247,20 @@ impl Artifact {
                             return;
                         }
                         use super::viewer::Viewer;
-                        let name = artifact.name.clone();
                         let viewer = match (&loaded.content, kind) {
                             (_, Kind::Video(_) | Kind::Audio(_)) => Viewer::play(
-                                name,
+                                artifact.name.clone(),
                                 loaded.file.clone(),
                                 matches!(kind, Kind::Video(_)),
                                 w,
                                 cx,
                             ),
                             (Content::Image(image), _) => {
-                                Ok(Viewer::Image(name, image.clone(), Default::default()))
+                                Ok(Viewer::Image(image.clone(), Default::default()))
                             }
-                            (Content::Csv(text), _) => Ok(Viewer::Text(name, text.clone())),
+                            (Content::Csv(text), _) => {
+                                Ok(Viewer::Text(artifact.name.clone(), text.clone()))
+                            }
                             _ => return,
                         };
                         match viewer {
