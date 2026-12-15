@@ -866,6 +866,8 @@ esac
     assert_eq!(group["input"], 1000);
     assert_eq!(group["output"], 40);
     assert!((costs["24h"]["jev_priced_usd"].as_f64().unwrap() - 0.000042).abs() < 1e-12);
+    assert_eq!(host.call(&["states", &id], None)[0]["reason"], "idle");
+    host.request(&json!({"op":"jev-status","enabled":true}));
     // Only the first status lookup hits the gateway, and this response lacks usage.
     fs::write(
         host.dir.join("answer"),
@@ -1143,7 +1145,12 @@ fn grouped_sessions_include_all_ply_roots_and_search_archives_without_children()
     assert_eq!(result["grouped"], true);
     assert_eq!(result["rows"].as_array().unwrap().len(), 2);
     assert_eq!(result["rows"][0]["id"], "continued");
-    assert_eq!(result["rows"][1]["inferred"], "waiting_user");
+    assert_eq!(result["rows"][1]["inferred"], "done");
+    assert_eq!(
+        host.request(&json!({"op":"jev-status","enabled":true}))["ok"],
+        true
+    );
+    assert_eq!(page("")["rows"][1]["inferred"], "waiting_user");
     assert_eq!(result["rows"][1]["notice"], 3);
     for query in ["needle", "title:needle", "title:"] {
         let result = page(query);
@@ -1298,6 +1305,13 @@ echo '{"answers":{"state":{"type":"choice","choice":"waiting_user"}}}'
         .unwrap();
     let req = json!({"op":"desktop","opened":{(&id):0},"indicators":[other]});
     let read = || host.request(&req)["ok"].clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while read()["indicators"][&id]["state"] != "done" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!host.dir.join("asked").exists());
+    host.request(&json!({"op":"jev-status","enabled":true}));
     read();
     host.wait_for_file("asked");
     let live = read();

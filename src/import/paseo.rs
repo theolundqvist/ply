@@ -21,7 +21,8 @@ fn read(db: &Connection, path: &Path) -> Result<Meta> {
     let source = match provider {
         "omp" | "claude" | "codex" => provider,
         "claude-code" => "claude",
-        "agy" | "agy2" | "antigravity" => "agy",
+        "antigravity" => "agy",
+        p if crate::registry::agy_profile(p) => "agy",
         _ => return Err(format!("Unsupported Paseo provider: {provider}").into()),
     };
     let handle = text(persistence, "nativeHandle");
@@ -199,15 +200,11 @@ fn journal(
     owner: &Arc<Meta>,
 ) -> Result<catalog::Item> {
     let (provider, id) = owner.key.split_once(':').unwrap();
-    let source = if owner.provider == "agy2" {
-        "agy2"
-    } else {
-        SOURCES
-            .iter()
-            .copied()
-            .find(|s| *s == provider)
-            .ok_or("Unsupported provider")?
-    };
+    let source = PROVIDERS
+        .iter()
+        .copied()
+        .find(|s| *s == provider)
+        .ok_or("Unsupported provider")?;
     let mut item = catalog::Item {
         source,
         external: id.into(),
@@ -215,12 +212,7 @@ fn journal(
         ..Default::default()
     };
     if provider == "agy" {
-        let accounts = agy::accounts(store, home, None, &[source])?;
-        let account = accounts
-            .get(source)
-            .filter(|a| a.items.contains_key(id))
-            .ok_or("Antigravity conversation not found")?;
-        item.path.clone_from(&account.root);
+        item.path = agy::owned_journal(home, owner, id)?;
         return Ok(item);
     }
     let identity = |path: &Path| -> Result<String> {

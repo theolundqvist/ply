@@ -93,6 +93,19 @@ impl Args {
         })
     }
 }
+pub(crate) fn address<'a>(c: &Connection, id: &'a str) -> Result<&'a str> {
+    if id.len() <= 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(id);
+    }
+    let mut query = c.prepare_cached("SELECT 1 FROM agents WHERE id GLOB ? AND id<>? LIMIT 1")?;
+    for n in 8..id.len() {
+        if !query.exists((format!("{}*", &id[..n]), id))? {
+            return Ok(&id[..n]);
+        }
+    }
+    Ok(id)
+}
+
 pub fn resolve(c: &Connection, x: &str) -> Result<String> {
     if x.is_empty() {
         return Err("empty identifier".into());
@@ -145,6 +158,9 @@ pub(crate) fn row_value(r: &rusqlite::Row<'_>) -> Result<Value> {
             V::Integer(n) => n.into(),
             V::Real(n) => n.into(),
             V::Text(t) if name == "data" => serde_json::from_slice(t)?,
+            V::Text(t) if name == "model" => registry::model_id(std::str::from_utf8(t)?)
+                .into_owned()
+                .into(),
             V::Text(t) => std::str::from_utf8(t)?.into(),
             V::Null => Value::Null,
             V::Blob(_) => return Err("unexpected binary column".into()),
@@ -236,13 +252,21 @@ fn models(c: &Connection, a: &Args) -> Result<Value> {
         .get("default")
         .map(str::to_owned)
         .unwrap_or(setting(c, "default", "astra")?);
-    let list = enabled.split(',').collect::<Vec<_>>();
+    let selected = registry::model_id(&selected);
+    let mut list = Vec::new();
+    for model in enabled.split(',').map(registry::model_id) {
+        if !list.contains(&model) {
+            list.push(model);
+        }
+    }
     if a.has("enable") || a.has("default") {
-        if !list.contains(&selected.as_str()) {
+        if !list.contains(&selected) {
             return Err("select a default from enabled models".into());
         }
-        for &model in &list {
-            if !MODELS.split(',').any(|id| id == model) && !crate::catalog::known(c, model)? {
+        for model in &list {
+            if !MODELS.split(',').any(|id| id == model.as_ref())
+                && !crate::catalog::known(c, model)?
+            {
                 return Err(format!(
                     "unknown model: {model}; list available models with ply catalog"
                 )
@@ -251,7 +275,7 @@ fn models(c: &Connection, a: &Args) -> Result<Value> {
         }
         c.execute(
             "INSERT OR REPLACE INTO settings VALUES ('enabled',?),('default',?)",
-            (&enabled, &selected),
+            (list.join(","), selected.as_ref()),
         )?;
     }
     Ok(json!({"enabled":list,"default":selected,"models":crate::catalog::names()}))
@@ -261,13 +285,13 @@ pub fn selection(c: &Connection, a: &Args, explicit: bool) -> Result<(String, St
         return Err("specify both -m MODEL and -e EFFORT for every subagent".into());
     }
     let model = match a.get("model") {
-        Some(m) => m.into(),
-        None => setting(c, "default", "astra")?,
+        Some(m) => registry::model_id(m).into_owned(),
+        None => registry::model_id(&setting(c, "default", "astra")?).into_owned(),
     };
     let effort = a.get("effort").unwrap_or("high");
     if !setting(c, "enabled", MODELS)?
         .split(',')
-        .any(|m| m == model)
+        .any(|m| registry::model_id(m) == model)
         && !crate::catalog::known(c, &model)?
     {
         return Err(format!("model not enabled: {model}").into());
@@ -277,6 +301,17 @@ pub fn selection(c: &Connection, a: &Args, explicit: bool) -> Result<(String, St
     }
     Ok((model, effort.into()))
 }
+fn new_id(c: &Connection) -> Result<String> {
+    let mut query = c.prepare_cached("SELECT 1 FROM agents WHERE id GLOB ? LIMIT 1")?;
+    loop {
+        let mut key = id();
+        key.truncate(8);
+        if !query.exists([format!("{key}*")])? {
+            return Ok(key);
+        }
+    }
+}
+
 pub fn create(
     c: &Connection,
     creator: Option<&str>,
@@ -289,7 +324,7 @@ pub fn create(
     if !std::path::Path::new(cwd).is_dir() {
         return Err(format!("not a working directory: {cwd}").into());
     }
-    let key = id();
+    let key = new_id(c)?;
     let t = now();
     let label = title
         .unwrap_or_else(|| {
@@ -703,11 +738,18 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         "model" => {
             let id = target()?;
             let (m, e) = selection(c, &a, true)?;
+            let current: String =
+                c.query_row("SELECT model FROM agents WHERE id=?", [&id], |r| r.get(0))?;
+            let stored = if registry::model_id(&current) == m {
+                &current
+            } else {
+                &m
+            };
             if c.execute(
                 "UPDATE agents SET model=?1,effort=?2,
                  resolved_effort=CASE WHEN model=?1 AND effort=?2 THEN resolved_effort END
                  WHERE id=?3 AND (state!='running' OR model=?1)",
-                (&m, &e, &id),
+                (stored, &e, &id),
             )? == 0
             {
                 return Err("wait for current turn to finish before changing models".into());
@@ -749,13 +791,20 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         }
         "fork" => {
             let src = target()?;
-            let id = id();
+            let id = new_id(c)?;
             let title = a.get("title");
-            let cwd: String = c.query_row(
+            let (cwd, model): (String, String) = c.query_row(
                 "INSERT INTO agents(id,title,cwd,model,effort,parent,creator,created,updated)
-                 SELECT ?,coalesce(?,title||' FORK'),cwd,model,effort,?,?,?,? FROM agents WHERE id=? RETURNING cwd",
-                params![id,title,caller,caller,now(),now(),src], |r| r.get(0),
+                 SELECT ?,coalesce(?,title||' FORK'),cwd,model,effort,?,?,?,? FROM agents WHERE id=? RETURNING cwd,model",
+                params![id,title,caller,caller,now(),now(),src], |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            let canonical = registry::model_id(&model);
+            if canonical != model {
+                c.execute(
+                    "UPDATE agents SET model=? WHERE id=?",
+                    (canonical.as_ref(), &id),
+                )?;
+            }
             runtime::fork(c, &src, &id)?;
             json!({"id":id,"cwd":cwd})
         }

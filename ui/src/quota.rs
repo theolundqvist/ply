@@ -428,7 +428,7 @@ impl Usage {
         for profile in rows(&self.data["accounts"]) {
             let provider = s(&profile["provider"]);
             if profile["enabled"] != true
-                || !(provider == key || agy && matches!(provider, "agy" | "agy2"))
+                || !(provider == key || agy && registry::agy_profile(provider))
             {
                 continue;
             }
@@ -658,7 +658,7 @@ impl Preview {
         let claude = usage.pool("claude", "Claude", ACCENT, now);
         let codex = usage.pool("codex", "Codex", CODEX, now);
         let gemini = (usage.window != 2)
-            .then(|| usage.pool("gemini", "Gemini", ACCENT, now))
+            .then(|| usage.pool("gemini", "Antigravity", ACCENT, now))
             .filter(|pool| !pool.accounts.is_empty());
         let pools: Vec<_> = [&claude, &codex]
             .into_iter()

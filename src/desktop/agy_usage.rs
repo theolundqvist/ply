@@ -69,20 +69,43 @@ fn response_model(data: &[u8], model: u64) -> Option<&str> {
     })
 }
 
-pub(super) fn imported(external: &str, before_ms: i64) -> Result<Option<Value>> {
+pub(super) fn imported(
+    external: &str,
+    before_ms: i64,
+    profile: Option<&str>,
+    native: bool,
+) -> Result<Option<Value>> {
     if external.is_empty() || external.contains('/') || before_ms <= 0 {
         return Ok(None);
     }
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME missing")?).join(".gemini");
     let file = format!("conversations/{external}.db");
-    let Some(path) = ["antigravity-cli", "antigravity-cli-2"]
-        .into_iter()
-        .map(|dir| home.join(dir).join(&file))
-        .find(|path| path.is_file())
-    else {
-        return Ok(None);
-    };
-    from_file(&path, before_ms)
+    if let Some(profile) = profile.filter(|p| crate::registry::agy_profile(p)) {
+        let local = home
+            .join(crate::provider::agy_directory(profile))
+            .join(&file);
+        if profile == "agy2" && native && (crate::provider::agy2_shared() || !local.is_file()) {
+            return from_file(&home.join("antigravity-cli").join(file), before_ms);
+        }
+        return from_file(&local, before_ms);
+    }
+    for dir in ["antigravity-cli", "antigravity-cli-2"] {
+        let path = home.join(dir).join(&file);
+        if path.is_file() {
+            return from_file(&path, before_ms);
+        }
+    }
+    for profile in crate::provider::agy_profiles() {
+        if !matches!(profile.as_str(), "agy" | "agy2") {
+            let path = home
+                .join(crate::provider::agy_directory(&profile))
+                .join(&file);
+            if path.is_file() {
+                return from_file(&path, before_ms);
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn from_file(path: &Path, before_ms: i64) -> Result<Option<Value>> {

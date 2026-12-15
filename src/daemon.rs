@@ -162,10 +162,11 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
     for owner in owners {
         let title: String =
             tx.query_row("SELECT title FROM agents WHERE id=?", [agent], |r| r.get(0))?;
+        let address = agents::address(&tx, agent)?;
         enqueue(
             &tx,
             &owner,
-            &format!("{title} ({agent}) finished: {state}. Read with agent logs {agent}"),
+            &format!("{title} ({address}) finished: {state}. Read with agent logs {address}"),
             "queue",
             &format!("finish:{end}:{owner}"),
             Some(agent),
@@ -335,8 +336,16 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
     match q["op"].as_str() {
         Some("prepare-update") => Ok(prepare_update()),
         Some("hello") => Ok(
-            json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
+            json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"jev_status":states::enabled(c),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
         ),
+        Some("jev-status") => {
+            let enabled = q["enabled"].as_bool().ok_or("Expected enabled")?;
+            c.execute(
+                "INSERT OR REPLACE INTO settings VALUES('jev_status',?)",
+                [if enabled { "1" } else { "0" }],
+            )?;
+            Ok(enabled.into())
+        }
         Some("preferred-context") => {
             let value = q["thousands"]
                 .as_u64()
@@ -499,6 +508,7 @@ pub fn serve() -> Result<()> {
         libc::signal(libc::SIGINT, shutdown as *const () as libc::sighandler_t);
     }
     quota::start();
+    cockpit::start();
     thread::Builder::new()
         .name("requests".into())
         .spawn(move || {
@@ -530,6 +540,9 @@ pub fn serve() -> Result<()> {
         let pending = WORK.load(Ordering::Acquire);
         let due = now() >= next;
         let tick = std::time::Instant::now() >= check;
+        if tick {
+            cockpit::tick(&c);
+        }
         if due || tick || pending != seen {
             match lifetime::expire(&mut c)
                 .and_then(|_| schedule::fire(&mut c))

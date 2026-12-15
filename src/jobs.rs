@@ -332,6 +332,11 @@ fn launch(db: &Connection, pty: bool, mut args: &[String]) -> Result<Value> {
         }
     }
     let start = || -> Result<_> {
+        if let Some(agent) = creator
+            && !pty
+        {
+            crate::cockpit::listen(db, agent, &command)?;
+        }
         let (caller, worker) = UnixStream::pair()?;
         let mut command = Command::new(env::current_exe()?);
         command

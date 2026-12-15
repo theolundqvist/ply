@@ -6,6 +6,7 @@ mod tools;
 
 use crate::{Result, db, emit, home, id, provider};
 use bash::Batch;
+pub(crate) use history::full_messages;
 use history::{History, model_image};
 pub use history::{context, fork};
 use rusqlite::{Connection, TransactionBehavior};
@@ -128,7 +129,7 @@ fn infer(
     agent: &str,
     req: &Value,
     acp: bool,
-    meter: &meter::Meter,
+    history: &History,
     cancel: &AtomicBool,
 ) -> Result<Value> {
     let mut stream = Stream {
@@ -140,9 +141,13 @@ fn infer(
         usage: None,
     };
     let started = Instant::now();
-    let mut response = provider::turn(req, cancel, &mut |kind, body, data| {
-        stream.push(kind, body, data)
-    });
+    let mut response = provider::turn(
+        db,
+        req,
+        history.session.as_ref(),
+        cancel,
+        &mut |kind, body, data| stream.push(kind, body, data),
+    );
     let elapsed = json!(started.elapsed().as_millis());
     if req["notification"] == true
         && let Ok(answer) = &mut response
@@ -158,7 +163,7 @@ fn infer(
     stream.flush()?;
     let mut usage = stream.usage.unwrap_or_else(|| json!({}));
     usage["model"] = req["model"].clone();
-    if let Some(reminder) = meter.reminder(&usage) {
+    if let Some(reminder) = history.meter.reminder(&usage) {
         usage["context_reminder"] = reminder.into();
     }
     if let Some(source) = req.get("effort_source") {
@@ -276,9 +281,14 @@ fn run_loop(
         )?;
         req["notification"] = notification.into();
         if req["cwd"] != cwd {
-            req["system"] =
-                prompt::system(agent, Path::new(&cwd), auto, &history.model, &history.meter)?
-                    .into();
+            req["system"] = prompt::system(
+                crate::agents::address(&db, agent)?,
+                Path::new(&cwd),
+                auto,
+                &history.model,
+                &history.meter,
+            )?
+            .into();
             req["cwd"] = cwd.into();
         }
         if effort == "auto" {
@@ -314,7 +324,6 @@ fn run_loop(
             return summarize(&mut db, agent, history, req, cancel);
         }
         history.refresh(&db, agent, false)?;
-        req["session"] = json!(history.session);
         req["new_messages"] = fresh.into();
         req["messages"] = Value::Array(std::mem::take(&mut history.messages));
         let display = if acp {
@@ -324,7 +333,7 @@ fn run_loop(
         } else {
             None
         };
-        let response = infer(&db, agent, &req, acp, &history.meter, cancel);
+        let response = infer(&db, agent, &req, acp, &history, cancel);
         if let Some(display) = display {
             display.collect(&db, agent, &mut Vec::new())?;
         }
@@ -382,7 +391,7 @@ fn summarize(
     prefix.push(json!({"role":"user","content":"Requested summary: preceding history."}));
     req["messages"] = Value::Array(prefix);
     let mut metered = Value::Null;
-    let answer = provider::turn(&req, cancel, &mut |kind, _, data| {
+    let answer = provider::turn(db, &req, None, cancel, &mut |kind, _, data| {
         if kind == "usage" {
             metered = data.cloned().unwrap_or_default();
         }

@@ -117,6 +117,12 @@ struct Snapshot {
     replies: HashMap<String, String>,
 }
 
+pub(crate) fn enabled(c: &Connection) -> bool {
+    c.prepare_cached("SELECT 1 FROM settings WHERE key='jev_status' AND value='1'")
+        .and_then(|mut q| q.exists([]))
+        .unwrap_or(false)
+}
+
 fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<Snapshot> {
     let tx = c.unchecked_transaction()?;
     let mut out = Snapshot {
@@ -134,6 +140,7 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
          FROM agents a WHERE {filter} ORDER BY updated DESC LIMIT ?2"
     ))?;
     let mut rows = stmt.query((id, limit))?;
+    let classify = enabled(&tx);
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let state: String = row.get(2)?;
@@ -143,6 +150,7 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
             _ if row.get::<_, bool>(4)? => ("working", "queued"),
             "error" => ("erroring", "turn_error"),
             "interrupted" | "killing" | "killed" => ("done", "stopped"),
+            _ if !classify => ("done", "idle"),
             _ => {
                 // Only classify a successful Ply turn, not an imported transcript,
                 // partial tool response, or a stale answer before a failed turn.
@@ -299,7 +307,7 @@ pub fn run(args: &[String]) -> Result<Value> {
         .first()
         .map(|s| agents::resolve(&db, s))
         .transpose()?;
-    let cache = cache_db();
+    let cache = enabled(&db).then(cache_db).flatten();
     observe(&db, cache.as_ref(), id.as_deref(), limit.into(), |reply| {
         if local { None } else { judge(reply) }
     })
@@ -358,6 +366,8 @@ mod tests {
     #[test]
     fn inference_is_outside_read_transaction_and_cannot_override_new_work() {
         let c = fixture();
+        c.execute("INSERT INTO settings VALUES('jev_status','1')", [])
+            .unwrap();
         event(&c, "user", "private prompt", Value::Null);
         event(&c, "assistant", "Which option?", Value::Null);
         event(&c, "end", "", json!({"state":"idle","seq":1}));

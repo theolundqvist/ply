@@ -13,16 +13,19 @@ fi
 cd "$cache/source"
 git fetch --quiet --depth=1 origin refs/heads/main
 rev=$(git rev-parse FETCH_HEAD)
-if [[ -f "$app/Contents/Resources/revision" && $(<"$app/Contents/Resources/revision") == "$rev" ]]; then exit 0; fi
+if [[ -x "$app/Contents/MacOS/ply-mcp" && -f "$app/Contents/Resources/revision" && $(<"$app/Contents/Resources/revision") == "$rev" ]]; then exit 0; fi
 git checkout --quiet --detach "$rev"
 cd ui
 export CARGO_TARGET_DIR="$cache/target"
 nice -n 12 cargo +1.100.1 build --locked -j 3
+nice -n 12 cargo +1.100.1 build --locked --manifest-path ../Cargo.toml --bin ply-mcp -j 3
 stage=$(mktemp -d "$HOME/Applications/.plywake.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 bundle="$stage/Plywake.app"
 mkdir -p "$bundle/Contents/"{MacOS,Resources}
 cp "$cache/target/debug/plywake-ui" "$bundle/Contents/MacOS/Plywake"
+cp "$cache/target/debug/ply-mcp" "$bundle/Contents/MacOS/ply-mcp"
+codesign -fs - "$bundle/Contents/MacOS/ply-mcp"
 cp LICENSE-GPUI "$bundle/Contents/Resources/"
 printf '%s\n' "$rev" > "$bundle/Contents/Resources/revision"
 cat > "$bundle/Contents/Info.plist" <<PLIST
@@ -46,4 +49,6 @@ if ! mv "$bundle" "$app"; then
     if [[ -d "$stage/previous.app" ]]; then mv "$stage/previous.app" "$app"; fi
     exit 1
 fi
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$app/Contents/MacOS/ply-mcp" "$HOME/.local/bin/ply-mcp"
 printf 'Installed %s\n' "$rev"

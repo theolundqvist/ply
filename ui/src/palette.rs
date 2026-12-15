@@ -427,6 +427,11 @@ impl Preview {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
                 }
                 out.push(Entry::new(
+                    "Waiting for you (Jev)",
+                    if self.jev_status { "On" } else { "Off" },
+                    Pick::Run(Action::ToggleJevStatus),
+                ));
+                out.push(Entry::new(
                     "Reopen workspace",
                     if pref.reopen { "On" } else { "Off" },
                     Pick::Run(Action::ToggleReopen),
@@ -750,6 +755,9 @@ impl Preview {
                 if matches!(e.pick, Pick::Run(Action::Show(Projects))) {
                     hay.push_str(" switch project set tab project");
                 }
+                if matches!(e.pick, Pick::Run(Action::Show(AddAccount))) {
+                    hay.push_str(" sign in login antigravity agy gemini claude codex");
+                }
                 q.split_whitespace().all(|word| {
                     hay.contains(word)
                         || (word.contains('-') && hay.contains(&word.replace('-', " ")))
@@ -814,7 +822,10 @@ impl Preview {
                     return;
                 }
                 self.run_action(action, w, cx);
-                if matches!(action, Action::ToggleReopen | Action::ToggleMetrics) {
+                if matches!(
+                    action,
+                    Action::ToggleReopen | Action::ToggleMetrics | Action::ToggleJevStatus
+                ) {
                     self.panel = Some(menu);
                 } else if let Some(child) = &mut self.panel {
                     child.parent = Some(Box::new(menu));
@@ -1217,7 +1228,7 @@ impl Preview {
                     .child(if matches!(page, Find | Tools) && menu.search.is_some() {
                         "Searching…".to_owned()
                     } else if matches!(page, Folder | ProjectPath) {
-                        "Use an absolute path on scape-agent".to_owned()
+                        "Use an absolute path on the session host".to_owned()
                     } else if matches!(page, ProjectName | ProjectRename) {
                         "Enter a project name".into()
                     } else if menu.input.read(cx).value().is_empty() {

@@ -106,6 +106,7 @@ struct View {
     agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     import_source: Option<String>,
+    #[serde(deserialize_with = "commands::read_model")]
     model: String,
     effort: String,
     // Desktop defaults only. The session itself has its own cwd on the host.
@@ -238,6 +239,12 @@ impl View {
 }
 impl Preview {
     pub fn close_pane(&mut self, id: usize, detach: bool, cx: &mut Context<Self>) {
+        self.close(id, detach, false, cx)
+    }
+    pub fn clear_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.close(id, false, true, cx)
+    }
+    fn close(&mut self, id: usize, detach: bool, replace: bool, cx: &mut Context<Self>) {
         let p = self.panes.get_mut(&id).unwrap();
         if let Some(t) = &mut p.term {
             if detach && !t.job.is_empty() && !t.closing {
@@ -269,7 +276,7 @@ impl Preview {
             })
             .unwrap();
         let tab = &self.tabs[index];
-        if ids.len() == 1 && self.tabs.len() == 1 && p.is_chat() && p.agent.is_empty() {
+        if !replace && ids.len() == 1 && self.tabs.len() == 1 && p.is_chat() && p.agent.is_empty() {
             return;
         }
         if p.pending() || p.term.as_ref().is_some_and(|t| t.job.is_empty()) {
@@ -284,7 +291,8 @@ impl Preview {
         }
         if p.import_source.is_none() && p.term.as_ref().is_none_or(|t| t.active()) {
             self.closed.push(Closed {
-                placeholder: (ids.len() == 1 && self.tabs.len() == 1).then_some(self.next),
+                placeholder: (replace || ids.len() == 1 && self.tabs.len() == 1)
+                    .then_some(self.next),
                 tab: Tab {
                     focus: id,
                     ..tab.clone()
@@ -293,9 +301,23 @@ impl Preview {
                 pane: View::capture(p, tab, cx),
             });
         }
-        self.panes.remove(&id);
+        let previous = self.panes.remove(&id).unwrap();
         self.sync_agents();
-        if ids.len() == 1 && self.tabs.len() == 1 {
+        if replace {
+            let next = self.new_pane(cx);
+            let fresh = self.panes.get_mut(&next).unwrap();
+            fresh.agent_cwd = previous.agent_cwd;
+            fresh.tool_view = previous.tool_view;
+            fresh.model = previous.model;
+            fresh.effort = previous.effort;
+            let tab = &mut self.tabs[index];
+            tab.tree.swap(id, next);
+            tab.focus = next;
+            if ids.len() == 1 && tab.title == previous.title {
+                tab.title = "New tab".into();
+            }
+            self.refocus_needed = true;
+        } else if ids.len() == 1 && self.tabs.len() == 1 {
             let next = self.new_pane(cx);
             self.tabs[0] = self.tabs[0].sibling("New tab", next);
         } else {
@@ -348,14 +370,18 @@ impl Preview {
         };
         self.panes.insert(id, p);
         let mut remaining = tab.tree.clone();
-        if !remaining.close(id) {
-            if let Some(blank) = placeholder
-                && let Some(i) = self.tabs.iter().position(|t| t.tree == Layout::Pane(blank))
-                && self.panes[&blank].blank(cx)
-            {
-                self.tabs.remove(i);
-                self.panes.remove(&blank);
+        if let Some(blank) = placeholder
+            && let Some(i) = self.tabs.iter().position(|t| t.tree.contains(blank))
+            && self.panes[&blank].blank(cx)
+        {
+            self.panes.remove(&blank);
+            self.tabs[i].tree.swap(blank, id);
+            self.tabs[i].focus = id;
+            if self.tabs[i].tree == Layout::Pane(id) {
+                self.tabs[i].title = tab.title;
             }
+            self.select(i);
+        } else if !remaining.close(id) {
             let i = index.min(self.tabs.len());
             self.tabs.insert(i, tab);
             self.select(i);

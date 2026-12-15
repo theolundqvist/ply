@@ -41,17 +41,13 @@ impl Item {
     }
 
     fn row(&self, subagents: usize, running_agents: usize) -> Value {
-        let source = match self.source {
-            "agy" => "Antigravity · AGY",
-            "agy2" => "Antigravity · AGY2",
-            source => name(source),
-        };
+        let source = name(self.source);
         let source = if self.owner.is_some() {
             format!("Paseo · {source}")
         } else {
             source.into()
         };
-        json!({"id":self.key(),"title":self.title,"cwd":self.cwd,"source":source,"model":self.model,
+        json!({"id":self.key(),"title":self.title,"cwd":self.cwd,"source":source,"model":crate::registry::model_id(&self.model),
             "paseoHandoff":self.owner.is_some(),
             "subagents":subagents,"runningAgents":running_agents,
             "steps":self.steps,"updated":self.updated,
@@ -139,10 +135,10 @@ pub(super) fn scan() -> Result<Index> {
         }
     }
     control::progress("Reading Antigravity conversations…".into());
-    for (source, account) in agy::accounts(&mut store, &home, None, SOURCES)? {
+    for account in agy::accounts(&mut store, &home, None, false)? {
         for (id, mut c) in account.items {
             let mut item = Item {
-                source,
+                source: "agy",
                 external: id,
                 path: account.root.clone(),
                 updated: c.updated,
@@ -209,7 +205,7 @@ pub(super) fn scan() -> Result<Index> {
         }
     }
     scan.group(&mut store.report);
-    for &source in SOURCES {
+    for &source in PROVIDERS {
         let owned = scan.known.get("paseo");
         let ids = scan.known.get(source);
         let missing = if source == "paseo" {
@@ -228,8 +224,7 @@ pub(super) fn scan() -> Result<Index> {
             "omp" => "Claude, Codex and Gemini",
             "claude" => "Local projects and subagents",
             "codex" => "Sessions and archives",
-            "agy" => "AGY",
-            "agy2" => "AGY2",
+            "agy" => "Conversations across all accounts",
             _ => "Chats and workspaces",
         };
         let found = ids.map_or(0, HashSet::len);
@@ -277,7 +272,7 @@ impl Scan {
     fn register(&mut self, store: &Store, item: &mut Item) -> bool {
         let key = item.key();
         self.known
-            .entry(item.source)
+            .entry(provider(item.source))
             .or_default()
             .insert(key.clone());
         item.imported = self.existing.contains(&key);

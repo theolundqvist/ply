@@ -10,6 +10,7 @@ pub const SESSIONS: usize = usize::MAX - 7;
 pub const QUOTA: usize = usize::MAX - 8;
 pub const CATALOG: usize = usize::MAX - 6;
 pub const CONTEXT_LIMIT: usize = usize::MAX - 12;
+pub const JEV_STATUS: usize = usize::MAX - 15;
 pub fn rows(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
@@ -254,7 +255,11 @@ impl Preview {
                             })
                             && quota_check.elapsed()
                                 >= Duration::from_secs(
-                                    if v.quota.data["sampled"].as_i64().unwrap_or_default() == 0 {
+                                    if v.quota.data["sampled"].as_i64().unwrap_or_default() == 0
+                                        || v.panel
+                                            .as_ref()
+                                            .is_some_and(|p| p.page == Page::Accounts)
+                                    {
                                         2
                                     } else {
                                         15
@@ -372,8 +377,19 @@ impl Preview {
         match u {
             Update::Connected(mut info) => {
                 self.online = true;
+                if self.settings.folder.is_empty()
+                    && let Some(cwd) = info["cwd"].as_str()
+                {
+                    self.settings.folder = cwd.to_owned();
+                    for tab in &mut self.tabs {
+                        if tab.cwd.is_empty() {
+                            tab.cwd = cwd.to_owned();
+                        }
+                    }
+                }
                 self.workspace.agents = None;
                 self.error = None;
+                self.jev_status = info["jev_status"] == true;
                 if let Some(n) = info["preferred_context"].as_u64() {
                     self.preferred_context = n as u16;
                 }
@@ -462,6 +478,10 @@ impl Preview {
                     return;
                 }
                 let data = &mut reply["ok"];
+                if id == JEV_STATUS {
+                    self.jev_status = data == true;
+                    return;
+                }
                 if id == CONTEXT_LIMIT {
                     if let Some(n) = data.as_u64() {
                         self.preferred_context = n as u16;
@@ -470,6 +490,12 @@ impl Preview {
                 }
                 if id == QUOTA {
                     if data.is_object() {
+                        if self.quota.data["accounts"].is_array()
+                            && rows(&data["accounts"]).len()
+                                > rows(&self.quota.data["accounts"]).len()
+                        {
+                            self.models.request(&self.tx);
+                        }
                         self.quota.data = data.take();
                     }
                     return;
@@ -512,7 +538,7 @@ impl Preview {
                             p.latest(id, cx);
                         }
                         if let Some(m) = data["model"].as_str() {
-                            p.model = m.to_owned();
+                            p.model = registry::model_id(m).into_owned();
                         }
                         if let Some(e) = data["effort"].as_str() {
                             p.effort = e.to_owned();
@@ -564,7 +590,10 @@ impl Preview {
                     }
                     if let Some(row) = rows(&data["sessions"]).iter().find(|r| r["id"] == p.agent) {
                         p.title = s(&row["title"]).to_owned().into();
-                        p.model = s(&row["model"]).into();
+                        let model = registry::model_id(s(&row["model"]));
+                        if model != p.model {
+                            p.model = model.into_owned();
+                        }
                         p.effort = s(&row["effort"]).into();
                         p.resolved_effort = row["resolved_effort"].as_str().map(str::to_owned);
                         p.state = s(&row["state"]).into();

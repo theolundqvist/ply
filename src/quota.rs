@@ -77,7 +77,7 @@ impl<'a> Recorder<'a> {
         }
         self.c.execute(
             "INSERT INTO quota_accounts(id,provider,label)
-             SELECT ?1,?2,CASE ?2 WHEN 'agy' THEN 'AGY' WHEN 'agy2' THEN 'AGY2'
+             SELECT ?1,?2,CASE WHEN substr(?2,1,3)='agy' THEN upper(?2)
              ELSE (CASE ?2 WHEN 'claude' THEN 'Claude' ELSE 'Codex' END) || printf(' %02d',count(*)+1)
              END FROM quota_accounts WHERE provider=?2",
             (id, provider),
@@ -101,6 +101,28 @@ pub fn refresh() {
     if let Some(sender) = WAKE.get() {
         let _ = sender.try_send(());
     }
+}
+
+pub(crate) fn agy_remaining(c: &Connection, profile: &str) -> Result<Option<f64>> {
+    let time = now();
+    Ok(c.prepare_cached(
+        "WITH latest AS (
+           SELECT r.kind,r.fetched,r.remaining,r.reset,r.disabled,max(r.time)
+           FROM quota_readings r JOIN quota_accounts a ON a.num=r.account
+           WHERE a.id=?1 AND r.kind IN (5,6) AND r.time>=?2
+             AND (r.disabled OR r.remaining IS NOT NULL) GROUP BY r.kind)
+         SELECT CASE WHEN (SELECT CAST(value AS INTEGER) FROM settings WHERE key='agy_exhausted:'||?1)
+             >= max(?3,coalesce(max(fetched),0)) THEN 0.0 ELSE min(remaining) END
+         FROM latest WHERE NOT disabled AND fetched>=?2 AND (reset IS NULL OR reset>?4)",
+    )?
+    .query_row((profile, time - 3 * INTERVAL, time - INTERVAL, time), |r| r.get(0))?)
+}
+
+pub(crate) fn agy_exhausted(c: &Connection, profile: &str) -> Result<()> {
+    c.prepare_cached("INSERT OR REPLACE INTO settings VALUES('agy_exhausted:'||?,?)")?
+        .execute((profile, now()))?;
+    refresh();
+    Ok(())
 }
 
 pub fn start() {

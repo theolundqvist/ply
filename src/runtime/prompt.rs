@@ -10,7 +10,8 @@ use std::{
 
 const COMMANDS: &str = "Shell: Bash, separate stdout/stderr. Persistent jobs: job. Agents, messaging, schedules and panes: agent --help, agent commands QUERY. Model aliases: astra sol opus fable neon. Board: vb. MCP: mcp [SERVICE [TOOL --help]]. Artifacts: display FILE...; display --table JSON is human-only.\n\
 Context: context meter/list/read/drop/replace/restore. Edits change replay, not the transcript. Cache reuse depends on an unchanged prefix; edits can invalidate everything from the first change onward.\n\
-Batched agent/job notices support silent completion via NO_REPLY.\n";
+Batched agent/job notices support silent completion via NO_REPLY.\n\
+Don’t keep the user in the dark. Briefly say what you’re doing now and then; tool calls and subagent messages may be hidden.\n";
 
 fn describe(path: &Path) -> io::Result<String> {
     let mut lines = BufReader::new(fs::File::open(path)?).lines();

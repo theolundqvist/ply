@@ -791,10 +791,29 @@ impl Preview {
             .line_height(unit(20.))
             .text_color(rgb(TEXT))
             .overflow_hidden();
-        let error = if i.status.busy || i.moving {
-            i.error.as_ref()
+        let pane = &self.panes[&id];
+        let error = if i.status.busy || i.moving || i.request.is_some() {
+            i.error.as_deref()
         } else {
-            i.error.as_ref().or(i.status.errors.first())
+            let session = i
+                .status
+                .sessions
+                .iter()
+                .find(|s| Some(&s.id) == pane.import_source.as_ref());
+            i.error
+                .as_deref()
+                .or_else(|| session.and_then(|s| s.blocked.as_deref()))
+                .or_else(|| {
+                    i.status
+                        .errors
+                        .iter()
+                        .find(|s| s.starts_with(pane.title.as_ref()))
+                        .map(String::as_str)
+                })
+                .or_else(|| i.status.errors.first().map(String::as_str))
+                .or(Some(
+                    "The move didn’t finish. Retry to rescan this session.",
+                ))
         };
         if let Some(error) = error {
             return body
@@ -805,15 +824,15 @@ impl Preview {
                         .max_h(relative(0.5))
                         .overflow_hidden()
                         .text_color(rgb(GOLD))
-                        .child(error.clone()),
+                        .child(error.to_owned()),
                 )
                 .child(
                     quiet("Retry")
                         .id(("retry-import", id))
                         .cursor_pointer()
                         .hover(|d| d.bg(rgb(RULE)))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.retry_import();
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.retry_pane(id);
                             cx.notify();
                         })),
                 );

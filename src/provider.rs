@@ -13,6 +13,14 @@ pub use auto::auto_effort;
 mod gateway;
 pub(crate) use gateway::judge;
 mod pipe;
+mod profiles;
+pub(crate) use profiles::{agy_command, agy_directory, agy_profiles, agy2_shared, login_agy};
+
+pub(crate) struct Session {
+    pub profile: String,
+    pub id: String,
+    pub imported: bool,
+}
 
 type Emit<'a> = dyn FnMut(&str, &str, Option<&Value>) -> Result<()> + 'a;
 
@@ -47,11 +55,21 @@ pub fn effort<'a>(requested: &str, levels: impl Iterator<Item = &'a str>) -> Opt
         .map(|(_, level)| level)
 }
 
-pub fn turn(req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
+pub fn turn(
+    db: &crate::Connection,
+    req: &Value,
+    session: Option<&Session>,
+    cancel: &AtomicBool,
+    emit: &mut Emit<'_>,
+) -> Result<Value> {
     check(cancel)?;
     let model = crate::catalog::route(field(req, "model")?);
     if let Some((profile, id)) = acp_route(model) {
-        return agy::turn(profile, id, req, cancel, emit);
+        let sticky = session
+            .map(|s| s.profile.as_str())
+            .or((profile == "agy2").then_some(profile));
+        let profiles = profiles::candidates(db, sticky)?;
+        return agy::turn(db, id, profiles, req, session, cancel, emit);
     }
     gateway::turn(model, req, cancel, emit)
 }

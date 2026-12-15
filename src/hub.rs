@@ -1,9 +1,209 @@
+mod http;
+mod oauth;
 mod registry;
 mod stdio;
 
 use crate::Result;
 use serde_json::{Value, json};
-use std::{fmt::Write, io::Read};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt::Write,
+    io::Read,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+static HUB: Mutex<Option<Arc<Hub>>> = Mutex::new(None);
+
+struct Hub {
+    source: registry::Source,
+    servers: BTreeMap<String, Service>,
+}
+
+struct Service {
+    origin: String,
+    config: Value,
+    legacy: bool,
+    client: Mutex<Option<Arc<Client>>>,
+}
+
+enum Client {
+    Stdio(stdio::Client),
+    Http(Box<http::Client>),
+}
+
+fn timeout() -> Duration {
+    Duration::from_millis(
+        std::env::var("MCP_HUB_CALL_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(60_000),
+    )
+}
+
+fn expand(value: &str) -> Result<String> {
+    let mut rest = value;
+    let mut out = String::new();
+    while let Some((before, tail)) = rest.split_once("${env:") {
+        let (key, after) = tail
+            .split_once('}')
+            .ok_or("Malformed MCP environment reference")?;
+        if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return Err("Invalid MCP environment name".into());
+        }
+        out.push_str(before);
+        out.push_str(
+            &std::env::var(key)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("Missing MCP environment variable {key}"))?,
+        );
+        rest = after;
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn initialize() -> Value {
+    json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"plywake","version":env!("CARGO_PKG_VERSION")}})
+}
+
+fn protocol(info: &Value) -> Result<&str> {
+    if !info["capabilities"]["tools"].is_object() {
+        return Err("MCP server does not advertise tools".into());
+    }
+    match info["protocolVersion"].as_str() {
+        Some(version @ ("2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05")) => Ok(version),
+        _ => Err("Unsupported MCP protocol version".into()),
+    }
+}
+
+fn result(mut reply: Value) -> Result<Value> {
+    if let Some(error) = reply.get("error") {
+        return Err(error["message"]
+            .as_str()
+            .unwrap_or("MCP request failed")
+            .to_owned()
+            .into());
+    }
+    reply
+        .get_mut("result")
+        .map(Value::take)
+        .ok_or_else(|| "Missing MCP result".into())
+}
+
+fn shared() -> Result<Arc<Hub>> {
+    let source = registry::Source::current()?;
+    let mut slot = HUB.lock().unwrap();
+    if let Some(hub) = &*slot
+        && source == hub.source
+    {
+        return Ok(hub.clone());
+    }
+    let mut catalog = source.catalog()?;
+    let servers = catalog
+        .sources
+        .into_iter()
+        .map(|(name, origin)| {
+            let config = catalog.servers.remove(&name).unwrap();
+            let legacy = catalog.legacy.contains(&name);
+            (
+                name,
+                Service {
+                    origin,
+                    config,
+                    legacy,
+                    client: Mutex::new(None),
+                },
+            )
+        })
+        .collect();
+    let hub = Arc::new(Hub { source, servers });
+    let previous = slot.replace(hub.clone());
+    drop(slot);
+    drop(previous);
+    Ok(hub)
+}
+
+impl Hub {
+    fn client(&self, name: &str) -> Result<Arc<Client>> {
+        let server = self
+            .servers
+            .get(name)
+            .ok_or_else(|| format!("Unknown MCP service {name}. Run mcp to list services."))?;
+        let mut slot = server.client.lock().unwrap();
+        if let Some(client) = &*slot
+            && !matches!(&**client,Client::Stdio(c) if c.closed())
+        {
+            return Ok(client.clone());
+        }
+        let client = Arc::new(if server.config["url"].is_string() {
+            Client::Http(Box::new(http::Client::new(
+                name,
+                &server.config,
+                server.legacy,
+            )?))
+        } else {
+            Client::Stdio(stdio::Client::start(&server.config)?)
+        });
+        *slot = Some(client.clone());
+        Ok(client)
+    }
+
+    fn tools(&self, name: &str) -> Result<Vec<Value>> {
+        let client = self.client(name)?;
+        let mut params = json!({});
+        let mut cursors = HashSet::new();
+        let mut tools = Vec::new();
+        loop {
+            let mut page = client.request("tools/list", params)?;
+            let batch = page["tools"].as_array_mut().ok_or("Missing MCP tools")?;
+            if !batch.iter().all(|t| t["name"].is_string()) {
+                return Err("Missing MCP tool name".into());
+            }
+            tools.append(batch);
+            let Some(cursor) = page["nextCursor"].as_str().filter(|s| !s.is_empty()) else {
+                return Ok(tools);
+            };
+            if !cursors.insert(cursor.to_owned()) {
+                return Err("Repeated MCP tool cursor".into());
+            }
+            params = json!({"cursor":cursor});
+        }
+    }
+
+    fn tool(&self, service: &str, name: &str) -> Result<Value> {
+        self.tools(service)?
+            .into_iter()
+            .find(|t| t["name"] == name)
+            .ok_or_else(|| format!("No tool {name} on {service}").into())
+    }
+}
+
+impl Client {
+    fn request(&self, method: &str, params: Value) -> Result<Value> {
+        match self {
+            Self::Stdio(c) => c.request(method, params),
+            Self::Http(c) => c.request(method, params),
+        }
+    }
+}
+
+fn summary(tool: &Value) -> String {
+    let first = tool["description"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if let Some((end, _)) = first.char_indices().nth(160) {
+        format!("{}…", &first[..end])
+    } else {
+        first.into()
+    }
+}
 
 const USAGE: &str = "mcp                              list live services
 mcp SERVICE                      list tool summaries
@@ -11,7 +211,7 @@ mcp SERVICE TOOL --help          show arguments
 mcp SERVICE TOOL [JSON|-]        run with an object (or stdin); default {}
 mcp search QUERY                 search summaries across all services";
 
-pub fn cli(args: &[String]) -> Result<Value> {
+pub fn cli(args: &[String], rpc: impl FnOnce(&Value) -> Result<Value>) -> Result<Value> {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         return Ok(USAGE.into());
     }
@@ -26,66 +226,37 @@ pub fn cli(args: &[String]) -> Result<Value> {
         std::io::stdin().read_to_string(&mut text)?;
         request["args"][args.len() - 1] = Value::String(text);
     }
-    crate::rpc(&request)
+    rpc(&request)
 }
 
 pub fn shutdown() {
-    stdio::shutdown();
+    let hub = HUB.lock().unwrap().take();
+    drop(hub);
 }
 
 pub fn services(args: &[String]) -> Result<Value> {
-    // Keep discovery separate from CLI argument parsing: a name is never a flag
-    // and a request with a tool always asks for its schema.
-    let params = match args {
-        [] => {
-            let source = registry::Source::current()?;
-            if !source.external() {
-                return source.services();
-            }
-            json!({})
-        }
-        [service] if !service.is_empty() => json!({"service":service}),
-        [service, tool] if !service.is_empty() && !tool.is_empty() => {
-            json!({"service":service, "tool":tool, "op":"schema"})
-        }
-        _ => return Err("Invalid MCP discovery path".into()),
-    };
-    let hub = stdio::shared()?;
-    let result = unpack(hub.receive(hub.call(params)?)?)?;
-    let text = result.as_str().ok_or("Expected MCP discovery text")?;
+    let hub = shared()?;
     match args {
-        [] => Ok(rows(&result)?
-            .map(|name| json!({"name":name,"source":"OMP"}))
+        [] => Ok(hub
+            .servers
+            .iter()
+            .map(|(name, s)| json!({"name":name,"source":s.origin}))
             .collect()),
-        [_] => {
-            let mut tools = Vec::new();
-            for row in rows(&result)? {
-                let (name, summary) = row.split_once(" — ").ok_or("Invalid MCP tool summary")?;
-                tools.push(json!({"name":name,"summary":summary}));
-            }
-            if tools.is_empty()
-                && !text
-                    .lines()
-                    .next()
-                    .is_some_and(|s| s.ends_with(" — 0 tools"))
-            {
-                return Err("Invalid MCP tool catalog".into());
-            }
-            Ok(Value::Array(tools))
-        }
-        _ => describe(text),
+        [name] => Ok(hub
+            .tools(name)?
+            .iter()
+            .map(|t| json!({"name":t["name"],"summary":summary(t)}))
+            .collect()),
+        [name, tool] => describe(&hub.tool(name, tool)?),
+        _ => Err("Invalid MCP discovery path".into()),
     }
 }
 
-fn describe(text: &str) -> Result<Value> {
-    // Descriptions can contain their own headings and fenced examples.
-    let (about, block) = text
-        .rsplit_once("\n## Arguments\n```json\n")
-        .ok_or("Missing MCP arguments")?;
-    let (_, description) = about.split_once('\n').ok_or("Missing MCP tool heading")?;
-    let (schema, _) = block.split_once("\n```").ok_or("Incomplete MCP schema")?;
-    let schema: Value = serde_json::from_str(schema)?;
-    let schema = schema.as_object().ok_or("Expected an MCP input object")?;
+fn describe(tool: &Value) -> Result<Value> {
+    let description = tool["description"].as_str().unwrap_or_default();
+    let schema = tool["inputSchema"]
+        .as_object()
+        .ok_or("Expected an MCP input object")?;
     let required = schema.get("required").and_then(Value::as_array);
     let mut arguments = Vec::new();
     if let Some(properties) = schema.get("properties") {
@@ -156,41 +327,43 @@ pub fn handle(args: &[String]) -> Result<Value> {
     if args.iter().take(2).any(|s| s.is_empty()) {
         return Err(USAGE.into());
     }
-    let params = match args {
-        [] => json!({}),
-        [service] => json!({"service":service}),
-        [service, flag] if flag == "--help" => json!({"service":service}),
-        [service, tool] => json!({"service":service, "tool":tool}),
-        [service, tool, flag] if flag == "--help" => {
-            json!({"service":service, "tool":tool, "op":"schema"})
+    let hub = shared()?;
+    match args {
+        [] => {
+            let mut out = String::from("# Local MCP services\n");
+            for name in hub.servers.keys() {
+                write!(out, "\n- {name}")?;
+            }
+            out.push_str("\n\nmcp SERVICE | mcp search QUERY");
+            Ok(out.into())
         }
-        [service, tool, raw] => {
-            let object: Value = serde_json::from_str(raw)
+        [service] | [service, _] if args.len() == 1 || args[1] == "--help" => {
+            let tools = hub.tools(service)?;
+            let mut out = format!("# {service} — {} tools\n", tools.len());
+            for t in tools {
+                write!(out, "\n- {} — {}", t["name"].as_str().unwrap(), summary(&t))?;
+            }
+            write!(out, "\n\nmcp {service} TOOL --help")?;
+            Ok(out.into())
+        }
+        [service, name, flag] if flag == "--help" => {
+            let tool = hub.tool(service, name)?;
+            let about = tool["description"].as_str().unwrap_or_default();
+            let schema = serde_json::to_string_pretty(&tool["inputSchema"])?;
+            Ok(format!("# {service}/{name}\n\n{about}\n\n## Arguments\n```json\n{schema}\n```\nmcp {service} {name} 'JSON'").into())
+        }
+        [service, name] | [service, name, _] => {
+            let object: Value = serde_json::from_str(args.get(2).map_or("{}", String::as_str))
                 .map_err(|e| format!("MCP arguments must be a JSON object: {e}"))?;
             if !object.is_object() {
                 return Err("MCP arguments must be a JSON object".into());
             }
-            let mut params = json!({"service":service, "tool":tool});
-            params["args"] = object;
-            params
+            let mut params = json!({"name":name});
+            params["arguments"] = object;
+            unpack(hub.client(service)?.request("tools/call", params)?)
         }
-        _ => return Err(USAGE.into()),
-    };
-    let discover = params.get("tool").is_none() || params.get("op").is_some();
-    let hub = stdio::shared()?;
-    let mut result = unpack(hub.receive(hub.call(params)?)?)?;
-    if discover && let Value::String(text) = &mut result {
-        // Replace the gateway's JSON-only footer with the shell invocation.
-        if let Some(i) = text.rfind("\nCall mcp with ") {
-            text.truncate(i);
-        }
-        match args {
-            [] => text.push_str("\nmcp SERVICE | mcp search QUERY"),
-            [service, tool, _] => write!(text, "\nmcp {service} {tool} 'JSON'")?,
-            [service, ..] => write!(text, "\nmcp {service} TOOL --help")?,
-        }
+        _ => Err(USAGE.into()),
     }
-    Ok(result)
 }
 
 // Keep structured and multi-part results intact. Ordinary text should pipe
@@ -221,51 +394,78 @@ fn unpack(mut result: Value) -> Result<Value> {
     Ok(result)
 }
 
-fn rows(result: &Value) -> Result<impl Iterator<Item = &str>> {
-    Ok(result
-        .as_str()
-        .ok_or("Expected a text catalog from MCP hub")?
-        .lines()
-        .filter_map(|line| line.strip_prefix("- ")))
+pub fn adapter(mut input: Value) -> Result<Value> {
+    let service = input["service"].as_str().unwrap_or_default();
+    let tool = input["tool"].as_str().unwrap_or_default();
+    let mut args = vec!["--".to_owned()];
+    if !service.is_empty() {
+        args.push(service.to_owned());
+    }
+    if !tool.is_empty() {
+        if service.is_empty() {
+            return Err("Specify a service".into());
+        }
+        if input["op"] != "schema" {
+            let client = shared()?.client(service)?;
+            let mut params = json!({"name":tool});
+            params["arguments"] = match input["args"].take() {
+                Value::Null => json!({}),
+                obj @ Value::Object(_) => obj,
+                _ => return Err("Expected an object for MCP arguments".into()),
+            };
+            return client.request("tools/call", params);
+        }
+        args.push(tool.to_owned());
+        args.push("--help".to_owned());
+    }
+    let text = handle(&args)?;
+    Ok(json!({"content":[{"type":"text","text":text}]}))
 }
 
 fn search(query: &str) -> Result<Value> {
-    let hub = stdio::shared()?;
-    let services = unpack(hub.receive(hub.call(json!({}))?)?)?;
-    let mut calls = Vec::new();
-    for service in rows(&services)? {
-        // Only explicit global search asks all services for summaries. Send
-        // first, then collect in catalog order, without a thread per service.
-        calls.push((service, hub.call(json!({"service":service}))?));
-    }
+    let hub = shared()?;
+    let names: Vec<_> = hub.servers.keys().collect();
     let words: Vec<_> = query.split_whitespace().collect();
     let mut hits = String::new();
     let mut errors = String::new();
-    for (service, call) in calls {
-        let name = service.to_lowercase();
-        let remaining: Vec<_> = words
-            .iter()
-            .copied()
-            .filter(|word| !name.contains(*word))
-            .collect();
-        if remaining.is_empty() {
-            writeln!(hits, "{service}")?;
-        }
-        let list = match hub.receive(call).and_then(unpack) {
-            Ok(list) => list,
-            Err(e) => {
-                writeln!(errors, "{service}: {e}")?;
-                continue;
+    for batch in names.chunks(4) {
+        let catalogs = std::thread::scope(|scope| {
+            let calls: Vec<_> = batch
+                .iter()
+                .map(|name| scope.spawn(|| hub.tools(name)))
+                .collect();
+            calls
+                .into_iter()
+                .map(|c| c.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (service, call) in batch.iter().zip(catalogs) {
+            let name = service.to_lowercase();
+            let remaining: Vec<_> = words
+                .iter()
+                .copied()
+                .filter(|word| !name.contains(*word))
+                .collect();
+            if remaining.is_empty() {
+                writeln!(hits, "{service}")?;
             }
-        };
-        for tool in rows(&list)? {
-            if !remaining.is_empty() {
-                let lower = tool.to_lowercase();
-                if !remaining.iter().all(|word| lower.contains(*word)) {
+            let list = match call {
+                Ok(list) => list,
+                Err(e) => {
+                    writeln!(errors, "{service}: {e}")?;
                     continue;
                 }
+            };
+            for t in list {
+                let tool = format!("{} — {}", t["name"].as_str().unwrap(), summary(&t));
+                if !remaining.is_empty() {
+                    let lower = tool.to_lowercase();
+                    if !remaining.iter().all(|word| lower.contains(*word)) {
+                        continue;
+                    }
+                }
+                writeln!(hits, "{service} {tool}")?;
             }
-            writeln!(hits, "{service} {tool}")?;
         }
     }
     if hits.is_empty() {

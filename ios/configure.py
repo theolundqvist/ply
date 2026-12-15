@@ -7,7 +7,7 @@ import subprocess
 
 root = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('alias', nargs='?', help='Existing SSH alias, e.g. scape-agent')
+parser.add_argument('alias', nargs='?', help='Existing SSH alias, e.g. my-linux-host')
 args = parser.parse_args()
 if args.alias:
     if args.alias.startswith('-'):

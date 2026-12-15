@@ -79,6 +79,7 @@ pub(super) struct Imports {
     selected: Vec<String>,
     current_pane: bool,
     moving: bool,
+    retry: Option<String>,
     visible: Vec<usize>,
     scroll: UniformListScrollHandle,
     source_scroll: ScrollHandle,
@@ -285,6 +286,15 @@ impl Preview {
         }
         self.refocus_needed = true;
     }
+    fn retry_pane(&mut self, id: usize) {
+        if self.imports.request.is_some() || self.imports.busy() {
+            return;
+        }
+        self.imports.error = None;
+        if self.import_request("scan") {
+            self.imports.retry = self.panes[&id].import_source.clone();
+        }
+    }
     fn retry_import(&mut self) {
         if self.imports.request.is_some() || !self.imports.sending.is_empty() {
             return;
@@ -363,7 +373,21 @@ impl Preview {
                 i.opened = true;
                 self.open_moved(moved, moving, cx);
             }
-            self.finish_import(cx);
+            if let Some(source) = self.imports.retry.take()
+                && self
+                    .panes
+                    .values()
+                    .any(|p| p.import_source.as_ref() == Some(&source))
+                && self
+                    .imports
+                    .status
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == source && s.blocked.is_none())
+            {
+                self.imports.selected = vec![source];
+                self.imports.moving = self.import_request("move");
+            }
             if was_busy && let Some(p) = self.panel.as_ref().filter(|m| m.page == Page::Sessions) {
                 let query = p.input.read(cx).value().trim();
                 let _ = self.tx.send((
@@ -412,32 +436,6 @@ impl Preview {
         self.tabs.push(displaced);
         if !preserve {
             self.close_pane(target, false, cx);
-        }
-    }
-    fn finish_import(&mut self, cx: &mut Context<Self>) {
-        let i = &mut self.imports;
-        let mut failed = Vec::new();
-        for (&id, pane) in &self.panes {
-            let Some(source) = &pane.import_source else {
-                continue;
-            };
-            i.opened = true;
-            // A committed root awaiting archive has left the catalog but isn't ready to continue.
-            if !i.status.errors.is_empty() && !i.status.sessions.iter().any(|s| &s.id == source) {
-                continue;
-            }
-            failed.push(id);
-        }
-        let focused = failed.contains(&self.tabs[self.current].focus);
-        for id in failed {
-            self.close_pane(id, false, cx);
-        }
-        if focused {
-            if self.panel.is_none() {
-                self.imports.live = true;
-                self.show(Page::Import, cx);
-            }
-            self.refocus_needed = true;
         }
     }
     fn open_moved(&mut self, moved: Vec<Moved>, moving: bool, cx: &mut Context<Self>) {

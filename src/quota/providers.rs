@@ -5,11 +5,19 @@ use std::{
     process::{Command, Stdio},
 };
 
-type Sources = [(&'static str, Result<Value, &'static str>); 3];
+type Sources = Vec<(String, Result<Value, &'static str>)>;
 
 fn usage(name: &str) -> Result<Value, &'static str> {
+    let cmd = if name == "omp" {
+        Command::new(name)
+    } else {
+        crate::provider::agy_command(name)
+    };
     let output = Command::new("timeout")
-        .args(["-k", "2", "30", name, "usage", "--json"])
+        .args(["-k", "2", "30"])
+        .arg(cmd.get_program())
+        .args(cmd.get_args())
+        .args(["usage", "--json"])
         .stderr(Stdio::null())
         .output()
         .map_err(|_| "could not start")?;
@@ -25,9 +33,18 @@ fn usage(name: &str) -> Result<Value, &'static str> {
 
 pub(super) fn fetch() -> Sources {
     thread::scope(|s| {
-        ["omp", "agy", "agy2"]
-            .map(|name| s.spawn(move || (name, usage(name))))
+        std::iter::once("omp".to_owned())
+            .chain(crate::provider::agy_profiles())
+            .map(|name| {
+                s.spawn(move || {
+                    let report = usage(&name);
+                    (name, report)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
             .map(|task| task.join().unwrap())
+            .collect()
     })
 }
 
@@ -44,7 +61,7 @@ pub(super) fn save(
                 let complete = if name == "omp" {
                     omp(recorder, time, &value)?
                 } else {
-                    agy(recorder, time, name, &value)?
+                    agy(recorder, time, &name, &value)?
                 };
                 if complete {
                     continue;

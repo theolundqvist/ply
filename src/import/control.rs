@@ -111,6 +111,7 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
             AND EXISTS(SELECT 1 FROM events e WHERE e.key=import_moves.key AND e.agent=import_moves.agent
                 AND e.kind='user' AND (e.body IN (?,?) OR json_extract(e.data,'$.paseoHandoff')=1))",
             params![serde_json::to_string(&keys)?, CONTINUE,LEGACY_CONTINUE])?;
+        crate::cockpit::moved(db)?;
     }
     let mut state = STATE.lock().unwrap();
     let job = match action {
@@ -129,11 +130,18 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
         let ids = match job {
             "history" => {
                 let selected = if req["sources"].is_null() {
-                    SOURCES.iter().map(|s| s.to_string()).collect()
+                    PROVIDERS.iter().map(|s| s.to_string()).collect()
                 } else {
-                    selection(req, "sources")?
+                    let mut sources = selection(req, "sources")?;
+                    if sources.iter().any(|s| s == "agy2") {
+                        sources.retain(|s| s != "agy2");
+                        if !sources.iter().any(|s| s == "agy") {
+                            sources.push("agy".into());
+                        }
+                    }
+                    sources
                 };
-                if selected.iter().any(|s| !SOURCES.contains(&s.as_str())) {
+                if selected.iter().any(|s| !PROVIDERS.contains(&s.as_str())) {
                     return Err("Unknown import source".into());
                 }
                 selected
@@ -195,7 +203,7 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
                 .selection
                 .iter()
                 .map(String::as_str)
-                .eq(SOURCES.iter().copied())
+                .eq(PROVIDERS.iter().copied())
         } else {
             let ids = selection(req, if job == "history" { "sources" } else { "ids" })?;
             ids.len() == state.selection.len() && ids.iter().all(|id| state.selection.contains(id))
@@ -350,12 +358,7 @@ fn stage_into(store: &mut Store, item: &Item) -> Result<String> {
         )?,
         "agy" | "agy2" => {
             let (home, _) = roots(None)?;
-            agy::run(
-                store,
-                &home,
-                item.source,
-                agy::one(&item.path, &item.external)?,
-            )?;
+            agy::run(store, &home, agy::one(&item.path, &item.external)?)?;
         }
         source => native::journal(store, source, &item.path)?,
     }
@@ -486,7 +489,7 @@ fn references(db: &Connection, agent: &str, item: &Item) -> Result<Vec<String>> 
 
 type Roster = HashMap<String, Value>;
 
-fn roster(root: &Item, children: &[Item]) -> Result<Roster> {
+fn roster(dest: &Store, root: &Item, children: &[Item]) -> Result<Roster> {
     let owners: HashSet<_> = std::iter::once(root)
         .chain(children)
         .filter_map(|item| item.owner.as_ref().map(|m| m.id.as_str()))
@@ -495,11 +498,20 @@ fn roster(root: &Item, children: &[Item]) -> Result<Roster> {
         return Ok(Roster::new());
     }
     let rows = paseo::list()?;
-    if rows
-        .iter()
-        .any(|(id, row)| owners.contains(paseo::parent(row)) && !owners.contains(id.as_str()))
-    {
-        return Err("Paseo has another subagent. Rescan before moving.".into());
+    for (id, row) in &rows {
+        if !owners.contains(paseo::parent(row)) || owners.contains(id.as_str()) {
+            continue;
+        }
+        let independent = dest
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM import_refs r JOIN import_moves m ON m.agent=r.agent
+             JOIN agents a ON a.id=r.agent WHERE r.ref=?1 AND m.acked=1 AND a.parent IS NULL",
+            )?
+            .exists([format!("paseo:{id}")])?;
+        if !independent {
+            return Err("Paseo has another subagent. Rescan before moving.".into());
+        }
     }
     Ok(rows)
 }
@@ -552,20 +564,19 @@ fn prepare<'a>(dest: &Store, item: &'a Item, roster: &Roster) -> Result<Member<'
         if !db.prepare("SELECT 1 FROM steps LIMIT 1")?.exists([])? {
             return Err("No transcript to move".into());
         }
-        if owner.is_none() {
-            let (other, profile) = if item.source == "agy" {
-                ("agy2", "antigravity-cli-2")
-            } else {
-                ("agy", "antigravity-cli")
-            };
-            let root = item.path.with_file_name(profile);
+        if owner.is_none()
+            && let Some(sibling) = match item.path.file_name().and_then(|s| s.to_str()) {
+                Some("antigravity-cli") => Some("antigravity-cli-2"),
+                Some("antigravity-cli-2") => Some("antigravity-cli"),
+                _ => None,
+            }
+        {
+            let root = item.path.with_file_name(sibling);
             if root.join("conversation_summaries.db").is_file()
                 && agy::journal_path(&root, &item.external) == path
                 && agy::one(&root, &item.external)?.items[&item.external].running
             {
-                let live = item.to_mut();
-                live.path = root;
-                live.source = other;
+                item.to_mut().path = root;
             }
         }
         let account = agy::one(&item.path, &item.external)?;
@@ -660,7 +671,7 @@ fn migrate(dest: &Store, root: &Item, children: &[Item]) -> Result<()> {
     let mut aliases = HashMap::new();
     let total = children.len() + 1;
     progress(format!("Checking {total} sessions · {}", root.title));
-    let initial = roster(root, children)?;
+    let initial = roster(dest, root, children)?;
     for item in std::iter::once(root).chain(children) {
         progress(format!(
             "Reading {} of {total} · {}",
@@ -719,7 +730,7 @@ fn migrate(dest: &Store, root: &Item, children: &[Item]) -> Result<()> {
     }
     if members.iter().any(|m| m.running) && members.iter().any(|m| !m.running) {
         progress(format!("Checking {total} sessions before pausing"));
-        let before = roster(root, children)?;
+        let before = roster(dest, root, children)?;
         for member in members.iter().filter(|m| !m.running) {
             check_idle(dest, member, &before)?;
         }
@@ -748,7 +759,7 @@ fn migrate(dest: &Store, root: &Item, children: &[Item]) -> Result<()> {
             }
         }
         progress(format!("Verifying {total} sessions"));
-        let final_state = roster(root, children)?;
+        let final_state = roster(dest, root, children)?;
         for member in &members {
             check_idle(dest, member, &final_state)?;
         }
@@ -916,22 +927,21 @@ fn copy_session(
 }
 
 fn claim(tx: &Connection, agent: &str, item: &Item) -> Result<()> {
-    if provider(item.source) == "agy"
-        && (item.source != "agy2"
-            || !agy::journal_path(&item.path, &item.external).starts_with(&item.path))
-    {
-        let profile = item.source;
-        if profile == "agy2" {
-            tx.execute(
-                "UPDATE ply.agents SET model='agy2/gemini-4-neon' WHERE id=? AND model='neon'",
-                [agent],
-            )?;
-        }
+    if provider(item.source) == "agy" {
+        let profile = agy::profile(&item.path);
+        // An empty session ID keeps the account preference without resuming in a different store.
+        let native = if profile == "agy2" {
+            let shared = !agy::journal_path(&item.path, &item.external).starts_with(&item.path);
+            shared == crate::provider::agy2_shared()
+        } else {
+            true
+        };
         tx.execute(
             "INSERT INTO ply.events(agent,kind,body,time,data)
-             SELECT id,'session',external_id,?2,json_object('profile',?3,'imported',json('true'))
+             SELECT id,'session',CASE WHEN ?4 THEN external_id ELSE '' END,?2,
+                json_object('profile',?3,'imported',json('true'))
              FROM ply.agents WHERE id=?1 AND (model='neon' OR model='agy2/gemini-4-neon')",
-            params![agent, crate::now(), profile],
+            params![agent, crate::now(), profile, native],
         )?;
     }
     let key = format!("move:{}", crate::id());

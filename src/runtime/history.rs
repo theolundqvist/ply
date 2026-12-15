@@ -1,5 +1,11 @@
 use super::meter::Meter;
-use crate::{Result, catalog::route, db, emit, provider::acp_profile};
+use crate::{
+    Result,
+    catalog::route,
+    db, emit,
+    provider::{Session, acp_profile},
+    registry::agy_profile,
+};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::{
@@ -70,18 +76,23 @@ fn replay_start(db: &Connection, agent: &str, marker: &rusqlite::Row<'_>) -> Res
     })
 }
 
-fn resume_start(db: &Connection, agent: &str, profile: &str) -> Result<i64> {
-    let Some(seq) = db
+fn resume_start(db: &Connection, agent: &str) -> Result<i64> {
+    let Some((seq, profile)) = db
         .prepare_cached(
-            "SELECT seq FROM events WHERE seq=(SELECT max(seq) FROM events WHERE agent=? AND kind='session')
-             AND key IS NULL AND body<>'' AND json_extract(data,'$.imported')=1
-             AND json_extract(data,'$.profile')=?",
+            "SELECT seq,coalesce(json_extract(data,'$.profile'),'agy') FROM events
+             WHERE seq=(SELECT max(seq) FROM events WHERE agent=? AND kind='session')
+             AND key IS NULL AND body<>'' AND json_extract(data,'$.imported')=1",
         )?
-        .query_row((agent, profile), |r| r.get::<_, i64>(0))
+        .query_row([agent], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
         .optional()?
     else {
         return Ok(0);
     };
+    if !agy_profile(&profile) {
+        return Ok(0);
+    }
     let mut changes = db.prepare_cached(
         "SELECT kind,json_extract(data,'$.model') FROM events
          WHERE agent=? AND seq>? AND kind IN ('context','usage','assistant')",
@@ -92,7 +103,7 @@ fn resume_start(db: &Connection, agent: &str, profile: &str) -> Result<i64> {
             || row
                 .get_ref(1)?
                 .as_str_or_null()?
-                .is_some_and(|m| acp_profile(m) != Some(profile))
+                .is_some_and(|m| acp_profile(m).is_none())
         {
             return Ok(0);
         }
@@ -151,7 +162,7 @@ struct Entry {
 pub(super) struct History {
     pub model: String,
     pub messages: Vec<Value>,
-    pub session: Option<String>,
+    pub session: Option<Session>,
     pub meter: Meter,
     pending_feedback: bool,
     recent_turn: Option<(i64, usize)>,
@@ -251,7 +262,7 @@ impl History {
         db: &Connection,
         agent: &str,
     ) -> Result<(i64, Vec<Value>)> {
-        self.replay(db, agent, false, None)?;
+        self.replay(db, agent, false, false)?;
         let Some((keep, cut)) = self.recent_turn.filter(|(_, cut)| *cut > 0) else {
             return Err("No older turns to summarize. The latest turn is kept intact.".into());
         };
@@ -271,21 +282,11 @@ impl History {
     }
 
     pub fn refresh(&mut self, db: &Connection, agent: &str, inspect: bool) -> Result<()> {
-        let profile = if inspect {
-            None
-        } else {
-            acp_profile(&self.model)
-        };
-        self.replay(db, agent, inspect, profile)
+        let resume = !inspect && acp_profile(&self.model).is_some();
+        self.replay(db, agent, inspect, resume)
     }
 
-    fn replay(
-        &mut self,
-        db: &Connection,
-        agent: &str,
-        inspect: bool,
-        profile: Option<&str>,
-    ) -> Result<()> {
+    fn replay(&mut self, db: &Connection, agent: &str, inspect: bool, resume: bool) -> Result<()> {
         let tx = if db.is_autocommit() {
             Some(db.unchecked_transaction()?)
         } else {
@@ -314,8 +315,8 @@ impl History {
                 } else {
                     self.cursor = marker.get(0)?;
                 }
-            } else if let Some(profile) = profile {
-                start = resume_start(db, agent, profile)?;
+            } else if resume {
+                start = resume_start(db, agent)?;
             }
         }
         let mut stmt = db.prepare_cached(EVENTS)?;
@@ -347,7 +348,7 @@ impl History {
                 && matches!(kind, "usage" | "assistant")
                 && data["model"]
                     .as_str()
-                    .is_some_and(|m| acp_profile(m) != profile)
+                    .is_some_and(|m| acp_profile(m).is_none())
             {
                 self.session = None;
             }
@@ -357,10 +358,18 @@ impl History {
                     continue;
                 }
                 "session" => {
-                    self.session = if cursor == self.cursor
-                        && profile == Some(data["profile"].as_str().unwrap_or("agy"))
+                    let profile = data["profile"].as_str().unwrap_or("agy");
+                    let imported = data["imported"] == true;
+                    self.session = if resume
+                        && cursor == self.cursor
+                        && agy_profile(profile)
+                        && (imported || !row.get_ref(3)?.as_str()?.is_empty())
                     {
-                        Some(row.get(3)?)
+                        Some(Session {
+                            profile: profile.to_owned(),
+                            id: row.get(3)?,
+                            imported,
+                        })
                     } else {
                         None
                     };
@@ -494,9 +503,15 @@ impl History {
     }
 }
 
+pub(crate) fn full_messages(db: &Connection, agent: &str) -> Result<Vec<Value>> {
+    let mut history = History::new(db, agent)?;
+    history.replay(db, agent, false, false)?;
+    Ok(history.messages)
+}
+
 pub fn fork(db: &Connection, from: &str, to: &str) -> Result<()> {
     let mut history = History::new(db, from)?;
-    history.replay(db, from, false, None)?;
+    history.replay(db, from, false, false)?;
     history.interrupted();
     let mut group = 0;
     for mut msg in history.messages {

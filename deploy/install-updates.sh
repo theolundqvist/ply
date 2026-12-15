@@ -3,7 +3,19 @@ set -euo pipefail
 label=com.theolundqvist.plywake.update
 base="$HOME/Library/Application Support/Plywake"
 plist="$HOME/Library/LaunchAgents/$label.plist"
-mkdir -p "$base" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+config="$HOME/.config/plywake"
+mkdir -p "$base" "$config" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+if [[ $# == 2 && $1 == --host ]]; then
+    host=$2
+elif [[ $# == 0 && -f "$config/mac-host" ]]; then
+    host=$(<"$config/mac-host")
+else
+    echo "Usage: $0 --host USER@HOST (or an SSH alias)" >&2
+    exit 2
+fi
+[[ "$host" =~ ^[A-Za-z0-9_][A-Za-z0-9_@.:-]*$ ]] || { echo 'Invalid SSH host' >&2; exit 2; }
+ssh -T -oBatchMode=yes -oConnectTimeout=6 "$host" '~/.local/bin/plywake bridge' <<<'{"op":"hello"}' | grep -q '"protocol":1'
+printf '%s\n' "$host" >"$config/mac-host"
 install -m 755 "$(dirname "$0")/update-mac.sh" "$base/update-mac.sh"
 cat > "$plist" <<PLIST
 <plist version="1.0"><dict>

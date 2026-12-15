@@ -1,4 +1,3 @@
-use super::registry::Source;
 use crate::Result;
 use serde_json::{Value, json};
 use std::{
@@ -12,10 +11,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-static HUB: Mutex<Option<Arc<Hub>>> = Mutex::new(None);
-
-pub(super) struct Hub {
-    source: Source,
+pub(super) struct Client {
     pipe: Arc<Pipe>,
     reader: Option<JoinHandle<()>>,
 }
@@ -33,34 +29,12 @@ struct Pipe {
     state: Mutex<State>,
 }
 
-pub(super) fn shared() -> Result<Arc<Hub>> {
-    let mut slot = HUB.lock().unwrap();
-    let source = Source::current()?;
-    if let Some(hub) = slot.as_ref()
-        && hub.source == source
-        && hub.pipe.state.lock().unwrap().closed.is_none()
-    {
-        return Ok(Arc::clone(hub));
-    }
-    // Active calls retain their generation until their replies have arrived.
-    slot.take();
-    let hub = Arc::new(Hub::start(source)?);
-    *slot = Some(Arc::clone(&hub));
-    Ok(hub)
-}
-
-pub(super) fn shutdown() {
-    if let Some(hub) = HUB.lock().unwrap().take() {
-        hub.pipe.close("MCP hub stopped".into());
-    }
-}
-
-impl Hub {
-    fn start(source: Source) -> Result<Self> {
-        let overlay = source.overlay()?;
-        let mut cmd = Command::new(overlay.as_ref().map_or(&source.path, |o| &o.path));
-        if overlay.is_some() {
-            cmd.current_dir(env::var_os("HOME").ok_or("HOME missing")?);
+impl Client {
+    pub(super) fn start(config: &Value) -> Result<Self> {
+        let mut cmd = Command::new(config["command"].as_str().ok_or("Missing MCP command")?);
+        cmd.current_dir(env::var_os("HOME").ok_or("HOME missing")?);
+        for arg in config["args"].as_array().into_iter().flatten() {
+            cmd.arg(super::expand(arg.as_str().ok_or("Invalid MCP argument")?)?);
         }
         cmd.process_group(0)
             .stdin(Stdio::piped())
@@ -73,6 +47,14 @@ impl Hub {
                 cmd.env(
                     "PATH",
                     env::join_paths(env::split_paths(&path).chain([bin]))?,
+                );
+            }
+        }
+        if let Some(vars) = config["env"].as_object() {
+            for (key, value) in vars {
+                cmd.env(
+                    key,
+                    super::expand(value.as_str().ok_or("Invalid MCP environment")?)?,
                 );
             }
         }
@@ -93,7 +75,7 @@ impl Hub {
         // daemon. Spawn from the persistent reader, never a short-lived RPC.
         let (ready, rx) = mpsc::channel();
         let reader = thread::Builder::new()
-            .name("mcp-hub".into())
+            .name("mcp-stdio".into())
             .spawn(move || {
                 let mut child = match cmd.spawn() {
                     Ok(child) => child,
@@ -109,10 +91,8 @@ impl Hub {
                 });
                 let reason = if ready.send(Ok(Arc::clone(&pipe))).is_ok() {
                     match pipe.read(child.stdout.take().unwrap()) {
-                        Ok(()) => {
-                            "MCP hub closed stdout; check the installed hub and its PATH".into()
-                        }
-                        Err(e) => format!("MCP hub transport: {e}"),
+                        Ok(()) => "MCP server closed stdout; check its command and PATH".into(),
+                        Err(e) => format!("MCP stdio transport: {e}"),
                     }
                 } else {
                     "MCP client disconnected".into()
@@ -120,31 +100,24 @@ impl Hub {
                 pipe.close(reason);
                 let _ = child.wait();
             })?;
-        let pipe = rx
-            .recv()?
-            .map_err(|e| format!("Cannot start MCP hub {}: {e}", source.path.display()))?;
-        let hub = Self {
-            source,
+        let pipe = rx.recv_timeout(super::timeout())??;
+        let client = Self {
             pipe,
             reader: Some(reader),
         };
-        let init = hub.request(
-            "initialize",
-            json!({
-                "protocolVersion":"2025-11-25", "capabilities":{},
-                "clientInfo":{"name":"plywake", "version":env!("CARGO_PKG_VERSION")}
-            }),
-        )?;
-        let info = hub.receive(init)?;
-        if !info["capabilities"]["tools"].is_object() {
-            return Err("MCP hub does not advertise tools".into());
-        }
-        hub.pipe
+        let info = client.request("initialize", super::initialize())?;
+        super::protocol(&info)?;
+        client
+            .pipe
             .write(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
-        Ok(hub)
+        Ok(client)
     }
 
-    fn request(&self, method: &str, params: Value) -> Result<mpsc::Receiver<Value>> {
+    pub(super) fn closed(&self) -> bool {
+        self.pipe.state.lock().unwrap().closed.is_some()
+    }
+
+    pub(super) fn request(&self, method: &str, params: Value) -> Result<Value> {
         let (tx, rx) = mpsc::channel();
         let id = {
             let mut state = self.pipe.state.lock().unwrap();
@@ -160,45 +133,27 @@ impl Hub {
         request["params"] = params;
         // Never replay a tools/call after any write: it may have taken effect.
         if let Err(e) = self.pipe.write(&request) {
-            self.pipe.close(format!("MCP hub write failed: {e}"));
+            self.pipe.close(format!("MCP server write failed: {e}"));
             return Err(e);
         }
-        Ok(rx)
-    }
-
-    pub(super) fn call(&self, arguments: Value) -> Result<mpsc::Receiver<Value>> {
-        let mut params = json!({"name":"mcp"});
-        params["arguments"] = arguments;
-        self.request("tools/call", params)
-    }
-
-    pub(super) fn receive(&self, rx: mpsc::Receiver<Value>) -> Result<Value> {
-        let mut response = rx.recv().map_err(|_| {
-            self.pipe
-                .state
-                .lock()
-                .unwrap()
-                .closed
-                .clone()
-                .unwrap_or_else(|| "MCP hub disconnected".into())
-        })?;
-        if let Some(error) = response.get("error") {
-            return Err(error["message"]
-                .as_str()
-                .unwrap_or("MCP request failed")
-                .to_owned()
-                .into());
+        match rx.recv_timeout(super::timeout()) {
+            Ok(msg) => super::result(msg),
+            Err(e) => {
+                let mut state = self.pipe.state.lock().unwrap();
+                state.pending.remove(&id);
+                Err(state
+                    .closed
+                    .clone()
+                    .unwrap_or_else(|| format!("MCP {method}: {e}"))
+                    .into())
+            }
         }
-        response
-            .get_mut("result")
-            .map(Value::take)
-            .ok_or_else(|| "Missing MCP result".into())
     }
 }
 
-impl Drop for Hub {
+impl Drop for Client {
     fn drop(&mut self) {
-        self.pipe.close("MCP hub stopped".into());
+        self.pipe.close("MCP server stopped".into());
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -209,7 +164,6 @@ impl Pipe {
     fn close(&self, reason: String) {
         let mut state = self.state.lock().unwrap();
         if state.closed.is_none() {
-            // A private process group contains the hub and its stdio services.
             // Signal only before wait(), while the group leader's PID is ours.
             unsafe {
                 libc::killpg(self.pid, libc::SIGKILL);

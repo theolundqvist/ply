@@ -147,6 +147,7 @@ const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' 
                     CASE WHEN json_extract(data,'$.sender') LIKE 'job:%' THEN 'Job'
                          WHEN json_extract(data,'$.sender') LIKE 'schedule:%' THEN 'Schedule'
                          WHEN json_extract(data,'$.sender')='server' THEN 'Server'
+                         WHEN json_extract(data,'$.sender')='cockpit' THEN 'PR Cockpit'
                          ELSE coalesce((SELECT title FROM agents WHERE id=json_extract(events.data,'$.sender')), 'Agent')
                     END END sender,
                 CASE WHEN kind='assistant' THEN json_array_length(data,'$.calls') END calls,

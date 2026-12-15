@@ -1,11 +1,12 @@
 mod agents;
 mod catalog;
+mod cockpit;
 mod commands;
 mod costs;
 mod daemon;
 mod desktop;
 mod filters;
-mod hub;
+use plywake::{Result, hub, id};
 mod import;
 mod jobs;
 mod lifetime;
@@ -28,7 +29,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Write},
     os::unix::{
         fs::{DirBuilderExt, symlink},
         net::UnixStream,
@@ -38,7 +39,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 fn home() -> PathBuf {
     static HOME: LazyLock<PathBuf> = LazyLock::new(|| {
         env::var_os("PLYWAKE_HOME")
@@ -54,12 +54,6 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
-}
-fn id() -> String {
-    static RANDOM: LazyLock<fs::File> = LazyLock::new(|| fs::File::open("/dev/urandom").unwrap());
-    let mut bytes = [0; 16];
-    (&*RANDOM).read_exact(&mut bytes).unwrap();
-    format!("{:032x}", u128::from_be_bytes(bytes))
 }
 fn db() -> Result<Connection> {
     let c = Connection::open(home().join("sessions.db"))?;
@@ -115,6 +109,11 @@ fn emit(c: &Connection, agent: &str, kind: &str, body: &str, data: Option<&Value
     c.prepare_cached("INSERT INTO events(agent,kind,body,data,time) VALUES(?,?,?,?,?)")?
         .execute(params![agent, kind, body, data.map(Value::to_string), t])?;
     let seq = c.last_insert_rowid();
+    match kind {
+        "assistant" => cockpit::mention(c, agent, body)?,
+        "shell" => cockpit::listen(c, agent, body)?,
+        _ => (),
+    }
     c.prepare_cached("UPDATE agents SET updated=? WHERE id=?")?
         .execute((t, agent))?;
     if let Some(tx) = tx {
@@ -188,6 +187,7 @@ fn deliver(
     )?;
     let seq = c.last_insert_rowid();
     if data["sender"].is_null() {
+        cockpit::mention(c, agent, body)?;
         c.execute(
             "UPDATE inbox SET state='pending' WHERE agent=? AND state='held'",
             [agent],
@@ -473,13 +473,42 @@ fn run() -> Result<Value> {
         "job" => jobs::cli(rest),
         "context" => runtime::context(rest),
         "shell" => runtime::shell(rest),
-        "mcp" => hub::cli(rest),
+        "login" => {
+            let [name] = rest else {
+                return Err("usage: ply login claude|codex|agy".into());
+            };
+            match name.as_str() {
+                "agy" => provider::login_agy()?,
+                "claude" | "codex" => {
+                    let provider = if name == "claude" {
+                        "anthropic"
+                    } else {
+                        "openai-codex"
+                    };
+                    if !std::process::Command::new("omp")
+                        .args(["login", provider])
+                        .status()?
+                        .success()
+                    {
+                        return Err(format!("{name} login did not complete").into());
+                    }
+                }
+                _ => return Err("usage: ply login claude|codex|agy".into()),
+            }
+            db()?.execute("DELETE FROM settings WHERE key='catalog'", [])?;
+            rpc(&json!({"op":"refresh-usage"}))
+        }
+        "mcp" => hub::cli(rest, rpc),
         "display" => display(rest),
         "import" => {
             if !home().join("sessions.db").exists() {
                 init()?;
             }
-            import::run(rest)
+            let mut answer = import::run(rest)?;
+            if let Some(Value::String(id)) = answer.get_mut("id") {
+                id.truncate(agents::address(&db()?, id)?.len());
+            }
+            Ok(answer)
         }
         _ => {
             let mut q = json!({"op":op,"args":rest,"caller":env::var("PLYWAKE_AGENT").ok(),"cwd":env::current_dir()?});
@@ -497,7 +526,34 @@ fn run() -> Result<Value> {
             ) {
                 q["key"] = id().into();
             }
-            rpc(&q)
+            let mut answer = rpc(&q)?;
+            if matches!(
+                op.as_str(),
+                "list"
+                    | "tree"
+                    | "show"
+                    | "search"
+                    | "spawn"
+                    | "fork"
+                    | "send"
+                    | "watch"
+                    | "stop"
+                    | "resume"
+            ) {
+                let c = db()?;
+                for row in match &mut answer {
+                    Value::Array(rows) => rows.as_mut_slice(),
+                    row => std::slice::from_mut(row),
+                } {
+                    for key in ["id", "parent", "creator", "watching", "stopping"] {
+                        if let Some(Value::String(id)) = row.get_mut(key) {
+                            let len = agents::address(&c, id)?.len();
+                            id.truncate(len);
+                        }
+                    }
+                }
+            }
+            Ok(answer)
         }
     }
 }

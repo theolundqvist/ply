@@ -1,5 +1,6 @@
 [package]
 name = "plywake"
+default-run = "plywake"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -10,6 +11,8 @@ plugins = ["dep:plywake-plugin"]
 
 [dependencies]
 base64 = "0.22"
+curl = { version = "0.4.51", default-features = false }
+url = "2.5"
 jsonc-parser = { version = "0.34", features = ["serde"] }
 libc = "0.2"
 plywake-plugin = { path = "plugin-sdk", optional = true }

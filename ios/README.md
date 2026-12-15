@@ -8,7 +8,7 @@ On a Mac with Xcode, Python 3 and [XcodeGen](https://github.com/yonaskolb/XcodeG
 
 ```sh
 cd ios
-python3 configure.py scape-agent
+python3 configure.py my-linux-host
 open Plywake.xcodeproj
 ```
 

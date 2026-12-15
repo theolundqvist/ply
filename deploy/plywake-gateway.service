@@ -4,10 +4,10 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-WorkingDirectory=/root/dev
-Environment=HOME=/root XDG_CONFIG_HOME=/root/.config PI_CONFIG_DIR=.config/omp
-Environment=PATH=/root/.local/bin:/root/.bun/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/root/.local/bin/omp auth-gateway serve --bind=127.0.0.1:46387
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+ExecCondition=/bin/sh -c 'command -v omp >/dev/null'
+ExecStart=/usr/bin/env omp auth-gateway serve --bind=127.0.0.1:46387
 Restart=on-failure
 RestartSec=5s
 UMask=0077

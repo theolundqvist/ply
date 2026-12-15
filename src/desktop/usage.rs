@@ -62,7 +62,7 @@ fn provider_model(model: &str) -> Option<(&str, &str)> {
     let (provider, id) = route(model).split_once('/')?;
     Some((
         match provider {
-            "agy2" => "antigravity-cli",
+            p if crate::registry::agy_profile(p) => "antigravity-cli",
             _ => provider,
         },
         id,
@@ -257,7 +257,22 @@ impl Imported {
                 )?.query_row([id], |r| r.get(0))?;
                 Some(serde_json::from_str(&raw)?)
             } else {
-                super::agy_usage::imported(&self.external, v.before.unwrap_or(i64::MAX))?
+                let (profile, native): (Option<String>, bool) = if v.before.is_some() {
+                    db.prepare_cached(
+                        "SELECT json_extract(data,'$.profile'),body<>'' FROM events WHERE agent=?1
+                         AND kind='session' AND key IS NULL AND body IN (?2,'')
+                         AND json_extract(data,'$.imported')=1 ORDER BY seq LIMIT 1",
+                    )?
+                    .query_row((id, &self.external), |r| Ok((r.get(0)?, r.get(1)?)))?
+                } else {
+                    (None, false)
+                };
+                super::agy_usage::imported(
+                    &self.external,
+                    v.before.unwrap_or(i64::MAX),
+                    profile.as_deref(),
+                    native,
+                )?
             };
             if let Some(usage) = usage {
                 let models = usage["by_model"]
@@ -406,7 +421,7 @@ impl Usage {
                         CASE WHEN ?2='agy' THEN (SELECT time FROM events WHERE key='i:'||?1||':agy:usage'
                          AND agent=?1 AND kind='import_usage') END,
                         CASE WHEN ?2='agy' THEN (SELECT time FROM events WHERE agent=?1 AND kind='session'
-                         AND key IS NULL AND body=?3 AND json_extract(data,'$.imported')=1 ORDER BY seq LIMIT 1) END,
+                         AND key IS NULL AND body IN (?3,'') AND json_extract(data,'$.imported')=1 ORDER BY seq LIMIT 1) END,
                         (SELECT json_extract(data,'$.usd') FROM events WHERE key='i:'||?1||':paseo:cost'
                          AND agent=?1 AND kind='import_cost')",
                 )?.query_row((id, &imported.source, &imported.external), |r| Ok(Version {

@@ -25,6 +25,10 @@ The parent keeps working and gets notified when the review is done. You can also
 
 Ply supports a subset of tmux pane commands. Use `agent` instead of `tmux` and agent IDs instead of pane numbers. `self` means the calling agent. Find sessions with `agent tree`, `agent list --all` or `agent search`.
 
+Agent addresses are eight hex characters, or longer when needed to distinguish older sessions. Full IDs still work. `/clear` replaces the current chat with an empty pane in the same position. **⌘Z** reopens the closed chat.
+
+Linking a GitHub pull request or a PR Cockpit URL in a message, or running `pr-cockpit listen owner/repo#42`, subscribes that session to close and merge notices when PR Cockpit is running on the host.
+
 ```bash
 agent break-pane -s ID -n Tests   # Move one session into a new tab
 agent new-window -n Notes         # Open a blank tab
@@ -159,7 +163,7 @@ Run `agent states` on the host for a JSON snapshot of the 50 most recently updat
 
 Each row has `state` (`working`, `done`, `waiting_user`, `waiting_other` or `erroring`), `reason` and the original `runtime` state. `done` means inactive, not necessarily successful: `reason: stopped` distinguishes interruptions and kills. Turn errors and active provider backoff count as `erroring`. A failed shell command alone doesn't. Recognizable waits like `job wait`, `sleep` and `pr-cockpit listen` count as `waiting_other` after 30 seconds if all foreground commands are waits. Long builds still count as work.
 
-For completed turns, the observer asks Jev through the OMP gateway about the final assistant reply (first and last 2,048 characters for long replies). It sends no separate prompt, command history or tool results. Only reply hashes and labels are cached in `state-cache.db`. Use `--local` to skip network requests and use cached labels or keyword rules. If Jev fails, the observer falls back to those rules for the rest of the snapshot. See [evaluation notes](docs/session-state.md).
+**Settings → Waiting for you (Jev)** is off by default. When enabled, the observer sends Jev the final reply (first and last 2,048 characters for long replies) through the OMP gateway. Only reply hashes and labels are cached. `agent states --local` skips network requests. This setting is separate from Auto effort.
 
 ## Desktop
 
@@ -236,15 +240,18 @@ Tracking starts with the updated host. `~/.plywake/costs.db` stores timestamps, 
 
 ## Running it
 
-On Linux you’ll need Rust, Bash, SQLite with FTS5 and `/usr/bin/fish` for interactive terminals. Agents run as the user who starts the server, without asking before running commands.
+The session host runs Linux. Install current stable Rust, Git, Bash, curl, pkg-config, SQLite with FTS5 and the SQLite and libcurl development packages. On Debian or Ubuntu:
 
 ```sh
-cargo build --locked --release
-export PATH="$PWD/target/release:$PATH"
-plywake serve
+sudo apt install build-essential git curl pkg-config sqlite3 libsqlite3-dev libcurl4-openssl-dev
+git clone https://github.com/theolundqvist/plywake.git
+cd plywake
+./deploy/install-linux.sh
 ```
 
-Claude and Codex use the [OMP auth gateway](deploy/plywake-gateway.service). Antigravity runs through the official `agy` harness. See the [server service file](deploy/plywake.service) for the environment I use.
+Use **⌘K → Add account** or `ply login claude`, `ply login codex`, `ply login agy` on the host. Claude and Codex use the [OMP auth gateway](deploy/plywake-gateway.service) (`omp`); Antigravity uses the official `agy` CLI. Install the CLI for the providers you want. New Neon sessions pick an account with at least 20% quota left when possible, then stick to it until exhausted.
+
+`ply mcp` lists services. `ply mcp SERVICE TOOL --help` shows arguments. Ply includes its own Rust hub for stdio and Streamable HTTP. Add servers under `mcpServers` in `~/.config/plywake/mcp.json`. `ply-mcp` exposes the same hub to other MCP clients over stdio. Individual tools can have their own dependencies. Agents and configured commands run as your host user without a sandbox.
 
 With the default `~/.plywake` home, reconnecting from the desktop asks systemd to start `plywake.service` if its socket is missing or refuses connections. It uses the user service (system service for root), never restarts a running daemon, and leaves custom `PLYWAKE_HOME` instances alone. Close the desktop before stopping the service for maintenance.
 
@@ -252,11 +259,11 @@ If an import holds SQLite’s write lock, running turns wait to save their resul
 
 For a local Linux desktop, run `cargo run --locked --manifest-path ui/Cargo.toml` in another shell with `plywake` on `PATH`.
 
-On macOS, set up the SSH alias `scape-agent` so `ssh scape-agent plywake agent list` works without a password prompt. Then run:
+On macOS, install the Xcode command line tools and rustup. In a clone of this repo, replace `my-linux-host` with your own SSH alias or `user@host`. The installer checks passwordless SSH before saving the host.
 
 ```sh
 rustup toolchain install 1.100.1 --profile minimal
-./deploy/install-updates.sh
+./deploy/install-updates.sh --host my-linux-host
 ```
 
 This installs Ply at `~/Applications/Plywake.app` and builds updates from `main`. Choose **Restart Ply** from ⌘K to switch to the latest build.

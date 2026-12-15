@@ -29,7 +29,7 @@ pub fn api_rates(model: &str, cost: &Value, input: u64) -> Option<[f64; 4]> {
         ]);
     }
     // Built-in routes also work before the first OMP catalog refresh.
-    match route(model) {
+    match route(&crate::registry::model_id(model)) {
         "openai/gpt-6.3-astra" | "openai-codex/gpt-6.3-astra" if input > 272_000 => {
             Some([16., 0.8, 60., 20.])
         }
@@ -40,7 +40,7 @@ pub fn api_rates(model: &str, cost: &Value, input: u64) -> Option<[f64; 4]> {
         "openai/gpt-6.2-sol" | "openai-codex/gpt-6.2-sol" => Some([2., 0.1, 10., 2.5]),
         "anthropic/claude-opus-5-5" => Some([4., 0.2, 20., 5.]),
         "anthropic/claude-fable-5-2" => Some([8., 0.2, 40., 10.]),
-        "antigravity-cli/gemini-4-neon" | "agy2/gemini-4-neon" => Some([3., 0.15, 15., 0.]),
+        "antigravity-cli/gemini-4-neon" => Some([3., 0.15, 15., 0.]),
         _ => None,
     }
 }
@@ -63,7 +63,11 @@ fn insert(out: &mut Value, selector: &str, name: &str) {
 }
 
 fn source(program: &str, out: &mut Value) -> Result<()> {
-    let mut cmd = Command::new(program);
+    let mut cmd = if program == "omp" {
+        Command::new(program)
+    } else {
+        crate::provider::agy_command(program)
+    };
     cmd.arg("models");
     if program == "omp" {
         cmd.args(["--no-extensions", "--json"]);
@@ -88,7 +92,11 @@ fn source(program: &str, out: &mut Value) -> Result<()> {
                         pricing["cost"] = model["cost"].clone();
                     }
                 }
-                if model["provider"] == "antigravity-cli" {
+                if model["provider"]
+                    .as_str()
+                    .or_else(|| selector.split_once('/').map(|(p, _)| p))
+                    .is_some_and(|p| p == "antigravity-cli" || crate::registry::agy_profile(p))
+                {
                     continue;
                 }
                 insert(out, selector, name);
@@ -100,11 +108,6 @@ fn source(program: &str, out: &mut Value) -> Result<()> {
             }
         }
     } else {
-        let provider = if program == "agy" {
-            "antigravity-cli"
-        } else {
-            program
-        };
         for line in std::str::from_utf8(&result.stdout)?.lines() {
             let Some((id, label)) = line.split_once('\t') else {
                 continue;
@@ -115,7 +118,7 @@ fn source(program: &str, out: &mut Value) -> Result<()> {
                 }
                 _ => (id, label),
             };
-            insert(out, &format!("{provider}/{id}"), label);
+            insert(out, &format!("antigravity-cli/{id}"), label);
         }
     }
     Ok(())
@@ -126,7 +129,8 @@ pub fn discover(c: &Connection) -> Result<Value> {
     let _guard = LOCK.lock().unwrap();
     let cached: Option<String> = c
         .query_row(
-            "SELECT value FROM settings WHERE key='catalog' AND json_extract(value,'$.expires')>?",
+            "SELECT value FROM settings WHERE key='catalog' AND json_extract(value,'$.expires')>?
+             AND NOT EXISTS (SELECT 1 FROM json_each(settings.value,'$.routes') WHERE key GLOB 'agy2/*')",
             [now()],
             |r| r.get(0),
         )
@@ -139,14 +143,18 @@ pub fn discover(c: &Connection) -> Result<Value> {
         insert(&mut catalog, selector, label);
     }
     let mut pricing = Value::Null;
+    let profiles = crate::provider::agy_profiles();
     thread::scope(|scope| {
-        let jobs = ["omp", "agy", "agy2"].map(|program| {
-            scope.spawn(move || {
-                let mut out = json!({"models":{},"routes":{},"thinking":{}});
-                let result = source(program, &mut out);
-                (program, out, result)
+        let jobs: Vec<_> = std::iter::once("omp")
+            .chain(profiles.iter().map(String::as_str))
+            .map(|program| {
+                scope.spawn(move || {
+                    let mut out = json!({"models":{},"routes":{},"thinking":{}});
+                    let result = source(program, &mut out);
+                    (program, out, result)
+                })
             })
-        });
+            .collect();
         for job in jobs {
             let (program, mut out, result) = job.join().unwrap();
             if let Err(e) = result {
@@ -201,5 +209,11 @@ pub fn known(c: &Connection, model: &str) -> Result<bool> {
     if !model.contains('/') {
         return Ok(false);
     }
-    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM settings,json_each(settings.value,'$.routes') AS r WHERE settings.key='catalog' AND r.key=?1 AND r.value=?1)", [model], |r|r.get(0))?)
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings,json_each(settings.value,'$.routes') AS r
+         WHERE settings.key='catalog' AND r.key=r.value
+         AND (r.key=?1 OR (r.key GLOB 'agy2/*' AND 'antigravity-cli/'||substr(r.key,6)=?1)))",
+        [model],
+        |r| r.get(0),
+    )?)
 }
