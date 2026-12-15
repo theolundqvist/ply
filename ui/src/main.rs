@@ -126,7 +126,6 @@ struct Pane {
     scroll: ScrollHandle,
     last_reply: Option<String>,
     parent: bool,
-    cwd: String,
     term: Option<terminal::Terminal>,
     started: Option<u64>,
     interrupt_scroll: bool,
@@ -261,14 +260,23 @@ fn at(r: Rect) -> Div {
 }
 #[derive(Clone, PartialEq)]
 struct Tab {
+    cwd: String,
     title: SharedString,
     tree: Layout,
     focus: usize,
     zoom: bool,
 }
 impl Tab {
-    fn new(title: &'static str, focus: usize) -> Self {
+    fn directory(&self) -> &std::path::Path {
+        std::path::Path::new(&self.cwd)
+    }
+    fn accepts_session(&self, cwd: Option<&str>) -> bool {
+        matches!(self.tree, Layout::Pane(_))
+            || cwd.is_some_and(|path| std::path::Path::new(path) == self.directory())
+    }
+    fn new(title: &'static str, focus: usize, cwd: String) -> Self {
         Self {
+            cwd,
             title: title.into(),
             tree: Layout::Pane(focus),
             focus,
@@ -348,13 +356,13 @@ impl Preview {
             crons: Value::Null,
             usage: Value::Null,
             panes: BTreeMap::from([(0, primary)]),
-            settings,
             jobs: Value::Null,
             pr_states: Value::Null,
             pr_refresh: None,
             moving: None,
             next: 1,
-            tabs: vec![Tab::new("Workspace", 0)],
+            tabs: vec![Tab::new("Workspace", 0, settings.folder.clone())],
+            settings,
             current: 0,
             leader: false,
             rename: None,
@@ -409,6 +417,20 @@ impl Preview {
         let id = self.next;
         self.next += 1;
         self.panes.insert(id, Pane::new(&self.settings, cx));
+        id
+    }
+    fn new_tab(&mut self, title: &'static str, cwd: String, cx: &mut App) -> usize {
+        let id = self.new_pane(cx);
+        self.tabs.push(Tab::new(title, id, cwd));
+        self.select(self.tabs.len() - 1);
+        id
+    }
+    fn split_pane(&mut self, right: bool, cx: &mut App) -> usize {
+        let id = self.new_pane(cx);
+        let tab = &mut self.tabs[self.current];
+        tab.tree.split(tab.focus, id, right);
+        tab.zoom = false;
+        tab.focus = id;
         id
     }
     fn select(&mut self, i: usize) {
@@ -618,6 +640,8 @@ impl Preview {
             .bg(rgb(0x222222))
             .text_size(unit(13.))
             .text_color(rgb(DIM));
+        let current = self.tabs[self.current].directory();
+        let mixed = self.tabs.iter().any(|tab| tab.directory() != current);
         for (i, t) in self.tabs.iter().enumerate() {
             let active = i == self.current;
             if active && let Some(input) = &self.rename {
@@ -631,12 +655,11 @@ impl Preview {
                 );
                 continue;
             }
-            let label = format!(
-                "{}   {}{}",
-                i + 1,
-                t.title,
-                if t.zoom { " · zoom" } else { "" }
-            );
+            let title = if t.zoom {
+                format!("{} · zoom", t.title).into()
+            } else {
+                t.title.clone()
+            };
             bar = bar.child(
                 div()
                     .id(("tab", i))
@@ -651,7 +674,7 @@ impl Preview {
                             .border_color(rgb(accent))
                     })
                     .when(!active, |d| {
-                        d.when(self.moving.is_some(), |d| {
+                        d.when(self.moving.is_some() && t.directory() == current, |d| {
                             d.hover(|d| d.bg(rgb(RULE)).text_color(rgb(accent)))
                         })
                         .on_mouse_up(
@@ -665,7 +688,12 @@ impl Preview {
                             }),
                         )
                     })
-                    .child(label)
+                    .flex()
+                    .items_center()
+                    .gap(unit(if mixed { 5. } else { 10. }))
+                    .child((i + 1).to_string())
+                    .when(mixed, |d| d.child(self.settings.project_tile(&t.cwd, 16.)))
+                    .child(title)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.apply_name(cx);
                         if this.current == i {
@@ -715,7 +743,13 @@ impl Preview {
                     .on_click(cx.listener(|v, _, _, cx| v.restart(cx))),
             );
         }
-        for page in [Page::Sessions, Page::Subagents, Page::Crons, Page::Commands] {
+        for page in [
+            Page::Projects,
+            Page::Sessions,
+            Page::Subagents,
+            Page::Crons,
+            Page::Commands,
+        ] {
             let name = if page == Page::Commands {
                 "⌘K"
             } else {

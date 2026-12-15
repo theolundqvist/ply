@@ -134,6 +134,7 @@ printf '{"agentId":"old-id","status":"queued"}'
     let pending = host.request(&ack);
     assert_eq!(pending["ok"]["moved"].as_array().unwrap().len(), 1);
     assert_eq!(pending["ok"]["moved"][0]["agent"], second);
+    assert_eq!(pending["ok"]["moved"][0]["cwd"], json!(host.dir));
     let messages = |id: &str| {
         db.prepare("SELECT body FROM events WHERE agent=? AND kind='user'")
             .unwrap()
@@ -189,6 +190,19 @@ printf '{"agentId":"old-id","status":"queued"}'
             .count(),
         2
     );
+}
+
+#[test]
+fn desktop_opens_and_forks_in_the_session_project() {
+    let host = Host::new("project");
+    let project = host.dir.join("separate project");
+    fs::create_dir(&project).unwrap();
+    let session = host.request(&json!({"op":"spawn","key":"project-agent","cwd":project,"args":["--title","Test project"]}));
+    let id = session["ok"]["id"].as_str().unwrap();
+    let sessions = host.request(&json!({"op":"sessions","query":"Test project"}));
+    assert_eq!(sessions["ok"]["rows"][0]["cwd"], json!(project));
+    let fork = host.request(&json!({"op":"fork","key":"project-fork","args":[id]}));
+    assert_eq!(fork["ok"]["cwd"], json!(project));
 }
 
 #[test]

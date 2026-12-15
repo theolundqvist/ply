@@ -149,6 +149,27 @@ impl Attachment {
         .detach();
     }
 
+    // Store a small, self-contained PNG rather than a reference to the clipboard file.
+    pub(super) fn icon_png(&self, renderer: SvgRenderer) -> Option<Vec<u8>> {
+        let svg = Path::new(&self.name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+            .then_some(renderer);
+        let preview = self.source.preview(svg)?;
+        let size = preview.size(0);
+        let mut pixels = preview.as_bytes(0)?.to_vec();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let image = image::RgbaImage::from_raw(size.width.into(), size.height.into(), pixels)?;
+        let mut png = Vec::new();
+        DynamicImage::ImageRgba8(image)
+            .thumbnail(64, 64)
+            .write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))
+            .ok()?;
+        Some(png)
+    }
+
     pub fn thumbnail(&self) -> impl IntoElement + use<> {
         let frame = div()
             .w(unit(56.))

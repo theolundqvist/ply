@@ -130,7 +130,6 @@ impl Pane {
         Self {
             term: None,
             parent: false,
-            cwd: settings.folder.clone(),
             last_reply: None,
             started: None,
             interrupt_scroll: false,
@@ -334,10 +333,12 @@ impl Preview {
                     return;
                 }
                 if id == FORK {
-                    let pane = self.new_pane(cx);
+                    let cwd = data["cwd"]
+                        .as_str()
+                        .unwrap_or(&self.tabs[self.current].cwd)
+                        .to_owned();
+                    let pane = self.new_tab("Fork", cwd, cx);
                     self.panes.get_mut(&pane).unwrap().agent = s(&data["id"]).into();
-                    self.tabs.push(Tab::new("Fork", pane));
-                    self.select(self.tabs.len() - 1);
                     self.refocus_needed = true;
                     self.poll();
                     return;
@@ -388,6 +389,7 @@ impl Preview {
                         p.agent = s(&row["id"]).into();
                     }
                 }
+                let mut directories = BTreeMap::new();
                 for (&id, p) in &mut self.panes {
                     if p.agent.is_empty() {
                         continue;
@@ -400,9 +402,17 @@ impl Preview {
                         p.started = row["started"].as_u64();
                         p.activity = s(&row["activity"]).into();
                         p.parent = row["parent"].is_string();
-                        p.cwd = s(&row["cwd"]).into();
+                        if let Some(cwd) = row["cwd"].as_str() {
+                            directories.insert(id, cwd);
+                        }
                     }
                     p.snapshot(id, data, cx);
+                }
+                let count = self.tabs.len();
+                workspace::separate_projects(&mut self.tabs, &directories);
+                if self.tabs.len() != count {
+                    self.moving = None;
+                    self.drag = None;
                 }
                 if data["events"].as_object().is_some_and(|events| {
                     events.values().any(|batch| {
@@ -449,7 +459,7 @@ impl Preview {
             }
         };
         let q = if p.agent.is_empty() {
-            json!({"op":"spawn","key":key,"cwd":p.cwd,"args":["-m",p.model,"-e",p.effort,"--",message]})
+            json!({"op":"spawn","key":key,"cwd":self.tabs[self.current].cwd,"args":["-m",p.model,"-e",p.effort,"--",message]})
         } else {
             json!({"op":"send","key":key,"args":[p.agent,"--steer","--",message]})
         };
@@ -584,16 +594,7 @@ impl Preview {
     }
     pub fn focus_existing(&mut self, id: usize) {
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            let mut rects = vec![];
-            t.tree.arrange(
-                Rect {
-                    min: [0.; 2],
-                    max: [1.; 2],
-                },
-                &mut rects,
-                &mut vec![],
-            );
-            if rects.iter().any(|p| p.0 == id) {
+            if t.tree.contains(id) {
                 t.focus = id;
                 self.select(i);
                 break;
@@ -604,23 +605,29 @@ impl Preview {
         if let Some((&id, _)) = self.panes.iter().find(|(_, p)| p.agent == agent) {
             self.focus_existing(id);
         } else {
-            let focus = self.tabs[self.current].focus;
-            let reuse = self.panes[&focus].blank(cx);
-            let id = if reuse { focus } else { self.new_pane(cx) };
+            let row = rows(&self.session_results["rows"])
+                .iter()
+                .chain(rows(&self.sessions))
+                .find(|r| r["id"] == agent);
+            let title = row.map(|r| s(&r["title"]).to_owned());
+            let tab = &self.tabs[self.current];
+            let cwd = row.and_then(|r| r["cwd"].as_str());
+            let reuse = self.panes[&tab.focus].blank(cx) && tab.accepts_session(cwd);
+            let cwd = cwd.unwrap_or(&tab.cwd).to_owned();
+            let id = if reuse {
+                let tab = &mut self.tabs[self.current];
+                tab.cwd = cwd;
+                tab.focus
+            } else {
+                self.new_tab("New session", cwd, cx)
+            };
             self.panes.get_mut(&id).unwrap().agent = agent.into();
-            if !reuse {
-                self.tabs.push(Tab::new("New session", id));
-                self.select(self.tabs.len() - 1);
-            }
             let t = &mut self.tabs[self.current];
             if matches!(t.tree, Layout::Pane(_))
                 && t.title == "New session"
-                && let Some(row) = rows(&self.session_results["rows"])
-                    .iter()
-                    .chain(rows(&self.sessions))
-                    .find(|r| r["id"] == agent)
+                && let Some(title) = title
             {
-                t.title = s(&row["title"]).to_owned().into();
+                t.title = title.into();
             }
             self.poll();
         }

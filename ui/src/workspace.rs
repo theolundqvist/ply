@@ -115,13 +115,13 @@ pub struct Closed {
     pane: View,
 }
 impl View {
-    fn capture(p: &Pane, cx: &App) -> Self {
+    fn capture(p: &Pane, cwd: &str, cx: &App) -> Self {
         let input = p.input.read(cx);
         Self {
             agent: p.agent.clone(),
             model: p.model.clone(),
             effort: p.effort.clone(),
-            cwd: p.cwd.clone(),
+            cwd: cwd.to_owned(),
             job: p.term.as_ref().map(|t| t.job.clone()),
             owned: p.term.as_ref().is_some_and(|t| t.owned),
             draft: input.value().into(),
@@ -148,7 +148,6 @@ impl View {
         p.agent = self.agent;
         p.model = self.model;
         p.effort = self.effort;
-        p.cwd = self.cwd;
         p.restore_offset = self.offset;
         p.history.restore = self.anchor;
         p.following = self.offset.is_none() && self.anchor.is_none();
@@ -186,6 +185,52 @@ impl View {
         Ok(p)
     }
 }
+// A server snapshot can supply an agent's directory after it has already opened.
+// Keep the focused group in place and preserve each group's original split layout.
+pub(super) fn separate_projects(tabs: &mut Vec<Tab>, directories: &BTreeMap<usize, &str>) {
+    let mut ids = Vec::new();
+    let mut extra = Vec::new();
+    for tab in tabs.iter_mut() {
+        ids.clear();
+        tab.tree.order(&mut ids);
+        let dir =
+            |id: &usize| std::path::Path::new(directories.get(id).copied().unwrap_or(&tab.cwd));
+        let current = dir(&tab.focus);
+        if ids.iter().any(|id| dir(id) != current) {
+            let mut other = BTreeMap::new();
+            for &id in &ids {
+                if dir(&id) != current {
+                    other.entry(dir(&id)).or_insert(id);
+                }
+            }
+            for (path, focus) in other {
+                let mut split = tab.clone();
+                split.focus = focus;
+                split.zoom = false;
+                split.cwd = path.to_string_lossy().into_owned();
+                for &id in &ids {
+                    if dir(&id) != path {
+                        split.tree.close(id);
+                    }
+                }
+                extra.push(split);
+            }
+            for &id in &ids {
+                if dir(&id) != current {
+                    tab.tree.close(id);
+                }
+            }
+            tab.zoom &= matches!(tab.tree, Layout::Split { .. });
+        }
+        if let Some(&path) = directories.get(&tab.focus)
+            && tab.cwd != path
+        {
+            tab.cwd = path.into();
+        }
+    }
+    tabs.extend(extra);
+}
+
 impl Preview {
     pub fn close_pane(&mut self, id: usize, detach: bool, cx: &mut Context<Self>) {
         let p = self.panes.get_mut(&id).unwrap();
@@ -236,13 +281,13 @@ impl Preview {
             self.closed.push(Closed {
                 tab: tab.clone(),
                 index,
-                pane: View::capture(p, cx),
+                pane: View::capture(p, &tab.cwd, cx),
             });
         }
         self.panes.remove(&id);
         if ids.len() == 1 && self.tabs.len() == 1 {
             let next = self.new_pane(cx);
-            self.tabs[0] = Tab::new("New tab", next);
+            self.tabs[0] = Tab::new("New tab", next, self.tabs[0].cwd.clone());
         } else {
             self.remove_from_tab(index, id, &ids);
             if ids.len() == 1 {
@@ -293,10 +338,25 @@ impl Preview {
             let i = index.min(self.tabs.len());
             self.tabs.insert(i, tab);
             self.select(i);
-        } else if let Some(i) = self.tabs.iter().position(|t| t.tree == remaining) {
+        } else if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.tree == remaining && t.directory() == tab.directory())
+        {
             self.tabs[i].tree = tab.tree;
             self.tabs[i].zoom = tab.zoom;
             self.tabs[i].focus = id;
+            self.select(i);
+        } else if self.tabs[self.current].directory() != tab.directory() {
+            let i = index.min(self.tabs.len());
+            self.tabs.insert(
+                i,
+                Tab {
+                    tree: Layout::Pane(id),
+                    zoom: false,
+                    ..tab
+                },
+            );
             self.select(i);
         } else {
             let t = &mut self.tabs[self.current];
@@ -317,6 +377,12 @@ impl Preview {
                 return Err(io::Error::other("Invalid tab focus"));
             }
             tabs.push(Tab {
+                cwd: snap
+                    .panes
+                    .get(&focus)
+                    .ok_or_else(|| io::Error::other("Missing focused pane"))?
+                    .cwd
+                    .clone(),
                 title: title.into(),
                 tree,
                 focus,
@@ -330,6 +396,13 @@ impl Preview {
         {
             return Err(io::Error::other("Invalid workspace layout"));
         }
+        // Older desktops allowed multiple working directories in one tab.
+        let directories = snap
+            .panes
+            .iter()
+            .map(|(&id, view)| (id, view.cwd.as_str()))
+            .collect();
+        separate_projects(&mut tabs, &directories);
         let mut panes = BTreeMap::new();
         for (id, view) in snap.panes {
             panes.insert(id, view.open(&self.settings, cx)?);
@@ -346,7 +419,11 @@ impl Preview {
                 pane.input = draft.clone();
                 panes.insert(self.next, pane);
                 current = tabs.len();
-                tabs.push(Tab::new("Draft", self.next));
+                tabs.push(Tab::new(
+                    "Draft",
+                    self.next,
+                    self.tabs[self.current].cwd.clone(),
+                ));
                 self.next += 1;
             }
         }
@@ -374,6 +451,16 @@ impl Preview {
         }) {
             return;
         }
+        // Keep the wire format readable by older desktops.
+        let mut panes = BTreeMap::new();
+        let mut ids = Vec::new();
+        for tab in &self.tabs {
+            ids.clear();
+            tab.tree.order(&mut ids);
+            for &id in &ids {
+                panes.insert(id, View::capture(&self.panes[&id], &tab.cwd, cx));
+            }
+        }
         let state = serde_json::to_string(&Workspace {
             tabs: self
                 .tabs
@@ -381,11 +468,7 @@ impl Preview {
                 .map(|t| (t.title.to_string(), t.tree.clone(), t.focus, t.zoom))
                 .collect(),
             current: self.current,
-            panes: self
-                .panes
-                .iter()
-                .map(|(&id, p)| (id, View::capture(p, cx)))
-                .collect(),
+            panes,
         })
         .unwrap();
         if state == self.workspace.last {
@@ -595,5 +678,54 @@ impl Preview {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeMap, Layout, Tab, separate_projects};
+
+    #[test]
+    fn mixed_workspace_keeps_focus_and_groups_each_directory_once() {
+        let mut tab = Tab::new("Review", 3, "/code/scape".into());
+        tab.tree = Layout::grid(&[1, 2, 3, 4], 2);
+        tab.zoom = true;
+        let mut tabs = vec![tab, Tab::new("Other", 5, "/code/other".into())];
+        let dirs = BTreeMap::from([
+            (1, "/code/plywake"),
+            (2, "/code/scape"),
+            (3, "/code/scape/"),
+            (4, "/code/plywake"),
+        ]);
+        separate_projects(&mut tabs, &dirs);
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[0].focus, 3);
+        assert!(tabs[0].zoom);
+        assert_eq!(tabs[1].focus, 5);
+        assert_eq!(tabs[2].cwd, "/code/plywake");
+        assert!(!tabs[2].zoom);
+        let mut ids = Vec::new();
+        for tab in &tabs {
+            tab.tree.order(&mut ids);
+        }
+        assert_eq!(ids, [2, 3, 5, 1, 4]);
+        let before = tabs.clone();
+        separate_projects(&mut tabs, &dirs);
+        assert!(tabs == before);
+    }
+
+    #[test]
+    fn late_session_directory_does_not_redirect_sibling_drafts() {
+        let mut tab = Tab::new("New session", 0, "/code/scape".into());
+        assert!(tab.accepts_session(Some("/code/plywake")));
+        tab.tree.split(0, 1, true);
+        assert!(!tab.accepts_session(None));
+        assert!(!tab.accepts_session(Some("/code/plywake")));
+        assert!(tab.accepts_session(Some("/code/scape/")));
+        let mut tabs = vec![tab];
+        separate_projects(&mut tabs, &BTreeMap::from([(0, "/code/plywake")]));
+        assert_eq!(tabs[0].cwd, "/code/plywake");
+        assert_eq!(tabs[1].cwd, "/code/scape");
+        assert_eq!(tabs[1].focus, 1);
     }
 }

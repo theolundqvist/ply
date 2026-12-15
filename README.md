@@ -25,7 +25,11 @@ The parent keeps working and gets notified when the review is done. You can also
 
 ## Desktop
 
-Press **⌘K** to find any command or setting, or type `/` in an empty composer.
+Press **⌘K** to find any command, setting or project, or type `/` in an empty composer.
+
+Each tab has one working directory. **⌘T** inherits the active tab’s directory, and **⌘N** starts a separate agent there. To switch, press **⌘K** and type the project name. If any pane already has a session or terminal, Plywake opens another tab instead of moving it.
+
+Choose **Add project** in **⌘K** to save a host directory and name. Paste a logo, type a symbol or press Enter to use the first letter. When tabs span multiple projects, the icons appear between the tab numbers and titles. Use **Projects** or `/project` to edit or forget a preset.
 
 ![Finding terminal commands with ⌘K](docs/images/commands.png)
 

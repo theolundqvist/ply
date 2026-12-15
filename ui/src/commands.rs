@@ -14,6 +14,10 @@ pub enum Page {
     DefaultModel,
     DefaultEffort,
     Folder,
+    Projects,
+    ProjectPath,
+    ProjectName,
+    ProjectIcon,
     Font,
     LineSpacing,
     Colours,
@@ -62,6 +66,10 @@ impl Page {
             DefaultModel => "Default model",
             DefaultEffort => "Default effort",
             Folder => "Working directory",
+            Projects => "Projects",
+            ProjectPath => "Project directory",
+            ProjectName => "Project name",
+            ProjectIcon => "Project icon (optional)",
             Font => "Font size",
             LineSpacing => "Line spacing",
             Colours => "Colours",
@@ -84,7 +92,15 @@ impl Page {
         matches!(self, Self::Subagents | Self::Crons | Self::SessionUsage)
     }
     pub fn editing(self) -> bool {
-        matches!(self, Self::Folder | Self::Title | Self::EditAccount)
+        matches!(
+            self,
+            Self::Folder
+                | Self::ProjectPath
+                | Self::ProjectName
+                | Self::ProjectIcon
+                | Self::Title
+                | Self::EditAccount
+        )
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,6 +148,7 @@ pub struct Command {
 macro_rules! commands {($(($action:expr,$label:literal,$slash:literal,$keys:literal)),*$(,)?)=>{pub const COMMANDS:&[Command]=&[$(Command{action:$action,label:$label,slash:$slash,keys:$keys}),*];}}
 commands![
     (New, "New session in a tab", "new", "⌘T"),
+    (Show(Projects), "Switch project", "project", ""),
     (Show(Sessions), "Open session", "sessions", ""),
     (Terminal, "Open terminal", "terminal", "⌘⇧T"),
     (DetachTerminal, "Detach terminal", "detach-terminal", ""),
@@ -215,6 +232,8 @@ pub struct Preferences {
     pub favorites: Vec<SharedString>,
     pub effort: String,
     pub folder: String,
+    #[serde(default)]
+    pub projects: BTreeMap<PathBuf, palette::projects::Project>,
     pub font: u16,
     #[serde(default = "default_spacing")]
     pub spacing: u16,
@@ -255,6 +274,7 @@ impl Preferences {
                 favorites: default_favorites(),
                 effort: "high".into(),
                 folder: "/root/dev".into(),
+                projects: BTreeMap::new(),
                 font: 18,
                 spacing: default_spacing(),
                 colours: Default::default(),
@@ -293,7 +313,14 @@ impl Preview {
             Copy => p.last_reply.is_some(),
             Send => p.pending.is_none() && !p.input.read(cx).value().trim().is_empty(),
             Balance | Stack | Columns | Swap(_) | Zoom | Show(Panes) => split,
-            Show(MoveTab) => split || self.tabs.len() > 1,
+            Show(MoveTab) => {
+                split
+                    || self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .any(|(i, tab)| i != self.current && tab.directory() == t.directory())
+            }
             Show(Resize) => split && !t.zoom,
             Direction(key, _) => neighbor(&self.rects, t.focus, key).is_some(),
             Close => split || self.tabs.len() > 1 || p.term.is_some(),
@@ -346,9 +373,7 @@ impl Preview {
                 self.paste(w, cx);
             }
             New => {
-                let id = self.new_pane(cx);
-                self.tabs.push(Tab::new("New session", id));
-                self.select(self.tabs.len() - 1);
+                self.new_tab("New session", self.tabs[self.current].cwd.clone(), cx);
             }
             Switch(prev) => {
                 let n = self.tabs.len();
@@ -356,11 +381,7 @@ impl Preview {
             }
             Rename => self.rename(cx),
             Split(right) => {
-                let id = self.new_pane(cx);
-                let t = &mut self.tabs[self.current];
-                t.tree.split(focus, id, right);
-                t.zoom = false;
-                t.focus = id;
+                self.split_pane(right, cx);
             }
             ZoomIn | ZoomOut | ResetZoom => {
                 let steps = match a {

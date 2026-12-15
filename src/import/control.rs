@@ -253,7 +253,7 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
     if state.job != "move" {
         status["moved"] = crate::agents::rows(
             db,
-            "SELECT m.agent,a.title,m.key FROM import_moves m JOIN agents a ON a.id=m.agent WHERE m.acked=0 ORDER BY m.rowid",
+            "SELECT m.agent,a.title,a.cwd,m.key FROM import_moves m JOIN agents a ON a.id=m.agent WHERE m.acked=0 ORDER BY m.rowid",
             [],
         )?;
     }

@@ -5,6 +5,7 @@ use live::{rows, s, usage};
 mod accounts;
 mod mcp;
 pub(super) mod models;
+pub(super) mod projects;
 mod typography;
 
 const PR_FILTERS: [&str; 6] = ["All", "Open", "Ready", "Merging", "Merged", "Closed"];
@@ -21,6 +22,7 @@ pub struct Palette {
     search: Option<Task<()>>,
     hits: Option<(usize, Value)>,
     slider: Option<typography::Slider>,
+    logo: Option<Result<projects::Logo, String>>,
     account: String,
     pr_filter: usize,
     breakdown: bool,
@@ -28,6 +30,7 @@ pub struct Palette {
 #[derive(Clone)]
 enum Pick {
     Run(Action),
+    Project(projects::ProjectAction),
     Session(String),
     Tab(usize),
     Pane(usize),
@@ -86,7 +89,7 @@ impl Preview {
         self.drag = None;
         let p = &self.panes[&self.tabs[self.current].focus];
         let initial = match page {
-            Folder => self.settings.folder.clone().into(),
+            Folder => self.tabs[self.current].cwd.clone().into(),
             Font => self.settings.font.to_string().into(),
             Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
             LineSpacing => format!("{:.2}", self.settings.spacing as f32 / 100.).into(),
@@ -135,6 +138,7 @@ impl Preview {
             search: None,
             hits: None,
             slider: typography::Slider::new(page),
+            logo: None,
             account: String::new(),
             pr_filter: 0,
             breakdown: false,
@@ -242,6 +246,9 @@ impl Preview {
                     out.push(row);
                 }
             }
+            Projects | ProjectPath | ProjectName | ProjectIcon => {
+                out = menu.project_entries(self, cx);
+            }
             Settings => {
                 for (label, value, sub) in [
                     ("Default model", model_name(&pref.model), DefaultModel),
@@ -250,7 +257,8 @@ impl Preview {
                         pref.effort.clone(),
                         DefaultEffort,
                     ),
-                    ("Working directory", pref.folder.clone(), Folder),
+                    ("Projects", pref.project_name(&t.cwd).to_owned(), Projects),
+                    ("Working directory", t.cwd.clone(), Folder),
                     (Font.title(), format!("{} px", pref.font), Font),
                     (Colours.title(), "Customise".into(), Colours),
                     (
@@ -310,12 +318,16 @@ impl Preview {
                 if !input.is_empty() && (page != Folder || input.starts_with('/')) {
                     out.push(Entry::new(
                         if page == Folder {
-                            "Save remote directory"
+                            "Use remote directory"
                         } else {
                             "Save session name"
                         },
                         "Enter",
-                        Pick::Choose(input.into()),
+                        if page == Folder {
+                            Pick::Project(projects::ProjectAction::Select(input.into()))
+                        } else {
+                            Pick::Choose(input.into())
+                        },
                     ));
                 }
             }
@@ -401,14 +413,17 @@ impl Preview {
             }
             Tabs | MoveTab => {
                 for (i, tab) in self.tabs.iter().enumerate() {
-                    if page == MoveTab && i == self.current {
+                    if page == MoveTab && (i == self.current || tab.directory() != t.directory()) {
                         continue;
                     }
-                    out.push(Entry::new(
-                        tab.title.to_string(),
-                        format!("Tab {}", i + 1),
-                        Pick::Tab(i),
-                    ));
+                    out.push(
+                        Entry::new(
+                            tab.title.to_string(),
+                            format!("Tab {}", i + 1),
+                            Pick::Tab(i),
+                        )
+                        .detail(pref.project_name(&tab.cwd)),
+                    );
                 }
                 if page == MoveTab && matches!(t.tree, Layout::Split { .. }) {
                     out.push(Entry::new("New tab", "", Pick::Tab(self.tabs.len())));
@@ -555,6 +570,7 @@ impl Preview {
             }
         }
         if page == Commands {
+            out.extend(self.project_choices());
             let mut settings = self.entries_for_settings();
             out.append(&mut settings);
         }
@@ -607,6 +623,7 @@ impl Preview {
         let id = self.tabs[self.current].focus;
         let mut save = false;
         match pick {
+            Pick::Project(action) => save = self.pick_project(menu, action, cx),
             Pick::Breakdown => {
                 let mut menu = menu;
                 menu.breakdown = !menu.breakdown;
@@ -732,7 +749,6 @@ impl Preview {
                         match page {
                             DefaultModel => self.settings.model = value,
                             DefaultEffort => self.settings.effort = value,
-                            Folder => self.settings.folder = value,
                             _ => unreachable!(),
                         }
                         save = true;
@@ -780,6 +796,9 @@ impl Preview {
         let menu = self.panel.as_ref().unwrap();
         if menu.input.read(cx).composing() {
             return false;
+        }
+        if menu.page == ProjectIcon && cmd && key == "v" {
+            return self.paste_logo(cx);
         }
         if menu.page == Pulls
             && cmd
@@ -939,8 +958,10 @@ impl Preview {
                     .text_color(rgb(DIM))
                     .child(if matches!(page, Find | Tools) && menu.search.is_some() {
                         "Searching…".to_owned()
-                    } else if page == Folder {
+                    } else if matches!(page, Folder | ProjectPath) {
                         "Use an absolute path on scape-agent".to_owned()
+                    } else if page == ProjectName {
+                        "Enter a project name".into()
                     } else if menu.input.read(cx).value().is_empty() {
                         if page == Mcp {
                             "No MCP servers".into()
@@ -983,7 +1004,7 @@ impl Preview {
                 list = list.child(mcp::argument(e));
                 continue;
             }
-            let shortcut = matches!(page, Commands | Slash);
+            let shortcut = matches!(page, Commands | Slash) && !matches!(e.pick, Pick::Project(_));
             let selected = i == active && !matches!(e.pick, Pick::Info);
             let mut line = div()
                 .id(("option", i))
@@ -1003,6 +1024,11 @@ impl Preview {
                 .when(!matches!(e.pick, Pick::Info), |d| {
                     d.hover(|h| h.bg(rgb(0x303030))).cursor_pointer()
                 });
+            if let Pick::Project(action) = &e.pick
+                && let Some(tile) = menu.project_icon(action, &self.settings, cx)
+            {
+                line = line.child(tile);
+            }
             let mut label = div()
                 .flex_1()
                 .min_w_0()
@@ -1092,11 +1118,14 @@ impl Preview {
                     .min_w_0()
                     .relative()
                     .when(
-                        menu.input.read(cx).value().is_empty() && !page.editing(),
+                        menu.input.read(cx).value().is_empty()
+                            && (!page.editing() || page == ProjectIcon),
                         |d| {
                             d.child(div().absolute().left_0().text_color(rgb(DIM)).child(
                                 if page == Commands {
-                                    "What would you like to do?"
+                                    "Search commands and projects…"
+                                } else if page == ProjectIcon {
+                                    "Paste an image or type a symbol…"
                                 } else if page == Sessions {
                                     "Search titles and messages, or title:…"
                                 } else if menu.models.is_some() {

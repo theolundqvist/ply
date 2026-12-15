@@ -52,7 +52,7 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         sql.push_str(" AND ((e.kind='user' AND json_extract(e.data,'$.sender') IS NULL) OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*')) GROUP BY e.agent");
     }
     sql.push_str("), matches AS (SELECT id,max(seq) seq FROM hits GROUP BY id)
-        SELECT a.id,a.title,a.state,a.updated,
+        SELECT a.id,a.title,a.cwd,a.state,a.updated,
             (SELECT count(*) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error')) steps,
             substr(e.body,max(1,instr(lower(e.body),lower(?1))-44),140) snippet
         FROM matches m JOIN agents a ON a.id=m.id LEFT JOIN events e ON e.seq=m.seq

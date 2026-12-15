@@ -44,6 +44,8 @@ struct Session {
 }
 #[derive(Deserialize)]
 struct Moved {
+    #[serde(default)]
+    cwd: String,
     agent: String,
     title: String,
     key: String,
@@ -98,6 +100,13 @@ impl Imports {
             .sessions
             .iter()
             .filter(|s| self.selected.contains(&s.id))
+    }
+    fn can_replace(&self, tab: &Tab) -> bool {
+        self.selected.len() == 1
+            && self
+                .sessions()
+                .next()
+                .is_some_and(|s| tab.accepts_session(Some(&s.cwd)))
     }
     fn toggle(&mut self, index: usize) {
         if !self.editable() {
@@ -206,8 +215,9 @@ impl Preview {
         if self.tx.send((STATUS, q)).is_ok() {
             if matches!(action, "scan" | "history" | "move") {
                 i.history = action == "history";
-                i.destination = (action == "move" && i.current_pane && i.selected.len() == 1)
-                    .then(|| self.tabs[self.current].focus);
+                i.destination =
+                    (action == "move" && i.current_pane && i.can_replace(&self.tabs[self.current]))
+                        .then(|| self.tabs[self.current].focus);
             }
             i.request = Some(action);
         } else {
@@ -298,7 +308,7 @@ impl Preview {
         }
         self.refresh_filter(cx);
     }
-    fn place_import(&mut self, target: usize, id: usize, cx: &mut Context<Self>) {
+    fn place_import(&mut self, target: usize, id: usize, cwd: String, cx: &mut Context<Self>) {
         if id != target {
             let mut swapped = false;
             let mut members = Vec::new();
@@ -328,7 +338,7 @@ impl Preview {
                         || previous.pending.is_some()
                         || !input.value().is_empty()
                         || !input.files.is_empty();
-                    let mut tab = Tab::new("Draft", target);
+                    let mut tab = Tab::new("Draft", target, cwd);
                     if !previous.title.is_empty() {
                         tab.title = previous.title.clone();
                     }
@@ -345,6 +355,7 @@ impl Preview {
     }
     fn open_moved(&mut self, moved: Vec<Moved>, cx: &mut Context<Self>) {
         self.apply_name(cx);
+        let fallback = self.tabs[self.current].cwd.clone();
         let mut ids = Vec::with_capacity(moved.len());
         let mut group = !self.imports.grouped;
         for item in &moved {
@@ -361,14 +372,27 @@ impl Preview {
             };
             ids.push(id);
         }
-        if let Some(target) = self
-            .imports
-            .destination
-            .take()
-            .filter(|target| ids.len() == 1 && self.panes.contains_key(target))
-        {
-            self.place_import(target, ids[0], cx);
+        let directories: BTreeMap<_, _> = ids
+            .iter()
+            .copied()
+            .zip(&moved)
+            .filter(|(_, item)| !item.cwd.is_empty())
+            .map(|(id, item)| (id, item.cwd.as_str()))
+            .collect();
+        let target = self.imports.destination.take();
+        if target.is_some() {
             self.imports.current_pane = false;
+        }
+        if let Some(target) = target
+            && ids.len() == 1
+            && let Some(tab) = self.tabs.iter().find(|t| t.tree.contains(target))
+            && let Some(&cwd) = directories.get(&ids[0])
+            && tab.accepts_session(Some(cwd))
+            && (tab.directory() == std::path::Path::new(cwd)
+                || !self.tabs.iter().any(|t| t.tree.contains(ids[0])))
+        {
+            self.place_import(target, ids[0], tab.cwd.clone(), cx);
+            self.tabs[self.current].cwd = cwd.to_owned();
         } else if group {
             // Reparent only the chosen agents, retaining their unsent drafts and scroll state.
             let mut members = Vec::new();
@@ -382,10 +406,11 @@ impl Preview {
                     }
                 }
             }
-            let mut tab = Tab::new("Imported", ids[0]);
+            let mut tab = Tab::new("Imported", ids[0], fallback);
             tab.tree = grid(&ids);
             self.tabs.push(tab);
             self.select(self.tabs.len() - 1);
+            workspace::separate_projects(&mut self.tabs, &directories);
             self.imports.grouped = true;
             self.refocus_needed = true;
         }
@@ -503,7 +528,7 @@ impl Preview {
         match key {
             "escape" => self.panel = None,
             "tab" => i.live = !i.live,
-            "p" if cmd && i.live && i.editable() && i.selected.len() == 1 => {
+            "p" if cmd && i.live && i.editable() && i.can_replace(&self.tabs[self.current]) => {
                 i.current_pane = !i.current_pane;
             }
             "enter" if cmd => {

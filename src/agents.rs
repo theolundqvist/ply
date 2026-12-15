@@ -585,9 +585,13 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             let src = target()?;
             let id = id();
             let title = a.get("title");
-            c.execute("INSERT INTO agents(id,title,cwd,model,effort,parent,creator,created,updated) SELECT ?,coalesce(?,title||' FORK'),cwd,model,effort,?,?,?,? FROM agents WHERE id=?",params![id,title,caller,caller,now(),now(),src])?;
+            let cwd: String = c.query_row(
+                "INSERT INTO agents(id,title,cwd,model,effort,parent,creator,created,updated)
+                 SELECT ?,coalesce(?,title||' FORK'),cwd,model,effort,?,?,?,? FROM agents WHERE id=? RETURNING cwd",
+                params![id,title,caller,caller,now(),now(),src], |r| r.get(0),
+            )?;
             runtime::fork(c, &src, &id)?;
-            json!({"id":id})
+            json!({"id":id,"cwd":cwd})
         }
         "schedule" | "pause" | "enable" | "unschedule" => schedule::change(c, op, &a, caller, cwd)?,
         _ => return Err(format!("unknown operation: {op}").into()),

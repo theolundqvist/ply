@@ -39,6 +39,12 @@ pub enum Layout {
     },
 }
 impl Layout {
+    pub fn contains(&self, id: usize) -> bool {
+        match self {
+            Self::Pane(p) => *p == id,
+            Self::Split { first, second, .. } => first.contains(id) || second.contains(id),
+        }
+    }
     pub fn pair(first: Self, second: Self, horizontal: bool, ratio: f32) -> Self {
         Self::Split {
             horizontal,
