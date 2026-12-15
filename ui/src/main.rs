@@ -20,6 +20,7 @@ mod quota;
 mod remote;
 mod selection;
 mod shortcuts;
+mod subagents;
 use selection::Selection;
 mod transcript;
 mod viewer;
@@ -368,6 +369,7 @@ struct Preview {
     update_available: bool,
     session_results: Value,
     indicators: Value,
+    children: Value,
     visible_sessions: std::ops::Range<usize>,
     next: usize,
     tabs: Vec<Tab>,
@@ -425,6 +427,7 @@ impl Preview {
             update_available: false,
             session_results: Value::Null,
             indicators: Value::Null,
+            children: Value::Null,
             visible_sessions: 0..0,
             refocus_needed: false,
             panel: None,

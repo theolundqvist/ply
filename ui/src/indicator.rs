@@ -26,6 +26,24 @@ impl Indicator {
         }
     }
 
+    pub fn session(runtime: &str, updated: &Value, info: &Value) -> Self {
+        let inferred = if info["runtime"] == runtime
+            && (runtime == "running" || info["updated"] == *updated)
+        {
+            live::s(&info["state"])
+        } else {
+            ""
+        };
+        Self::new(runtime, inferred)
+    }
+
+    pub fn working_child(group: &Value, indicators: &Value) -> Option<Self> {
+        live::rows(&group["running"])
+            .iter()
+            .map(|id| Self::session("running", &Value::Null, &indicators[live::s(id)]))
+            .find(|state| state.label == "Working")
+    }
+
     pub fn unread(mut self, unread: bool) -> Self {
         self.unread = unread;
         if unread && self.label == "Done" {
@@ -116,6 +134,23 @@ mod tests {
         for state in ["waiting_user", "waiting_other", "erroring", "working"] {
             let i = Indicator::new("idle", state);
             assert_eq!(i.unread(true).color, i.color);
+        }
+    }
+
+    #[test]
+    fn child_dot_skips_waits_and_ignores_stale_idle_labels() {
+        use serde_json::json;
+        let labels = json!({"a":{"runtime":"running","state":"waiting_other"},
+                            "b":{"runtime":"idle","state":"waiting_user"}});
+        assert_eq!(
+            Indicator::working_child(&json!({"running":["a"]}), &labels),
+            None
+        );
+        for id in ["b", "unknown"] {
+            assert_eq!(
+                Indicator::working_child(&json!({"running":["a",id]}), &labels),
+                Some(Indicator::new("running", "working"))
+            );
         }
     }
 

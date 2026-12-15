@@ -309,9 +309,10 @@ impl Preview {
             i.destination = None;
             if was_busy && let Some(p) = self.panel.as_ref().filter(|m| m.page == Page::Sessions) {
                 let query = p.input.read(cx).value().trim();
-                let _ = self
-                    .tx
-                    .send((live::SESSIONS, palette::session_request(query, Value::Null)));
+                let _ = self.tx.send((
+                    live::SESSIONS,
+                    palette::session_request(query, Value::Null, p.session_parent.as_deref()),
+                ));
             }
         }
         self.refresh_filter(cx);

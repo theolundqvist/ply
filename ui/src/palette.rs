@@ -18,6 +18,7 @@ pub struct Palette {
     index: usize,
     scroll: ScrollHandle,
     session_scroll: UniformListScrollHandle,
+    pub(super) session_parent: Option<String>,
     models: Option<models::List>,
     mcp: mcp::Browser,
     pub(super) reading: Option<Box<import::Reading>>,
@@ -110,6 +111,14 @@ pub(super) fn age(ms: i64) -> String {
 }
 impl Preview {
     pub fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.show_scoped(page, None, cx);
+    }
+    pub(super) fn show_scoped(
+        &mut self,
+        page: Page,
+        session_parent: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.apply_name(cx);
         self.leader = None;
         self.drag = None;
@@ -151,7 +160,11 @@ impl Preview {
                     menu.scroll.scroll_to_item(0);
                     if menu.page == Sessions {
                         menu.session_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                        let request = session_request(menu.input.read(cx).value(), Value::Null);
+                        let request = session_request(
+                            menu.input.read(cx).value(),
+                            Value::Null,
+                            menu.session_parent.as_deref(),
+                        );
                         let tx = v.tx.clone();
                         let wait = cx
                             .background_executor()
@@ -172,6 +185,7 @@ impl Preview {
             index: 0,
             scroll: ScrollHandle::new(),
             session_scroll: Default::default(),
+            session_parent: session_parent.clone(),
             models: matches!(page, Model | DefaultModel).then(models::List::default),
             mcp: Default::default(),
             reading: None,
@@ -193,9 +207,10 @@ impl Preview {
             let _ = self.tx.send((live::QUOTA, json!({"op":"quota"})));
         }
         if page == Sessions {
-            let _ = self
-                .tx
-                .send((live::SESSIONS, session_request("", Value::Null)));
+            let _ = self.tx.send((
+                live::SESSIONS,
+                session_request("", Value::Null, session_parent.as_deref()),
+            ));
         }
         if matches!(page, Find | Tools) {
             self.find_page(None, cx);
@@ -1259,6 +1274,8 @@ impl Preview {
                                     "Search commands, shortcuts or projects…"
                                 } else if page == ProjectIcon {
                                     "Paste an image or type a symbol…"
+                                } else if menu.session_parent.is_some() {
+                                    "Search subagents in this session…"
                                 } else if page == Sessions {
                                     "Search titles and messages (3+ chars), or title:…"
                                 } else if menu.models.is_some() {

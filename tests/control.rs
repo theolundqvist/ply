@@ -1135,6 +1135,51 @@ fn sessions_page_by_activity_then_id() {
 }
 
 #[test]
+fn desktop_counts_direct_children_without_loading_the_directory() {
+    let host = Host::new("children");
+    let parent = host.root();
+    let child = host.root();
+    let db = host.db();
+    for (id, up, state) in [
+        (child.clone(), &parent, "running"),
+        (host.root(), &parent, "idle"),
+        (host.root(), &child, "running"),
+    ] {
+        db.execute(
+            "UPDATE agents SET parent=?,state=? WHERE id=?",
+            (up, state, id),
+        )
+        .unwrap();
+    }
+    let poll = || {
+        host.request(&json!({"op":"desktop","opened":{(&parent):0},"children":[parent]}))["ok"].take()
+    };
+    for query in ["", "title:SEARCH", "SEARCH"] {
+        let page = host.request(&json!({"op":"sessions","parent":parent,"query":query,"limit":1}))
+            ["ok"]
+            .take();
+        assert_eq!(page["parent"], parent);
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+        let next = host.request(
+            &json!({"op":"sessions","parent":parent,"query":query,"limit":1,"after":page["next"]}),
+        )["ok"]
+            .take();
+        assert_eq!(next["rows"].as_array().unwrap().len(), 1);
+        assert!(next["next"].is_null());
+        assert!(page["rows"][0]["id"] == child || next["rows"][0]["id"] == child);
+    }
+    let live = poll();
+    assert_eq!(live["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        live["children"],
+        json!({(&parent):{"count":2,"running":[child]}})
+    );
+    db.execute("UPDATE agents SET state='idle' WHERE id=?", [&child])
+        .unwrap();
+    assert_eq!(poll()["children"][&parent], json!({"count":2,"running":[]}));
+}
+
+#[test]
 fn desktop_indicators_are_optional_and_do_not_block_on_jev() {
     let host = Host::new("indicators");
     let curl = host.dir.join("curl");

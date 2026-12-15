@@ -11,8 +11,8 @@ fn query(input: &str) -> String {
     }
 }
 
-pub(crate) fn session_request(input: &str, after: Value) -> Value {
-    json!({"op":"sessions", "query":query(input), "limit":100, "after":after})
+pub(crate) fn session_request(input: &str, after: Value, parent: Option<&str>) -> Value {
+    json!({"op":"sessions", "query":query(input), "limit":100, "after":after,"parent":parent})
 }
 
 impl Preview {
@@ -20,12 +20,15 @@ impl Preview {
         let Some(menu) = self.panel.as_ref().filter(|m| m.page == Sessions) else {
             return;
         };
-        if data["query"] != query(menu.input.read(cx).value()) {
+        if data["parent"].as_str() != menu.session_parent.as_deref()
+            || data["query"] != query(menu.input.read(cx).value())
+        {
             return;
         }
         if data["after"].is_null() {
             self.session_results = data.take();
-        } else if self.session_results["query"] == data["query"]
+        } else if self.session_results["parent"] == data["parent"]
+            && self.session_results["query"] == data["query"]
             && rows(&self.session_results["rows"])
                 .last()
                 .is_some_and(|last| {
@@ -41,7 +44,9 @@ impl Preview {
     }
 
     pub(super) fn session_rows(&self, menu: &Palette, cx: &App) -> &[Value] {
-        if self.session_results["query"] == query(menu.input.read(cx).value()) {
+        if self.session_results["parent"].as_str() == menu.session_parent.as_deref()
+            && self.session_results["query"] == query(menu.input.read(cx).value())
+        {
             rows(&self.session_results["rows"])
         } else {
             &[]
@@ -54,7 +59,9 @@ impl Preview {
         let body = div().p(unit(6.));
         if count == 0 {
             return body.child(div().py(unit(12.)).px(unit(12.)).child(
-                if self.session_results["query"] != q {
+                if self.session_results["parent"].as_str() != menu.session_parent.as_deref()
+                    || self.session_results["query"] != q
+                {
                     "Searching…"
                 } else if q.is_empty() {
                     "No sessions"
@@ -74,6 +81,7 @@ impl Preview {
             .trim()
             .to_ascii_lowercase();
         let active = menu.index.min(count - 1);
+        let parent = menu.session_parent.clone();
         body.child(
             uniform_list(
                 "session-results",
@@ -82,7 +90,10 @@ impl Preview {
                     // Take the cursor once, even if layout asks for this range repeatedly.
                     if range.end + 30 >= count && v.session_results["next"].is_object() {
                         let after = v.session_results["next"].take();
-                        let _ = v.tx.send((live::SESSIONS, session_request(&q, after)));
+                        let _ = v.tx.send((
+                            live::SESSIONS,
+                            session_request(&q, after, parent.as_deref()),
+                        ));
                     }
                     v.visible_sessions = range.clone();
                     let current = &v.panes[&v.tabs[v.current].focus].agent;
@@ -195,7 +206,8 @@ mod tests {
         assert_eq!(query("åä"), "title:åä");
         assert_eq!(query("åäö"), "åäö");
         let cursor = json!({"updated":123,"id":"a"});
-        let page = session_request(&query("CI"), cursor.clone());
+        let page = session_request(&query("CI"), cursor.clone(), Some("parent"));
+        assert_eq!(page["parent"], "parent");
         assert_eq!(page["query"], "title:CI");
         assert_eq!(page["after"], cursor);
         assert_eq!(page["limit"], 100);

@@ -300,13 +300,23 @@ impl Preview {
         } else {
             &[]
         };
-        let indicators: Vec<_> = visible.iter().map(|r| &r["id"]).collect();
+        let mut indicators: Vec<_> = visible.iter().map(|r| &r["id"]).collect();
+        let children: Vec<_> = opened
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .chain(visible.iter().map(|r| s(&r["id"])))
+            .collect();
+        for parent in &children {
+            indicators.extend(rows(&self.children[*parent]["running"]));
+        }
         let directory = self.initial || self.panel.as_ref().is_some_and(|p| p.page.directory());
         self.polling = self
             .tx
             .send((
                 SNAPSHOT,
-                json!({"op":"desktop","dashboard_version":1,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
+                json!({"op":"desktop","dashboard_version":1,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
             ))
             .is_ok();
     }
@@ -454,6 +464,7 @@ impl Preview {
                     self.workspace.reads.baseline = data["read_baseline"].as_i64();
                 }
                 self.indicators = data["indicators"].take();
+                self.children = data["children"].take();
                 let first = self.initial;
                 if self.initial {
                     self.initial = false;
@@ -480,14 +491,7 @@ impl Preview {
                         p.resolved_effort = row["resolved_effort"].as_str().map(str::to_owned);
                         p.state = s(&row["state"]).into();
                         let info = &self.indicators[&p.agent];
-                        let inferred = if info["runtime"] == row["state"]
-                            && (p.state == "running" || info["updated"] == row["updated"])
-                        {
-                            s(&info["state"])
-                        } else {
-                            ""
-                        };
-                        p.indicator = Indicator::new(&p.state, inferred);
+                        p.indicator = Indicator::session(&p.state, &row["updated"], info);
                         p.started = row["started"].as_u64();
                         p.activity = s(&row["activity"]).into();
                         let waiting = rows(&data["queued"][&p.agent]);

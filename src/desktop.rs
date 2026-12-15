@@ -70,20 +70,32 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         ":term": term, ":updated": updated, ":id": id, ":limit": fetch,
     }
     .to_vec();
+    let parent = req["parent"].as_str();
+    let scope = if parent.is_some() {
+        args.push((":parent", &parent));
+        "a.parent=:parent AND a.source IS NULL"
+    } else if term.is_empty() {
+        "a.parent IS NULL"
+    } else {
+        "(a.parent IS NULL OR a.source IS NOT NULL)"
+    };
     let phrase = format!("\"{}\"", term.replace('"', "\"\""));
     let mut sql = String::new();
     if term.is_empty() || title.is_some() {
         // In particular, opening the picker uses by_parent in activity order,
         // without grouping the entire directory or reading message bodies.
         sql.push_str("WITH page AS (SELECT a.*, NULL seq FROM agents a WHERE ");
-        if term.is_empty() {
-            sql.push_str("a.parent IS NULL");
-        } else {
-            sql.push_str("(a.parent IS NULL OR a.source IS NOT NULL) AND instr(lower(a.title),lower(:term))>0");
+        sql.push_str(scope);
+        if !term.is_empty() {
+            sql.push_str(" AND instr(lower(a.title),lower(:term))>0");
         }
     } else {
-        sql.push_str("WITH hits AS (SELECT id, NULL seq FROM agents WHERE (parent IS NULL OR source IS NOT NULL) AND instr(lower(title),lower(:term))>0
-            UNION ALL SELECT e.agent, max(e.seq) FROM events e ");
+        sql.push_str("WITH hits AS (SELECT a.id, NULL seq FROM agents a WHERE ");
+        sql.push_str(scope);
+        sql.push_str(
+            " AND instr(lower(a.title),lower(:term))>0
+            UNION ALL SELECT e.agent, max(e.seq) FROM events e ",
+        );
         if term.chars().nth(2).is_some() && !term.contains('\0') {
             sql.push_str("JOIN search ON search.rowid=e.seq WHERE search MATCH :phrase");
             args.push((":phrase", &phrase));
@@ -93,7 +105,8 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         sql.push_str(" AND ((e.kind='user' AND json_extract(e.data,'$.sender') IS NULL) OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*')) GROUP BY e.agent),
             matches AS (SELECT id,max(seq) seq FROM hits GROUP BY id),
             page AS (SELECT a.*,m.seq FROM matches m JOIN agents a ON a.id=m.id
-            WHERE (a.parent IS NULL OR a.source IS NOT NULL)");
+            WHERE ");
+        sql.push_str(scope);
     }
     sql.push_str(" AND a.updated<=:updated AND (a.updated<:updated OR a.id>:id)
         ORDER BY a.updated DESC,a.id LIMIT :limit)
@@ -114,7 +127,9 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
             item["notice"] = notice(db, item["id"].as_str().unwrap())?.into();
         }
     }
-    Ok(json!({"query":query,"rows":result,"now":crate::now(),"after":after,"next":next}))
+    Ok(
+        json!({"query":query,"parent":parent,"rows":result,"now":crate::now(),"after":after,"next":next}),
+    )
 }
 
 const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' ELSE kind END kind,body,
@@ -193,6 +208,21 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
     let directory = req["directory"].as_bool() == Some(true);
     let opened = &req["opened"];
     let ids = serde_json::to_string(opened)?;
+    // Only aggregate requested parents; never fetch child transcripts.
+    if let Some(parents) = req["children"].as_array().filter(|ids| !ids.is_empty()) {
+        let mut stmt = tx.prepare_cached(
+            "SELECT parent,count(*),json_group_array(id) FILTER (WHERE state='running')
+             FROM agents WHERE parent IN (SELECT value FROM json_each(?)) AND source IS NULL
+             GROUP BY parent",
+        )?;
+        let mut groups = stmt.query([serde_json::to_string(parents)?])?;
+        while let Some(group) = groups.next()? {
+            let parent = group.get_ref(0)?.as_str()?;
+            let count: i64 = group.get(1)?;
+            let running: Value = serde_json::from_str(group.get_ref(2)?.as_str()?)?;
+            reply["children"][parent] = json!({"count":count,"running":running});
+        }
+    }
     reply["sessions"] = rows(
         &tx,
         "SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.updated,
