@@ -7,6 +7,7 @@ mod import;
 mod jobs;
 mod media;
 mod provider;
+mod quota;
 mod runtime;
 mod schedule;
 
@@ -74,6 +75,7 @@ fn init() -> Result<()> {
     let c = db()?;
     c.execute_batch("PRAGMA journal_mode=WAL;")?;
     c.execute_batch(include_str!("schema.sql"))?;
+    c.execute_batch(quota::SCHEMA)?;
     jobs::init(&c)?;
     Ok(())
 }
@@ -220,6 +222,7 @@ fn display(args: &[String]) -> Result<Value> {
 const HELP: &str = r#"plywake serve | init | bridge | rpc JSON | import [all|omp|agy] [PATH]
 plywake models [--enable astra,opus,... --default astra]
 plywake catalog  List available provider/model IDs
+plywake quota | refresh-usage  Read quota history or request a fresh account sample
 agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [PROMPT]
 agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
 agent search QUERY [--by ID] [--kind user|assistant|tool_call|title] [--limit N] [--offset N]

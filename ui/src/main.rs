@@ -1,5 +1,7 @@
 mod attachments;
 mod cockpit;
+mod colours;
+use colours::Colours as Theme;
 mod commands;
 mod drag;
 mod palette;
@@ -8,6 +10,7 @@ use commands::{Action, Page, Preferences};
 mod artifact;
 mod chat;
 mod live;
+mod quota;
 mod remote;
 mod transcript;
 mod viewer;
@@ -131,7 +134,11 @@ impl Pane {
         details: Div,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
-        let ink = if active { ACCENT } else { DIM };
+        let ink = if active {
+            Theme::current(cx).accent()
+        } else {
+            DIM
+        };
         let title = div()
             .flex()
             .gap(unit(12.))
@@ -304,6 +311,7 @@ struct Preview {
     moving: Option<drag::Moving>,
     error: Option<SharedString>,
     models: palette::models::Catalog,
+    quota: quota::Usage,
     sessions: Value,
     crons: Value,
     usage: Value,
@@ -336,6 +344,7 @@ impl Preview {
             table_drag: None,
             error: None,
             models: Default::default(),
+            quota: Default::default(),
             sessions: Value::Null,
             crons: Value::Null,
             usage: Value::Null,
@@ -572,6 +581,7 @@ impl Preview {
     }
     fn strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let height = px(self.strip_height());
+        let accent = Theme::current(cx).accent();
         let mut bar = div()
             .id("tabs")
             .absolute()
@@ -614,9 +624,9 @@ impl Preview {
                     .px(unit(8.))
                     .cursor_pointer()
                     .when(active, |d| {
-                        d.text_color(rgb(ACCENT))
+                        d.text_color(rgb(accent))
                             .border_b_1()
-                            .border_color(rgb(ACCENT))
+                            .border_color(rgb(accent))
                     })
                     .child(label)
                     .on_click(cx.listener(move |this, _, w, cx| {
@@ -667,7 +677,7 @@ impl Preview {
                     .cursor_pointer()
                     .when(
                         self.panel.as_ref().is_some_and(|menu| menu.page == page),
-                        |d| d.text_color(rgb(ACCENT)),
+                        |d| d.text_color(rgb(accent)),
                     )
                     .hover(|d| d.text_color(rgb(FG)))
                     .child(name)
@@ -709,12 +719,16 @@ impl Render for Preview {
             tab.tree.arrange(area, &mut self.rects, &mut self.handles);
         }
         let (font_size, line_height) = self.chat_type(cx);
+        let colours = self.preview_colours(cx);
+        if Theme::current(cx) != colours {
+            cx.set_global(colours);
+        }
         let mut root = div()
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(BG))
-            .text_color(rgb(FG))
+            .bg(rgb(colours.0[0]))
+            .text_color(rgb(colours.0[1]))
             .font_family(UI)
             .text_size(unit(font_size))
             .line_height(unit(line_height))

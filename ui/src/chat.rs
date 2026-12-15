@@ -17,8 +17,8 @@ pub const UI: &str = if cfg!(target_os = "macos") {
 } else {
     "Lato"
 };
-const CODE: u32 = 0xa7e69b;
-const LINK: u32 = 0x09b3ff;
+pub(super) const CODE: u32 = 0xa7e69b;
+pub(super) const LINK: u32 = 0x09b3ff;
 
 type Links = Vec<(Range<usize>, String)>;
 
@@ -99,8 +99,10 @@ struct Rich {
 impl Rich {
     fn draw(&self, id: usize, cx: &App) -> AnyElement {
         let Some(links) = &self.links else {
+            let mut runs = self.runs.clone();
+            super::Theme::current(cx).paint(&mut runs);
             return StyledText::new(self.text.clone())
-                .with_runs(self.runs.clone())
+                .with_runs(runs)
                 .into_any_element();
         };
         let links = links.clone();
@@ -121,6 +123,7 @@ impl Rich {
                 ranges.push(start..decorated.text.len());
             }
         }
+        super::Theme::current(cx).paint(&mut decorated.runs);
         let text = StyledText::new(decorated.text).with_runs(decorated.runs);
         InteractiveText::new(("link", id), text)
             .on_click(ranges, move |i, _, cx| {

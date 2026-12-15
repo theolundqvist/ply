@@ -1,0 +1,234 @@
+use super::{
+    BTreeMap, Connection, INTERVAL, PathBuf, Reading, Recorder, Result, Value, WEEK, WINDOWS, env,
+    json,
+};
+use std::{collections::BTreeSet, fs, io};
+
+const MAX_GAP: i64 = 3 * INTERVAL;
+
+fn millis(value: &Value) -> Option<i64> {
+    value
+        .as_f64()
+        .filter(|&t| t > 0.0)
+        .map(|t| (t * 1000.0).round() as i64)
+}
+
+pub(super) fn seed(rec: &mut Recorder<'_>, now: i64, errors: &mut Vec<String>) -> Result<()> {
+    let Some(home) = env::var_os("HOME") else {
+        return Ok(());
+    };
+    let dir = PathBuf::from(home).join(".paseo/usage-history");
+    let c = rec.c;
+    let mut tick = c.prepare("INSERT OR IGNORE INTO quota_ticks(time) VALUES(?)")?;
+    for days in 0..=7 {
+        let date: String = c.query_row(
+            "SELECT date(?/1000,'unixepoch')",
+            [now - days * 86_400_000],
+            |r| r.get(0),
+        )?;
+        let data = match fs::read(dir.join(format!("{date}.jsonl"))) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                errors.push(format!("Could not read usage history for {date}"));
+                continue;
+            }
+        };
+        for line in data.split(|&b| b == b'\n') {
+            let Ok(row) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            let Some(time) = millis(&row["time"]) else {
+                continue;
+            };
+            let Some(series) = row["series"].as_array() else {
+                continue;
+            };
+            if !(now - WEEK..now).contains(&time)
+                || series.len() != 3
+                || !series.iter().all(Value::is_object)
+                || tick.execute([time])? == 0
+            {
+                continue;
+            }
+            for (kind, accounts) in series.iter().enumerate() {
+                for (id, value) in accounts.as_object().unwrap() {
+                    if id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        continue;
+                    }
+                    let account = rec.account(WINDOWS[kind].0, id)?;
+                    let double = kind == 0 && series[2].get(id).is_none();
+                    rec.record(
+                        time,
+                        kind,
+                        account,
+                        Reading {
+                            fetched: millis(&value["fetched"]).unwrap_or(0),
+                            left: value["used"]
+                                .as_f64()
+                                .filter(|v| (0.0..=1.0).contains(v))
+                                .map(|v| 1.0 - v),
+                            reset: millis(&value["reset"]),
+                            weight: if double { 2 } else { 1 },
+                            disabled: false,
+                        },
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Curve {
+    latest: BTreeMap<i64, (i64, Reading)>,
+    points: Vec<Value>,
+    resets: BTreeSet<i64>,
+}
+
+impl Reading {
+    fn expired(&self, now: i64) -> bool {
+        self.reset.is_some_and(|t| self.fetched < t && t <= now)
+    }
+
+    fn stale(&self, now: i64) -> bool {
+        now - self.fetched > MAX_GAP || self.expired(now)
+    }
+}
+
+impl Curve {
+    fn observe(&mut self, time: i64, num: i64, reading: Reading) {
+        if let Some((_, before)) = self.latest.get(&num) {
+            if (reading.left.is_none() && !reading.disabled) || reading.fetched < before.fetched {
+                return;
+            }
+            if let Some(reset) = before.reset
+                && reading.fetched > before.fetched
+            {
+                if before.expired(reading.fetched) {
+                    self.resets.insert(reset);
+                } else if reading.fetched < reset
+                    && before.left.is_some()
+                    && reading.left > before.left
+                {
+                    self.resets.insert(reading.fetched);
+                }
+            }
+        } else if let Some(reset) = reading.reset
+            && reset <= reading.fetched
+        {
+            self.resets.insert(reset);
+        }
+        self.latest.insert(num, (time, reading));
+    }
+
+    fn point(&mut self, time: i64) {
+        let mut total = None;
+        for (t, r) in self.latest.values() {
+            if r.disabled {
+                continue;
+            }
+            let Some(left) = r.left.filter(|_| *t == time && !r.stale(time)) else {
+                total = None;
+                break;
+            };
+            total = Some(total.unwrap_or(0.0) + left * r.weight as f64);
+        }
+        let last = self.points.last().filter(|p| !p[1].is_null());
+        if total.is_none() && last.is_none() {
+            return;
+        }
+        if total.is_some()
+            && let Some(t) = last.and_then(|p| p[0].as_i64())
+            && time - t > MAX_GAP
+        {
+            self.points.push(json!([t + INTERVAL, null]));
+        }
+        self.points.push(json!([time, total]));
+    }
+
+    fn finish(
+        mut self,
+        (provider, window): (&str, &str),
+        active: &BTreeMap<i64, String>,
+        sampled: i64,
+        now: i64,
+    ) -> Value {
+        let mut accounts = Vec::with_capacity(self.latest.len());
+        for (num, (time, r)) in self.latest {
+            if let Some(reset) = r.reset
+                && r.expired(now)
+            {
+                self.resets.insert(reset);
+            }
+            accounts.push(
+                json!({"id":active[&num],"left":r.left,"reset":r.reset,"weight":r.weight,
+                "disabled":r.disabled,"stale":time != sampled || r.stale(now)}),
+            );
+        }
+        self.resets.retain(|&t| (now - WEEK..=now).contains(&t));
+        let mut value = json!({"provider":provider,"window":window,"resets":self.resets});
+        value["accounts"] = Value::Array(accounts);
+        value["points"] = Value::Array(self.points);
+        value
+    }
+}
+
+pub(super) fn series(
+    c: &Connection,
+    active: &BTreeMap<i64, String>,
+    sampled: i64,
+    now: i64,
+) -> Result<Vec<Value>> {
+    if active.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut curves: [Curve; WINDOWS.len()] = Default::default();
+    let mut stmt = c.prepare(
+        "SELECT t.time,r.kind,r.account,r.fetched,r.remaining,r.reset,r.weight,r.disabled
+         FROM quota_ticks t LEFT JOIN quota_readings r ON r.time=t.time
+         WHERE t.time>=? ORDER BY t.time",
+    )?;
+    let mut rows = stmt.query([now - WEEK])?;
+    let mut last = None;
+    while let Some(row) = rows.next()? {
+        let time: i64 = row.get(0)?;
+        if let Some(t) = last
+            && t != time
+        {
+            for curve in &mut curves {
+                curve.point(t);
+            }
+        }
+        last = Some(time);
+        let Some(num) = row.get::<_, Option<i64>>(2)? else {
+            continue;
+        };
+        if !active.contains_key(&num) {
+            continue;
+        }
+        let kind: usize = row.get(1)?;
+        let reading = Reading {
+            fetched: row.get(3)?,
+            left: row.get(4)?,
+            reset: row.get(5)?,
+            weight: row.get(6)?,
+            disabled: row.get(7)?,
+        };
+        if kind == 0 && reading.weight == 2 && reading.left.is_some() {
+            curves[2].latest.remove(&num);
+        }
+        curves[kind].observe(time, num, reading);
+    }
+    let mut result = Vec::new();
+    for (mut curve, window) in curves.into_iter().zip(WINDOWS) {
+        if let Some(t) = last {
+            curve.point(t);
+        }
+        if !curve.latest.is_empty() || !curve.points.is_empty() {
+            result.push(curve.finish(window, active, sampled, now));
+        }
+    }
+    Ok(result)
+}

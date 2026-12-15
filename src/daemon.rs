@@ -197,6 +197,34 @@ fn request(c: &mut Connection, mut q: Value) -> Result<Value> {
         Some("desktop") => desktop::snapshot(c, &q),
         Some("services") => hub::services(),
         Some("catalog") => crate::catalog::discover(c),
+        Some("refresh-usage") => {
+            quota::refresh();
+            Ok(Value::Null)
+        }
+        Some("quota") => {
+            if let Some(after) = q["after"].as_i64()
+                && !c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM quota_ticks WHERE time>? AND errors IS NOT NULL)",
+                    [after],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Ok(Value::Null);
+            }
+            quota::report(c)
+        }
+        Some("account") => {
+            let id = q["id"].as_str().ok_or("Select an account")?;
+            let label = q["label"].as_str().map(str::trim);
+            if label.is_some_and(|s| s.is_empty() || s.chars().any(char::is_control)) {
+                return Err("Enter a non-empty account name".into());
+            }
+            let enabled = q["enabled"].as_bool();
+            if c.execute("UPDATE quota_accounts SET enabled=coalesce(?,enabled),label=coalesce(?,label) WHERE id=?", (enabled,label,id))? == 0 {
+                return Err("Account no longer available".into());
+            }
+            quota::report(c)
+        }
         Some("sessions") => desktop::sessions(c, &q),
         Some("upload" | "media") => media::transfer(&q),
         Some("mcp") => hub::handle(&args),
@@ -273,6 +301,7 @@ pub fn serve() -> Result<()> {
         libc::signal(libc::SIGTERM, shutdown as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, shutdown as *const () as libc::sighandler_t);
     }
+    quota::start();
     thread::Builder::new()
         .name("requests".into())
         .spawn(move || {

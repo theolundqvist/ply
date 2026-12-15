@@ -79,8 +79,22 @@ pub(super) fn system(agent: &str, cwd: &Path, title_auto: bool, model: &str) -> 
         text.push_str("You were launched by Plywake. Use only its shell and CLI tools. From the host shell run plywake shell '{\"commands\":[{\"command\":\"pwd\",\"timeout\":0}],\"parallel\":false}' for Bash batches. AGY owns this session: context edits take effect on the next Plywake turn in a fresh AGY session. display publishes to the user; its output gives the saved paths.\n");
     }
     let mut skills = BTreeMap::new();
+    let mut seen = HashSet::new();
+    let mut instructions = |dir: &Path| -> Result<()> {
+        let file = dir.join("AGENTS.md");
+        if file.try_exists()? && seen.insert(fs::canonicalize(&file)?) {
+            writeln!(
+                text,
+                "\n{}:\n{}",
+                file.display(),
+                fs::read_to_string(&file)?
+            )?;
+        }
+        Ok(())
+    };
     if let Some(user) = env::var_os("HOME") {
         let root = Path::new(&user);
+        instructions(&root.join(".config"))?;
         for dir in [
             ".agents/skills",
             ".omp/agent/skills",
@@ -90,20 +104,11 @@ pub(super) fn system(agent: &str, cwd: &Path, title_auto: bool, model: &str) -> 
             discover(&root.join(dir), &mut skills)?;
         }
     }
-    let mut seen = HashSet::new();
     let home = home();
     discover(&home.join("skills"), &mut skills)?;
     let ancestors: Vec<_> = cwd.ancestors().collect();
     for dir in std::iter::once(home.as_path()).chain(ancestors.into_iter().rev()) {
-        let file = dir.join("AGENTS.md");
-        if file.is_file() && seen.insert(fs::canonicalize(&file)?) {
-            writeln!(
-                text,
-                "\n{}:\n{}",
-                file.display(),
-                fs::read_to_string(file.as_path())?
-            )?;
-        }
+        instructions(dir)?;
         for root in [
             ".agents/skills",
             ".omp/skills",

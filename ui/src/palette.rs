@@ -2,6 +2,7 @@ use super::*;
 use commands::{COMMANDS, Page::*};
 use live::{rows, s, usage};
 
+mod accounts;
 pub(super) mod models;
 mod typography;
 
@@ -15,6 +16,7 @@ pub struct Palette {
     _watch: Subscription,
     search: Option<Task<()>>,
     slider: Option<typography::Slider>,
+    account: String,
 }
 #[derive(Clone)]
 enum Pick {
@@ -25,6 +27,11 @@ enum Pick {
     Choose(String),
     Reopen,
     Metrics,
+    Account(String),
+    AccountUpdate(Value),
+    RefreshAccounts,
+    SignIn(&'static str),
+    ResetColours,
     Go(usize),
     Tool(usize),
     Link(String),
@@ -71,6 +78,7 @@ impl Preview {
         let initial = match page {
             Folder => self.settings.folder.clone().into(),
             Font => self.settings.font.to_string().into(),
+            Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
             LineSpacing => format!("{:.2}", self.settings.spacing as f32 / 100.).into(),
             Title => p.title.clone(),
             _ => SharedString::default(),
@@ -110,10 +118,14 @@ impl Preview {
             _watch: watch,
             search: None,
             slider: typography::Slider::new(page),
+            account: String::new(),
         });
         if matches!(page, Model | DefaultModel) {
             self.models.request(&self.tx);
             self.filter_models(cx);
+        }
+        if matches!(page, Usage | Accounts | AddAccount) {
+            let _ = self.tx.send((live::QUOTA, json!({"op":"quota"})));
         }
         if page == Sessions {
             let _ = self.tx.send((live::SESSIONS, json!({"op":"sessions"})));
@@ -140,6 +152,11 @@ impl Preview {
         let p = &self.panes[&t.focus];
         let input = menu.input.read(cx).value().trim();
         let q = input.trim_start_matches('/').to_lowercase();
+        let q = if matches!(page, Commands | Settings) && q.contains("color") {
+            q.replace("color", "colour")
+        } else {
+            q
+        };
         let pref = &self.settings;
         let model_name = |id: &str| self.models.name(id).to_owned();
         match page {
@@ -168,11 +185,13 @@ impl Preview {
                     ),
                     ("Working directory", pref.folder.clone(), Folder),
                     (Font.title(), format!("{} px", pref.font), Font),
+                    (Colours.title(), "Customise".into(), Colours),
                     (
                         LineSpacing.title(),
                         format!("{:.2}×", pref.spacing as f32 / 100.),
                         LineSpacing,
                     ),
+                    ("Accounts", "Usage and sign-in".into(), Accounts),
                     ("MCP servers", "View services".into(), Mcp),
                 ] {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
@@ -189,7 +208,17 @@ impl Preview {
                     out.push(Entry::new(s(&item["name"]), s(&item["source"]), Pick::Info));
                 }
             }
-            Grid | Model | DefaultModel | Font | LineSpacing => {}
+            Grid | Model | DefaultModel | Font | LineSpacing | Colour(_) => {}
+            Colours => {
+                for (i, &name) in colours::NAMES.iter().enumerate() {
+                    out.push(Entry::new(
+                        name,
+                        format!("#{:06X}", pref.colours.0[i]),
+                        Pick::Run(Action::Show(Colour(i))),
+                    ));
+                }
+                out.push(Entry::new("Reset colours", "Defaults", Pick::ResetColours));
+            }
             Effort | DefaultEffort => {
                 let current = if page == DefaultEffort {
                     &pref.effort
@@ -418,7 +447,11 @@ impl Preview {
                     out.push(Entry::new(title, status, Pick::Link(url)).detail(key));
                 }
             }
-            Usage => {
+            Accounts | AddAccount | EditAccount => {
+                accounts::entries(&self.quota.data, &mut out, page, &menu.account, input)
+            }
+            Usage => {}
+            SessionUsage => {
                 out.push(
                     Entry::new(model_name(&p.model), p.effort.clone(), Pick::Info).detail(usage(
                         &self.usage,
@@ -463,14 +496,21 @@ impl Preview {
         out
     }
     fn entries_for_settings(&self) -> Vec<Entry> {
-        [DefaultModel, DefaultEffort, Folder, Font, LineSpacing]
-            .into_iter()
-            .map(|p| Entry::new(p.title(), "Settings", Pick::Run(Action::Show(p))))
-            .chain([
-                Entry::new("Reopen workspace", "Settings", Pick::Reopen),
-                Entry::new("Show context and cost", "Settings", Pick::Metrics),
-            ])
-            .collect()
+        [
+            DefaultModel,
+            DefaultEffort,
+            Folder,
+            Font,
+            LineSpacing,
+            Colours,
+        ]
+        .into_iter()
+        .map(|p| Entry::new(p.title(), "Settings", Pick::Run(Action::Show(p))))
+        .chain([
+            Entry::new("Reopen workspace", "Settings", Pick::Reopen),
+            Entry::new("Show context and cost", "Settings", Pick::Metrics),
+        ])
+        .collect()
     }
     fn apply_grid(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.arrange_grid(i % 6 + 1, i / 6 + 1, cx);
@@ -489,6 +529,52 @@ impl Preview {
                 if let Some(child) = &mut self.panel {
                     child.parent = Some(Box::new(menu));
                 }
+            }
+            Pick::Account(key) => {
+                let name = rows(&self.quota.data["accounts"])
+                    .iter()
+                    .find(|r| r["id"] == key)
+                    .map(|r| s(&r["label"]).to_owned())
+                    .unwrap_or_default();
+                self.show(EditAccount, cx);
+                let child = self.panel.as_mut().unwrap();
+                child.input.update(cx, |field, cx| {
+                    let end = name.len();
+                    field.restore(name, 0..end, false, vec![], cx);
+                });
+                child.account = key;
+                child.parent = Some(Box::new(menu));
+            }
+            Pick::AccountUpdate(request) => {
+                let _ = self.tx.send((live::QUOTA, request));
+                self.panel = menu.parent.map(|p| *p);
+                if self.panel.is_none() {
+                    self.show(Accounts, cx);
+                }
+            }
+            Pick::RefreshAccounts => {
+                let _ = self.tx.send((live::QUOTA, json!({"op":"refresh-usage"})));
+                self.panel = Some(menu);
+            }
+            Pick::SignIn(command) => {
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { accounts::sign_in(command) });
+                cx.spawn(async move |view, cx| {
+                    if let Err(e) = task.await {
+                        let _ = view.update(cx, |v, cx| {
+                            v.error = Some(format!("Sign-in failed: {e}").into());
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+                self.show(Accounts, cx);
+            }
+            Pick::ResetColours => {
+                self.settings.colours = Default::default();
+                self.panel = Some(menu);
+                save = true;
             }
             Pick::Session(agent) => self.open(&agent, w, cx),
             Pick::Pane(i) => self.tabs[self.current].focus = i,
@@ -582,7 +668,32 @@ impl Preview {
             }
             return true;
         }
+        if menu.page == Usage && key != "escape" {
+            match key {
+                "left" | "h" => self.quota.window = (self.quota.window + 2) % 3,
+                "right" | "l" | "tab" => self.quota.window = (self.quota.window + 1) % 3,
+                "1" => self.quota.window = 0,
+                "2" => self.quota.window = 1,
+                "3" => self.quota.window = 2,
+                "a" => self.pick(Pick::Run(Action::Show(Accounts)), w, cx),
+                "s" => self.pick(Pick::Run(Action::Show(SessionUsage)), w, cx),
+                _ => (),
+            }
+            cx.notify();
+            return true;
+        }
         if menu.slider.is_some() && key != "escape" {
+            if matches!(menu.page, Colour(_)) && matches!(key, "up" | "down" | "tab") {
+                self.panel
+                    .as_mut()
+                    .unwrap()
+                    .slider
+                    .as_mut()
+                    .unwrap()
+                    .cycle(key != "up");
+                cx.notify();
+                return true;
+            }
             match key {
                 "left" | "down" | "h" => menu.nudge(false, &self.settings, cx),
                 "right" | "up" | "l" => menu.nudge(true, &self.settings, cx),
@@ -653,6 +764,9 @@ impl Preview {
         let page = menu.page;
         if let Some(slider) = &menu.slider {
             return self.slider_panel(menu, slider, cx);
+        }
+        if page == Usage {
+            return self.overlay(self.quota_panel(w, cx), cx).items_center();
         }
         let rows = self.entries(menu, cx);
         let active = menu.index.min(rows.len().saturating_sub(1));
@@ -747,6 +861,19 @@ impl Preview {
                             .child(text(e.detail)),
                     );
                 }
+            }
+            if page == Colours
+                && let Pick::Run(Action::Show(Colour(slot))) = &e.pick
+            {
+                line = line.child(
+                    div()
+                        .flex_none()
+                        .size(unit(17.))
+                        .rounded(unit(4.))
+                        .border_1()
+                        .border_color(rgb(RULE))
+                        .bg(rgb(self.settings.colours.0[*slot])),
+                );
             }
             let hint = div()
                 .when(page == Sessions, |d| {
@@ -907,13 +1034,16 @@ impl Preview {
             .text_size(unit(15.))
             .line_height(unit(22.))
             .child(card_body);
+        self.overlay(card, cx)
+            .items_start()
+            .pt(px((height * 0.12).min(106.)))
+    }
+    fn overlay(&self, card: impl IntoElement, cx: &mut Context<Self>) -> Div {
         div()
             .absolute()
             .inset_0()
             .flex()
             .justify_center()
-            .items_start()
-            .pt(px((height * 0.12).min(106.)))
             .child(
                 div()
                     .absolute()

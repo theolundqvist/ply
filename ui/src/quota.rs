@@ -1,0 +1,527 @@
+use super::*;
+use jiff::{Timestamp, tz::TimeZone};
+use live::{rows, s};
+
+mod chart;
+
+const DAY: i64 = 86_400_000;
+const WINDOWS: [(&str, &str); 3] = [("weekly", "Weekly"), ("5h", "5h"), ("fable", "Fable")];
+const SOFT: u32 = 0xbcbcbc;
+const GOLD: u32 = 0xe7be82;
+const LINE: u32 = 0x383838;
+const CODEX: u32 = 0xd4d4d4;
+
+#[derive(Default)]
+pub(super) struct Usage {
+    pub(super) data: Value,
+    pub(super) window: usize,
+}
+
+fn stamp(ms: i64, format: &str) -> String {
+    Timestamp::from_millisecond(ms)
+        .map(|t| t.to_zoned(TimeZone::system()).strftime(format).to_string())
+        .unwrap_or_else(|_| "—".into())
+}
+
+fn row() -> Div {
+    div().flex().items_center().w_full().flex_none()
+}
+fn label(text: impl Into<SharedString>, color: u32) -> Div {
+    div()
+        .flex_none()
+        .whitespace_nowrap()
+        .text_color(rgb(color))
+        .child(text.into())
+}
+fn bold(text: &'static str) -> Div {
+    label(text, 0xf5f5f5).font_weight(FontWeight::SEMIBOLD)
+}
+fn mono(text: impl Into<SharedString>, color: u32) -> Div {
+    label(text, color)
+        .font_family(chat::MONO)
+        .text_size(unit(13.))
+}
+fn space() -> Div {
+    div().flex_1()
+}
+fn rule() -> Div {
+    div().w_full().flex_none().h(px(1.)).bg(rgb(LINE))
+}
+fn bubble(text: SharedString) -> Div {
+    label(text, FG)
+        .font_family(UI)
+        .text_size(unit(13.))
+        .line_height(unit(19.))
+        .px(unit(9.))
+        .py(unit(3.))
+        .bg(rgb(0x303030))
+        .border_1()
+        .border_color(rgb(0x535353))
+        .rounded(unit(5.))
+        .shadow_md()
+}
+struct Tip(SharedString);
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        bubble(self.0.clone())
+    }
+}
+
+struct Account<'a> {
+    label: &'a str,
+    left: Option<f64>,
+    reset: Option<i64>,
+    status: Option<&'static str>,
+}
+
+impl Account<'_> {
+    fn row(&self, index: usize, color: u32, now: i64, width: f32) -> impl IntoElement + use<> {
+        let reset = self.reset;
+        let muted = self.status.is_some() || self.left == Some(0.);
+        let name = SharedString::from(self.label.to_owned());
+        let mut line = row()
+            .id(("quota-account", index))
+            .h(unit(25.))
+            .gap(unit(if width < 360. { 6. } else { 10. }))
+            .hover(|d| d.bg(rgb(0x2a2a2a)))
+            .child(
+                label(name.clone(), if muted { DIM } else { FG })
+                    .w(unit((width * 0.18).clamp(74., 115.)))
+                    .truncate(),
+            )
+            .tooltip(move |_, cx| {
+                cx.new(|_| {
+                    Tip(match reset {
+                        Some(t) => {
+                            format!("{name}  ·  Reset {}", stamp(t, "%a %-d %b %H:%M %Z")).into()
+                        }
+                        None => name.clone(),
+                    })
+                })
+                .into()
+            });
+        if let Some(status) = self.status {
+            line = line.child(space()).child(
+                label(status, if status == "Stale" { GOLD } else { DIM }).text_size(unit(13.)),
+            );
+        }
+        if let Some(left) = self.left {
+            let ink = if muted {
+                DIM
+            } else if left <= 0.2 {
+                GOLD
+            } else {
+                color
+            };
+            if self.status.is_none() {
+                line = line.child(
+                    space()
+                        .h(unit(5.))
+                        .rounded(unit(2.))
+                        .bg(rgb(0x414141))
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded(unit(2.))
+                                .w(relative(left as f32))
+                                .bg(rgb(ink)),
+                        ),
+                );
+            }
+            line = line.child(
+                mono(format!("{:.0}%", left * 100.), ink)
+                    .w(unit(37.))
+                    .text_right(),
+            );
+        }
+        let soon = reset.is_some_and(|t| t > now && t <= now + DAY) && self.status.is_none();
+        line.child(
+            mono(
+                reset.map_or_else(|| "—".into(), |t| stamp(t, "%a %H:%M")),
+                if soon {
+                    GOLD
+                } else if reset.is_none() {
+                    DIM
+                } else {
+                    SOFT
+                },
+            )
+            .w(unit(reset_width(width)))
+            .text_right(),
+        )
+    }
+}
+
+fn reset_width(width: f32) -> f32 {
+    (width * 0.215).clamp(73., 102.)
+}
+
+struct Pool<'a> {
+    key: &'static str,
+    name: &'static str,
+    period: &'static str,
+    color: u32,
+    now: i64,
+    series: &'a Value,
+    accounts: Vec<Account<'a>>,
+    capacity: f64,
+    left: Option<f64>,
+}
+
+impl Usage {
+    fn series(&self, key: &str) -> &Value {
+        rows(&self.data["series"])
+            .iter()
+            .find(|v| v["provider"] == key && v["window"] == WINDOWS[self.window].0)
+            .unwrap_or(&Value::Null)
+    }
+
+    fn pool(&self, key: &'static str, name: &'static str, color: u32) -> Pool<'_> {
+        let series = self.series(key);
+        let agy = matches!(key, "gemini" | "third_party");
+        let mut accounts = Vec::new();
+        let mut capacity = 0.;
+        let mut left = Some(0.);
+        for profile in rows(&self.data["accounts"]) {
+            let provider = s(&profile["provider"]);
+            if profile["enabled"] != true
+                || !(provider == key || agy && matches!(provider, "agy" | "agy2"))
+            {
+                continue;
+            }
+            let bucket = rows(&series["accounts"])
+                .iter()
+                .find(|b| b["id"] == profile["id"])
+                .unwrap_or(&Value::Null);
+            if !agy && self.window != 0 && bucket.is_null() {
+                continue;
+            }
+            let disabled = bucket["disabled"] == true;
+            let fraction = bucket["left"].as_f64().filter(|_| !disabled);
+            let status = if disabled {
+                Some("Disabled")
+            } else if bucket["stale"] == true {
+                Some("Stale")
+            } else if fraction.is_none() {
+                Some("Not reported")
+            } else {
+                None
+            };
+            let weight = bucket["weight"].as_f64().unwrap_or_default();
+            if !disabled && weight > 0. {
+                capacity += weight;
+                left = left
+                    .zip(fraction.filter(|_| status.is_none()))
+                    .map(|(sum, f)| sum + f * weight);
+            }
+            accounts.push(Account {
+                label: s(&profile["label"]),
+                left: fraction,
+                reset: bucket["reset"].as_i64().filter(|_| !disabled),
+                status,
+            });
+        }
+        if !agy {
+            accounts.sort_by(|a, b| {
+                a.status
+                    .is_some()
+                    .cmp(&b.status.is_some())
+                    .then_with(|| a.left.unwrap_or(2.).total_cmp(&b.left.unwrap_or(2.)))
+            });
+        }
+        Pool {
+            key,
+            name,
+            color,
+            series,
+            accounts,
+            capacity,
+            period: if self.window == 1 { "5h" } else { "7d" },
+            now: self.data["now"].as_i64().unwrap_or_default(),
+            left: left.filter(|_| capacity > 0.),
+        }
+    }
+}
+
+impl Pool<'_> {
+    fn section(
+        &self,
+        width: f32,
+        compact: bool,
+        cx: &Context<Preview>,
+    ) -> impl IntoElement + use<> {
+        let mut panel = div().id(self.key).w_full();
+        let mut header = row()
+            .h(unit(if compact { 32. } else { 35. }))
+            .gap(unit(9.))
+            .child(bold(self.name).text_size(unit(if compact { 14. } else { 17. })));
+        if compact {
+            let chart_width = width - if width < 375. { 195. } else { 281. };
+            header = header.child(self.chart(chart_width, true, cx));
+        } else {
+            header = header.child(label(self.period, DIM));
+        }
+        header = header.child(space());
+        if let Some(left) = self.left {
+            if !compact || width >= 375. {
+                header = header.child(
+                    mono(format!("{left:.2} / {} left", self.capacity), self.color)
+                        .text_size(unit(if compact || width < 350. { 13. } else { 15. }))
+                        .font_weight(FontWeight::SEMIBOLD),
+                );
+            }
+            header = header.child(label(format!("{:.0}%", 100. * left / self.capacity), SOFT));
+        } else {
+            let reported = self.accounts.iter().filter(|a| a.status.is_none()).count();
+            let detail = if reported > 0 {
+                format!("{reported} reporting")
+            } else if self.accounts.iter().any(|a| a.status == Some("Stale")) {
+                "Stale".into()
+            } else if self.accounts.iter().all(|a| a.status == Some("Disabled")) {
+                "Disabled".into()
+            } else {
+                "Not reported".into()
+            };
+            header = header.child(label(detail, DIM).text_size(unit(13.)));
+        }
+        panel = panel.child(header);
+        if !compact {
+            if !self.series.is_null() {
+                panel = panel.child(self.chart(width, false, cx));
+            }
+            panel = panel.child(rule()).child(
+                row()
+                    .h(unit(34.))
+                    .text_size(unit(13.))
+                    .child(label("Account", DIM))
+                    .child(space())
+                    .child(label("Left", DIM))
+                    .child(
+                        label("Resets", DIM)
+                            .w(unit(reset_width(width) + 10.))
+                            .text_right(),
+                    ),
+            );
+        }
+        for (index, account) in self.accounts.iter().enumerate() {
+            panel = panel.child(account.row(index, self.color, self.now, width));
+        }
+        panel
+    }
+}
+
+impl Preview {
+    fn quota_header(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let link = |page, name: &'static str| {
+            label(name, SOFT)
+                .id(name)
+                .cursor_pointer()
+                .hover(|d| d.text_color(rgb(FG)))
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    v.show(page, cx);
+                    v.refocus(w, cx);
+                }))
+        };
+        let mut title = row()
+            .h(unit(52.))
+            .gap(unit(14.))
+            .child(bold("Usage").text_size(unit(19.)))
+            .child(space());
+        if narrow {
+            title = title.child(link(Page::SessionUsage, "Session usage  ↗"));
+        } else if let Some(t) = self.quota.data["sampled"].as_i64().filter(|t| *t > 0) {
+            title = title.child(label(stamp(t, "%-d %b  ·  %H:%M %Z"), DIM).text_size(unit(13.)));
+        }
+        title = title.child(
+            label("Esc", FG)
+                .id("close-usage")
+                .text_size(unit(13.))
+                .px(unit(8.))
+                .py(unit(2.))
+                .bg(rgb(0x323232))
+                .rounded(unit(5.))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(RULE)))
+                .on_click(cx.listener(|v, _, w, cx| {
+                    v.panel = None;
+                    v.refocus(w, cx);
+                })),
+        );
+        let mut tabs = row().h(unit(37.)).gap(unit(if narrow { 14. } else { 22. }));
+        for (index, (_, text)) in WINDOWS.into_iter().enumerate() {
+            let active = self.quota.window == index;
+            tabs = tabs.child(
+                label(text, if active { ACCENT } else { SOFT })
+                    .id(("usage-window", index))
+                    .line_height(unit(34.))
+                    .cursor_pointer()
+                    .when(active, |d| d.border_b_1().border_color(rgb(ACCENT)))
+                    .hover(|d| d.text_color(rgb(ACCENT)))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.quota.window = index;
+                        cx.notify();
+                    })),
+            );
+        }
+        tabs = tabs.child(space());
+        if !narrow {
+            tabs = tabs.child(link(Page::SessionUsage, "Session usage  ↗"));
+        }
+        div()
+            .child(title)
+            .child(rule())
+            .child(tabs.child(link(Page::Accounts, "Accounts  ↗")))
+            .child(rule())
+    }
+
+    fn quota_body(&self, width: f32, cx: &Context<Self>) -> Div {
+        let usage = &self.quota;
+        let mut content = div().pt(unit(6.)).pb(unit(12.));
+        let claude = usage.pool("claude", "Claude", ACCENT);
+        let has_claude = !claude.accounts.is_empty();
+        let codex = usage.pool("codex", "Codex", CODEX);
+        let gemini = usage.pool("gemini", "Gemini", ACCENT);
+        let has_others =
+            usage.window != 2 && (!codex.accounts.is_empty() || !gemini.accounts.is_empty());
+        let split = has_claude && has_others && width >= 770.;
+        let column = if split { (width - 34.) / 2. } else { width };
+        let mut overview = div()
+            .flex()
+            .items_start()
+            .when(!split, |d| d.flex_col())
+            .gap(unit(if split { 34. } else { 14. }));
+        if has_claude {
+            overview = overview.child(
+                div()
+                    .w(unit(column))
+                    .child(claude.section(column, false, cx)),
+            );
+        }
+        if has_others {
+            let mut right = div().w(unit(column));
+            if !codex.accounts.is_empty() {
+                right = right.child(codex.section(column, false, cx));
+            }
+            if !gemini.accounts.is_empty() {
+                let other = usage.pool("third_party", "Claude/GPT", CODEX);
+                let count = gemini.accounts.len();
+                right = right
+                    .when(!codex.accounts.is_empty(), |d| {
+                        d.child(rule().mt(unit(12.)))
+                    })
+                    .child(
+                        row()
+                            .h(unit(32.))
+                            .child(bold("Antigravity"))
+                            .child(space())
+                            .child(label(
+                                format!("{count} account{}", if count == 1 { "" } else { "s" }),
+                                DIM,
+                            )),
+                    )
+                    .child(gemini.section(column, true, cx))
+                    .child(other.section(column, true, cx));
+            }
+            overview = overview.child(right);
+        }
+        if !has_claude && !has_others {
+            overview = overview.child(
+                label(
+                    if usage.data.is_null() || usage.data["sampled"] == 0 {
+                        "Loading usage…"
+                    } else if usage.window == 2 {
+                        "No Fable limits reported"
+                    } else if usage.window == 1 {
+                        "No five-hour limits reported"
+                    } else {
+                        "No accounts selected"
+                    },
+                    DIM,
+                )
+                .py(unit(20.)),
+            );
+        }
+        content = content.child(overview);
+        for error in rows(&usage.data["errors"]) {
+            content = content.child(
+                div()
+                    .mt(unit(6.))
+                    .text_color(rgb(GOLD))
+                    .text_size(unit(13.))
+                    .child(s(error).to_owned()),
+            );
+        }
+        content
+    }
+
+    pub(super) fn quota_panel(&self, w: &Window, cx: &mut Context<Self>) -> Div {
+        let scale = self.settings.scale();
+        let viewport = w.viewport_size();
+        let width = (f32::from(viewport.width) / scale - 24.)
+            .clamp(1., if self.quota.window == 2 { 650. } else { 1030. });
+        let height = (f32::from(viewport.height) / scale - 24. - 2. / scale).max(1.);
+        let pad = if width < 540. { 12. } else { 22. };
+        let inner = width - 2. * pad - 2. / scale;
+        let narrow = inner < 455.;
+        let header = self.quota_header(narrow, cx);
+        let body = self.quota_body(inner.max(280.), cx);
+        let mut legend = row()
+            .h(unit(39.))
+            .text_size(unit(13.))
+            .gap(unit(8.))
+            .child(label("┆ Reset", GOLD))
+            .child(label("·   Gaps = no sample", DIM))
+            .child(space());
+        if inner >= 490. {
+            legend = legend.child(label(
+                if self.quota.window == 0 {
+                    "Claude in 10× equivalents   ·   Codex in accounts"
+                } else {
+                    "Remaining accounts   ·   7d history"
+                },
+                DIM,
+            ));
+        } else if let Some(t) = self.quota.data["sampled"]
+            .as_i64()
+            .filter(|t| *t > 0 && narrow)
+        {
+            legend = legend.child(label(stamp(t, "%H:%M %Z"), DIM));
+        }
+        let card = div()
+            .occlude()
+            .w(unit(width))
+            .px(unit(pad))
+            .overflow_hidden()
+            .bg(rgb(0x212121))
+            .rounded(unit(13.))
+            .shadow_xl()
+            .border_1()
+            .border_color(rgb(0x494949))
+            .text_color(rgb(FG))
+            .text_size(unit(15.))
+            .line_height(unit(20.));
+        let scroll = div().id(("usage-scroll", self.quota.window));
+        if height < 220. || inner < 280. {
+            card.child(
+                scroll.max_h(unit(height)).overflow_scroll().child(
+                    div()
+                        .w(unit(inner.max(280.)))
+                        .child(header)
+                        .child(body)
+                        .child(rule())
+                        .child(legend),
+                ),
+            )
+        } else {
+            card.child(header)
+                .child(
+                    scroll
+                        .max_h(unit(height - 128. - 3. / scale))
+                        .overflow_y_scroll()
+                        .child(body),
+                )
+                .child(rule())
+                .child(legend)
+        }
+    }
+}

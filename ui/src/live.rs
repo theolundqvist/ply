@@ -6,6 +6,7 @@ pub const FORK: usize = usize::MAX - 1;
 pub const JOBS: usize = usize::MAX - 2;
 pub const MCP: usize = usize::MAX - 3;
 pub const SESSIONS: usize = usize::MAX - 7;
+pub const QUOTA: usize = usize::MAX - 8;
 pub const CATALOG: usize = usize::MAX - 6;
 pub fn rows(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -186,11 +187,31 @@ impl Preview {
         cx.spawn(async move |view, cx| {
             let mut last = std::time::Instant::now();
             let mut tick = last;
+            let mut quota_check = last;
             loop {
                 let Ok(delay) = view.update(cx, |v, cx| {
                     if tick.elapsed() >= Duration::from_secs(1) {
                         tick = std::time::Instant::now();
                         v.save_workspace(cx);
+                        if v.online
+                            && v.panel.as_ref().is_some_and(|p| {
+                                matches!(p.page, Page::Usage | Page::Accounts | Page::AddAccount)
+                            })
+                            && quota_check.elapsed()
+                                >= Duration::from_secs(
+                                    if v.quota.data["sampled"].as_i64().unwrap_or_default() == 0 {
+                                        2
+                                    } else {
+                                        15
+                                    },
+                                )
+                        {
+                            quota_check = tick;
+                            let _ = v.tx.send((
+                                QUOTA,
+                                json!({"op":"quota","after":v.quota.data["sampled"]}),
+                            ));
+                        }
                         if v.pr_refresh
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(20))
                         {
@@ -291,6 +312,12 @@ impl Preview {
                     return;
                 }
                 let data = &mut reply["ok"];
+                if id == QUOTA {
+                    if data.is_object() {
+                        self.quota.data = data.take();
+                    }
+                    return;
+                }
                 if id == SESSIONS {
                     if self.panel.as_ref().is_some_and(|p| {
                         p.page == Page::Sessions && data["query"] == p.input.read(cx).value().trim()

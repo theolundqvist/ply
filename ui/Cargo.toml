@@ -16,6 +16,7 @@ base64 = "0.22"
 vt100 = "0.16.2"
 unicode-segmentation = "1"
 markdown = "1"
+jiff = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "bmp", "ico", "pnm"] }
 
 tempfile = "3"

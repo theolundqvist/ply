@@ -16,12 +16,18 @@ pub enum Page {
     Folder,
     Font,
     LineSpacing,
+    Colours,
+    Colour(usize),
     Tabs,
     Panes,
     Resize,
     Title,
     Find,
     Usage,
+    SessionUsage,
+    Accounts,
+    AddAccount,
+    EditAccount,
     Tools,
     Terminals,
     Pulls,
@@ -52,19 +58,25 @@ impl Page {
             Folder => "Working directory",
             Font => "Font size",
             LineSpacing => "Line spacing",
+            Colours => "Colours",
+            Colour(i) => colours::NAMES[i],
             Tabs => "Switch tab",
             Panes => "Focus pane",
             Resize => "Resize panes",
             Title => "Rename session",
             Find => "Find in conversation",
-            Usage => "Session usage",
+            Usage => "Usage",
+            SessionUsage => "Session usage",
+            Accounts => "Accounts",
+            AddAccount => "Add account",
+            EditAccount => "Account name",
         }
     }
     pub fn directory(self) -> bool {
-        matches!(self, Self::Subagents | Self::Crons | Self::Usage)
+        matches!(self, Self::Subagents | Self::Crons | Self::SessionUsage)
     }
     pub fn editing(self) -> bool {
-        matches!(self, Self::Folder | Self::Title)
+        matches!(self, Self::Folder | Self::Title | Self::EditAccount)
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,7 +136,15 @@ commands![
     (Show(Find), "Find in conversation", "find", "⌘F"),
     (Show(Subagents), "Open subagents", "subagents", ""),
     (Show(Crons), "View scheduled runs", "crons", ""),
-    (Show(Usage), "View context and cost", "usage", ""),
+    (Show(Usage), "Account usage", "usage", ""),
+    (
+        Show(SessionUsage),
+        "Session context and cost",
+        "session-usage",
+        ""
+    ),
+    (Show(Accounts), "Manage accounts", "accounts", ""),
+    (Show(AddAccount), "Add account", "", ""),
     (Show(Settings), "Settings", "settings", "⌘,"),
     (Show(Mcp), "MCP servers", "mcp", ""),
     (Show(Grid), "Arrange pane grid", "grid", ""),
@@ -187,6 +207,8 @@ pub struct Preferences {
     #[serde(default = "default_spacing")]
     pub spacing: u16,
     #[serde(default)]
+    pub colours: colours::Colours,
+    #[serde(default)]
     zoom_steps: i8,
     pub reopen: bool,
     pub metrics: bool,
@@ -223,6 +245,7 @@ impl Preferences {
                 folder: "/root/dev".into(),
                 font: 18,
                 spacing: default_spacing(),
+                colours: Default::default(),
                 zoom_steps: 0,
                 reopen: true,
                 metrics: true,
@@ -246,7 +269,7 @@ impl Preview {
         match a {
             Show(Files) => !p.input.read(cx).files.is_empty(),
             Show(Tools) | Collapse => p.blocks.iter().any(Block::is_tool),
-            Show(Model | Effort | Usage) if p.term.is_some() => false,
+            Show(Model | Effort | SessionUsage) if p.term.is_some() => false,
             Show(Title) | Fork => !p.agent.is_empty(),
             Show(Model | Effort) => p.state != "running" && p.pending.is_none(),
             Detach => p.parent,

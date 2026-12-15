@@ -10,6 +10,7 @@ jsonc-parser = { version = "0.34", features = ["serde"] }
 libc = "0.2"
 rusqlite = { version = "0.37", default-features = false, features = ["modern_sqlite"] }
 serde_json = "1"
+sha2 = "0.10"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [profile.dev]
