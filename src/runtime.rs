@@ -170,10 +170,10 @@ fn run_loop(
     tools: &mut tools::Tools<'_, '_>,
 ) -> Result<()> {
     let mut db = db()?;
-    let (cwd, auto, effort): (String, bool, String) = db.query_row(
-        "SELECT cwd,title_source='auto',effort FROM agents WHERE id=?",
+    let (cwd, auto): (String, bool) = db.query_row(
+        "SELECT cwd,title_source='auto' FROM agents WHERE id=?",
         [agent],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let cwd = Path::new(&cwd);
     let mut history = History::new(&db, agent)?;
@@ -181,21 +181,12 @@ fn run_loop(
     crate::import::notify_source(&db, agent, seq)?;
     let acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"cwd":cwd,"model":history.model});
-    if effort == "auto" {
-        let levels = crate::catalog::thinking(&db, crate::catalog::route(&history.model))?;
-        let prompt: String = db.query_row(
-            "SELECT substr(body,1,16000) FROM events WHERE agent=? AND seq=?",
-            (agent, seq),
-            |r| r.get(0),
-        )?;
-        let (level, source) = provider::auto_effort(&prompt, levels.as_deref(), cancel);
-        req["effort"] = level.into();
-        req["effort_source"] = source.into();
-    } else if !acp && let Some(levels) = crate::catalog::thinking(&db, &history.model)? {
-        req["effort"] = provider::effort(&effort, levels.iter().map(String::as_str)).into();
+    let mut automatic: Option<(Value, &str)> = None;
+    let levels = if acp {
+        None
     } else {
-        req["effort"] = effort.into();
-    }
+        crate::catalog::thinking(&db, &history.model)?
+    };
     req["tools"] = Value::Array(vec![bash::schema()]);
     let mut system = prompt::system(agent, cwd, auto, &history.model)?;
     if let Some(price) = history.meter.cache_price() {
@@ -209,6 +200,33 @@ fn run_loop(
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("interrupted".into());
+        }
+        let effort: String =
+            db.query_row("SELECT effort FROM agents WHERE id=?", [agent], |r| {
+                r.get(0)
+            })?;
+        if effort == "auto" {
+            if let Some((level, source)) = &automatic {
+                req["effort"] = level.clone();
+                req["effort_source"] = json!(source);
+            } else {
+                let levels = crate::catalog::thinking(&db, crate::catalog::route(&history.model))?;
+                let prompt: String = db.query_row(
+                    "SELECT substr(body,1,16000) FROM events WHERE agent=? AND seq=?",
+                    (agent, seq),
+                    |r| r.get(0),
+                )?;
+                let (level, source) = provider::auto_effort(&prompt, levels.as_deref(), cancel);
+                automatic = Some((json!(level), source));
+                continue;
+            }
+        } else {
+            req.as_object_mut().unwrap().remove("effort_source");
+            req["effort"] = if let Some(levels) = &levels {
+                provider::effort(&effort, levels.iter().map(String::as_str)).into()
+            } else {
+                effort.into()
+            };
         }
         history.refresh(&db, agent, false)?;
         req["session"] = json!(history.session);

@@ -549,7 +549,7 @@ impl Preview {
                     })
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.tabs[v.current].focus = id;
-                        v.show(Page::Model, cx);
+                        v.show(if running { Page::Effort } else { Page::Model }, cx);
                         v.refocus_needed = true;
                         cx.notify();
                     })),
