@@ -114,13 +114,8 @@ commands![
     (Show(Model), "Change model", "model", ""),
     (Show(Effort), "Change reasoning effort", "effort", ""),
     (Show(Find), "Find in conversation", "find", "⌘F"),
-    (Show(Subagents), "Show all subagents", "subagents", ""),
-    (
-        CurrentSubagents,
-        "Show current subagents",
-        "current-subagents",
-        ""
-    ),
+    (CurrentSubagents, "Show current subagents", "subagents", ""),
+    (Show(Subagents), "Show all subagents", "all-subagents", ""),
     (Show(Crons), "View scheduled runs", "crons", ""),
     (Show(Usage), "Account usage", "usage", ""),
     (Show(Import), "Import", "import", ""),
@@ -352,7 +347,14 @@ pub fn all() -> impl Iterator<Item = Entry> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Entry, all};
+    use super::{Action, Command, Entry, Page, all};
+
+    #[test]
+    fn subagents_defaults_to_the_current_session() {
+        assert!(Command::find("/subagents").unwrap().action == Action::CurrentSubagents);
+        assert!(Command::find("/all-subagents").unwrap().action == Action::Show(Page::Subagents));
+    }
+
     #[test]
     fn commands_have_unique_invocations_and_every_action_round_trips() {
         let mut names = std::collections::BTreeSet::new();
