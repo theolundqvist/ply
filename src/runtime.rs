@@ -379,7 +379,7 @@ fn summarize(
     cancel: &AtomicBool,
 ) -> Result<()> {
     let (keep, mut prefix) = history.older_turns(db, agent)?;
-    req["system"]="Soft compaction. Input: historical conversation. Output: plain-text handoff summary only. Priorities: goals, constraints, decisions, open work, key evidence and paths.".into();
+    req["system"]="Soft compaction. Input: historical conversation. Output: plain-text handoff summary only. Advisory priority: continuity of goals, constraints, decisions, open work, key evidence and paths.".into();
     req["tools"] = json!([]);
     prefix.push(json!({"role":"user","content":"Requested summary: preceding history."}));
     req["messages"] = Value::Array(prefix);

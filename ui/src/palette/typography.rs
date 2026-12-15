@@ -363,7 +363,7 @@ impl Preview {
                     .child(field),
             )
             .when(menu.page==PreferredContext, |d|d.child(div().text_size(unit(13.)).text_color(rgb(DIM)).child(
-                typed.map_or_else(||"Use multiples of 1,000 tokens, e.g. 300000 or 300k.".to_owned(),|v|format!("Advisory · At {} tokens, aim below {} while keeping user messages and key facts.",u32::from(v)*900,u32::from(v)*1000/3))
+                typed.map_or_else(||"Use multiples of 1,000 tokens, e.g. 300000 or 300k.".to_owned(),|v|format!("Advisory reminder at {} tokens. The goal is lower cost, not shorter context.",u32::from(v)*900))
             )))
             .child(
                 div()

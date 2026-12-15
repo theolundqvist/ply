@@ -134,8 +134,7 @@ pub(super) fn system(
     let limit = meter.preferred;
     writeln!(
         text,
-        "\nPreferred context: {limit} tokens (advisory); after compaction: <{}. Priority: user messages, goals, constraints, decisions, key facts and open work.",
-        limit / 3
+        "\nPreferred max context: {limit} tokens (advisory). Advisory priority: lower total cost while retaining user messages, goals, constraints, decisions, key facts and open work. Reusing cached context can cost less than compacting it."
     )?;
     Ok(text)
 }

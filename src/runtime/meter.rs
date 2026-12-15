@@ -5,7 +5,6 @@ use std::{fs, io};
 pub(super) struct Meter {
     rates: Value,
     pub(super) last: Value,
-    pub(super) writes_by_ttl: Value,
     totals: [Option<u64>; 5],
     pub(super) window: Option<u64>,
     pub(super) preferred: u64,
@@ -21,7 +20,7 @@ const COUNTERS: [&str; 5] = ["input", "output", "cached", "cache_write", "reason
 impl Meter {
     pub(super) fn reminder(&self, usage: &Value) -> Option<String> {
         (usage["input"].as_u64()? >= self.preferred * 9 / 10).then(||format!(
-            "Input at or above 90% of the {}-token preference. Preferred after compaction: <{} tokens.", self.preferred, self.preferred / 3
+            "Input at or above 90% of the {}-token preference (advisory). Cached context may cost less than compaction.", self.preferred
         ))
     }
     pub fn new(db: &rusqlite::Connection, model: &str) -> crate::Result<Self> {
@@ -56,7 +55,6 @@ impl Meter {
             route_cost,
             rates,
             last: Value::Null,
-            writes_by_ttl: Value::Null,
             totals: [Some(0); 5],
             cost: Some(0.0),
             started: now(),
@@ -68,7 +66,7 @@ impl Meter {
         self.started = time;
     }
 
-    pub fn record(&mut self, usage: Value) {
+    pub fn record(&mut self, mut usage: Value) {
         let tokens = COUNTERS.map(|key| usage[key].as_u64());
         for (total, count) in self.totals.iter_mut().zip(tokens) {
             *total = total.zip(count).map(|(sum, n)| sum + n);
@@ -91,7 +89,9 @@ impl Meter {
         } else {
             self.cost = None;
         }
-        self.writes_by_ttl = usage["cttl"].clone();
+        if let Some(fields) = usage.as_object_mut() {
+            fields.remove("cttl");
+        }
         self.last = usage;
         self.steps += 1;
     }
@@ -135,15 +135,12 @@ impl Meter {
             format!("{}×", read / input)
         };
         let mut price = format!("read {ratio}");
-        if !custom["input"].is_number()
-            && crate::catalog::route(&self.model).starts_with("anthropic/")
-        {
-            price.push_str(", 5m write 1.25×, 1h write 2×");
-        } else if !custom["input"].is_number()
-            && crate::catalog::route(&self.model).starts_with("openai-codex/")
-        {
+        let route = crate::catalog::route(&self.model);
+        if !custom["input"].is_number() && route.starts_with("openai-codex/") {
             price.push_str(" (Codex credits)");
-        } else if let Some(write) = write.filter(|n| *n > 0.) {
+        } else if !route.starts_with("anthropic/")
+            && let Some(write) = write.filter(|n| *n > 0.)
+        {
             price.push_str(&format!(", write {}×", write / input));
         }
         Some(format!("{price} vs fresh input"))
@@ -159,7 +156,6 @@ impl Meter {
         json!({"last_input":self.last["input"],"context_window":self.window,
             "remaining_at_last_request":self.remaining(),
             "cache_price":self.cache_price(),"last_cache_hit_ratio":self.hit_ratio(),
-            "last_cache_writes_by_ttl":self.writes_by_ttl,
             "cache_read":self.last["cached"],"uncached_input":self.uncached(),
             "cache_write":self.last["cache_write"],"total_uncached_input":self.total_uncached()})
     }
@@ -186,10 +182,6 @@ impl Meter {
         }
         if self.last.is_object() {
             report["last"]["cache_hit_ratio"] = self.hit_ratio().into();
-            if !self.writes_by_ttl.is_null() {
-                report["last"].as_object_mut().unwrap().remove("cttl");
-                report["last"]["cache_writes_by_ttl"] = self.writes_by_ttl.clone();
-            }
             report["last"]["uncached_input"] = self.uncached().into();
         }
         if self.steps > 0

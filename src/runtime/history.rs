@@ -419,9 +419,6 @@ impl History {
             }
             match kind {
                 "assistant" => {
-                    if let Some(ttl) = data.pointer("/native/usage/cttl") {
-                        self.meter.writes_by_ttl = ttl.clone();
-                    }
                     msg["role"] = "assistant".into();
                     if let Some(calls) = data.get_mut("calls").filter(|c| c.is_array()) {
                         for call in calls.as_array().unwrap() {
@@ -453,7 +450,7 @@ impl History {
                 "user" => {
                     msg["role"] = "user".into();
                     if data["compact"] == "manual" {
-                        body="Manual compaction requested. Available: context meter, list, drop, replace. Priority: user messages, goals, constraints, decisions, open work and recent evidence. Expected result: a leaner working context and a brief change summary.".into();
+                        body="Manual compaction requested. Available: context meter, list, drop, replace. Advisory priority: lower total cost while retaining user messages, goals, constraints, decisions, open work and recent evidence.".into();
                     } else if data["mode"] != "steer" {
                         self.recent_turn = Some((cursor, self.messages.len()));
                     }
