@@ -298,9 +298,7 @@ impl Pane {
                             .max(e["seq"].as_i64().unwrap_or_default());
                     }
                     if !body.trim().is_empty() {
-                        let mut block = Block::new(kind, body);
-                        block.work = work;
-                        self.blocks.push(block);
+                        self.blocks.push(Block::new(kind, body));
                     }
                 }
                 _ => (),
@@ -309,7 +307,6 @@ impl Pane {
                 block.seq = e["seq"].as_i64().unwrap();
                 block.background = automated
                     && (kind == "user"
-                        || block.work
                         || (kind == "assistant" && matches!(body.trim(), "NO_REPLY" | "NO REPLY")));
                 self.history.bytes += block.bytes;
             }

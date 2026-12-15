@@ -57,7 +57,7 @@ impl Pane {
                 let mut running = false;
                 while let Some(b) = self.blocks.get(end).filter(|b| {
                     if notices {
-                        b.background
+                        b.background || b.work
                     } else {
                         (b.work || b.is_media())
                             && !(self.tool_view == ToolView::Quiet && b.background)
