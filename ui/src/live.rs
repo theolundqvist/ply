@@ -16,7 +16,7 @@ pub fn rows(v: &Value) -> &[Value] {
 pub fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
-fn tokens_short(n: u64) -> String {
+pub(super) fn tokens_short(n: u64) -> String {
     if n < 1000 {
         return n.to_string();
     }

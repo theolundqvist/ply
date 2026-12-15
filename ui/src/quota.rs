@@ -26,65 +26,198 @@ pub(super) struct Usage {
     sort: Sort,
     descending: bool,
     relative: bool,
+    cost_day: bool,
 }
 
 fn price(usd: &Value, missing: &Value) -> String {
     let amount = usd.as_f64().unwrap_or_default();
-    let missing = missing.as_u64().unwrap_or_default();
-    if missing == 0 {
-        format!("${amount:.6}")
-    } else if amount == 0. {
-        format!("{missing} unpriced")
+    let partial = missing.as_u64().unwrap_or_default() > 0;
+    if partial && amount == 0. {
+        return "—".into();
+    }
+    let prefix = if partial { "≥" } else { "" };
+    if amount == 0. || amount >= 1. {
+        format!("{prefix}${amount:.2}")
     } else {
-        format!("${amount:.6} + {missing} unpriced")
+        format!("{prefix}${amount:.6}")
     }
 }
 
-fn auxiliary(costs: &Value) -> Div {
-    let mut section = div().mt(unit(12.)).text_size(unit(13.)).child(rule());
+fn auxiliary(usage: &Usage, width: f32, cx: &Context<Preview>) -> Div {
+    let costs = &usage.data["costs"];
     if costs["error"] == true {
-        return section.child(label("Auxiliary costs unavailable", GOLD));
+        return label("Auxiliary costs unavailable", GOLD);
     }
-    let week = &costs["7d"];
-    section = section.child(row().mt(unit(10.)).child(bold("Auxiliary costs · 7 days")));
-    let total = |window: &Value| price(&window["jev_priced_usd"], &window["jev_unpriced_calls"]);
-    section = section.child(
-        row()
-            .mt(unit(6.))
-            .flex_wrap()
-            .gap(unit(10.))
-            .child(bold("Jev API · outside subscription"))
-            .child(mono(total(week), GOLD))
-            .child(label(format!("Last 24h: {}", total(&costs["24h"])), SOFT)),
-    );
-    for group in rows(&week["groups"]) {
-        let title = match s(&group["purpose"]) {
-            "status" => "Status",
-            "auto_effort" => "Auto effort",
-            "compaction" => "Compaction (API equivalent)",
-            other => other,
-        };
-        let calls = group["calls"].as_u64().unwrap_or_default();
-        let unit_name = if calls == 1 { "call" } else { "calls" };
-        let mut detail = format!("{calls} {unit_name}");
-        if let Some(input) = group["input"].as_u64() {
-            detail.push_str(&format!(" · {input} input tokens"));
-        }
-        section = section.child(
-            row()
-                .mt(unit(5.))
-                .flex_wrap()
-                .gap(unit(10.))
-                .child(label(title.to_owned(), SOFT))
-                .child(label(s(&group["model"]).to_owned(), DIM))
-                .child(label(detail, DIM))
-                .child(mono(
-                    price(&group["priced_usd"], &group["unpriced_calls"]),
-                    SOFT,
-                )),
+    let period = if usage.cost_day { "24h" } else { "7d" };
+    let data = &costs[period];
+    let groups = rows(&data["groups"]);
+    let mut jev: Vec<_> = groups
+        .iter()
+        .filter(|g| g["billing"] == "jev_api")
+        .collect();
+    let amount = |g: &Value| g["priced_usd"].as_f64().unwrap_or_default();
+    jev.sort_by(|a, b| amount(b).total_cmp(&amount(a)));
+    let total = data["jev_priced_usd"].as_f64().unwrap_or_default();
+    let mut switch = div()
+        .flex()
+        .flex_none()
+        .rounded(unit(6.))
+        .p(unit(2.))
+        .bg(rgb(0x191919));
+    for key in ["24h", "7d"] {
+        let active = key == period;
+        switch = switch.child(
+            label(key, if active { FG } else { DIM })
+                .id(key)
+                .w(unit(41.))
+                .line_height(unit(23.))
+                .text_center()
+                .rounded(unit(4.))
+                .when(active, |d| d.bg(rgb(0x404040)))
+                .cursor_pointer()
+                .hover(|d| d.text_color(rgb(0xffffff)))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.quota.cost_day = key == "24h";
+                    cx.notify();
+                })),
         );
     }
-    section.child(label("Titles use the main turn · no separate charge", DIM).mt(unit(5.)))
+    let mut panel = div()
+        .w_full()
+        .p(unit(15.))
+        .rounded(unit(10.))
+        .border_1()
+        .border_color(rgb(0x414141))
+        .bg(rgb(0x272727))
+        .text_size(unit(13.))
+        .child(
+            row()
+                .gap(unit(9.))
+                .child(bold("Jev API").text_size(unit(16.)))
+                .when(width >= 335., |r| r.child(label("Billed separately", DIM)))
+                .child(space())
+                .child(switch),
+        );
+    let calls: u64 = jev.iter().filter_map(|g| g["calls"].as_u64()).sum();
+    let input: u64 = jev.iter().filter_map(|g| g["input"].as_u64()).sum();
+    let missing = data["jev_unpriced_calls"].as_u64().unwrap_or_default();
+    let mut summary = row()
+        .mt(unit(12.))
+        .gap_x(unit(12.))
+        .flex_wrap()
+        .justify_between()
+        .child(
+            bold(price(&data["jev_priced_usd"], &data["jev_unpriced_calls"]))
+                .text_size(unit(25.))
+                .line_height(unit(34.)),
+        );
+    if calls == 0 {
+        summary = summary.child(label("No requests", DIM));
+    } else if missing > 0 {
+        summary = summary.child(label(format!("{missing} unpriced"), GOLD));
+    } else {
+        summary = summary.child(label(
+            format!("{} input tokens", live::tokens_short(input)),
+            SOFT,
+        ));
+    }
+    panel = panel.child(summary);
+    let color = |group: &Value| match s(&group["purpose"]) {
+        "status" => 0x97bdf4,
+        "auto_effort" => 0xc3a3ec,
+        _ => SOFT,
+    };
+    if total > 0. {
+        let mut bar = row()
+            .mt(unit(10.))
+            .mb(unit(10.))
+            .h(unit(7.))
+            .rounded(unit(4.))
+            .overflow_hidden();
+        for group in &jev {
+            if amount(group) > 0. {
+                bar = bar.child(
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .w(relative((amount(group) / total) as f32))
+                        .bg(rgb(color(group))),
+                );
+            }
+        }
+        panel = panel.child(bar);
+    }
+    for group in jev {
+        let name = match s(&group["purpose"]) {
+            "status" => "Status",
+            "auto_effort" => "Auto effort",
+            other => other,
+        };
+        let count = group["calls"].as_u64().unwrap_or_default();
+        let hint = format!(
+            "{}  ·  {} input tokens  ·  {} calls",
+            s(&group["model"]),
+            group["input"]
+                .as_u64()
+                .map_or_else(|| "Unknown".into(), |n| n.to_string()),
+            count
+        );
+        panel = panel.child(
+            row()
+                .h(unit(29.))
+                .gap(unit(9.))
+                .id(format!("{name}-{}", s(&group["model"])))
+                .child(div().size(unit(8.)).rounded_full().bg(rgb(color(group))))
+                .child(label(name.to_owned(), FG).text_size(unit(14.)))
+                .child(space())
+                .when(width >= 320., |r| {
+                    r.child(label(
+                        if count == 1 {
+                            "1 call".into()
+                        } else {
+                            format!("{count} calls")
+                        },
+                        DIM,
+                    ))
+                })
+                .child(
+                    mono(price(&group["priced_usd"], &group["unpriced_calls"]), FG)
+                        .w(unit(91.))
+                        .text_right(),
+                )
+                .tooltip(move |_, cx| cx.new(|_| Tip(hint.clone().into())).into()),
+        );
+    }
+    let mut section = div().w_full().child(panel);
+    for group in groups
+        .iter()
+        .filter(|g| g["billing"] == "session_equivalent")
+    {
+        let hint = format!(
+            "{}  ·  {} calls  ·  {} unpriced",
+            s(&group["model"]),
+            group["calls"],
+            group["unpriced_calls"]
+        );
+        section = section.child(
+            row()
+                .mt(unit(10.))
+                .text_size(unit(13.))
+                .flex_wrap()
+                .justify_between()
+                .id(format!("compaction-{}", s(&group["model"])))
+                .child(label(format!("Compaction · {period}"), SOFT))
+                .child(label(
+                    format!(
+                        "{} API equiv.",
+                        price(&group["priced_usd"], &group["unpriced_calls"])
+                    ),
+                    DIM,
+                ))
+                .tooltip(move |_, cx| cx.new(|_| Tip(hint.clone().into())).into()),
+        );
+    }
+    section
 }
 
 fn stamp(ms: i64, format: &str) -> String {
@@ -523,27 +656,43 @@ impl Preview {
         let gemini = (usage.window != 2)
             .then(|| usage.pool("gemini", "Gemini", ACCENT, now))
             .filter(|pool| !pool.accounts.is_empty());
-        let primary = [&claude, &codex]
+        let pools: Vec<_> = [&claude, &codex]
             .into_iter()
-            .filter(|p| !p.accounts.is_empty());
-        let count = primary.clone().count() + usize::from(gemini.is_some());
-        const MIN_COLUMN: f32 = 330.;
+            .filter(|p| !p.accounts.is_empty())
+            .chain(gemini.as_ref())
+            .collect();
+        let count = pools.len();
         const GAP: f32 = 26.;
-        let fit = ((width + GAP) / (MIN_COLUMN + GAP)) as usize;
-        let columns = count.min(fit).max(1);
+        let columns = count.min(((width + GAP) / (330. + GAP)) as usize).max(1);
         let column = ((width + GAP) / columns as f32 - GAP).floor();
-        let mut overview = div()
-            .flex()
-            .flex_wrap()
-            .items_start()
-            .gap_x(unit(GAP))
-            .gap_y(unit(14.));
-        for pool in primary {
-            overview = overview.child(pool.section(column, cx));
+        // Explicit tracks: fractional rem rounding must never wrap the last provider.
+        let mut tracks: Vec<_> = (0..columns).map(|_| (Vec::new(), 0usize)).collect();
+        let shortest = |tracks: &[(Vec<Div>, usize)]| {
+            tracks
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, height))| *height)
+                .unwrap()
+                .0
+        };
+        for pool in pools {
+            let index = shortest(&tracks);
+            let (track, height) = &mut tracks[index];
+            track.push(div().mb(unit(16.)).child(pool.section(column, cx)));
+            *height += 255 + pool.accounts.len() * 25;
         }
-        if let Some(gemini) = gemini {
-            let width = if count > columns { width } else { column };
-            overview = overview.child(gemini.section(width, cx));
+        if usage.data["costs"].is_object() && count > 0 {
+            let index = shortest(&tracks);
+            let track = &mut tracks[index].0;
+            track.push(auxiliary(usage, column, cx));
+        }
+        let mut overview = div().flex().items_start().gap(unit(GAP));
+        if count > 0 {
+            overview = overview.children(
+                tracks
+                    .into_iter()
+                    .map(|(track, _)| div().w(unit(column)).flex_none().children(track)),
+            );
         }
         if count == 0 {
             overview = overview.child(
@@ -563,8 +712,8 @@ impl Preview {
             );
         }
         content = content.child(overview);
-        if usage.data["costs"].is_object() {
-            content = content.child(auxiliary(&usage.data["costs"]));
+        if count == 0 && usage.data["costs"].is_object() {
+            content = content.child(auxiliary(usage, width, cx));
         }
         for error in rows(&usage.data["errors"]) {
             content = content.child(
