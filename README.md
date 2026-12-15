@@ -218,7 +218,7 @@ Use `/import` to bring over conversations from Paseo, OMP, Claude Code, Codex an
 
 **History** imports conversations without sending messages. In **Live & recent**, move one Paseo session at a time. When the first Ply turn starts, Ply asks the original Paseo agent to stop work, forward follow-ups, and tell active collaborators where to reply. The new agent takes over and covers missed contacts. For Paseo-managed Antigravity sessions it starts a separate conversation with the imported history so the two agents do not write to the same conversation. Keep Paseo open for forwarding: it depends on the old agent receiving and acting on messages. Scheduled messages and other fixed routes are not redirected automatically.
 
-`/collapse` sets how much each pane shows: full tool calls, inputs only, one line per call, or grouped calls. Level 5 groups calls and hides agent, job and schedule notices and their tools. Replies, errors and your messages stay visible. Hidden activity stays searchable. Each pane remembers its level across restarts. Sending a message resets temporary expansions.
+`/collapse` sets how much each pane shows: full tool calls, inputs only, one line per call, or grouped calls. Level 5 also folds agent messages, job wakes and silent acknowledgements into an expandable count. Replies, errors and your messages stay visible. Each pane remembers its level across restarts. Sending a message resets temporary expansions.
 
 Use `/effort` or click the model label while a chat is running to change reasoning effort. The next model request uses the new setting without interrupting the current request. For Antigravity, that means the next turn.
 

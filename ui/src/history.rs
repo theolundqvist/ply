@@ -20,6 +20,9 @@ pub(super) struct History {
     first: i64,
     last: i64,
     bytes: usize,
+    pub latest: Vec<Block>,
+    latest_after: i64,
+    latest_automated: bool,
     pub older: bool,
     pub newer: bool,
     pub polled: i64,
@@ -28,8 +31,7 @@ pub(super) struct History {
     pub loading: Option<Task<()>>,
     pub error: Option<(String, Fetch)>,
     pub restore: Option<Anchor>,
-    anchor: Cell<Option<(usize, Pixels)>>,
-    pub scrolling: Cell<bool>,
+    pub anchor: Cell<Option<(usize, Pixels)>>,
     edge_pending: Option<bool>,
 }
 
@@ -89,27 +91,70 @@ impl Pane {
             } => (a.header || !open) && (start..end).contains(&i),
         });
         if let Some(row) = row {
-            self.scroll.scroll_to_top_of_item(row);
             self.history.anchor.set(Some((row, px(a.offset))));
         }
     }
 
-    pub(super) fn restore_anchor(&self, w: &mut Window) -> bool {
-        let Some((row, offset)) = self.history.anchor.take() else {
-            return false;
-        };
-        let scroll = self.scroll.clone();
-        w.on_next_frame(move |w, _| {
-            if let Some(bounds) = scroll.bounds_for_item(row) {
-                let y = scroll.bounds().top() + offset - bounds.top();
-                scroll.set_offset(point(px(0.), y.clamp(-scroll.max_offset().y, px(0.))));
-                w.refresh();
-            }
-        });
-        true
+    fn pin_latest(&mut self, from: usize) {
+        let h = &mut self.history;
+        if !h.newer {
+            h.latest_automated = h.automated;
+            h.latest = self.blocks.split_off(from);
+        } else if h.latest_after == h.last && !h.latest.is_empty() {
+            let count = self.blocks.len() - from;
+            h.latest.extend(self.blocks.drain(from..));
+            h.latest.rotate_right(count);
+        } else {
+            self.blocks.truncate(from);
+            return;
+        }
+        h.latest_after = self.blocks.last().map_or(0, |b| b.seq);
+        self.bound_latest();
     }
 
-    fn trim(&mut self, older: bool) -> bool {
+    fn bound_latest(&mut self) {
+        let h = &mut self.history;
+        let mut bytes = 0;
+        let mut cut = h.latest.len();
+        for b in h.latest.iter().rev().take(WINDOW) {
+            if bytes > 0 && bytes + b.bytes > WINDOW_BYTES {
+                break;
+            }
+            bytes += b.bytes;
+            cut -= 1;
+        }
+        if cut > 0 {
+            let first = h.latest[cut].seq;
+            cut = h.latest.partition_point(|b| b.seq < first);
+            if cut > 0 {
+                h.latest_after = h.latest[cut - 1].seq;
+            }
+            h.latest.drain(..cut);
+        }
+    }
+
+    fn join_latest(&mut self, anchor: Option<Anchor>) {
+        let h = &mut self.history;
+        if anchor.is_some() && h.latest.len() > WINDOW / 2 {
+            let seq = h.latest[WINDOW / 2 - 1].seq;
+            let count = h.latest.partition_point(|b| b.seq <= seq);
+            self.blocks.extend(h.latest.drain(..count));
+            h.latest_after = seq;
+            h.last = seq;
+        } else {
+            self.blocks.append(&mut h.latest);
+        }
+        if h.latest.is_empty() {
+            h.newer = false;
+            h.last = self.cursor;
+            h.automated = h.latest_automated;
+        }
+        h.first = self.blocks[0].seq;
+        h.bytes = self.blocks.iter().map(|b| b.bytes).sum();
+        self.trim(false, anchor);
+    }
+
+    fn trim(&mut self, older: bool, anchor: Option<Anchor>) -> bool {
         let n = self.blocks.len();
         if n <= WINDOW && self.history.bytes <= WINDOW_BYTES {
             return false;
@@ -127,7 +172,14 @@ impl Pane {
         if count == n {
             return false;
         }
-        let keep = if older { count - 1 } else { n - count };
+        let mut keep = if older { count - 1 } else { n - count };
+        if let Some(i) = anchor.and_then(|a| self.index(a.seq)) {
+            keep = if older {
+                keep.max((i + 32).min(n - 1))
+            } else {
+                keep.min(i)
+            };
+        }
         let seq = self.blocks[keep].seq;
         if !self.expanded.is_empty() {
             let open = self.visible_rows().any(|row| {
@@ -142,10 +194,9 @@ impl Pane {
             if n == self.blocks.len() {
                 return false;
             }
-            self.blocks.truncate(n);
+            self.pin_latest(n);
             self.history.last = seq;
             self.history.newer = true;
-            self.stream.clear();
         } else {
             let n = self.blocks.partition_point(|b| b.seq < seq);
             if n == 0 {
@@ -186,19 +237,17 @@ impl Pane {
     }
 
     fn fill_hidden(&mut self, id: usize, cx: &mut Context<Preview>) {
-        if self.tool_view == ToolView::Quiet
+        if self.tool_view.grouped()
             && self.history.older
             && self.history.loading.is_none()
-            && self.visible_rows().next().is_none()
+            && !self.history.newer
+            && self.visible_rows().nth(1).is_none()
         {
             self.request(id, Older, cx);
         }
     }
 
     fn append(&mut self, events: &[Value], tail: bool) {
-        if !events.is_empty() {
-            self.history.scrolling.set(false);
-        }
         let mut automated = self.history.automated;
         for e in events {
             let start = self.blocks.len();
@@ -245,7 +294,7 @@ impl Pane {
                         self.stream.clear();
                         self.stream.working = work;
                     }
-                    if !work && !matches!(body.trim(), "" | "NO_REPLY") {
+                    if !work && !matches!(body.trim(), "" | "NO_REPLY" | "NO REPLY") {
                         self.history.result_seq = self
                             .history
                             .result_seq
@@ -264,7 +313,7 @@ impl Pane {
                 block.background = automated
                     && (kind == "user"
                         || block.work
-                        || (kind == "assistant" && body.trim() == "NO_REPLY"));
+                        || (kind == "assistant" && matches!(body.trim(), "NO_REPLY" | "NO REPLY")));
                 self.history.bytes += block.bytes;
             }
         }
@@ -276,7 +325,8 @@ impl Pane {
             e["kind"] == "assistant"
                 && e["calls"].as_u64().unwrap_or(0) == 0
                 && !s(&e["body"]).trim().is_empty()
-                && !(self.tool_view == ToolView::Quiet && s(&e["body"]).trim() == "NO_REPLY")
+                && !(self.tool_view == ToolView::Quiet
+                    && matches!(s(&e["body"]).trim(), "NO_REPLY" | "NO REPLY"))
         }) {
             self.last_reply = Some(s(&e["body"]).to_owned());
         }
@@ -307,12 +357,31 @@ impl Pane {
             if let Some(a) = self.history.restore
                 && a.seq < self.history.first
             {
+                self.append(events, true);
+                self.pin_latest(0);
+                self.history.bytes = 0;
                 self.history.newer = true;
                 self.request(id, Restore(a), cx);
                 return;
             }
         }
         if self.history.newer {
+            if !self.history.latest.is_empty() && !events.is_empty() {
+                let bytes = self.history.bytes;
+                std::mem::swap(&mut self.blocks, &mut self.history.latest);
+                std::mem::swap(
+                    &mut self.history.automated,
+                    &mut self.history.latest_automated,
+                );
+                self.append(events, true);
+                std::mem::swap(
+                    &mut self.history.automated,
+                    &mut self.history.latest_automated,
+                );
+                std::mem::swap(&mut self.blocks, &mut self.history.latest);
+                self.history.bytes = bytes;
+                self.bound_latest();
+            }
             for e in events {
                 if matches!(
                     s(&e["kind"]),
@@ -327,7 +396,14 @@ impl Pane {
             self.history.last = last;
         }
         self.append(events, true);
-        let trimmed = self.trim(!initial && !self.at_bottom());
+        let browsing = !initial && !self.at_bottom();
+        let anchor =
+            if browsing && (self.blocks.len() > WINDOW || self.history.bytes > WINDOW_BYTES) {
+                self.anchor()
+            } else {
+                None
+            };
+        let trimmed = self.trim(browsing, anchor);
         self.fill_hidden(id, cx);
         if initial {
             let offset = self.restore_offset.take();
@@ -360,6 +436,18 @@ impl Pane {
 
     pub(super) fn request(&mut self, id: usize, fetch: Fetch, cx: &mut Context<Preview>) {
         if matches!(fetch, Older | Earlier | Newer) && self.history.loading.is_some() {
+            return;
+        }
+        if matches!(fetch, Newer)
+            && !self.history.latest.is_empty()
+            && self.history.last == self.history.latest_after
+        {
+            let anchor = self.anchor();
+            self.join_latest(anchor);
+            if let Some(a) = anchor {
+                self.place(a);
+            }
+            cx.notify();
             return;
         }
         let mut q = self.query(id);
@@ -412,9 +500,12 @@ impl Pane {
         };
         let older = matches!(fetch, Older | Earlier);
         if !older && !matches!(fetch, Newer) {
-            self.blocks.clear();
+            if !self.history.newer && data["newer"] == true {
+                self.pin_latest(0);
+            } else {
+                self.blocks.clear();
+            }
             self.history.bytes = 0;
-            self.stream.clear();
             if !matches!(fetch, Restore(_)) {
                 self.expanded.clear();
                 self.page = None;
@@ -434,7 +525,20 @@ impl Pane {
             if let Some(e) = events.last() {
                 self.history.last = e["seq"].as_i64().unwrap();
             }
+            if self.history.newer
+                && self.history.last > self.history.latest_after
+                && !self.history.latest.is_empty()
+            {
+                let h = &mut self.history;
+                let overlap = h.latest.partition_point(|b| b.seq <= h.last);
+                if overlap > 0 {
+                    h.latest.drain(..overlap);
+                    h.latest_after = h.last;
+                }
+            }
             if !self.history.newer {
+                self.history.latest.clear();
+                self.stream.clear();
                 if let Some(head) = data["head"].as_i64() {
                     self.cursor = head;
                 }
@@ -443,9 +547,6 @@ impl Pane {
         }
         let start = self.blocks.len();
         let tail = !older && !self.history.newer;
-        if tail && events.iter().any(|e| e["kind"] == "delta") {
-            self.stream.clear();
-        }
         let previous = self.history.automated;
         if !matches!(fetch, Newer) {
             self.history.automated = false;
@@ -455,7 +556,7 @@ impl Pane {
             self.history.automated = previous;
             self.blocks.rotate_left(start);
         }
-        self.trim(older);
+        self.trim(older, anchor);
         self.fill_hidden(id, cx);
         self.smooth = None;
         self.following = matches!(fetch, Latest);
@@ -488,11 +589,18 @@ impl Pane {
         self.smooth = None;
         self.interrupt_scroll = cfg!(target_os = "macos");
         if self.history.newer {
-            self.request(id, Latest, cx);
-        } else {
-            self.following = true;
-            self.scroll.scroll_to_bottom();
+            if self.history.latest.is_empty() {
+                self.request(id, Latest, cx);
+                return;
+            }
+            if self.history.last != self.history.latest_after {
+                self.blocks.clear();
+                self.history.older = true;
+            }
+            self.join_latest(None);
         }
+        self.following = true;
+        self.scroll.scroll_to_bottom();
     }
 
     pub(super) fn seek(&mut self, id: usize, seq: i64, cx: &mut Context<Preview>) {
@@ -551,7 +659,8 @@ impl Pane {
             -offset
         };
         self.following = down && !self.history.newer && gap <= px(2.);
-        if gap <= self.scroll.bounds().size.height.max(px(120.)) {
+        let viewport = self.scroll.bounds().size.height.max(px(120.));
+        if gap <= viewport * if down { 2. } else { 5. } {
             self.request(id, if down { Newer } else { Older }, cx);
         }
     }
@@ -574,7 +683,6 @@ impl Preview {
         p.smooth = None;
         p.page = None;
         p.following = false;
-        p.history.scrolling.set(true);
         if p.history.edge_pending.replace(dy < px(0.)).is_none() {
             cx.on_next_frame(w, move |v, _, cx| {
                 if let Some(p) = v.chat_pane(id)

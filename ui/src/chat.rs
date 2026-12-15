@@ -660,7 +660,7 @@ impl Table {
 enum ToolKind {
     Shell,
     Call,
-    Notice,
+    Notice { wake: bool },
 }
 const INLINE_OUTPUT: usize = 64 * 1024;
 struct Tool {
@@ -731,7 +731,7 @@ impl Tool {
         let label = match self.kind {
             ToolKind::Shell => "Shell",
             ToolKind::Call => "Tool",
-            ToolKind::Notice => "From",
+            ToolKind::Notice { .. } => "From",
         };
         let open = self.detail.is_some() && !self.input_only;
         let running = self
@@ -756,7 +756,7 @@ impl Tool {
             .py(unit(2.))
             .rounded(unit(5.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x2b2b2b)))
+            .hover(|s| s.text_color(rgb(FG)))
             .on_click(cx.listener(move |v, _, _, cx| {
                 let p = v.transcript_pane(pane);
                 let seq = index as i64;
@@ -799,7 +799,7 @@ impl Tool {
                     .font_family(MONO)
                     .text_color(rgb(DIM))
                     .when(
-                        self.detail.is_none() || self.kind == ToolKind::Notice,
+                        self.detail.is_none() || matches!(self.kind, ToolKind::Notice { .. }),
                         |d| d.child(self.preview.clone()),
                     ),
             )
@@ -1024,8 +1024,10 @@ impl Block {
     }
 
     pub fn tool(event: &serde_json::Value, body: &str) -> Self {
-        let kind = if event["sender"].is_string() {
-            ToolKind::Notice
+        let kind = if let Some(sender) = event["sender"].as_str() {
+            ToolKind::Notice {
+                wake: matches!(sender, "Job" | "Schedule"),
+            }
         } else if event["kind"] == "shell" {
             ToolKind::Shell
         } else {
@@ -1035,7 +1037,7 @@ impl Block {
             seq: 0,
             bytes: body.len(),
             user: false,
-            work: kind != ToolKind::Notice,
+            work: !matches!(kind, ToolKind::Notice { .. }),
             background: false,
             body: Body::Tool(Tool {
                 kind,
@@ -1061,6 +1063,44 @@ impl Block {
         }
     }
 
+    pub(super) fn notice_counts(group: &[Self]) -> String {
+        let (mut messages, mut wakes) = (0, 0);
+        for block in group {
+            if let Body::Tool(Tool {
+                kind: ToolKind::Notice { wake },
+                ..
+            }) = &block.body
+            {
+                if *wake {
+                    wakes += 1;
+                } else {
+                    messages += 1;
+                }
+            }
+        }
+        let mut label = match messages {
+            0 => String::new(),
+            1 => "1 agent message".into(),
+            n => format!("{n} agent messages"),
+        };
+        if wakes > 0 {
+            if messages > 0 {
+                label.push_str(" · ");
+            }
+            use std::fmt::Write;
+            let _ = write!(
+                label,
+                "{wakes} job wake{}",
+                if wakes == 1 { "" } else { "s" }
+            );
+        }
+        if label.is_empty() {
+            "Background activity".into()
+        } else {
+            label
+        }
+    }
+
     pub(super) fn running_start(&self, turn_start: Option<u64>) -> Option<u64> {
         let Body::Tool(t) = &self.body else {
             return None;
@@ -1081,7 +1121,7 @@ impl Block {
         let Body::Tool(tool) = &mut self.body else {
             return false;
         };
-        if tool.kind == ToolKind::Notice
+        if matches!(tool.kind, ToolKind::Notice { .. })
             || (event["kind"] == "output" || event["kind"] == "shell_end")
                 != (tool.kind == ToolKind::Shell)
             || tool.id.as_deref() != event["tool_id"].as_str()

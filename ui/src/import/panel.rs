@@ -814,7 +814,6 @@ impl Preview {
             }))
             .text_size(unit(font))
             .line_height(unit(line))
-            .children(p.transcript(PREVIEW, cx))
             .when(
                 p.blocks.is_empty() && p.history.loading.is_none() && p.history.error.is_none(),
                 |d| {
@@ -841,7 +840,7 @@ impl Preview {
                         .child(error.clone()),
                 )
             })
-            .child(output)
+            .child(p.transcript(output, PREVIEW, cx))
     }
     pub(crate) fn import_panel(
         &self,

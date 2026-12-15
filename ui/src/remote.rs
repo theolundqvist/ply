@@ -119,6 +119,18 @@ impl Bridge {
             buf: Vec::new(),
         })
     }
+    fn read(bridge: &mut Option<Self>, request: &Value) -> io::Result<Value> {
+        let connection = match bridge {
+            Some(connection) => connection,
+            None => bridge.insert(Self::connect()?),
+        };
+        let result = connection.call(request);
+        if result.is_err() {
+            *bridge = None;
+        }
+        result
+    }
+
     fn call(&mut self, q: &Value) -> io::Result<Value> {
         self.call_bounded(q, u64::MAX)
     }
@@ -265,14 +277,36 @@ fn discover(request: &Value) -> io::Result<Value> {
     Bridge::connect()?.call(request)
 }
 
+type PageRequest = (Value, async_channel::Sender<io::Result<Value>>);
+
+fn page_worker() -> mpsc::Sender<PageRequest> {
+    let (tx, rx) = mpsc::channel::<PageRequest>();
+    std::thread::spawn(move || {
+        let mut bridge = None;
+        while let Ok((request, reply)) = rx.recv() {
+            if reply.is_closed() {
+                continue;
+            }
+            let _ = reply.send_blocking(Bridge::read(&mut bridge, &request));
+        }
+    });
+    tx
+}
+
 pub(super) async fn metadata(request: Value) -> Result<Value, String> {
     let (send, recv) = async_channel::bounded(1);
-    std::thread::Builder::new()
-        .name("discovery".into())
-        .spawn(move || {
-            let _ = send.send_blocking(discover(&request));
-        })
-        .map_err(|e| e.to_string())?;
+    if request["op"] == "transcript" && request["query"].is_null() && request["tool"].is_null() {
+        static PAGES: std::sync::LazyLock<mpsc::Sender<PageRequest>> =
+            std::sync::LazyLock::new(page_worker);
+        PAGES.send((request, send)).map_err(|e| e.to_string())?;
+    } else {
+        std::thread::Builder::new()
+            .name("discovery".into())
+            .spawn(move || {
+                let _ = send.send_blocking(discover(&request));
+            })
+            .map_err(|e| e.to_string())?;
+    }
     let mut reply = recv
         .recv()
         .await
@@ -299,16 +333,8 @@ fn search_worker(updates: async_channel::Sender<Update>) -> mpsc::Sender<Value> 
             for newer in rx.try_iter() {
                 request = newer;
             }
-            let result = (|| -> io::Result<Value> {
-                if bridge.is_none() {
-                    bridge = Some(Bridge::connect()?);
-                }
-                bridge.as_mut().unwrap().call(&request)
-            })();
-            let mut reply = result.unwrap_or_else(|e| {
-                bridge = None;
-                json!({"error":e.to_string()})
-            });
+            let mut reply = Bridge::read(&mut bridge, &request)
+                .unwrap_or_else(|e| json!({"error":e.to_string()}));
             if !reply["error"].is_null() {
                 reply["ok"] = request.clone();
                 reply["ok"]["error"] = reply["error"].take();

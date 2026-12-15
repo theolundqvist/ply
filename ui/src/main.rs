@@ -255,8 +255,8 @@ impl Pane {
             .track_scroll(&self.scroll)
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
                 v.scroll_chat(id, event, w, cx);
-            }))
-            .children(self.transcript(id, cx));
+            }));
+        let output = self.transcript(output, id, cx);
         let input = div()
             .flex()
             .flex_none()
@@ -1006,9 +1006,6 @@ impl Render for Preview {
         window.set_rem_size(px(BASE_REM * self.settings.scale()));
         cx.global::<Selection>().begin_frame();
         self.follow_stream(window, cx);
-        if let Some(reading) = self.panel.as_ref().and_then(|m| m.reading.as_ref()) {
-            reading.pane.restore_anchor(window);
-        }
         if std::mem::take(&mut self.refocus_needed) {
             self.refocus(window, cx);
         }
@@ -1096,7 +1093,7 @@ impl Render for Preview {
                     .mark(&pane.agent, pane.history.result_seq);
             }
             if pane.is_chat()
-                && !pane.restore_anchor(window)
+                && pane.history.anchor.get().is_none()
                 && pane.smooth.is_none()
                 && pane.restore_offset.is_none()
                 && !pane.blocks.is_empty()
@@ -1106,17 +1103,9 @@ impl Render for Preview {
                 } else if pane.scroll.bounds().size.width > px(0.)
                     && (f32::from(pane.scroll.bounds().size.width) - r.size()[0]).abs() > 1.
                 {
-                    let scroll = pane.scroll.clone();
-                    let (i, offset) = scroll.logical_scroll_top();
-                    window.on_next_frame(move |w, _| {
-                        if let Some(bounds) = scroll.bounds_for_item(i) {
-                            scroll.set_offset(point(
-                                px(0.),
-                                scroll.bounds().top() + offset - bounds.top(),
-                            ));
-                            w.refresh();
-                        }
-                    });
+                    pane.history
+                        .anchor
+                        .set(Some(pane.scroll.logical_scroll_top()));
                 }
             }
             if let Some(term) = self.panes.get_mut(&id).unwrap().term.as_mut() {

@@ -1,5 +1,105 @@
 use super::*;
-use std::{cell::OnceCell, time::Instant};
+use std::{
+    cell::{Cell, OnceCell},
+    rc::Rc,
+    time::Instant,
+};
+
+type AnchorLayout = Rc<Cell<Option<LayoutId>>>;
+
+enum Part {
+    Row {
+        anchor: Option<AnchorLayout>,
+        clip: bool,
+    },
+    Viewport {
+        anchor: AnchorLayout,
+        offset: Pixels,
+        scroll: ScrollHandle,
+    },
+}
+
+struct TranscriptElement {
+    inner: AnyElement,
+    part: Part,
+}
+
+impl Element for TranscriptElement {
+    type RequestLayoutState = ();
+    type PrepaintState = bool;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout = self.inner.request_layout(w, cx);
+        if let Part::Row {
+            anchor: Some(anchor),
+            ..
+        } = &self.part
+        {
+            anchor.set(Some(layout));
+        }
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        match &self.part {
+            Part::Viewport {
+                anchor,
+                offset,
+                scroll,
+            } => {
+                // Apply the intra-row offset before GPUI clamps and paints the new page.
+                if let Some(layout) = anchor.get() {
+                    scroll.set_offset(point(
+                        px(0.),
+                        bounds.top() + *offset - w.layout_bounds(layout).top(),
+                    ));
+                }
+            }
+            Part::Row { clip: true, .. } if !bounds.intersects(&w.content_mask().bounds) => {
+                return false;
+            }
+            _ => {}
+        }
+        self.inner.prepaint(w, cx);
+        true
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        visible: &mut bool,
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        if *visible {
+            self.inner.paint(w, cx);
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Stream {
@@ -34,7 +134,7 @@ pub(super) enum Row {
     Work {
         start: usize,
         end: usize,
-        tools: usize,
+        notices: bool,
         active: bool,
         open: bool,
     },
@@ -50,15 +150,18 @@ impl Pane {
         let mut hidden = false;
         self.blocks.iter().enumerate().flat_map(move |(i, block)| {
             let mut header = None;
-            let filtered = self.tool_view == ToolView::Quiet
-                && block.background
-                && self.page != Some(block.seq);
-            if !filtered && self.tool_view.grouped() && block.work && i >= end {
+            let notices = self.tool_view == ToolView::Quiet && block.background;
+            if self.tool_view.grouped() && (notices || block.work) && i >= end {
                 end = i;
-                let mut tools = 0;
                 let mut running = false;
-                while let Some(b) = self.blocks.get(end).filter(|b| b.work || b.is_media()) {
-                    tools += usize::from(b.is_tool());
+                while let Some(b) = self.blocks.get(end).filter(|b| {
+                    if notices {
+                        b.background
+                    } else {
+                        (b.work || b.is_media())
+                            && !(self.tool_view == ToolView::Quiet && b.background)
+                    }
+                }) {
                     running |= b.running_start(self.started).is_some();
                     end += 1;
                 }
@@ -70,14 +173,14 @@ impl Pane {
                 header = Some(Row::Work {
                     start: i,
                     end,
-                    tools,
+                    notices,
                     active,
                     open: !hidden,
                 });
             }
             header
                 .into_iter()
-                .chain((!filtered && (!hidden || !block.work)).then_some(Row::Block(i)))
+                .chain((!hidden || !(notices || block.work)).then_some(Row::Block(i)))
         })
     }
 
@@ -96,10 +199,9 @@ impl Pane {
         {
             self.page = None;
         }
-        for b in &mut self.blocks {
+        for b in self.blocks.iter_mut().chain(&mut self.history.latest) {
             b.set_visibility(self.tool_view);
         }
-        self.history.scrolling.set(false);
     }
 
     pub(super) fn inspect(&mut self, index: usize) {
@@ -108,7 +210,9 @@ impl Pane {
     }
 
     pub(super) fn reveal(&mut self, index: usize) -> usize {
-        if self.blocks[index].work {
+        if self.blocks[index].work
+            || self.tool_view == ToolView::Quiet && self.blocks[index].background
+        {
             self.inspect(index);
         }
         self.visible_rows()
@@ -140,95 +244,96 @@ impl Pane {
         Some(format!("{label}…  {}:{:02}", seconds / 60, seconds % 60))
     }
 
-    pub(super) fn transcript<'a>(
-        &'a self,
+    pub(super) fn transcript(
+        &self,
+        output: Stateful<Div>,
         id: usize,
-        cx: &'a mut Context<Preview>,
-    ) -> impl Iterator<Item = Div> + 'a {
+        cx: &mut Context<Preview>,
+    ) -> AnyElement {
         let progress = (!self.history.newer).then(|| self.progress()).flatten();
         let quiet = self.tool_view == ToolView::Quiet
             && self.history.automated
-            && "NO_REPLY".starts_with(self.stream.text.trim());
+            && ["NO_REPLY", "NO REPLY"]
+                .iter()
+                .any(|token| token.starts_with(self.stream.text.trim()));
         let stream = (!self.history.newer && !quiet)
             .then(|| self.stream.block())
             .flatten()
             .map(|b| b.draw(self.blocks.len(), id, None, cx));
-        let scrolling = self.history.scrolling.replace(false) && !cx.global::<Selection>().active();
-        let viewport = self.scroll.bounds();
-        let offset = self.scroll.offset().y;
-        self.visible_rows()
-            .enumerate()
-            .map(move |(position, row)| {
-                // Keep measured heights so GPUI's scroll anchors still refer to the same rows.
-                if scrolling
-                    && let Some(bounds) = self.scroll.bounds_for_item(position)
-                    && (bounds.bottom() + offset < viewport.top() - px(160.)
-                        || bounds.top() + offset > viewport.bottom() + px(160.))
-                {
-                    return div().w_full().h(bounds.size.height).flex_none();
-                }
-                match row {
-                    Row::Block(i) => self.blocks[i]
-                        .draw(i, id, self.started, cx)
-                        .when(self.page == Some(self.blocks[i].seq), |d| {
-                            d.bg(rgb(0x303030))
-                        }),
-                    Row::Work {
-                        start,
-                        end,
-                        tools,
-                        active,
-                        open,
-                    } => {
-                        let first = self.blocks[start].seq;
-                        let last = self.blocks[end - 1].seq;
-                        let label = match tools {
+        let clip = !cx.global::<Selection>().active();
+        let anchor = self
+            .history
+            .anchor
+            .take()
+            .map(|(row, offset)| (row, offset, AnchorLayout::default()));
+        let rows = self
+            .visible_rows()
+            .map(|row| match row {
+                Row::Block(i) => self.blocks[i]
+                    .draw(i, id, self.started, cx)
+                    .when(self.page == Some(self.blocks[i].seq), |d| {
+                        d.bg(rgb(0x303030))
+                    }),
+                Row::Work {
+                    start,
+                    end,
+                    notices,
+                    active,
+                    open,
+                } => {
+                    let first = self.blocks[start].seq;
+                    let last = self.blocks[end - 1].seq;
+                    let group = &self.blocks[start..end];
+                    let label = if notices {
+                        Block::notice_counts(group)
+                    } else {
+                        match group.iter().filter(|b| b.is_tool()).count() {
                             0 => "Work".into(),
                             1 => "1 tool call".into(),
                             n => format!("{n} tool calls"),
-                        };
-                        div().child(
-                            div()
-                                .id(("work", start))
-                                .flex()
-                                .items_center()
-                                .gap(unit(8.))
-                                .px(unit(6.))
-                                .py(unit(2.))
-                                .rounded(unit(5.))
-                                .text_size(unit(14.))
-                                .line_height(unit(22.))
-                                .text_color(rgb(DIM))
-                                .cursor_pointer()
-                                .hover(|d| d.bg(rgb(0x2b2b2b)).text_color(rgb(FG)))
-                                .child(if open { "▾" } else { "▸" })
-                                .child(label)
-                                .when(active && !open, |d| {
-                                    let running = self.blocks[start..end]
-                                        .iter()
-                                        .filter(|b| b.running_start(self.started).is_some())
-                                        .count();
-                                    d.when(running > 0, |d| {
-                                        d.child(
-                                            div()
-                                                .text_color(rgb(ACCENT))
-                                                .child(format!("· {running} still running")),
-                                        )
-                                    })
+                        }
+                    };
+                    div().child(
+                        div()
+                            .id(("work", start))
+                            .flex()
+                            .items_center()
+                            .gap(unit(8.))
+                            .px(unit(6.))
+                            .py(unit(2.))
+                            .rounded(unit(5.))
+                            .text_size(unit(14.))
+                            .line_height(unit(22.))
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(rgb(FG)))
+                            .child(if open { "▾" } else { "▸" })
+                            .child(label)
+                            .when(active && !open, |d| {
+                                let running = self.blocks[start..end]
+                                    .iter()
+                                    .filter(|b| b.running_start(self.started).is_some())
+                                    .count();
+                                d.when(running > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_color(rgb(ACCENT))
+                                            .child(format!("· {running} still running")),
+                                    )
                                 })
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    let p = v.transcript_pane(id);
-                                    p.smooth = None;
-                                    p.page = (!open).then_some(first);
-                                    if open {
-                                        p.expanded.retain(|seq| !(first..=last).contains(seq));
-                                    } else {
-                                        p.expanded.insert(first);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    }
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let p = v.transcript_pane(id);
+                                p.smooth = None;
+                                p.page = (!open).then_some(first);
+                                if open {
+                                    p.expanded.retain(|seq| !(first..=last).contains(seq));
+                                } else {
+                                    p.expanded.insert(first);
+                                }
+                                cx.notify();
+                            })),
+                    )
                 }
             })
             .chain(stream)
@@ -243,7 +348,35 @@ impl Pane {
                     .line_height(unit(22.))
                     .text_color(rgb(DIM))
                     .child(status)
+            }));
+        let output = output
+            .children(rows.enumerate().map(|(position, row)| {
+                let target = anchor
+                    .as_ref()
+                    .filter(|(index, ..)| *index == position)
+                    .map(|(_, _, layout)| layout.clone());
+                TranscriptElement {
+                    inner: row.into_any_element(),
+                    part: Part::Row {
+                        anchor: target,
+                        clip,
+                    },
+                }
             }))
+            .into_any_element();
+        if let Some((_, offset, anchor)) = anchor {
+            TranscriptElement {
+                inner: output,
+                part: Part::Viewport {
+                    anchor,
+                    offset,
+                    scroll: self.scroll.clone(),
+                },
+            }
+            .into_any_element()
+        } else {
+            output
+        }
     }
 }
 
