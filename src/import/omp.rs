@@ -256,6 +256,45 @@ fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn record(buf: &mut [u8]) -> serde_json::Result<Value> {
+    let result = serde_json::from_slice(buf);
+    if result.is_ok() || !buf.windows(2).any(|s| s == b"\\u") {
+        return result;
+    }
+    // JavaScript can persist isolated UTF-16 halves when truncating a message.
+    let unit = |s: &[u8]| {
+        let digits = s.strip_prefix(b"\\u")?.get(..4)?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let mut i = 0;
+    let mut changed = false;
+    while i < buf.len() {
+        if buf[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let Some(code) = unit(&buf[i..]) else {
+            i += 2;
+            continue;
+        };
+        if (0xd800..=0xdbff).contains(&code) && matches!(unit(&buf[i + 6..]), Some(0xdc00..=0xdfff))
+        {
+            i += 12;
+            continue;
+        }
+        if (0xd800..=0xdfff).contains(&code) {
+            buf[i..i + 6].copy_from_slice(b"\\ufffd");
+            changed = true;
+        }
+        i += 6;
+    }
+    if changed {
+        serde_json::from_slice(buf)
+    } else {
+        result
+    }
+}
+
 pub(super) fn next(
     reader: &mut impl BufRead,
     buf: &mut Vec<u8>,
@@ -270,7 +309,10 @@ pub(super) fn next(
         if buf.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        return serde_json::from_slice(buf)
+        if *n > 1 && buf.iter().all(|&b| b == 0) {
+            return Ok(None);
+        }
+        return record(buf)
             .map(Some)
             .map_err(|e| format!("line {n}: {e}").into());
     }

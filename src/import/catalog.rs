@@ -595,7 +595,7 @@ fn describe(item: &mut Item, omp_index: Option<&Connection>) -> Result<()> {
                 .unwrap_or_default();
         }
         item.version = stamp(&item.path)?;
-        if item.steps == 0 || item.owner.is_none() {
+        if item.owner.is_none() || item.parent.is_empty() && item.steps == 0 {
             read_messages(item)?;
         }
         if item.owner.is_none() && stamp(&item.path)? != item.version {
@@ -633,8 +633,15 @@ fn read_messages(item: &mut Item) -> Result<()> {
     let mut reader = BufReader::new(fs::File::open(&item.path)?);
     let (mut buf, mut line) = (Vec::new(), 0);
     let indexed = item.steps > 0;
-    if indexed && reader.get_ref().metadata()?.len() > 256 * 1024 {
-        reader.seek(SeekFrom::End(-256 * 1024))?;
+    let tail = if item.parent.is_empty() {
+        256 * 1024
+    } else {
+        64 * 1024
+    };
+    if (indexed || !item.parent.is_empty() && item.source == "omp")
+        && reader.get_ref().metadata()?.len() > tail
+    {
+        reader.seek(SeekFrom::End(-(tail as i64)))?;
         std::io::BufRead::read_until(&mut reader, b'\n', &mut buf)?;
     }
     let mut running = true;
