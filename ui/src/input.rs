@@ -1152,11 +1152,7 @@ impl Render for TextInput {
             .min_w_0()
             .w_full()
             .when(self.multiline, |d| {
-                d.px(unit(14.))
-                    .py(unit(8.))
-                    .bg(rgb(0x252525))
-                    .border_t_1()
-                    .border_color(rgb(super::RULE))
+                d.px(unit(14.)).pt(unit(10.)).pb(unit(2.))
             })
             .child(field);
         self.with_previews(field, cx)

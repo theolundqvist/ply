@@ -140,13 +140,6 @@ pub fn shifted_digit(s: &Keystroke) -> Option<Keystroke> {
     Some(stroke)
 }
 
-pub fn tab_label(index: usize) -> String {
-    match index {
-        9..=17 => format!("⇧{}", index - 8),
-        _ => (index + 1).to_string(),
-    }
-}
-
 // One-based tab number, with zero reserved for the last tab.
 pub fn tab_number(s: &Keystroke) -> Option<usize> {
     let m = s.modifiers;
@@ -371,9 +364,6 @@ mod tests {
             assert!(p.binding(None, &stroke).is_none());
             assert!(p.rebind(command(New), None, &stroke).is_err());
         }
-        assert_eq!(super::tab_label(8), "9");
-        assert_eq!(super::tab_label(11), "⇧3");
-        assert_eq!(super::tab_label(18), "19");
         assert_eq!(super::tab_number(&key("cmd-shift-0")), None);
         assert!(p.binding(None, &key("cmd-shift-0")) == Some(ResetZoom));
     }

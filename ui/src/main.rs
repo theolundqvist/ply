@@ -22,6 +22,7 @@ mod live;
 use indicator::Indicator;
 mod outbox;
 mod quota;
+mod rail;
 mod remote;
 mod selection;
 mod shortcuts;
@@ -39,11 +40,11 @@ use input::TextInput;
 use layout::{Handle, Layout, Rect, neighbor};
 use std::{borrow::Cow, collections::BTreeMap};
 
-const BG: u32 = 0x1c1c1c;
-const FG: u32 = 0xdcdcdc;
-const DIM: u32 = 0xa3a3a3;
-const RULE: u32 = 0x404040;
-const ACCENT: u32 = 0x95dc99;
+const BG: u32 = 0x181818;
+const FG: u32 = 0xd8d8d8;
+const DIM: u32 = 0x9b9b9b;
+const RULE: u32 = 0x2a2a2a;
+const ACCENT: u32 = 0x6b8fd6;
 const ROW: f32 = 21.;
 const SIDEBAR: f32 = 200.;
 const BASE_REM: f32 = 16.;
@@ -163,6 +164,7 @@ struct Pane {
     term: Option<terminal::Terminal>,
     view: Option<views::View>,
     started: Option<u64>,
+    updated: i64,
     interrupt_scroll: bool,
 }
 impl Pane {
@@ -179,7 +181,6 @@ impl Pane {
         &self,
         id: usize,
         r: Rect,
-        window: &Window,
         view: &Preview,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
@@ -289,11 +290,16 @@ impl Pane {
             }));
         let output = self.transcript(output, id, cx);
         let input = div()
-            .relative()
             .flex()
             .flex_col()
             .flex_none()
-            .w_full()
+            .mx(unit(12.))
+            .mt(unit(4.))
+            .mb(unit(12.))
+            .rounded(unit(14.))
+            .bg(rgb(rail::HOVER))
+            .border_1()
+            .border_color(rgb(if active { 0x3d3d3d } else { RULE }))
             .overflow_hidden()
             .child(
                 div()
@@ -303,24 +309,7 @@ impl Pane {
                     .w_full()
                     .child(self.input.clone()),
             )
-            .child(footer)
-            .when(active, |d| {
-                let size = window.viewport_size();
-                let rounded = cfg!(target_os = "macos")
-                    && !window.is_fullscreen()
-                    && r.max[1] == f32::from(size.height);
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_1()
-                        .when(rounded && r.min[0] == 0., |d| d.rounded_bl(px(16.)))
-                        .when(rounded && r.max[0] == f32::from(size.width), |d| {
-                            d.rounded_br(px(16.))
-                        })
-                        .border_color(rgb(Theme::current(cx).accent())),
-                )
-            });
+            .child(footer);
         pane.child(output)
             .when(self.interrupt_scroll, |d| {
                 d.child(
@@ -728,7 +717,7 @@ impl Preview {
             return true;
         }
         let action = if let Some(number) = shortcuts::tab_number(stroke) {
-            let visible = self.visible_tabs();
+            let visible = self.sidebar_order();
             if let Some(&i) = if number == 0 {
                 visible.last()
             } else {
@@ -787,17 +776,32 @@ impl Preview {
             .overflow_y_scroll()
             .track_scroll(&self.sidebar);
         let current = self.tabs[self.current].project_path();
-        let mut visible = self.visible_tabs();
+        let mut visible = self.sidebar_order();
         // Keep the text editor mounted even if a live status change hides its tab.
-        if self.rename.is_some()
-            && let Err(pos) = visible.binary_search(&self.current)
-        {
-            visible.insert(pos, self.current);
+        if self.rename.is_some() && !visible.contains(&self.current) {
+            visible.insert(0, self.current);
         }
         let mixed = visible
             .iter()
             .any(|&i| self.tabs[i].project_path() != current);
-        for (position, &i) in visible.iter().enumerate() {
+        let now = rail::now();
+        for item in self.sidebar_rows(&visible) {
+            let i = match item {
+                rail::Row::Day(label) => {
+                    list = list.child(
+                        div()
+                            .flex_none()
+                            .px(unit(10.))
+                            .pt(unit(12.))
+                            .pb(unit(4.))
+                            .text_size(unit(12.))
+                            .text_color(rgb(rail::FAINT))
+                            .child(label),
+                    );
+                    continue;
+                }
+                rail::Row::Tab(i) => i,
+            };
             let t = &self.tabs[i];
             let active = i == self.current;
             if active && let Some(input) = &self.rename {
@@ -807,7 +811,7 @@ impl Preview {
                         .h(row)
                         .flex()
                         .items_center()
-                        .px(unit(8.))
+                        .px(unit(10.))
                         .text_color(rgb(FG))
                         .child(input.clone()),
                 );
@@ -818,6 +822,7 @@ impl Preview {
             } else {
                 t.title.clone()
             };
+            let indicator = self.tab_indicator(t);
             list = list.child(
                 div()
                     .id(("tab", i))
@@ -825,13 +830,14 @@ impl Preview {
                     .h(row)
                     .flex()
                     .items_center()
-                    .gap(unit(8.))
-                    .px(unit(8.))
-                    .rounded(unit(6.))
+                    .gap(unit(10.))
+                    .px(unit(10.))
+                    .rounded(unit(8.))
                     .cursor_pointer()
-                    .when(active, |d| d.bg(rgb(0x2e2e2e)).text_color(rgb(FG)))
+                    .when(active || indicator.unread, |d| d.text_color(rgb(FG)))
+                    .when(active, |d| d.bg(rgb(rail::SELECTED)))
                     .when(!active, |d| {
-                        d.hover(|d| d.text_color(rgb(FG)))
+                        d.hover(|d| d.bg(rgb(rail::HOVER)).text_color(rgb(FG)))
                             .when(self.moving.is_some(), |d| {
                                 d.hover(|d| d.bg(rgb(RULE)).text_color(rgb(accent)))
                             })
@@ -846,18 +852,18 @@ impl Preview {
                                 }),
                             )
                     })
-                    .child(
-                        div()
-                            .flex_none()
-                            .min_w(unit(16.))
-                            .text_size(unit(11.))
-                            .text_color(rgb(0x6e6e6e))
-                            .child(shortcuts::tab_label(position)),
-                    )
+                    .child(rail::marker(indicator, i))
                     .when(mixed && t.project, |d| {
                         d.child(self.settings.project_tile(&t.cwd, 16.))
                     })
                     .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(unit(12.))
+                            .text_color(rgb(rail::FAINT))
+                            .child(rail::age(self.tab_updated(t), now)),
+                    )
                     .on_drag(
                         drag::TabDrag {
                             pane: t.focus,
@@ -871,12 +877,11 @@ impl Preview {
                     .on_drop(cx.listener(move |this, drag: &drag::TabDrag, _, cx| {
                         this.drop_tab(drag, i, cx);
                     }))
-                    .on_click(cx.listener(move |this, _, w, cx| {
+                    .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
                         this.apply_name(cx);
-                        if this.current == i {
-                            this.rename(cx)
-                        } else {
-                            this.select(i)
+                        this.select(i);
+                        if e.click_count() >= 2 {
+                            this.rename(cx);
                         }
                         this.refocus(w, cx);
                     })),
@@ -1004,9 +1009,9 @@ impl Preview {
             .w(px(self.sidebar_width()))
             .flex()
             .flex_col()
-            .bg(rgb(0x181818))
+            .bg(rgb(rail::SURFACE))
             .border_r_1()
-            .border_color(rgb(0x2a2a2a))
+            .border_color(rgb(RULE))
             .text_size(unit(13.))
             .text_color(rgb(DIM))
             .child(window_grip().flex_none().h(px(top)))
@@ -1124,7 +1129,7 @@ impl Render for Preview {
             if let Some(term) = self.panes.get_mut(&id).unwrap().term.as_mut() {
                 root = root.child(term.render(id, r, id == tab.focus, &self.tx, window, cx));
             } else {
-                root = root.child(self.panes[&id].draw(id, r, window, self, cx));
+                root = root.child(self.panes[&id].draw(id, r, self, cx));
             }
         }
         for &h in &self.handles {
@@ -1151,7 +1156,7 @@ impl Render for Preview {
             .when_some(self.drop_preview(), |d, r| {
                 d.child(
                     at(r)
-                        .bg(rgba(0x95dc9924))
+                        .bg(rgba(ACCENT << 8 | 0x24))
                         .border_2()
                         .border_color(rgb(ACCENT))
                         .rounded(unit(7.)),

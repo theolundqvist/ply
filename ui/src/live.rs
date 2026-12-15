@@ -169,6 +169,7 @@ impl Pane {
             parent: None,
             last_reply: None,
             started: None,
+            updated: rail::now(),
             interrupt_scroll: false,
             agent: String::new(),
             agent_cwd: None,
@@ -565,6 +566,7 @@ impl Preview {
                         let info = &self.indicators[&p.agent];
                         p.indicator = Indicator::session(&p.state, &row["updated"], info);
                         p.started = row["started"].as_u64();
+                        p.updated = row["updated"].as_i64().unwrap_or(p.updated);
                         p.activity = s(&row["activity"]).into();
                         let waiting = rows(&data["queued"][&p.agent]);
                         if !p
@@ -744,15 +746,8 @@ impl Preview {
         let model = self.shown(Field::Model);
         let show_effort =
             self.shown(Field::Effort) && (!model || remaining >= 400. || p.effort == "auto");
-        let context = self.shown(Field::Context);
-        let spend = self.shown(Field::Spend);
-        let metrics =
-            if (context || spend) && remaining >= if context && spend { 470. } else { 350. } {
-                let (used, price) = usage_parts(&self.usage, &p.agent, false);
-                pair(&used, &price, context, spend)
-            } else {
-                None
-            };
+        let metrics = (self.shown(Field::Context) && remaining >= 350.)
+            .then(|| usage_parts(&self.usage, &p.agent, false).0);
         details
             .when_some(pair(label, &effort, model, show_effort), |d, text| {
                 d.child(

@@ -17,8 +17,8 @@ pub const UI: &str = if cfg!(target_os = "macos") {
 } else {
     "Lato"
 };
-pub(super) const CODE: u32 = 0x00ff88;
-pub(super) const LINK: u32 = 0x09b3ff;
+pub(super) const CODE: u32 = 0xa5c497;
+pub(super) const LINK: u32 = 0x8aa9e6;
 
 type Links = Vec<(Range<usize>, String)>;
 
