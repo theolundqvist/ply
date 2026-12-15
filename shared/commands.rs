@@ -322,6 +322,7 @@ host! {
     "ply import" => "[all|omp|claude|codex|agy|agy2|paseo] [PATH] | paseo --agent ID",
     "ply models" => "[--enable astra,opus,... --default astra]",
     "ply catalog" => "List available provider/model IDs",
+    "ply costs" => "Auxiliary inference costs (24h, 7d, all recorded)",
     "ply quota" => "Read quota history",
     "ply refresh-usage" => "Request a fresh account sample",
     "ply init" => "Initialize the host",

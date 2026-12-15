@@ -192,6 +192,12 @@ fn recorded(u: &Value) -> Option<(f64, Option<[f64; 4]>)> {
     ))
 }
 
+pub(crate) fn estimate_call(pricing: &Value, model: &str, usage: &Value) -> Option<f64> {
+    let mut totals = EMPTY;
+    totals.add(0, model, usage, pricing);
+    (totals.unpriced == 0).then_some(totals.priced)
+}
+
 impl Totals {
     fn add(&mut self, seq: i64, model: &str, u: &Value, pricing: &Value) {
         let counts = counts(u);

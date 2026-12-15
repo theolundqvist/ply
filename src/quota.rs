@@ -199,6 +199,10 @@ pub fn report(c: &Connection) -> Result<Value> {
         tx.commit()?;
     }
     let mut result = json!({"now":time,"sampled":sampled,"errors":errors});
+    result["costs"] = crate::costs::report(time, false).unwrap_or_else(|e| {
+        eprintln!("reading auxiliary costs: {e}");
+        json!({"error":true})
+    });
     result["accounts"] = Value::Array(accounts);
     result["series"] = Value::Array(series);
     Ok(result)

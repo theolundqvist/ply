@@ -72,7 +72,13 @@ fn gateway(path: &str, accept: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-pub(crate) fn judge(body: &Value, cancel: &AtomicBool) -> Result<Value> {
+pub(crate) fn judge(purpose: &str, body: &Value, cancel: &AtomicBool) -> Result<Value> {
+    let response = judgment(body, cancel);
+    crate::costs::jev(purpose, response.as_ref().ok());
+    response
+}
+
+fn judgment(body: &Value, cancel: &AtomicBool) -> Result<Value> {
     let mut cmd = gateway("/v1/systemone", "Accept: application/json")?;
     cmd.args(["--fail", "--max-time", "2", "--max-filesize", "65536"]);
     let mut pipe = Pipe::spawn(&mut cmd, cancel)?;

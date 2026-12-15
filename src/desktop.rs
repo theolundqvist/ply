@@ -8,6 +8,7 @@ mod transcript;
 pub(crate) use transcript::transcript;
 mod usage;
 pub use usage::Usage;
+pub(crate) use usage::estimate_call;
 
 fn inline_small_media(item: &mut Value, budget: &mut usize) {
     if *budget == 0 || item["mime"] != "image/svg+xml" || item["data"].is_string() {

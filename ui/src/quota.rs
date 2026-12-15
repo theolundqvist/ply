@@ -28,6 +28,65 @@ pub(super) struct Usage {
     relative: bool,
 }
 
+fn price(usd: &Value, missing: &Value) -> String {
+    let amount = usd.as_f64().unwrap_or_default();
+    let missing = missing.as_u64().unwrap_or_default();
+    if missing == 0 {
+        format!("${amount:.6}")
+    } else if amount == 0. {
+        format!("{missing} unpriced")
+    } else {
+        format!("${amount:.6} + {missing} unpriced")
+    }
+}
+
+fn auxiliary(costs: &Value) -> Div {
+    let mut section = div().mt(unit(12.)).text_size(unit(13.)).child(rule());
+    if costs["error"] == true {
+        return section.child(label("Auxiliary costs unavailable", GOLD));
+    }
+    let week = &costs["7d"];
+    section = section.child(row().mt(unit(10.)).child(bold("Auxiliary costs · 7 days")));
+    let total = |window: &Value| price(&window["jev_priced_usd"], &window["jev_unpriced_calls"]);
+    section = section.child(
+        row()
+            .mt(unit(6.))
+            .flex_wrap()
+            .gap(unit(10.))
+            .child(bold("Jev API · outside subscription"))
+            .child(mono(total(week), GOLD))
+            .child(label(format!("Last 24h: {}", total(&costs["24h"])), SOFT)),
+    );
+    for group in rows(&week["groups"]) {
+        let title = match s(&group["purpose"]) {
+            "status" => "Status",
+            "auto_effort" => "Auto effort",
+            "compaction" => "Compaction (API equivalent)",
+            other => other,
+        };
+        let calls = group["calls"].as_u64().unwrap_or_default();
+        let unit_name = if calls == 1 { "call" } else { "calls" };
+        let mut detail = format!("{calls} {unit_name}");
+        if let Some(input) = group["input"].as_u64() {
+            detail.push_str(&format!(" · {input} input tokens"));
+        }
+        section = section.child(
+            row()
+                .mt(unit(5.))
+                .flex_wrap()
+                .gap(unit(10.))
+                .child(label(title.to_owned(), SOFT))
+                .child(label(s(&group["model"]).to_owned(), DIM))
+                .child(label(detail, DIM))
+                .child(mono(
+                    price(&group["priced_usd"], &group["unpriced_calls"]),
+                    SOFT,
+                )),
+        );
+    }
+    section.child(label("Titles use the main turn · no separate charge", DIM).mt(unit(5.)))
+}
+
 fn stamp(ms: i64, format: &str) -> String {
     Timestamp::from_millisecond(ms)
         .map(|t| t.to_zoned(TimeZone::system()).strftime(format).to_string())
@@ -504,6 +563,9 @@ impl Preview {
             );
         }
         content = content.child(overview);
+        if usage.data["costs"].is_object() {
+            content = content.child(auxiliary(&usage.data["costs"]));
+        }
         for error in rows(&usage.data["errors"]) {
             content = content.child(
                 div()

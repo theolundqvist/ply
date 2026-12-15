@@ -165,6 +165,10 @@ On the host, `plywake import paseo --agent ID` copies one unarchived session by 
 
 `/usage` shows how much you have left across accounts and when each limit resets.
 
+**Auxiliary costs** in `/usage` separates Jev API spend from subscriptions. `ply costs` reports the last 24 hours, seven days and all recorded calls by purpose and model. Status checks and Auto effort use Jev ($0.042 per million reported input tokens, free output). Cache hits and local checks make no request. Missing usage, including timeouts, is flagged as unpriced rather than assumed free. Titles are generated within the main turn, with no separate inference. Compaction is shown at API-equivalent prices; successful summaries already count toward session costs.
+
+Tracking starts with the updated host. `~/.plywake/costs.db` stores timestamps, purpose, model, token counts, estimated USD and failure flags, never prompts or replies.
+
 ![Claude, Codex and Antigravity usage history](docs/images/usage.png)
 
 ## Running it

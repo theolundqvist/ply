@@ -371,6 +371,7 @@ fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Resu
             quota::refresh();
             Ok(Value::Null)
         }
+        Some("costs") => crate::costs::report(crate::now(), true),
         Some("quota") => {
             if let Some(after) = q["after"].as_i64()
                 && !c.query_row(

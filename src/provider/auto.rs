@@ -58,7 +58,7 @@ pub fn auto_effort<'a>(
                 "criteria": criteria
             }}
         });
-        if let Ok(result) = gateway::judge(&body, cancel) {
+        if let Ok(result) = gateway::judge("auto_effort", &body, cancel) {
             let answer = &result["answers"]["effort"];
             if answer["type"] == "choice"
                 && let Some(level) = choices.iter().find(|&&tier| answer["choice"] == tier)

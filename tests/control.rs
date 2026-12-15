@@ -836,7 +836,7 @@ esac
     for (prompt, choice) in [("rename", "low"), ("investigate", "max")] {
         fs::write(
             host.dir.join("answer"),
-            json!({"answers":{"effort":{"type":"choice","choice":choice}}}).to_string(),
+            json!({"usage":{"input_tokens":500,"output_tokens":20},"answers":{"effort":{"type":"choice","choice":choice}}}).to_string(),
         )
         .unwrap();
         host.call(&["send", &id, prompt], None);
@@ -865,6 +865,29 @@ esac
     };
     let judgments = read("judgments");
     assert_eq!(judgments.len(), 2);
+    // Even the rejected choice was a paid call; manual effort did not call Jev.
+    let costs = host.call(&["costs"], None);
+    let group = &costs["24h"]["groups"][0];
+    assert_eq!(group["purpose"], "auto_effort");
+    assert_eq!(group["calls"], 2);
+    assert_eq!(group["input"], 1000);
+    assert_eq!(group["output"], 40);
+    assert!((costs["24h"]["jev_priced_usd"].as_f64().unwrap() - 0.000042).abs() < 1e-12);
+    // Only the first status lookup hits the gateway, and this response lacks usage.
+    fs::write(
+        host.dir.join("answer"),
+        r#"{"answers":{"state":{"type":"choice","choice":"done"}}}"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(host.call(&["states", &id], None)[0]["reason"], "jev");
+    }
+    let quota = host.call(&["quota"], None);
+    let week = &quota["costs"]["7d"];
+    assert_eq!(week["jev_unpriced_calls"], 1);
+    assert_eq!(week["groups"][1]["purpose"], "status");
+    assert_eq!(week["groups"][1]["calls"], 1);
+    assert_eq!(week["jev_priced_usd"], costs["24h"]["jev_priced_usd"]);
     assert_eq!(judgments[1]["state"], json!({"request":"investigate"}));
     let criteria = judgments[0]["questions"]["effort"]["criteria"]
         .as_object()

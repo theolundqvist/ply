@@ -1,6 +1,7 @@
 mod agents;
 mod catalog;
 mod commands;
+mod costs;
 mod daemon;
 mod desktop;
 mod hub;

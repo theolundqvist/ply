@@ -384,12 +384,19 @@ fn summarize(
     req["tools"] = json!([]);
     prefix.push(json!({"role":"user","content":"Summarize the preceding history now."}));
     req["messages"] = Value::Array(prefix);
-    let mut answer = provider::turn(&req, cancel, &mut |kind, _, _| {
+    let mut metered = Value::Null;
+    let answer = provider::turn(&req, cancel, &mut |kind, _, data| {
+        if kind == "usage" {
+            metered = data.cloned().unwrap_or_default();
+        }
         if kind == "tool_call" {
             return Err("Expected a text summary".into());
         }
         Ok(())
-    })?;
+    });
+    // Record before validation/commit: even a discarded summary can be billed.
+    crate::costs::compaction(db, &history.model, &metered, answer.is_err());
+    let mut answer = answer?;
     let text = answer["content"].take();
     let summary = text
         .as_str()

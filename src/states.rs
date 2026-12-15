@@ -75,7 +75,7 @@ fn judge(reply: &str) -> Option<String> {
             "erroring":"Agent failed to accomplish its task due to an unresolved error, without a specific pending action or wait. Not merely reporting a problem."
         }
     }}});
-    let response = provider::judge(&body, &AtomicBool::new(false)).ok()?;
+    let response = provider::judge("status", &body, &AtomicBool::new(false)).ok()?;
     let answer = &response["answers"]["state"];
     let label = answer["choice"].as_str()?;
     (answer["type"] == "choice" && body["questions"]["state"]["criteria"].get(label).is_some())
