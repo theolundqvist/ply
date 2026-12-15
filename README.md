@@ -253,6 +253,8 @@ Use **⌘K → Add account** or `ply login claude`, `ply login codex`, `ply logi
 
 `ply mcp` lists services. `ply mcp SERVICE TOOL --help` shows arguments. Ply includes its own Rust hub for stdio and Streamable HTTP. Add servers under `mcpServers` in `~/.config/plywake/mcp.json`. `ply-mcp` exposes the same hub to other MCP clients over stdio. Individual tools can have their own dependencies. Agents and configured commands run as your host user without a sandbox.
 
+`${env:NAME}` in an MCP header, argument or environment entry uses the host environment or the systemd credential `mcp-NAME`. Keep private values out of the registry.
+
 With the default `~/.plywake` home, reconnecting from the desktop asks systemd to start `plywake.service` if its socket is missing or refuses connections. It uses the user service (system service for root), never restarts a running daemon, and leaves custom `PLYWAKE_HOME` instances alone. Close the desktop before stopping the service for maintenance.
 
 If an import holds SQLite’s write lock, running turns wait to save their results without rerunning tools. A staged session that takes over two minutes to publish rolls back so other writers can proceed. Retry the import when the host is less busy.

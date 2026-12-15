@@ -53,12 +53,17 @@ fn expand(value: &str) -> Result<String> {
             return Err("Invalid MCP environment name".into());
         }
         out.push_str(before);
-        out.push_str(
-            &std::env::var(key)
-                .ok()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("Missing MCP environment variable {key}"))?,
-        );
+        let value = std::env::var(key)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let dir = std::env::var_os("CREDENTIALS_DIRECTORY")?;
+                std::fs::read_to_string(std::path::PathBuf::from(dir).join(format!("mcp-{key}")))
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| format!("Missing MCP environment variable {key}"))?;
+        out.push_str(&value);
         rest = after;
     }
     out.push_str(rest);
