@@ -10,6 +10,7 @@ mod terminal;
 use commands::{Action, Page, Preferences};
 mod artifact;
 mod chat;
+mod extensions;
 mod history;
 mod import;
 mod indicator;
@@ -191,15 +192,14 @@ impl Pane {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
-            )
-            .when(!self.agent.is_empty(), |d| {
-                let notice = view.indicators[&self.agent]["notice"]
-                    .as_i64()
-                    .unwrap_or_default();
-                let unread = view.workspace.reads.unread(&self.agent, notice);
-                d.child(self.indicator.unread(unread).dot(("pane-state", id)))
-            })
-            .child(
+            );
+        let notice = view.indicators[&self.agent]["notice"]
+            .as_i64()
+            .unwrap_or_default();
+        let unread = view.workspace.reads.unread(&self.agent, notice);
+        let title = view
+            .with_extensions(
+                title,
                 div()
                     .when(self.state != "running" && !self.pending(), |label| {
                         label.flex_none()
@@ -208,6 +208,13 @@ impl Pane {
                     .max_w(relative(0.52))
                     .truncate()
                     .child(self.title.clone()),
+                extensions::Session {
+                    agent: &self.agent,
+                    index: id,
+                    indicator: self.indicator.unread(unread),
+                    row: None,
+                },
+                cx,
             )
             .child(view.details(id, r.size()[0] / view.settings.scale(), cx));
         let pane = at(r)
@@ -368,6 +375,7 @@ struct Preview {
     running_revision: Option<String>,
     update_available: bool,
     session_results: Value,
+    extensions: extensions::Extensions,
     indicators: Value,
     children: Value,
     visible_sessions: std::ops::Range<usize>,
@@ -426,6 +434,7 @@ impl Preview {
             running_revision,
             update_available: false,
             session_results: Value::Null,
+            extensions: extensions::Extensions::load(),
             indicators: Value::Null,
             children: Value::Null,
             visible_sessions: 0..0,

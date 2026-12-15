@@ -97,7 +97,6 @@ impl Preview {
                     }
                     v.visible_sessions = range.clone();
                     let current = &v.panes[&v.tabs[v.current].focus].agent;
-                    let now = v.session_results["now"].as_i64().unwrap_or_default();
                     range
                         .map(|i| {
                             let r = &v.session_results["rows"][i];
@@ -108,8 +107,6 @@ impl Preview {
                             } else {
                                 title.to_owned()
                             };
-                            let steps = r["steps"].as_i64().unwrap_or_default();
-                            let elapsed = age(now - r["updated"].as_i64().unwrap_or(now));
                             let info = &v.indicators[&id];
                             let indicator = if info["updated"].as_i64() >= r["updated"].as_i64() {
                                 Indicator::new(s(&info["runtime"]), s(&info["state"]))
@@ -121,9 +118,6 @@ impl Preview {
                                 .max(r["notice"].as_i64())
                                 .unwrap_or_default();
                             let indicator = indicator.unread(v.workspace.reads.unread(&id, notice));
-                            let state = indicator.hint();
-                            let unit_name = if steps == 1 { "step" } else { "steps" };
-                            let hint = format!("{state}  {steps:>5} {unit_name:<5}  {elapsed:>7}");
                             let mut label = div()
                                 .flex_1()
                                 .min_w_0()
@@ -139,8 +133,7 @@ impl Preview {
                                         .child(highlight(detail, &needle)),
                                 );
                             }
-                            div()
-                                .id(("option", i))
+                            let row = div()
                                 .w_full()
                                 .h(unit(height))
                                 .flex()
@@ -150,22 +143,22 @@ impl Preview {
                                 .rounded(unit(7.))
                                 .when(i == active, |d| d.bg(rgb(0x393939)))
                                 .hover(|h| h.bg(rgb(0x303030)))
-                                .cursor_pointer()
-                                .child(indicator.dot(("session-state", i)))
-                                .child(label)
-                                .child(
-                                    div()
-                                        .font_family(chat::MONO)
-                                        .whitespace_nowrap()
-                                        .text_size(unit(13.))
-                                        .text_color(rgb(0xbebebe))
-                                        .max_w(relative(0.55))
-                                        .truncate()
-                                        .child(hint),
-                                )
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.pick(Pick::Session(id.clone()), w, cx)
-                                }))
+                                .cursor_pointer();
+                            v.with_extensions(
+                                row,
+                                label,
+                                extensions::Session {
+                                    agent: &id,
+                                    index: i,
+                                    indicator,
+                                    row: Some(r),
+                                },
+                                cx,
+                            )
+                            .id(("option", i))
+                            .on_click(cx.listener(
+                                move |v, _, w, cx| v.pick(Pick::Session(id.clone()), w, cx),
+                            ))
                         })
                         .collect::<Vec<_>>()
                 }),

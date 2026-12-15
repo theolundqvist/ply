@@ -2,24 +2,26 @@ use super::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct Indicator {
-    label: &'static str,
-    color: u32,
-    unread: bool,
+    pub state: &'static str,
+    pub label: &'static str,
+    pub color: u32,
+    pub unread: bool,
 }
 
 impl Indicator {
     // Inference is advisory. Never change the runtime state used by Stop,
     // steering, model selection, etc. Old servers only know that state.
     pub fn new(runtime: &str, inferred: &str) -> Self {
-        let (label, color) = match (runtime, inferred) {
-            ("interrupted" | "killed" | "killing", _) => ("Stopped", 0x9299a4),
-            ("error", _) | (_, "erroring") => ("Erroring", 0xff8078),
-            (_, "waiting_user") => ("Waiting for you", 0xffc15c),
-            (_, "waiting_other") => ("Waiting on something else", 0xc39aff),
-            ("running", _) | (_, "working") => ("Working", 0x64b5ff),
-            _ => ("Done", 0x9299a4),
+        let (state, label, color) = match (runtime, inferred) {
+            ("interrupted" | "killed" | "killing", _) => ("stopped", "Stopped", 0x9299a4),
+            ("error", _) | (_, "erroring") => ("erroring", "Erroring", 0xff8078),
+            (_, "waiting_user") => ("waiting_user", "Waiting for you", 0xffc15c),
+            (_, "waiting_other") => ("waiting_other", "Waiting on something else", 0xc39aff),
+            ("running", _) | (_, "working") => ("working", "Working", 0x64b5ff),
+            _ => ("done", "Done", 0x9299a4),
         };
         Self {
+            state,
             label,
             color,
             unread: false,
@@ -41,12 +43,12 @@ impl Indicator {
         live::rows(&group["running"])
             .iter()
             .map(|id| Self::session("running", &Value::Null, &indicators[live::s(id)]))
-            .find(|state| state.label == "Working")
+            .find(|state| state.state == "working")
     }
 
     pub fn unread(mut self, unread: bool) -> Self {
         self.unread = unread;
-        if unread && self.label == "Done" {
+        if unread && self.state == "done" {
             self.color = 0x64dc91;
         }
         self
@@ -71,7 +73,7 @@ impl Indicator {
                     .size(unit(8.))
                     .rounded_full()
                     .bg(rgb(self.color))
-                    .when(self.unread && self.label != "Done", |d| {
+                    .when(self.unread && self.state != "done", |d| {
                         d.size(unit(10.)).border_1().border_color(rgb(0xfafafa))
                     }),
             )

@@ -91,7 +91,9 @@ Replace the file atomically as the data changes. Use a regular `.json` file (no 
 
 ## Session state
 
-The Sessions picker and each pane’s status bar use the same dot: blue for working, gray for done or stopped, amber for waiting for you, purple for other waits, and red for errors. A green dot means done with an unread reply. A white ring marks unread replies in other states. Hover for the label. The desktop asks for open panes and visible results only. A background observer checks these sessions and fills the same cache as the CLI. The desktop never waits for Jev. Older daemons show only runtime state.
+[Customize the status bar and Sessions list](docs/desktop-extensions.md) independently. This changes presentation only, not state inference or read tracking.
+
+By default, the Sessions picker and each pane’s status bar use the same dot: blue for working, gray for done or stopped, amber for waiting for you, purple for other waits, and red for errors. A green dot means done with an unread reply. A white ring marks unread replies in other states. Hover for the label. The desktop asks for open panes and visible results only. A background observer checks these sessions and fills the same cache as the CLI. The desktop never waits for Jev. Older daemons show only runtime state.
 
 The desktop marks replies and errors read when the focused pane is at the latest message in the active window. The Sessions picker, background panes, and scrolling through older messages don’t mark anything read. Read positions are saved with the workspace, including for closed sessions. Existing history starts read when you first use this feature.
 

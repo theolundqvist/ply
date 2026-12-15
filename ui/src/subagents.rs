@@ -9,7 +9,13 @@ impl Preview {
     ) -> Option<AnyElement> {
         let group = &self.children[agent];
         let count = group["count"].as_u64().filter(|n| *n > 0)?;
-        let working = Indicator::working_child(group, &self.indicators);
+        let options = &self.extensions.subagents;
+        let working = if options.show_working {
+            Indicator::working_child(group, &self.indicators)
+                .map(|state| self.extensions.styled(state))
+        } else {
+            None
+        };
         let parent = agent.to_owned();
         let pane = key.0 == "pane-subagents";
         let dot = if pane {
@@ -28,7 +34,9 @@ impl Preview {
                 .cursor_pointer()
                 .hover(|d| d.text_color(rgb(ACCENT)))
                 .when_some(working, |d, state| d.child(state.dot((dot, key.1))))
-                .child(if count == 1 {
+                .child(if let Some(label) = &options.label {
+                    label.replace("{count}", &count.to_string())
+                } else if count == 1 {
                     "1 subagent".to_owned()
                 } else {
                     format!("{count} subagents")

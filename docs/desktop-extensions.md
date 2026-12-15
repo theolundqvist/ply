@@ -1,0 +1,27 @@
+# Status bar and Sessions list extensions
+
+Create `~/Library/Application Support/Plywake/extensions.json` on macOS or `~/.config/plywake/extensions.json` on Linux, next to the desktop settings. Restart the desktop app to load changes. No daemon update is needed to change the layout.
+
+Each surface has two ordered lists around the title. Omitted lists keep their [defaults](../ui/src/extensions.json); `[]` clears a list. For example, replace the pane dot with a colored label, and show a star for unread sessions instead of a dot:
+
+```json
+{
+  "status_bar": {
+    "before_title": [{"text": "{label}", "color": "state"}]
+  },
+  "session_list": {
+    "before_title": [{"text": "★", "unread": true, "color": "state"}],
+    "after_title": ["state_hint", "subagents", "age"]
+  },
+  "colors": {"waiting_user": "#FFAA44", "done_unread": "#62DFAC"},
+  "subagents": {"label": "↳ {count}", "show_working": true}
+}
+```
+
+- `state_dot` includes the hover label and unread ring. `state_hint` shows a short label, blank for read, completed sessions.
+- `subagents` shows a clickable child count when the session has children. Click to search just those children. By default the count appears after the pane title, with a working dot when any child is working. Set `show_working` to `false` to hide that dot. Include `state_dot` and `subagents` at most once each per surface.
+- `steps` and `age` are available in the Sessions list only.
+- A text item can contain `{label}`, `{state}` and `{id}`. Use `state` and/or `unread` to restrict when it appears, e.g. `{"text":"Needs you", "state":"waiting_user"}`. `color` accepts `#RRGGBB` or `state`.
+- State names are `working`, `waiting_user`, `waiting_other`, `erroring`, `stopped` and `done`. The `colors` map also accepts `done_unread`; to match that combination in a text item use `"state":"done", "unread":true`.
+
+This file is declarative. It cannot run commands or change agent behavior. Remove it to restore all defaults. A malformed layout logs a warning and falls back to the bundled layout.

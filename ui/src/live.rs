@@ -301,15 +301,17 @@ impl Preview {
             &[]
         };
         let mut indicators: Vec<_> = visible.iter().map(|r| &r["id"]).collect();
-        let children: Vec<_> = opened
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .chain(visible.iter().map(|r| s(&r["id"])))
-            .collect();
-        for parent in &children {
-            indicators.extend(rows(&self.children[*parent]["running"]));
+        let mut children = Vec::new();
+        if self.extensions.status_bar.has_subagents() {
+            children.extend(opened.as_object().unwrap().keys().map(String::as_str));
+        }
+        if self.extensions.session_list.has_subagents() {
+            children.extend(visible.iter().map(|r| s(&r["id"])));
+        }
+        if self.extensions.subagents.show_working {
+            for parent in &children {
+                indicators.extend(rows(&self.children[*parent]["running"]));
+            }
         }
         let directory = self.initial || self.panel.as_ref().is_some_and(|p| p.page.directory());
         self.polling = self
