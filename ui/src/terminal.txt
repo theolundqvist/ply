@@ -1,0 +1,17 @@
+$ git status -sb
+## reconnect...origin/reconnect
+ M src/client/outbox.rs
+ M src/client/stream.rs
+ M tests/reconnect.rs
+
+$ cargo test --test reconnect
+    Finished `test` profile in 0.18s
+     Running tests/reconnect.rs
+
+running 4 tests
++ test disconnect_before_send ... ok
++ test lost_ack_after_commit ... ok
++ test repeated_resume ... ok
++ test switch_workspace ... ok
+
+test result: ok. 4 passed; 0 failed

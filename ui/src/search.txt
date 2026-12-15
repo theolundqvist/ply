@@ -1,0 +1,23 @@
+> Keep tool results out of search, but index the calls.
+
+$ rg 'CREATE VIRTUAL|index_event' src/schema.sql
+| 19: CREATE VIRTUAL TABLE search USING fts5(body, ...)
+| 20: CREATE TRIGGER index_event AFTER INSERT ON events
+
+The trigger indexed every nonempty body. A single build log
+could outweigh the rest of the conversation.
+
+: src/schema.sql:20
+- WHEN new.body <> ''
++ WHEN new.kind IN ('user','assistant','tool_call','shell')
++  AND new.body <> ''
+
+$ cargo test -q typed_search
++ 1 passed; 0 failed
+
+Search now finds the command and both sides of the chat.
+The full result is still available in the transcript.
+
+> Does that include imported conversations?
+
+Yes. Imports use the same event table and indexing trigger.
