@@ -43,6 +43,58 @@ pub fn primary(m: Modifiers) -> bool {
     m.platform || (!cfg!(target_os = "macos") && m.control)
 }
 
+// Parse only explicit shortcut notation; leave ordinary command searches alone.
+pub fn query(text: &str) -> Option<Keystroke> {
+    let normalized = text
+        .to_lowercase()
+        .replace('⌘', "cmd+")
+        .replace('⌃', "ctrl+")
+        .replace('⌥', "alt+")
+        .replace('⇧', "shift+");
+    let mut rest = normalized.trim();
+    let mut modifiers = Modifiers::default();
+    while let Some((name, tail)) = rest.split_once(['+', '-']) {
+        match name.trim() {
+            "cmd" | "command" | "super" => modifiers.platform = true,
+            "ctrl" | "control" => modifiers.control = true,
+            "alt" | "opt" | "option" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            "fn" => modifiers.function = true,
+            _ => break,
+        }
+        rest = tail.trim();
+    }
+    if !modifiers.modified() || rest.is_empty() || rest.contains(char::is_whitespace) {
+        return None;
+    }
+    let key = match rest {
+        "return" | "↵" => "enter",
+        "plus" => "+",
+        "minus" | "−" => "-",
+        "comma" => ",",
+        key => key,
+    };
+    Some(Keystroke {
+        modifiers,
+        key: key.into(),
+        key_char: None,
+    })
+}
+
+pub fn shortcut_info(s: &Keystroke) -> String {
+    let m = s.modifiers;
+    let plain = primary(m) && !m.shift && !m.alt;
+    match s.key.as_str() {
+        "b" if m.control && !m.shift && !m.alt => "Pane shortcut prefix".into(),
+        "b" if plain => "Bind shortcut in Commands".into(),
+        "a" if plain => "Select all".into(),
+        "x" if plain => "Cut".into(),
+        "c" if plain => "Copy selection".into(),
+        n if plain && matches!(n.as_bytes(), [b'1'..=b'9']) => format!("Switch to tab {n}"),
+        _ => "No command assigned".into(),
+    }
+}
+
 // Keep the default lookup independent of focus so capture can also check for conflicts.
 fn default_action(s: &Keystroke) -> Option<Action> {
     let m = s.modifiers;
@@ -156,6 +208,23 @@ mod tests {
     }
     fn key(value: &'static str) -> Keystroke {
         Keystroke::parse(value).unwrap()
+    }
+
+    #[test]
+    fn shortcut_queries_resolve_current_bindings_not_stale_hints() {
+        let mut p = prefs();
+        let lookup = |p: &Preferences, q| p.binding(&super::query(q).unwrap());
+        assert!(lookup(&p, "cmd+u").is_none());
+        assert!(lookup(&p, "ctrl+u") == Some(Jump(false)));
+        assert!(lookup(&p, "Shift + Command + T") == Some(Terminal));
+        assert!(lookup(&p, "⌘⇧T") == Some(Terminal));
+        assert!(lookup(&p, "cmd++") == Some(ZoomIn));
+        assert!(lookup(&p, "cmd+-") == Some(ZoomOut));
+        assert!(super::query("move-tab").is_none());
+        assert!(super::query("cmd+").is_none());
+        p.rebind(command(New), &key("cmd-u")).unwrap();
+        assert!(lookup(&p, "CMD+U") == Some(New));
+        assert!(lookup(&p, "cmd+t").is_none());
     }
 
     #[test]

@@ -68,6 +68,13 @@ impl Entry {
             pick,
         }
     }
+    fn command(c: &commands::Command, pref: &Preferences) -> Self {
+        let mut row = Self::new(c.label, c.hint(pref), Pick::Run(c.action));
+        if !c.slash.is_empty() {
+            row.detail = format!("/{}", c.slash);
+        }
+        row
+    }
     fn detail(mut self, value: impl Into<String>) -> Self {
         self.detail = value.into();
         self
@@ -234,6 +241,18 @@ impl Preview {
             q
         };
         let pref = &self.settings;
+        if page == Commands
+            && let Some(stroke) = shortcuts::query(input)
+        {
+            let Some(action) = pref.binding(&stroke) else {
+                return vec![Entry::new(
+                    shortcuts::shortcut_info(&stroke),
+                    input,
+                    Pick::Info,
+                )];
+            };
+            return vec![Entry::command(shortcuts::command(action), pref)];
+        }
         let model_name = |id: &str| self.models.name(id).to_owned();
         match page {
             Commands | Slash => {
@@ -243,14 +262,7 @@ impl Preview {
                     {
                         continue;
                     }
-                    let tag = if c.slash.is_empty() {
-                        String::new()
-                    } else {
-                        format!("/{}", c.slash)
-                    };
-                    let mut row = Entry::new(c.label, c.hint(pref), Pick::Run(c.action));
-                    row.detail = tag;
-                    out.push(row);
+                    out.push(Entry::command(c, pref));
                 }
             }
             Projects | ProjectPath | ProjectName | ProjectRename | ProjectIcon => {
@@ -1239,7 +1251,7 @@ impl Preview {
                         |d| {
                             d.child(div().absolute().left_0().text_color(rgb(DIM)).child(
                                 if page == Commands {
-                                    "Search commands and projects…"
+                                    "Search commands, shortcuts or projects…"
                                 } else if page == ProjectIcon {
                                     "Paste an image or type a symbol…"
                                 } else if page == Sessions {
