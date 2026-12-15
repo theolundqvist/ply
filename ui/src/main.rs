@@ -137,6 +137,7 @@ impl Pane {
         id: usize,
         r: Rect,
         active: bool,
+        window: &Window,
         details: Div,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
@@ -195,11 +196,19 @@ impl Pane {
             .overflow_hidden()
             .child(self.input.clone())
             .when(active, |d| {
+                let size = window.viewport_size();
+                let rounded = cfg!(target_os = "macos")
+                    && !window.is_fullscreen()
+                    && r.max[1] == f32::from(size.height);
                 d.child(
                     div()
                         .absolute()
                         .inset_0()
                         .border_1()
+                        .when(rounded && r.min[0] == 0., |d| d.rounded_bl(px(16.)))
+                        .when(rounded && r.max[0] == f32::from(size.width), |d| {
+                            d.rounded_br(px(16.))
+                        })
                         .border_color(rgb(Theme::current(cx).accent())),
                 )
             });
@@ -852,12 +861,10 @@ impl Render for Preview {
                     id,
                     r,
                     id == tab.focus,
+                    window,
                     self.details(id, r.size()[0] / self.settings.scale(), cx),
                     cx,
                 ));
-            }
-            if id == tab.focus {
-                root = root.child(at(r).border_1().border_color(rgb(colours.accent())));
             }
         }
         for &h in &self.handles {
