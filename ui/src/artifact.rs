@@ -1,4 +1,4 @@
-use super::{CYAN, DIM, FG, Preview, RULE, attachments, chat::MONO, remote, unit};
+use super::{ACCENT, DIM, FG, Preview, RULE, attachments, chat::MONO, remote, unit};
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use gpui::{
     App, Context, RenderImage, SharedString, SvgRenderer, SvgSize, WeakEntity, canvas, div, img,
@@ -168,7 +168,7 @@ impl Artifact {
             .rounded(unit(7.))
             .border_1()
             .border_color(rgb(RULE))
-            .bg(rgb(0x171b20))
+            .bg(rgb(0x202020))
             .text_size(unit(13.))
             .line_height(unit(19.));
         let header = div()
@@ -213,7 +213,7 @@ impl Artifact {
                         artifact.load(cx.weak_entity(), cx);
                         cx.notify();
                     }))
-                    .child(header.child(div().text_color(rgb(CYAN)).child("Retry")))
+                    .child(header.child(div().text_color(rgb(ACCENT)).child("Retry")))
                     .child(
                         div()
                             .px(unit(10.))
@@ -232,7 +232,7 @@ impl Artifact {
                 };
                 card = card
                     .cursor_pointer()
-                    .hover(|d| d.border_color(rgb(CYAN)))
+                    .hover(|d| d.border_color(rgb(ACCENT)))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         let state = artifact.state.borrow();
                         let State::Ready(loaded) = &*state else {
@@ -292,7 +292,7 @@ impl Artifact {
                     ),
                     Content::Native => card,
                 };
-                card.child(header.child(div().flex_none().text_color(rgb(CYAN)).child(action)))
+                card.child(header.child(div().flex_none().text_color(rgb(ACCENT)).child(action)))
             }
         }
     }

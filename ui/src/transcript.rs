@@ -116,7 +116,7 @@ impl Pane {
             .map(move |row| match row {
                 Row::Block(i) => self.blocks[i]
                     .draw(i, id, cx)
-                    .when(self.page == Some(i), |d| d.bg(rgb(0x18232c))),
+                    .when(self.page == Some(i), |d| d.bg(rgb(0x303030))),
                 Row::Work { start, tools, open } => {
                     let label = match tools {
                         0 => "Work".into(),
@@ -136,7 +136,7 @@ impl Pane {
                             .line_height(unit(22.))
                             .text_color(rgb(DIM))
                             .cursor_pointer()
-                            .hover(|d| d.bg(rgb(0x202931)).text_color(rgb(FG)))
+                            .hover(|d| d.bg(rgb(0x2b2b2b)).text_color(rgb(FG)))
                             .child(if open { "▾" } else { "▸" })
                             .child(label)
                             .on_click(cx.listener(move |v, _, _, cx| {

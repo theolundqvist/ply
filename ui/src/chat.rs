@@ -1,4 +1,4 @@
-use super::{CYAN, DIM, FG, Preview, RULE, cockpit::normalize, unit};
+use super::{ACCENT, DIM, FG, Preview, RULE, cockpit::normalize, unit};
 use gpui::{prelude::*, *};
 use markdown::{
     ParseOptions,
@@ -17,8 +17,7 @@ pub const UI: &str = if cfg!(target_os = "macos") {
 } else {
     "Lato"
 };
-const CODE: u32 = 0x00ff88;
-const LINK: u32 = 0x00b4ff;
+const CODE: u32 = 0xa7e69b;
 
 type Links = Vec<(Range<usize>, String)>;
 
@@ -73,7 +72,7 @@ impl Draft {
             self.push(
                 &text[range],
                 &TextRun {
-                    color: rgb(LINK).into(),
+                    color: rgb(ACCENT).into(),
                     ..run.clone()
                 },
             );
@@ -219,7 +218,7 @@ impl<'a> Markdown<'a> {
         });
         let start = self.draft.text.len();
         if target.is_some() {
-            run.color = rgb(LINK).into();
+            run.color = rgb(ACCENT).into();
             run.underline = Some(UnderlineStyle {
                 thickness: px(1.),
                 ..Default::default()
@@ -227,7 +226,7 @@ impl<'a> Markdown<'a> {
         }
         match node {
             Node::Heading(_) => {
-                run.color = rgb(CYAN).into();
+                run.color = rgb(ACCENT).into();
                 run.font.weight = FontWeight::BOLD;
             }
             Node::Strong(_) => {
@@ -243,8 +242,8 @@ impl<'a> Markdown<'a> {
                     color: None,
                 })
             }
-            Node::Blockquote(_) => run.color = rgb(0xa6b2c2).into(),
-            Node::ListItem(_) => self.draft.push("•  ", &style(UI, CYAN)),
+            Node::Blockquote(_) => run.color = rgb(0xb8b8b8).into(),
+            Node::ListItem(_) => self.draft.push("•  ", &style(UI, ACCENT)),
             _ => {}
         }
         for (i, child) in children.iter().enumerate() {
@@ -276,7 +275,7 @@ impl<'a> Markdown<'a> {
             let mut run = run.clone();
             if i == 0 {
                 run.font.weight = FontWeight::SEMIBOLD;
-                run.color = rgb(0xe4edf4).into();
+                run.color = rgb(0xeeeeee).into();
             }
             let mut cells = Vec::with_capacity(table.align.len());
             for cell in row.children().unwrap().iter().take(table.align.len()) {
@@ -398,16 +397,16 @@ impl Table {
                     .flex()
                     .w_full()
                     .bg(rgb(if r == 0 {
-                        0x24303b
+                        0x303030
                     } else if pos % 2 == 0 {
-                        0x191f25
+                        0x232323
                     } else {
-                        0x151a20
+                        0x202020
                     }))
                     .when(r != 0, |row| {
                         row.border_t_1()
-                            .border_color(rgb(0x2a333c))
-                            .hover(|s| s.bg(rgb(0x202932)))
+                            .border_color(rgb(0x383838))
+                            .hover(|s| s.bg(rgb(0x292929)))
                     });
                 row.children(self.columns.iter().enumerate().map(|(i, col)| {
                     let rich = &self.rows[r][i];
@@ -420,7 +419,7 @@ impl Table {
                         .gap(unit(6.))
                         .px(unit(10.))
                         .py(unit(6.))
-                        .when(i != 0, |d| d.border_l_1().border_color(rgb(0x2a333c)))
+                        .when(i != 0, |d| d.border_l_1().border_color(rgb(0x383838)))
                         .when(col.align == TextAlign::Center, |d| d.justify_center())
                         .when(col.align == TextAlign::Right, |d| d.justify_end());
                     let label = div()
@@ -434,7 +433,7 @@ impl Table {
                     let arrow = div()
                         .flex_none()
                         .text_size(unit(14.))
-                        .text_color(rgb(if direction.is_some() { CYAN } else { DIM }))
+                        .text_color(rgb(if direction.is_some() { ACCENT } else { DIM }))
                         .child(match direction {
                             Some(false) => "↑",
                             Some(true) => "↓",
@@ -443,8 +442,8 @@ impl Table {
                     cell.id(("sort", i))
                         .items_center()
                         .cursor_pointer()
-                        .when(direction.is_some(), |d| d.bg(rgb(0x2b404c)))
-                        .hover(|s| s.bg(rgb(0x344653)))
+                        .when(direction.is_some(), |d| d.bg(rgb(0x3c3c3c)))
+                        .hover(|s| s.bg(rgb(0x414141)))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             let blocks = &mut v.panes.get_mut(&pane).unwrap().blocks;
                             if let Some(Block {
@@ -558,7 +557,7 @@ impl Tool {
             .py(unit(2.))
             .rounded(unit(5.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x202931)))
+            .hover(|s| s.bg(rgb(0x2b2b2b)))
             .on_click(cx.listener(move |v, _, _, cx| {
                 let p = v.panes.get_mut(&pane).unwrap();
                 p.smooth = None;
@@ -581,7 +580,7 @@ impl Tool {
                 div()
                     .flex_none()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if open { CYAN } else { 0xa2b4c5 }))
+                    .text_color(rgb(if open { ACCENT } else { 0xc2c2c2 }))
                     .child(label),
             )
             .child(
@@ -614,7 +613,7 @@ impl Tool {
                     let text = self.body.trim_end_matches(['\n', '\r']);
                     let (command, output) = text.split_at(self.command_len.min(text.len()));
                     draft.literal(command, &style(MONO, FG));
-                    draft.literal(output, &style(MONO, 0xb5bfca));
+                    draft.literal(output, &style(MONO, 0xbfbfbf));
                     draft.finish()
                 });
                 d.child(
@@ -832,7 +831,7 @@ impl Block {
             .when(!self.user, |d| d.w_full())
             .when(self.user, |d| {
                 d.max_w(relative(0.84))
-                    .bg(rgb(0x24333f))
+                    .bg(rgb(0x303030))
                     .rounded(unit(9.))
                     .px(unit(11.))
                     .py(unit(6.))

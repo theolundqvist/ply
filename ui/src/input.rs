@@ -953,7 +953,7 @@ impl Element for TextElement {
         if !selected.is_empty() {
             for rect in layout.rects(selected.clone(), upstream) {
                 if rect.intersects(&bounds) {
-                    window.paint_quad(fill(rect, rgba(0x76cfdd55)));
+                    window.paint_quad(fill(rect, rgba(0x95dc9944)));
                 }
             }
         }
@@ -980,7 +980,7 @@ impl Element for TextElement {
         if selected.is_empty() && focus.is_focused(window) {
             let mut caret = layout.rects(selected, upstream).next().unwrap();
             caret.size.width = unit(2.).to_pixels(window.rem_size());
-            window.paint_quad(fill(caret, rgb(super::CYAN)));
+            window.paint_quad(fill(caret, rgb(super::ACCENT)));
         }
 
         self.input.update(cx, |input, _| {

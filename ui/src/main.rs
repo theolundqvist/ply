@@ -22,10 +22,10 @@ use layout::{Handle, Layout, Rect, neighbor};
 use std::{borrow::Cow, collections::BTreeMap};
 
 const BG: u32 = 0x1c1c1c;
-const FG: u32 = 0xd9dde1;
-const DIM: u32 = 0x8e99a7;
-const RULE: u32 = 0x394047;
-const CYAN: u32 = 0x75cfdc;
+const FG: u32 = 0xdcdcdc;
+const DIM: u32 = 0xa3a3a3;
+const RULE: u32 = 0x404040;
+const ACCENT: u32 = 0x95dc99;
 const ROW: f32 = 21.;
 const BASE_REM: f32 = 16.;
 fn unit(n: f32) -> Rems {
@@ -60,7 +60,7 @@ impl TextInput {
                     .p(unit(4.))
                     .gap(unit(3.))
                     .rounded(unit(6.))
-                    .bg(rgb(0x252c34))
+                    .bg(rgb(0x323232))
                     .child(f.thumbnail())
                     .child(
                         div()
@@ -84,8 +84,8 @@ impl TextInput {
                             .text_size(unit(14.))
                             .line_height(unit(16.))
                             .text_color(rgb(FG))
-                            .bg(rgba(0x11161cdd))
-                            .hover(|d| d.bg(rgb(0x485461)))
+                            .bg(rgba(0x111111dd))
+                            .hover(|d| d.bg(rgb(0x515151)))
                             .cursor_pointer()
                             .child("×")
                             .on_click(
@@ -131,7 +131,7 @@ impl Pane {
         details: Div,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
-        let ink = if active { CYAN } else { DIM };
+        let ink = if active { ACCENT } else { DIM };
         let title = div()
             .flex()
             .gap(unit(12.))
@@ -197,9 +197,9 @@ impl Pane {
             .mb(unit(8.))
             .py(unit(5.))
             .rounded(unit(7.))
-            .bg(rgb(0x1d2127))
+            .bg(rgb(0x252525))
             .border_1()
-            .border_color(rgb(if active { 0x406474 } else { RULE }))
+            .border_color(rgb(if active { 0x616161 } else { RULE }))
             .child(
                 div()
                     .flex_1()
@@ -573,7 +573,7 @@ impl Preview {
             .flex()
             .overflow_x_scroll()
             .track_scroll(&self.strip)
-            .bg(rgb(0x1d2126))
+            .bg(rgb(0x222222))
             .text_size(unit(13.))
             .text_color(rgb(DIM));
         for (i, t) in self.tabs.iter().enumerate() {
@@ -604,7 +604,9 @@ impl Preview {
                     .px(unit(8.))
                     .cursor_pointer()
                     .when(active, |d| {
-                        d.text_color(rgb(CYAN)).border_b_1().border_color(rgb(CYAN))
+                        d.text_color(rgb(ACCENT))
+                            .border_b_1()
+                            .border_color(rgb(ACCENT))
                     })
                     .child(label)
                     .on_click(cx.listener(move |this, _, w, cx| {
@@ -645,7 +647,7 @@ impl Preview {
                     .cursor_pointer()
                     .when(
                         self.panel.as_ref().is_some_and(|menu| menu.page == page),
-                        |d| d.text_color(rgb(CYAN)),
+                        |d| d.text_color(rgb(ACCENT)),
                     )
                     .hover(|d| d.text_color(rgb(FG)))
                     .child(name)
@@ -662,7 +664,7 @@ impl Preview {
             .w_full()
             .h(height)
             .line_height(height)
-            .bg(rgb(0x1d2126))
+            .bg(rgb(0x222222))
             .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |d| {
                 d.pl(px(76.))
             })
@@ -781,9 +783,9 @@ impl Render for Preview {
             .when_some(self.drop_preview(), |d, r| {
                 d.child(
                     at(r)
-                        .bg(rgba(0x64caff30))
+                        .bg(rgba(0x95dc9924))
                         .border_2()
-                        .border_color(rgb(CYAN))
+                        .border_color(rgb(ACCENT))
                         .rounded(unit(7.)),
                 )
             })

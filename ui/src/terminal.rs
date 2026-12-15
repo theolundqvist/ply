@@ -43,8 +43,8 @@ fn color(c: Color, default: u32) -> u32 {
         Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
         Color::Idx(i) => match i {
             0..16 => [
-                0x171b21, 0xf78181, 0x88dba9, 0xf6c776, 0x79afff, 0xcd9cff, 0x72d8db, 0xd7dce3,
-                0x8894a0, 0xff9b98, 0xb1efbe, 0xffe189, 0x99ccff, 0xd4adff, 0x98f1e7, 0xffffff,
+                0x191919, 0xf78181, 0x88dba9, 0xf6c776, 0x79afff, 0xcd9cff, 0x72d8db, FG, DIM,
+                0xff9b98, 0xb1efbe, 0xffe189, 0x99ccff, 0xd4adff, 0x98f1e7, 0xffffff,
             ][i as usize],
             16..232 => {
                 let n = i - 16;
@@ -226,7 +226,7 @@ impl Terminal {
                     )
                     .border_b_1()
                     .border_color(rgb(RULE))
-                    .text_color(rgb(if active { CYAN } else { DIM }))
+                    .text_color(rgb(if active { ACCENT } else { DIM }))
                     .h(unit(ROW))
                     .child(if self.done {
                         "Terminal · exited"

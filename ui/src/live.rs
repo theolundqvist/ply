@@ -491,10 +491,10 @@ impl Preview {
                 .gap(unit(5.))
                 .px(unit(5.))
                 .rounded(unit(4.))
-                .bg(rgb(0x19343c))
-                .text_color(rgb(CYAN))
+                .bg(rgb(0x2c2c2c))
+                .text_color(rgb(ACCENT))
                 .text_size(unit(if compact { 12. } else { 14. }))
-                .child(div().size(unit(6.)).rounded_full().bg(rgb(CYAN)))
+                .child(div().size(unit(6.)).rounded_full().bg(rgb(ACCENT)))
                 .child(status);
             details = details.child(badge).when(running, |d| {
                 d.child(
@@ -522,7 +522,7 @@ impl Preview {
                     .min_w_0()
                     .truncate()
                     .cursor_pointer()
-                    .hover(|d| d.text_color(rgb(CYAN)))
+                    .hover(|d| d.text_color(rgb(ACCENT)))
                     .child(if remaining < 400. {
                         p.model.clone()
                     } else {
@@ -545,7 +545,7 @@ impl Preview {
                         div()
                             .id(("prs", id))
                             .cursor_pointer()
-                            .text_color(rgb(0x00b4ff))
+                            .text_color(rgb(ACCENT))
                             .child("PRs")
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.tabs[v.current].focus = id;

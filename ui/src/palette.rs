@@ -583,9 +583,9 @@ impl Preview {
                 .px(unit(12.))
                 .py(unit(if shortcut { 6. } else { 9. }))
                 .rounded(unit(7.))
-                .when(selected, |d| d.bg(rgb(0x293d50)))
+                .when(selected, |d| d.bg(rgb(0x393939)))
                 .when(!matches!(e.pick, Pick::Info), |d| {
-                    d.hover(|h| h.bg(rgb(0x293542))).cursor_pointer()
+                    d.hover(|h| h.bg(rgb(0x303030))).cursor_pointer()
                 });
             let mut label = div()
                 .flex_1()
@@ -594,7 +594,7 @@ impl Preview {
             if shortcut || !e.detail.is_empty() {
                 if shortcut {
                     let slash = div()
-                        .text_color(rgb(0x88bfdf))
+                        .text_color(rgb(ACCENT))
                         .text_size(unit(13.))
                         .child(e.detail);
                     line = line.child(slash.w(unit(100.)));
@@ -602,7 +602,7 @@ impl Preview {
                     label = label.child(
                         div()
                             .text_size(unit(13.))
-                            .text_color(rgb(0xa2adba))
+                            .text_color(rgb(0xb4b4b4))
                             .truncate()
                             .child(e.detail),
                     );
@@ -612,9 +612,9 @@ impl Preview {
                 .text_size(unit(13.))
                 .text_color(rgb(
                     if e.hint == "Selected" || e.hint == "On" || e.hint == "running" {
-                        CYAN
+                        ACCENT
                     } else {
-                        0xb1bdcb
+                        0xbebebe
                     },
                 ))
                 .when(shortcut && !e.hint.is_empty(), |d| {
@@ -639,10 +639,10 @@ impl Preview {
             .py(unit(13.))
             .gap(unit(12.))
             .border_b_1()
-            .border_color(rgb(0x353c47))
+            .border_color(rgb(RULE))
             .child(
                 div()
-                    .text_color(rgb(CYAN))
+                    .text_color(rgb(ACCENT))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(page.title()),
             )
@@ -654,7 +654,7 @@ impl Preview {
                     .when(
                         menu.input.read(cx).value().is_empty() && !page.editing(),
                         |d| {
-                            d.child(div().absolute().left_0().text_color(rgb(0x86919f)).child(
+                            d.child(div().absolute().left_0().text_color(rgb(DIM)).child(
                                 if page == Commands {
                                     "What would you like to do?"
                                 } else {
@@ -700,9 +700,9 @@ impl Preview {
                             .cursor_pointer()
                             .border_1()
                             .border_color(rgb(RULE))
-                            .bg(rgb(0x242b33))
+                            .bg(rgb(0x303030))
                             .when(x <= i % 6 && y <= i / 6, |d| {
-                                d.bg(rgb(0x29536a)).border_color(rgb(CYAN))
+                                d.bg(rgb(0x424242)).border_color(rgb(ACCENT))
                             })
                             .on_hover(cx.listener(move |v, hover: &bool, _, cx| {
                                 if *hover && let Some(m) = &mut v.panel {
@@ -734,13 +734,13 @@ impl Preview {
             .occlude()
             .w(unit(if small { 440. } else { 620. }))
             .max_w(relative(0.94))
-            .bg(rgb(0x191e25))
+            .bg(rgb(0x232323))
             .rounded(unit(14.))
             .border_1()
-            .border_color(rgb(0x424b58))
+            .border_color(rgb(0x494949))
             .overflow_hidden()
             .shadow_xl()
-            .text_color(rgb(0xe6ecf2))
+            .text_color(rgb(FG))
             .text_size(unit(15.))
             .line_height(unit(22.))
             .child(card_body);
@@ -755,7 +755,7 @@ impl Preview {
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x04070c80))
+                    .bg(rgba(0x00000080))
                     .occlude()
                     .on_mouse_down(
                         MouseButton::Left,

@@ -1,4 +1,4 @@
-use super::{CYAN, RULE, TextInput, unit};
+use super::{ACCENT, RULE, TextInput, unit};
 use gpui::{
     App, ClipboardEntry, Context, ImageFormat, RenderImage, SvgRenderer, SvgSize, div, img,
     prelude::*, rgb, size,
@@ -158,7 +158,7 @@ impl Attachment {
                 .items_center()
                 .justify_center()
                 .text_size(unit(9.))
-                .text_color(rgb(CYAN))
+                .text_color(rgb(ACCENT))
                 .child(kind.to_ascii_uppercase()),
         )
     }

@@ -81,10 +81,10 @@ pub fn badge(url: &str, cx: &App) -> Option<(String, u32)> {
     let record = &cx.try_global::<States>()?.0[&format!("{o}/{r}#{n}")];
     let status = record["state"].as_str()?;
     let ink = match status {
-        "merged" => 0xc5a1ff,
-        "open" => 0x87dca2,
+        "merged" => 0xbdbdbd,
+        "open" => ACCENT,
         "closed" => 0xf69596,
-        _ => CYAN,
+        _ => ACCENT,
     };
     let text = match record["ci"].as_str() {
         Some(ci) => format!("\u{a0}·\u{a0}{status} · {ci}"),
