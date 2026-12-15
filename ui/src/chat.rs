@@ -1,0 +1,995 @@
+use super::{ACCENT, DIM, FG, Preview, RULE, cockpit::normalize, unit};
+use gpui::{prelude::*, *};
+use markdown::{
+    ParseOptions,
+    mdast::{AlignKind, Node, Table as MdTable},
+    to_mdast,
+};
+use std::{cell::OnceCell, cmp::Ordering, mem, ops::Range, rc::Rc};
+
+pub const MONO: &str = if cfg!(target_os = "macos") {
+    "0xProto Nerd Font Mono"
+} else {
+    "JetBrains Mono"
+};
+pub const UI: &str = if cfg!(target_os = "macos") {
+    ".SystemUIFont"
+} else {
+    "Lato"
+};
+pub(super) const CODE: u32 = 0xa7e69b;
+pub(super) const LINK: u32 = 0x09b3ff;
+
+type Links = Vec<(Range<usize>, String)>;
+
+fn bare_prs(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
+    text.match_indices("://").filter_map(move |(colon, _)| {
+        let scheme = ["prcockpit", "https", "http", "pr"]
+            .into_iter()
+            .find(|s| text[..colon].ends_with(s))?;
+        let start = colon - scheme.len();
+        let url = text[start..]
+            .split(|c: char| c.is_whitespace() || "<>\"'`|[](){}\\".contains(c))
+            .next()?
+            .trim_end_matches(['.', ',', ':', ';', '!', '?', '*']);
+        normalize(url).map(|target| (start..start + url.len(), target))
+    })
+}
+
+fn style(family: &'static str, color: u32) -> TextRun {
+    TextRun {
+        font: font(family),
+        color: rgb(color).into(),
+        ..Default::default()
+    }
+}
+
+#[derive(Default)]
+struct Draft {
+    text: String,
+    runs: Vec<TextRun>,
+    links: Links,
+}
+impl Draft {
+    fn push(&mut self, text: &str, run: &TextRun) {
+        if !text.is_empty() {
+            self.text.push_str(text);
+            self.runs.push(TextRun {
+                len: text.len(),
+                ..run.clone()
+            });
+        }
+    }
+
+    fn literal(&mut self, text: &str, run: &TextRun) {
+        let mut from = 0;
+        for (range, url) in bare_prs(text) {
+            if range.start < from {
+                continue;
+            }
+            self.push(&text[from..range.start], run);
+            let start = self.text.len();
+            from = range.end;
+            self.push(
+                &text[range],
+                &TextRun {
+                    color: rgb(LINK).into(),
+                    ..run.clone()
+                },
+            );
+            self.links.push((start..self.text.len(), url));
+        }
+        self.push(&text[from..], run);
+    }
+
+    fn finish(self) -> Rich {
+        Rich {
+            text: self.text.into(),
+            runs: self.runs,
+            links: (!self.links.is_empty()).then(|| Rc::new(self.links)),
+        }
+    }
+}
+
+struct Rich {
+    text: SharedString,
+    runs: Vec<TextRun>,
+    links: Option<Rc<Links>>,
+}
+impl Rich {
+    fn draw(&self, id: usize, cx: &App) -> AnyElement {
+        let Some(links) = &self.links else {
+            let mut runs = self.runs.clone();
+            super::Theme::current(cx).paint(&mut runs);
+            return StyledText::new(self.text.clone())
+                .with_runs(runs)
+                .into_any_element();
+        };
+        let links = links.clone();
+        let mut ranges = Vec::with_capacity(links.len());
+        let mut decorated = Draft::default();
+        let mut badges = Vec::new();
+        let mut offset = 0;
+        for run in &self.runs {
+            let end = offset + run.len;
+            decorated.push(&self.text[offset..end], run);
+            offset = end;
+            if let Some((span, url)) = links.get(ranges.len())
+                && span.end == end
+            {
+                let start = decorated.text.len() - span.len();
+                if let Some(badge) = super::cockpit::Badge::for_url(url, cx) {
+                    // Reserve an unbroken, clickable span; the smaller chip follows its wrapped line.
+                    let spacer = TextRun {
+                        color: transparent_black(),
+                        ..style(UI, FG)
+                    };
+                    decorated.push(" \u{a0}", &spacer);
+                    decorated.push(badge.label, &spacer);
+                    decorated.push(badge.suffix(), &spacer);
+                    badges.push((decorated.text.len(), badge));
+                }
+                ranges.push(start..decorated.text.len());
+            }
+        }
+        super::Theme::current(cx).paint(&mut decorated.runs);
+        let text = StyledText::new(decorated.text).with_runs(decorated.runs);
+        let layout = text.layout().clone();
+        let body = InteractiveText::new(("link", id), text).on_click(ranges, move |i, _, cx| {
+            cx.stop_propagation();
+            cx.open_url(&links[i].1);
+        });
+        if badges.is_empty() {
+            return body.into_any_element();
+        }
+        div()
+            .relative()
+            .min_w_0()
+            .child(body)
+            .child(
+                canvas(
+                    move |_, w, cx| {
+                        badges
+                            .into_iter()
+                            .filter_map(|(end, badge)| {
+                                let at = layout.position_for_index(end)?;
+                                let font = layout.line_layout_for_index(end)?.font_size();
+                                let mut chip = badge.draw(font * 0.8).into_any_element();
+                                let bounds = chip.layout_as_root(
+                                    size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                                    w,
+                                    cx,
+                                );
+                                chip.prepaint_at(
+                                    point(
+                                        at.x - bounds.width,
+                                        at.y + (layout.line_height() - bounds.height) * 0.5,
+                                    ),
+                                    w,
+                                    cx,
+                                );
+                                Some(chip)
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    |_, chips, w, cx| {
+                        for mut chip in chips {
+                            chip.paint(w, cx);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element()
+    }
+}
+
+enum Section {
+    Text(Rich),
+    Table(Table),
+}
+
+#[derive(Default)]
+struct Markdown<'a> {
+    sections: Vec<Section>,
+    draft: Draft,
+    definitions: Vec<(&'a str, &'a str)>,
+}
+impl<'a> Markdown<'a> {
+    fn parse(root: &'a Node) -> Vec<Section> {
+        let mut md = Self::default();
+        md.definitions(root);
+        md.append(root, style(UI, FG));
+        md.flush();
+        md.sections
+    }
+
+    fn definitions(&mut self, node: &'a Node) {
+        if let Node::Definition(def) = node {
+            self.definitions.push((&def.identifier, &def.url));
+        } else if let Some(children) = node.children() {
+            for child in children {
+                self.definitions(child);
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.draft.text.is_empty() {
+            self.sections
+                .push(Section::Text(mem::take(&mut self.draft).finish()));
+        }
+    }
+
+    fn append(&mut self, node: &Node, mut run: TextRun) {
+        let literal = match node {
+            Node::Text(t) => Some(t.value.as_str()),
+            Node::InlineCode(t) => {
+                run.font.family = MONO.into();
+                run.color = rgb(CODE).into();
+                Some(t.value.as_str())
+            }
+            Node::Code(t) => {
+                run.font.family = MONO.into();
+                Some(t.value.as_str())
+            }
+            Node::Break(_) => Some("\n"),
+            Node::Html(t) if matches!(t.value.as_str(), "<br>" | "<br/>" | "<br />") => Some("\n"),
+            Node::Html(t) => Some(t.value.as_str()),
+            Node::Image(img) => Some(img.alt.as_str()),
+            _ => None,
+        };
+        if let Some(text) = literal {
+            if run.underline.is_some() {
+                self.draft.push(text, &run);
+            } else {
+                self.draft.literal(text, &run);
+            }
+            return;
+        }
+        if let Node::Table(table) = node {
+            self.flush();
+            let table = self.table(table, &run);
+            self.sections.push(Section::Table(table));
+            return;
+        }
+        let Some(children) = node.children() else {
+            return;
+        };
+        let url = match node {
+            Node::Link(link) => Some(link.url.as_str()),
+            Node::LinkReference(link) => self
+                .definitions
+                .iter()
+                .find(|(id, _)| *id == link.identifier)
+                .map(|(_, url)| *url),
+            _ => None,
+        };
+        let target = url.filter(|url| {
+            ["https://", "http://", "prcockpit://", "pr://"]
+                .iter()
+                .any(|prefix| url.starts_with(prefix))
+        });
+        let start = self.draft.text.len();
+        if target.is_some() {
+            run.color = rgb(LINK).into();
+            run.underline = Some(UnderlineStyle {
+                thickness: px(1.),
+                ..Default::default()
+            });
+        }
+        match node {
+            Node::Heading(_) => {
+                run.color = rgb(ACCENT).into();
+                run.font.weight = FontWeight::BOLD;
+            }
+            Node::Strong(_) => {
+                run.font.weight = FontWeight::BOLD;
+                if run.color == rgb(FG).into() {
+                    run.color = rgb(0xf2f2f2).into();
+                }
+            }
+            Node::Emphasis(_) => run.font.style = FontStyle::Italic,
+            Node::Delete(_) => {
+                run.strikethrough = Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                })
+            }
+            Node::Blockquote(_) => run.color = rgb(0xb8b8b8).into(),
+            Node::ListItem(_) => self.draft.push("•  ", &style(UI, ACCENT)),
+            _ => {}
+        }
+        for (i, child) in children.iter().enumerate() {
+            if matches!(child, Node::Definition(_)) {
+                continue;
+            }
+            if i > 0 && !self.draft.text.is_empty() && !matches!(child, Node::Table(_)) {
+                match node {
+                    Node::Root(_) | Node::Blockquote(_) => self.draft.push("\n\n", &run),
+                    Node::List(_) | Node::ListItem(_) => self.draft.push("\n", &run),
+                    _ => {}
+                }
+            }
+            self.append(child, run.clone());
+        }
+        if let Some(url) = target
+            && start < self.draft.text.len()
+        {
+            let target = normalize(url).unwrap_or_else(|| url.to_owned());
+            self.draft
+                .links
+                .push((start..self.draft.text.len(), target));
+        }
+    }
+
+    fn table(&mut self, table: &MdTable, run: &TextRun) -> Table {
+        let mut rows = Vec::with_capacity(table.children.len());
+        for (i, row) in table.children.iter().enumerate() {
+            let mut run = run.clone();
+            if i == 0 {
+                run.font.weight = FontWeight::SEMIBOLD;
+                run.color = rgb(0xeeeeee).into();
+            }
+            let mut cells = Vec::with_capacity(table.align.len());
+            for cell in row.children().unwrap().iter().take(table.align.len()) {
+                self.append(cell, run.clone());
+                cells.push(mem::take(&mut self.draft).finish());
+            }
+            cells.resize_with(table.align.len(), || Draft::default().finish());
+            rows.push(cells);
+        }
+        Table::new(&table.align, rows)
+    }
+}
+
+struct Column {
+    width: f32,
+    align: TextAlign,
+}
+pub(super) struct TableDrag {
+    scroll: ScrollHandle,
+    grab: Pixels,
+}
+
+impl TableDrag {
+    pub(super) fn update(&self, x: Pixels) {
+        let bounds = self.scroll.bounds();
+        let max = self.scroll.max_offset().x;
+        let width = bounds.size.width;
+        let target = (x - bounds.left() - self.grab) * ((width + max) / width);
+        self.scroll
+            .set_offset(point(-target.clamp(px(0.), max), px(0.)));
+    }
+}
+
+fn table_thumb(scroll: &ScrollHandle) -> Option<Bounds<Pixels>> {
+    let overflow = scroll.max_offset().x;
+    if overflow <= px(0.) {
+        return None;
+    }
+    let b = scroll.bounds();
+    let ratio = b.size.width / (b.size.width + overflow);
+    Some(Bounds::new(
+        point(b.left() - scroll.offset().x * ratio, b.bottom() - px(7.)),
+        size(b.size.width * ratio, px(6.)),
+    ))
+}
+
+struct Table {
+    columns: Vec<Column>,
+    scroll: ScrollHandle,
+    rows: Vec<Vec<Rich>>,
+    order: Vec<usize>,
+    sort: Option<(usize, bool)>,
+}
+
+fn number(text: &str) -> Option<f64> {
+    let value = text
+        .trim()
+        .trim_start_matches(['$', '£', '€'])
+        .trim_end_matches('%');
+    if !matches!(
+        value.as_bytes().first(),
+        Some(b'0'..=b'9' | b'-' | b'+' | b'.')
+    ) {
+        return None;
+    }
+    if value.contains(',') {
+        value.replace(',', "").parse().ok()
+    } else {
+        value.parse().ok()
+    }
+}
+
+fn compare(a: &str, b: &str) -> Ordering {
+    match (number(a), number(b)) {
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a
+            .chars()
+            .flat_map(char::to_lowercase)
+            .cmp(b.chars().flat_map(char::to_lowercase)),
+    }
+}
+
+impl Table {
+    fn new(align: &[AlignKind], rows: Vec<Vec<Rich>>) -> Self {
+        let columns = align
+            .iter()
+            .enumerate()
+            .map(|(i, align)| {
+                let mut width: f32 = 80.;
+                let mut numeric = None;
+                for (r, row) in rows.iter().enumerate() {
+                    let text = &row[i].text;
+                    let chars = text.chars().take(28).count();
+                    width = width.max(chars as f32 * 8. + if r == 0 { 44. } else { 22. });
+                    if r > 0
+                        && !text.is_empty()
+                        && *align == AlignKind::None
+                        && numeric != Some(false)
+                    {
+                        numeric = Some(number(text).is_some());
+                    }
+                }
+                let align = match align {
+                    AlignKind::Center => TextAlign::Center,
+                    AlignKind::Right => TextAlign::Right,
+                    AlignKind::None if numeric == Some(true) => TextAlign::Right,
+                    _ => TextAlign::Left,
+                };
+                Column {
+                    width: width.min(232.),
+                    align,
+                }
+            })
+            .collect();
+        Self {
+            columns,
+            scroll: ScrollHandle::new(),
+            order: (1..rows.len()).collect(),
+            rows,
+            sort: None,
+        }
+    }
+
+    fn sort(&mut self, column: usize) {
+        self.sort = match self.sort {
+            Some((i, false)) if i == column => Some((i, true)),
+            Some((i, true)) if i == column => None,
+            _ => Some((column, false)),
+        };
+        self.order.clear();
+        self.order.extend(1..self.rows.len());
+        if let Some((i, descending)) = self.sort {
+            self.order.sort_by(|&a, &b| {
+                let cmp = compare(&self.rows[a][i].text, &self.rows[b][i].text);
+                if descending { cmp.reverse() } else { cmp }
+            });
+        }
+    }
+
+    fn draw(&self, part: usize, index: usize, pane: usize, cx: &mut Context<Preview>) -> Div {
+        let width = self.columns.iter().map(|c| c.width.min(144.)).sum::<f32>();
+        let track = self.scroll.clone();
+        let handle = self.scroll.clone();
+        let rows = std::iter::once(0)
+            .chain(self.order.iter().copied())
+            .enumerate()
+            .map(|(pos, r)| {
+                let row = div()
+                    .id(("row", r))
+                    .flex()
+                    .w_full()
+                    .bg(rgb(if r == 0 {
+                        0x303030
+                    } else if pos % 2 == 0 {
+                        0x232323
+                    } else {
+                        0x202020
+                    }))
+                    .when(r != 0, |row| {
+                        row.border_t_1()
+                            .border_color(rgb(0x383838))
+                            .hover(|s| s.bg(rgb(0x292929)))
+                    });
+                row.children(self.columns.iter().enumerate().map(|(i, col)| {
+                    let rich = &self.rows[r][i];
+                    let cell = div()
+                        .flex()
+                        .min_w(unit(col.width.min(144.)))
+                        .w(unit(col.width))
+                        .flex_grow(col.width)
+                        .gap(unit(6.))
+                        .px(unit(10.))
+                        .py(unit(6.))
+                        .when(i != 0, |d| d.border_l_1().border_color(rgb(0x383838)))
+                        .when(col.align == TextAlign::Center, |d| d.justify_center())
+                        .when(col.align == TextAlign::Right, |d| d.justify_end());
+                    let label = div()
+                        .min_w_0()
+                        .when(rich.links.is_none(), |d| d.text_align(col.align))
+                        .child(rich.draw(i, cx));
+                    if r != 0 {
+                        return cell.child(label).into_any_element();
+                    }
+                    let direction = self.sort.filter(|&(c, _)| c == i).map(|(_, desc)| desc);
+                    let arrow = div()
+                        .flex_none()
+                        .text_size(unit(14.))
+                        .text_color(rgb(if direction.is_some() { ACCENT } else { DIM }))
+                        .child(match direction {
+                            Some(false) => "↑",
+                            Some(true) => "↓",
+                            None => "↕",
+                        });
+                    cell.id(("sort", i))
+                        .items_center()
+                        .cursor_pointer()
+                        .when(direction.is_some(), |d| d.bg(rgb(0x3c3c3c)))
+                        .hover(|s| s.bg(rgb(0x414141)))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let blocks = &mut v.panes.get_mut(&pane).unwrap().blocks;
+                            if let Some(Block {
+                                body: Body::Message { sections, .. },
+                                ..
+                            }) = blocks.get_mut(index)
+                                && let Some(Section::Table(table)) = sections.get_mut(part)
+                            {
+                                table.sort(i);
+                                cx.notify();
+                            }
+                        }))
+                        .child(label)
+                        .child(arrow)
+                        .into_any_element()
+                }))
+            });
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded(unit(7.))
+            .border_1()
+            .border_color(rgb(RULE))
+            .on_scroll(|event, _, cx| {
+                let delta = event.delta.pixel_delta(px(23.));
+                if delta.x.abs() > delta.y.abs() {
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                div()
+                    .id(("table", part))
+                    .w_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.scroll)
+                    .restrict_scroll_to_axis()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(unit(width))
+                            .whitespace_normal()
+                            .text_size(unit(16.))
+                            .line_height(unit(23.))
+                            .children(rows),
+                    ),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, w, _| {
+                        if let Some(thumb) = table_thumb(&track) {
+                            w.paint_quad(fill(thumb, rgb(0x939393)).corner_radii(px(3.)));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                    let Some(thumb) = table_thumb(&handle) else {
+                        return;
+                    };
+                    if e.position.y < thumb.top() - px(3.) {
+                        return;
+                    }
+                    let grab = if e.position.x >= thumb.left() && e.position.x <= thumb.right() {
+                        e.position.x - thumb.left()
+                    } else {
+                        thumb.size.width * 0.5
+                    };
+                    let drag = TableDrag {
+                        scroll: handle.clone(),
+                        grab,
+                    };
+                    drag.update(e.position.x);
+                    v.table_drag = Some(drag);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ToolKind {
+    Shell,
+    Call,
+}
+struct Tool {
+    kind: ToolKind,
+    id: Option<String>,
+    index: Option<u64>,
+    body: String,
+    command_len: usize,
+    preview: SharedString,
+    breaks: usize,
+    detail: Option<OnceCell<Rich>>,
+}
+impl Tool {
+    fn preview(kind: ToolKind, body: &str) -> SharedString {
+        fn first_line(text: &str) -> &str {
+            let line = text.trim_start();
+            let limit = line.char_indices().nth(120).map_or(line.len(), |(i, _)| i);
+            let line = &line[..limit];
+            &line[..line.find(['\n', '\r']).unwrap_or(line.len())]
+        }
+        if kind == ToolKind::Call
+            && let Some(end) = body.find(" {")
+            && let Ok(data) = serde_json::from_str::<serde_json::Value>(&body[end + 1..])
+        {
+            let name = first_line(&body[..end]);
+            let detail = [
+                "i",
+                "description",
+                "path",
+                "command",
+                "query",
+                "url",
+                "pattern",
+            ]
+            .iter()
+            .find_map(|key| data[*key].as_str());
+            return match detail {
+                Some(detail) => format!("{}  {}", name, first_line(detail)).into(),
+                None => name.into(),
+            };
+        }
+        first_line(body).into()
+    }
+
+    fn draw(&self, index: usize, pane: usize, cx: &mut Context<Preview>) -> Div {
+        let lines = self.breaks + usize::from(!self.body.ends_with('\n'));
+        let label = match self.kind {
+            ToolKind::Shell => "Shell",
+            ToolKind::Call => "Tool",
+        };
+        let open = self.detail.is_some();
+        let header = div()
+            .id("disclosure")
+            .flex()
+            .w_full()
+            .items_center()
+            .gap(unit(8.))
+            .px(unit(6.))
+            .py(unit(2.))
+            .rounded(unit(5.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x2b2b2b)))
+            .on_click(cx.listener(move |v, _, _, cx| {
+                let p = v.panes.get_mut(&pane).unwrap();
+                p.smooth = None;
+                p.page = (!open).then_some(index);
+                if open {
+                    p.blocks[index].collapse();
+                } else {
+                    p.inspect(index);
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .w(unit(10.))
+                    .text_color(rgb(DIM))
+                    .child(if open { "▾" } else { "▸" }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if open { ACCENT } else { 0xc2c2c2 }))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(MONO)
+                    .text_color(rgb(DIM))
+                    .child(self.preview.clone()),
+            )
+            .when(lines > 1, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(unit(13.))
+                        .text_color(rgb(DIM))
+                        .child(format!("{lines} lines")),
+                )
+            });
+        div()
+            .w_full()
+            .min_w_0()
+            .text_size(unit(16.))
+            .line_height(unit(23.))
+            .child(header)
+            .when_some(self.detail.as_ref(), |d, detail| {
+                let body = detail.get_or_init(|| {
+                    let mut draft = Draft::default();
+                    let text = self.body.trim_end_matches(['\n', '\r']);
+                    let (command, output) = text.split_at(self.command_len.min(text.len()));
+                    draft.literal(command, &style(MONO, FG));
+                    draft.literal(output, &style(MONO, 0xbfbfbf));
+                    draft.finish()
+                });
+                d.child(
+                    div()
+                        .ml(unit(10.))
+                        .pl(unit(12.))
+                        .py(unit(5.))
+                        .border_l_2()
+                        .border_color(rgb(RULE))
+                        .child(body.draw(0, cx)),
+                )
+            })
+    }
+}
+
+enum Body {
+    Message {
+        sections: Vec<Section>,
+        summary: OnceCell<String>,
+    },
+    Tool(Tool),
+    Media(super::artifact::Artifact, String),
+}
+pub struct Block {
+    pub user: bool,
+    pub work: bool,
+    body: Body,
+    prs: OnceCell<Vec<String>>,
+}
+impl Block {
+    pub fn new(kind: &str, body: &str) -> Self {
+        let sections = if kind != "error"
+            && let Ok(root) = to_mdast(body, &ParseOptions::gfm())
+        {
+            Markdown::parse(&root)
+        } else {
+            let mut draft = Draft::default();
+            if kind == "error" {
+                draft.literal(body.trim_end(), &style(MONO, 0xff9285));
+            } else {
+                draft.literal(body, &style(UI, FG));
+            }
+            vec![Section::Text(draft.finish())]
+        };
+        Self {
+            user: kind == "user",
+            work: false,
+            body: Body::Message {
+                sections,
+                summary: OnceCell::new(),
+            },
+            prs: OnceCell::new(),
+        }
+    }
+
+    pub fn media(data: &serde_json::Value) -> Self {
+        let name = data["name"]
+            .as_str()
+            .or_else(|| data["path"].as_str())
+            .unwrap_or("Attachment");
+        Self {
+            user: false,
+            work: false,
+            body: Body::Media(super::artifact::Artifact::new(data), name.to_owned()),
+            prs: OnceCell::new(),
+        }
+    }
+
+    pub fn tool(event: &serde_json::Value, body: &str) -> Self {
+        let kind = if event["kind"] == "shell" {
+            ToolKind::Shell
+        } else {
+            ToolKind::Call
+        };
+        Self {
+            user: false,
+            work: true,
+            body: Body::Tool(Tool {
+                kind,
+                id: event["tool_id"].as_str().map(str::to_owned),
+                index: event["tool_index"].as_u64(),
+                body: body.to_owned(),
+                command_len: body.len(),
+                preview: Tool::preview(kind, body),
+                breaks: body.matches('\n').count(),
+                detail: None,
+            }),
+            prs: OnceCell::new(),
+        }
+    }
+
+    pub fn is_tool(&self) -> bool {
+        matches!(self.body, Body::Tool(_))
+    }
+
+    pub fn is_media(&self) -> bool {
+        matches!(self.body, Body::Media(..))
+    }
+
+    pub fn append_result(&mut self, event: &serde_json::Value, text: &str) -> bool {
+        let Body::Tool(tool) = &mut self.body else {
+            return false;
+        };
+        if (event["kind"] == "output") != (tool.kind == ToolKind::Shell)
+            || tool.id.as_deref() != event["tool_id"].as_str()
+            || tool.index != event["tool_index"].as_u64()
+        {
+            return false;
+        }
+        if text.is_empty() || (tool.kind == ToolKind::Call && text == tool.body) {
+            return true;
+        }
+        if tool.body.len() == tool.command_len && !tool.body.ends_with('\n') {
+            tool.body.push('\n');
+            tool.breaks += 1;
+        }
+        tool.body.push_str(text);
+        tool.breaks += text.matches('\n').count();
+        if let Some(detail) = &mut tool.detail {
+            detail.take();
+        }
+        self.prs.take();
+        true
+    }
+
+    pub fn expand(&mut self) {
+        if let Body::Tool(tool) = &mut self.body {
+            tool.detail.get_or_insert_with(OnceCell::new);
+        }
+    }
+
+    pub fn collapse(&mut self) {
+        if let Body::Tool(tool) = &mut self.body {
+            tool.detail = None;
+        }
+    }
+
+    pub fn summary(&self) -> &str {
+        match &self.body {
+            Body::Tool(tool) => &tool.body,
+            Body::Media(_, name) => name,
+            Body::Message { sections, summary } => {
+                if let [Section::Text(text)] = sections.as_slice() {
+                    return &text.text;
+                }
+                summary.get_or_init(|| {
+                    let mut text = String::new();
+                    for section in sections {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        match section {
+                            Section::Text(rich) => text.push_str(&rich.text),
+                            Section::Table(table) => {
+                                for (i, row) in table.rows.iter().enumerate() {
+                                    if i > 0 {
+                                        text.push('\n');
+                                    }
+                                    for (j, cell) in row.iter().enumerate() {
+                                        if j > 0 {
+                                            text.push('\t');
+                                        }
+                                        text.push_str(&cell.text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    text
+                })
+            }
+        }
+    }
+
+    pub fn pr_links(&self) -> &[String] {
+        self.prs.get_or_init(|| {
+            let mut prs = Vec::new();
+            match &self.body {
+                Body::Media(..) => (),
+                Body::Tool(tool) => {
+                    for (_, url) in bare_prs(&tool.body) {
+                        if !prs.contains(&url) {
+                            prs.push(url);
+                        }
+                    }
+                }
+                Body::Message { sections, .. } => {
+                    let mut collect = |rich: &Rich| {
+                        if let Some(links) = &rich.links {
+                            for (_, url) in links.iter() {
+                                if url.starts_with("prcockpit://pr/") && !prs.contains(url) {
+                                    prs.push(url.clone());
+                                }
+                            }
+                        }
+                    };
+                    for section in sections {
+                        match section {
+                            Section::Text(text) => collect(text),
+                            Section::Table(table) => {
+                                table.rows.iter().flatten().for_each(&mut collect)
+                            }
+                        }
+                    }
+                }
+            }
+            prs
+        })
+    }
+
+    pub fn draw(&self, index: usize, pane: usize, cx: &mut Context<Preview>) -> Div {
+        let bubble = div()
+            .id(("message", index))
+            .min_w_0()
+            .when(!self.user, |d| d.w_full())
+            .when(self.user, |d| {
+                d.max_w(relative(0.84))
+                    .bg(rgb(0x303030))
+                    .rounded(unit(9.))
+                    .px(unit(11.))
+                    .py(unit(6.))
+            });
+        let bubble = match &self.body {
+            Body::Media(artifact, _) => bubble.child(artifact.draw(cx)),
+            Body::Tool(tool) => bubble.child(tool.draw(index, pane, cx)),
+            Body::Message { sections, .. } => bubble
+                .flex()
+                .flex_col()
+                .gap(unit(10.))
+                .when(
+                    self.user && sections.iter().any(|s| matches!(s, Section::Table(_))),
+                    |d| d.w_full(),
+                )
+                .children(
+                    sections
+                        .iter()
+                        .enumerate()
+                        .map(|(part, section)| match section {
+                            Section::Text(text) => text.draw(part, cx),
+                            Section::Table(table) => {
+                                table.draw(part, index, pane, cx).into_any_element()
+                            }
+                        }),
+                ),
+        };
+        div()
+            .flex()
+            .w_full()
+            .min_w_0()
+            .when(self.user, |d| d.justify_end())
+            .py(unit(if self.is_tool() { 1. } else { 6. }))
+            .child(bubble)
+    }
+}

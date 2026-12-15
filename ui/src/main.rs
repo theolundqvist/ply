@@ -1,29 +1,896 @@
-mod desk;
-mod fixture;
-mod paint;
-mod panes;
+mod attachments;
+mod cockpit;
+mod colours;
+use colours::Colours as Theme;
+mod commands;
+mod drag;
+mod palette;
+mod terminal;
+use commands::{Action, Page, Preferences};
+mod artifact;
+mod chat;
+mod live;
+mod quota;
+mod remote;
+mod transcript;
+mod viewer;
+mod workspace;
+use chat::{Block, UI};
+use serde_json::{Value, json};
+mod input;
+mod layout;
+use gpui::{prelude::*, *};
+use input::TextInput;
+use layout::{Handle, Layout, Rect, neighbor};
+use std::{borrow::Cow, collections::BTreeMap};
 
-use desk::{Desk, Layout};
-use eframe::egui;
+const BG: u32 = 0x1c1c1c;
+const FG: u32 = 0xdcdcdc;
+const DIM: u32 = 0xa3a3a3;
+const RULE: u32 = 0x404040;
+const ACCENT: u32 = 0x95dc99;
+const ROW: f32 = 21.;
+const BASE_REM: f32 = 16.;
+fn unit(n: f32) -> Rems {
+    rems(n / BASE_REM)
+}
 
-fn main() -> eframe::Result {
-    let (layout, name) = match std::env::args().nth(1).as_deref() {
-        None | Some("studio") => (Layout::Studio, "Plywake  /  Studio"),
-        Some("folio") => (Layout::Folio, "Plywake  /  Folio"),
-        _ => {
-            eprintln!("usage: plywake-ui [studio|folio]");
-            std::process::exit(2);
+impl TextInput {
+    fn remove_file(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let range = self.files[index].span.clone();
+        self.remove(range, w, cx);
+    }
+    fn with_previews(&self, field: impl IntoElement, cx: &mut Context<Self>) -> Div {
+        let d = div().w_full().min_w_0();
+        if self.files.is_empty() {
+            return d.child(field);
         }
+        let previews = div()
+            .id("files")
+            .flex()
+            .items_start()
+            .gap(unit(8.))
+            .overflow_x_scroll()
+            .pb(unit(6.))
+            .children(self.files.iter().enumerate().map(|(i, f)| {
+                div()
+                    .id(("preview", i))
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .items_center()
+                    .w(unit(108.))
+                    .p(unit(4.))
+                    .gap(unit(3.))
+                    .rounded(unit(6.))
+                    .bg(rgb(0x323232))
+                    .child(f.thumbnail())
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_center()
+                            .text_color(rgb(FG))
+                            .text_size(unit(12.))
+                            .line_height(unit(16.))
+                            .child(format!("#{}  {}", i + 1, f.name)),
+                    )
+                    .child(
+                        div()
+                            .id("remove")
+                            .absolute()
+                            .top(unit(2.))
+                            .right(unit(2.))
+                            .size(unit(17.))
+                            .rounded_full()
+                            .text_center()
+                            .text_size(unit(14.))
+                            .line_height(unit(16.))
+                            .text_color(rgb(FG))
+                            .bg(rgba(0x111111dd))
+                            .hover(|d| d.bg(rgb(0x515151)))
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(
+                                cx.listener(move |input, _, w, cx| input.remove_file(i, w, cx)),
+                            ),
+                    )
+            }));
+        d.child(previews).child(field)
+    }
+}
+
+struct Pane {
+    agent: String,
+    title: SharedString,
+    model: String,
+    effort: String,
+    state: String,
+    activity: String,
+    smooth: Option<std::time::Instant>,
+    following: bool,
+    expanded: std::collections::BTreeSet<usize>,
+    restore_offset: Option<f32>,
+    cursor: i64,
+    blocks: Vec<Block>,
+    stream: transcript::Stream,
+    pending: Option<String>,
+    page: Option<usize>,
+    input: Entity<TextInput>,
+    scroll: ScrollHandle,
+    last_reply: Option<String>,
+    parent: bool,
+    cwd: String,
+    term: Option<terminal::Terminal>,
+    started: Option<u64>,
+    interrupt_scroll: bool,
+}
+impl Pane {
+    fn draw(
+        &self,
+        id: usize,
+        r: Rect,
+        active: bool,
+        details: Div,
+        cx: &mut Context<Preview>,
+    ) -> impl IntoElement + use<> {
+        let ink = if active {
+            Theme::current(cx).accent()
+        } else {
+            DIM
+        };
+        let title = div()
+            .flex()
+            .gap(unit(12.))
+            .h(unit(ROW))
+            .flex_none()
+            .px(unit(9.))
+            .text_size(unit(14.))
+            .line_height(unit(ROW))
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .text_color(rgb(ink))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .cursor(CursorStyle::OpenHand)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
+            )
+            .child(
+                div()
+                    .when(self.state != "running" && self.pending.is_none(), |label| {
+                        label.flex_none()
+                    })
+                    .min_w_0()
+                    .max_w(relative(0.52))
+                    .truncate()
+                    .child(self.title.clone()),
+            )
+            .child(details);
+        let output = div()
+            .id(("output", id))
+            .flex_1()
+            .min_h_0()
+            .px(unit(14.))
+            .py(unit(6.))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
+                let p = v.panes.get_mut(&id).unwrap();
+                p.interrupt_scroll = false;
+                p.smooth = None;
+                p.page = None;
+                p.following = false;
+                if event.delta.pixel_delta(w.line_height()).y < px(0.) {
+                    cx.on_next_frame(w, move |v, _, _| {
+                        if let Some(p) = v.panes.get_mut(&id) {
+                            p.following = p.scroll.max_offset().y + p.scroll.offset().y <= px(2.);
+                        }
+                    });
+                }
+            }))
+            .children(self.transcript(id, cx))
+            .when(self.pending.is_some(), |d| {
+                d.child(div().text_color(rgb(DIM)).child("Sending…"))
+            });
+        let input = div()
+            .flex()
+            .flex_none()
+            .text_size(unit(16.))
+            .line_height(unit(22.))
+            .mx(unit(10.))
+            .mb(unit(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(self.input.clone()),
+            );
+        at(r)
+            .id(("pane", id))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, w, cx| {
+                    this.apply_name(cx);
+                    this.panel = None;
+                    this.tabs[this.current].focus = id;
+                    this.refocus(w, cx);
+                }),
+            )
+            .child(title)
+            .child(output)
+            .when(self.interrupt_scroll, |d| {
+                d.child(
+                    canvas(
+                        |_, _, _| (),
+                        |bounds, _, w, _| {
+                            w.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture
+                                    && bounds.contains(&e.position)
+                                    && e.delta.precise()
+                                    && e.touch_phase != TouchPhase::Started
+                                {
+                                    cx.stop_propagation();
+                                }
+                            })
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+            .child(input)
+    }
+}
+fn at(r: Rect) -> Div {
+    div()
+        .absolute()
+        .left(px(r.min[0]))
+        .top(px(r.min[1]))
+        .w(px(r.size()[0].max(0.)))
+        .h(px(r.size()[1].max(0.)))
+}
+#[derive(Clone, PartialEq)]
+struct Tab {
+    title: SharedString,
+    tree: Layout,
+    focus: usize,
+    zoom: bool,
+}
+impl Tab {
+    fn new(title: &'static str, focus: usize) -> Self {
+        Self {
+            title: title.into(),
+            tree: Layout::Pane(focus),
+            focus,
+            zoom: false,
+        }
+    }
+}
+struct Preview {
+    panes: BTreeMap<usize, Pane>,
+    workspace: workspace::Sync,
+    closed: Vec<workspace::Closed>,
+    update_status: Option<SharedString>,
+    running_revision: Option<String>,
+    update_available: bool,
+    session_results: Value,
+    next: usize,
+    tabs: Vec<Tab>,
+    current: usize,
+    leader: bool,
+    rename: Option<Entity<TextInput>>,
+    rects: Vec<(usize, Rect)>,
+    handles: Vec<Handle>,
+    drag: Option<Handle>,
+    strip: ScrollHandle,
+    tx: std::sync::mpsc::Sender<remote::Request>,
+    online: bool,
+    polling: bool,
+    initial: bool,
+    refocus_needed: bool,
+    panel: Option<palette::Palette>,
+    viewer: Option<viewer::Viewer>,
+    table_drag: Option<chat::TableDrag>,
+    settings: Preferences,
+    jobs: Value,
+    pr_states: Value,
+    pr_refresh: Option<std::time::Instant>,
+    mcp: Value,
+    moving: Option<drag::Moving>,
+    error: Option<SharedString>,
+    models: palette::models::Catalog,
+    quota: quota::Usage,
+    sessions: Value,
+    crons: Value,
+    usage: Value,
+}
+impl Preview {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (tx, rx) = remote::start();
+        Self::listen(rx, cx);
+        Self::track_quit(window, cx);
+        let running_revision = workspace::installed_revision();
+        if running_revision.is_some() {
+            Self::watch_updates(cx);
+        }
+        let settings = Preferences::load().expect("Read Plywake settings");
+        let primary = Pane::new(&settings, cx);
+        let view = Self {
+            tx,
+            online: false,
+            polling: false,
+            initial: true,
+            workspace: Default::default(),
+            closed: Vec::new(),
+            update_status: None,
+            running_revision,
+            update_available: false,
+            session_results: Value::Null,
+            refocus_needed: false,
+            panel: None,
+            viewer: None,
+            table_drag: None,
+            error: None,
+            models: Default::default(),
+            quota: Default::default(),
+            sessions: Value::Null,
+            crons: Value::Null,
+            usage: Value::Null,
+            panes: BTreeMap::from([(0, primary)]),
+            settings,
+            jobs: Value::Null,
+            pr_states: Value::Null,
+            pr_refresh: None,
+            mcp: Value::Null,
+            moving: None,
+            next: 1,
+            tabs: vec![Tab::new("Workspace", 0)],
+            current: 0,
+            leader: false,
+            rename: None,
+            rects: vec![],
+            handles: vec![],
+            drag: None,
+            strip: ScrollHandle::new(),
+        };
+        let weak = cx.weak_entity();
+        let handle = window.window_handle();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != handle {
+                return;
+            }
+            if let Some(view) = weak.upgrade() {
+                view.update(cx, |this, cx| {
+                    if this.shortcut(&event.keystroke, window, cx) {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.refocus(window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+        view.refocus(window, cx);
+        view
+    }
+    fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self
+            .panel
+            .as_ref()
+            .map(|m| &m.input)
+            .or(self.rename.as_ref())
+            .unwrap_or(&self.panes[&self.tabs[self.current].focus].input);
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+    fn rename(&mut self, cx: &mut Context<Self>) {
+        let title = self.tabs[self.current].title.clone();
+        self.rename = Some(cx.new(|cx| TextInput::new(title, cx)));
+    }
+    fn apply_name(&mut self, cx: &App) {
+        if let Some(edit) = self.rename.take() {
+            let name = edit.read(cx).value().trim();
+            if !name.is_empty() {
+                self.tabs[self.current].title = name.to_owned().into();
+            }
+        }
+    }
+    fn new_pane(&mut self, cx: &mut App) -> usize {
+        let id = self.next;
+        self.next += 1;
+        self.panes.insert(id, Pane::new(&self.settings, cx));
+        id
+    }
+    fn select(&mut self, i: usize) {
+        self.moving = None;
+        self.current = i;
+        self.strip.scroll_to_item(i);
+        self.drag = None;
+    }
+    fn strip_height(&self) -> f32 {
+        ((ROW + 5.) * self.settings.scale()).max(if cfg!(target_os = "macos") { 26. } else { 0. })
+    }
+    fn area(&self, w: &Window) -> Rect {
+        let size = w.viewport_size();
+        Rect {
+            min: [0., self.strip_height()],
+            max: [size.width.into(), size.height.into()],
+        }
+    }
+    fn shortcut(&mut self, stroke: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = stroke.key.as_str();
+        let m = stroke.modifiers;
+        let cmd = m.platform || (!cfg!(target_os = "macos") && m.control);
+        use Action::*;
+        let id = self.tabs[self.current].focus;
+        let terminal = self.panes[&id].term.is_some();
+        self.moving = None;
+        self.drag = None;
+        if cmd
+            && !m.alt
+            && !(key == "0" && self.panel.as_ref().is_some_and(|p| p.page == Page::Pulls))
+        {
+            let zoom = match key {
+                "+" | "=" | "plus" | "add" => Some(ZoomIn),
+                "-" | "_" | "minus" | "subtract" => Some(ZoomOut),
+                "0" => Some(ResetZoom),
+                _ if stroke.key_char.as_deref() == Some("+") => Some(ZoomIn),
+                _ => None,
+            };
+            if let Some(action) = zoom {
+                self.run_action(action, w, cx);
+                return true;
+            }
+        }
+        if cmd && key == "q" {
+            self.quit(cx);
+            return true;
+        }
+        if self.viewer.is_some() {
+            if key == "escape" || cmd && key == "w" {
+                self.viewer = None;
+                return true;
+            }
+            return true;
+        }
+        if !self.workspace.loaded && self.settings.reopen {
+            if cmd && key == "v" {
+                self.paste(w, cx);
+                return true;
+            }
+            if key == "enter" && !self.panes[&id].input.read(cx).composing() {
+                if m.shift {
+                    self.panes[&id]
+                        .input
+                        .update(cx, |field, cx| field.insert("\n", w, cx));
+                } else {
+                    self.error = Some("Still connecting · press Enter once connected".into());
+                }
+                return true;
+            }
+            return false;
+        }
+        if (m.platform && key == "k" && !m.shift)
+            || (m.control && m.shift && key == "p")
+            || cmd && key == ","
+            || cmd && key == "f"
+        {
+            let page = match key {
+                "," => Page::Settings,
+                "f" => Page::Find,
+                _ => Page::Commands,
+            };
+            if self.panel.as_ref().is_some_and(|p| p.page == page) {
+                self.panel = None;
+            } else {
+                self.show(page, cx);
+            }
+            return true;
+        }
+        if (m.alt || m.platform)
+            && matches!(
+                key,
+                "left" | "right" | "up" | "down" | "backspace" | "delete"
+            )
+            && (!terminal || self.panel.is_some() || self.rename.is_some())
+        {
+            let input = self
+                .panel
+                .as_ref()
+                .map(|m| &m.input)
+                .or(self.rename.as_ref())
+                .unwrap_or(&self.panes[&id].input);
+            return input.update(cx, |field, cx| field.modified_key(stroke, w, cx));
+        }
+        if self.panel.is_some() {
+            return self.palette_key(key, cmd, w, cx);
+        }
+        if self.rename.is_some() {
+            match key {
+                "escape" => self.rename = None,
+                "enter" => self.apply_name(cx),
+                _ => return false,
+            }
+            return true;
+        }
+        let leader = std::mem::take(&mut self.leader);
+        let action = if leader {
+            match key {
+                "z" => Zoom,
+                "," => Rename,
+                "c" => New,
+                "space" | " " => Columns,
+                "{" | "[" | "k" => Swap(true),
+                "}" | "]" | "j" => Swap(false),
+                _ => return true,
+            }
+        } else if cmd
+            && !m.shift
+            && let [digit @ b'1'..=b'9'] = key.as_bytes()
+        {
+            let n = (digit - b'1') as usize;
+            if n < self.tabs.len() {
+                self.select(n);
+            }
+            return true;
+        } else if m.control && !m.shift && key == "b" {
+            self.leader = true;
+            return true;
+        } else if m.control && m.shift && matches!(key, "h" | "l") {
+            Switch(key == "h")
+        } else if cmd && key == "t" && m.shift {
+            Terminal
+        } else if cmd && key == "t" {
+            New
+        } else if cmd && key == "w" {
+            Close
+        } else if cmd && key == "z" && !m.shift && !self.closed.is_empty() {
+            UndoClose
+        } else if cmd && key == "n" {
+            Split(!m.shift)
+        } else if (m.control || m.platform && m.shift) && matches!(key, "h" | "j" | "k" | "l") {
+            Direction(
+                match key {
+                    "h" => "h",
+                    "j" => "j",
+                    "k" => "k",
+                    _ => "l",
+                },
+                m.platform && m.shift,
+            )
+        } else if cmd && key == "v" {
+            Paste
+        } else if terminal {
+            self.terminal_key(id, stroke);
+            return true;
+        } else if m.control && matches!(key, "u" | "d") {
+            Jump(key == "d")
+        } else if !cmd
+            && !m.alt
+            && (stroke.key_char.as_deref() == Some("/") || key == "/")
+            && self.panes[&id].input.read(cx).value().is_empty()
+        {
+            Show(Page::Slash)
+        } else if key == "enter" && !self.panes[&id].input.read(cx).composing() {
+            if m.shift {
+                self.panes[&id]
+                    .input
+                    .update(cx, |field, cx| field.insert("\n", w, cx));
+                return true;
+            }
+            Send
+        } else {
+            return false;
+        };
+        self.run_action(action, w, cx);
+        true
+    }
+    fn strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let height = px(self.strip_height());
+        let accent = Theme::current(cx).accent();
+        let mut bar = div()
+            .id("tabs")
+            .absolute()
+            .left_0()
+            .top_0()
+            .w_full()
+            .h(height)
+            .line_height(height)
+            .flex()
+            .overflow_x_scroll()
+            .track_scroll(&self.strip)
+            .bg(rgb(0x222222))
+            .text_size(unit(13.))
+            .text_color(rgb(DIM));
+        for (i, t) in self.tabs.iter().enumerate() {
+            let active = i == self.current;
+            if active && let Some(input) = &self.rename {
+                bar = bar.child(
+                    div()
+                        .flex_none()
+                        .w(unit(180.))
+                        .px(unit(6.))
+                        .text_color(rgb(FG))
+                        .child(input.clone()),
+                );
+                continue;
+            }
+            let label = format!(
+                "{}   {}{}",
+                i + 1,
+                t.title,
+                if t.zoom { " · zoom" } else { "" }
+            );
+            bar = bar.child(
+                div()
+                    .id(("tab", i))
+                    .flex_none()
+                    .h_full()
+                    .whitespace_nowrap()
+                    .px(unit(8.))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.text_color(rgb(accent))
+                            .border_b_1()
+                            .border_color(rgb(accent))
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.apply_name(cx);
+                        if this.current == i {
+                            this.rename(cx)
+                        } else {
+                            this.select(i)
+                        }
+                        this.refocus(w, cx);
+                    })),
+            )
+        }
+        let mut tools = div()
+            .flex()
+            .flex_none()
+            .px(unit(9.))
+            .gap(unit(14.))
+            .text_size(unit(13.))
+            .text_color(rgb(DIM))
+            .when(self.leader, |d| d.child("^B"));
+        if let Some(error) = &self.error {
+            tools = tools.child(div().text_color(rgb(0xff9285)).child(error.clone()));
+        } else if !self.online {
+            tools = tools.child("Connecting…");
+        } else if let Some(status) = &self.update_status {
+            tools = tools.child(status.clone());
+        }
+        if self.update_available {
+            tools = tools.child(
+                div()
+                    .id("update-now")
+                    .cursor_pointer()
+                    .text_color(rgb(ACCENT))
+                    .child("Update available")
+                    .on_click(cx.listener(|v, _, _, cx| v.restart(cx))),
+            );
+        }
+        for page in [Page::Sessions, Page::Subagents, Page::Crons, Page::Commands] {
+            let name = if page == Page::Commands {
+                "⌘K"
+            } else {
+                page.title()
+            };
+            tools = tools.child(
+                div()
+                    .id(name)
+                    .cursor_pointer()
+                    .when(
+                        self.panel.as_ref().is_some_and(|menu| menu.page == page),
+                        |d| d.text_color(rgb(accent)),
+                    )
+                    .hover(|d| d.text_color(rgb(FG)))
+                    .child(name)
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.show(page, cx);
+                        v.refocus(w, cx);
+                    })),
+            );
+        }
+        div()
+            .absolute()
+            .top_0()
+            .flex()
+            .w_full()
+            .h(height)
+            .line_height(height)
+            .bg(rgb(0x222222))
+            .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |d| {
+                d.pl(px(76.))
+            })
+            .child(bar.relative().flex_1().min_w_0())
+            .child(tools)
+    }
+}
+impl Render for Preview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(BASE_REM * self.settings.scale()));
+        self.follow_stream(window, cx);
+        if std::mem::take(&mut self.refocus_needed) {
+            self.refocus(window, cx);
+        }
+        let area = self.area(window);
+        let tab = &self.tabs[self.current];
+        self.rects.clear();
+        self.handles.clear();
+        if tab.zoom {
+            self.rects.push((tab.focus, area));
+        } else {
+            tab.tree.arrange(area, &mut self.rects, &mut self.handles);
+        }
+        let (font_size, line_height) = self.chat_type(cx);
+        let colours = self.preview_colours(cx);
+        if Theme::current(cx) != colours {
+            cx.set_global(colours);
+        }
+        let mut root = div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(colours.0[0]))
+            .text_color(rgb(colours.0[1]))
+            .font_family(UI)
+            .text_size(unit(font_size))
+            .line_height(unit(line_height))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if let Some(drag) = &this.table_drag {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        drag.update(e.position.x);
+                        cx.notify();
+                        return;
+                    }
+                    this.table_drag = None;
+                }
+                if this.moving.is_some() {
+                    this.move_drag(e, cx);
+                    return;
+                }
+                if let Some(h) = this.drag {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        this.drag = None;
+                        return;
+                    }
+                    let p = if h.axis == 0 {
+                        e.position.x
+                    } else {
+                        e.position.y
+                    };
+                    let ratio = (f32::from(p) - h.area.min[h.axis]) / h.area.size()[h.axis];
+                    this.tabs[this.current].tree.resize(h.index, ratio);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.drag = None;
+                    this.table_drag = None;
+                    this.finish_drag(cx);
+                }),
+            );
+        for &(id, r) in &self.rects {
+            let pane = &self.panes[&id];
+            if pane.term.is_none()
+                && pane.smooth.is_none()
+                && pane.restore_offset.is_none()
+                && !pane.blocks.is_empty()
+            {
+                if pane.at_bottom() {
+                    pane.scroll.scroll_to_bottom();
+                } else if pane.scroll.bounds().size.width > px(0.)
+                    && (f32::from(pane.scroll.bounds().size.width) - r.size()[0]).abs() > 1.
+                {
+                    let scroll = pane.scroll.clone();
+                    let (i, offset) = scroll.logical_scroll_top();
+                    window.on_next_frame(move |w, _| {
+                        if let Some(bounds) = scroll.bounds_for_item(i) {
+                            scroll.set_offset(point(
+                                px(0.),
+                                scroll.bounds().top() + offset - bounds.top(),
+                            ));
+                            w.refresh();
+                        }
+                    });
+                }
+            }
+            if let Some(term) = self.panes.get_mut(&id).unwrap().term.as_mut() {
+                root = root.child(term.render(id, r, id == tab.focus, &self.tx, window, cx));
+            } else {
+                root = root.child(self.panes[&id].draw(
+                    id,
+                    r,
+                    id == tab.focus,
+                    self.details(id, r.size()[0] / self.settings.scale(), cx),
+                    cx,
+                ));
+            }
+        }
+        for &h in &self.handles {
+            let mut hit = h.line;
+            hit.min[h.axis] -= 3.;
+            hit.max[h.axis] += 3.;
+            root = root.child(at(h.line).bg(rgb(RULE))).child(
+                at(hit)
+                    .cursor(if h.axis == 0 {
+                        CursorStyle::ResizeLeftRight
+                    } else {
+                        CursorStyle::ResizeUpDown
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.drag = Some(h);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        root.child(self.strip(window, cx))
+            .when_some(self.drop_preview(), |d, r| {
+                d.child(
+                    at(r)
+                        .bg(rgba(0x95dc9924))
+                        .border_2()
+                        .border_color(rgb(ACCENT))
+                        .rounded(unit(7.)),
+                )
+            })
+            .when_some(self.panel.as_ref(), |d, menu| {
+                d.child(self.palette(menu, window, cx))
+            })
+            .when_some(self.viewer.as_ref(), |d, viewer| d.child(viewer.draw(cx)))
+    }
+}
+fn main() {
+    let Some(_lock) = workspace::instance().expect("Open workspace lock") else {
+        return;
     };
-    eframe::run_native(
-        name,
-        eframe::NativeOptions {
-            renderer: eframe::Renderer::Glow,
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1440., 960.])
-                .with_min_inner_size([1050., 740.]),
+    gpui_platform::application().run(move |cx| {
+        cx.text_system()
+            .add_fonts(vec![Cow::Borrowed(
+                include_bytes!("../fonts/JetBrainsMono.ttf").as_slice(),
+            )])
+            .expect("JetBrains Mono");
+        input::bind(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit()
+            }
+        })
+        .detach();
+        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(580.), px(360.))),
+            titlebar: cfg!(target_os = "macos").then(|| TitlebarOptions {
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(10.), px(6.))),
+                ..Default::default()
+            }),
             ..Default::default()
-        },
-        Box::new(move |cc| Ok(Box::new(Desk::new(&cc.egui_ctx, layout)))),
-    )
+        };
+        let opening = cx.open_window(options, move |w, cx| {
+            w.set_window_title("Plywake");
+            cx.new(|cx| Preview::new(w, cx))
+        });
+        cx.spawn(async move |cx| {
+            if let Err(e) = opening.await {
+                eprintln!("Plywake: {e:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
 }

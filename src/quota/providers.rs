@@ -1,0 +1,222 @@
+use super::{Reading, Recorder, Result, Value, thread};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    process::{Command, Stdio},
+};
+
+type Sources = [(&'static str, Result<Value, &'static str>); 3];
+
+fn usage(name: &str) -> Result<Value, &'static str> {
+    let output = Command::new("timeout")
+        .args(["-k", "2", "30", name, "usage", "--json"])
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| "could not start")?;
+    if !output.status.success() {
+        return Err(match output.status.code() {
+            Some(124 | 137) => "timed out",
+            Some(127) => "command not found",
+            _ => "unavailable",
+        });
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| "invalid response")
+}
+
+pub(super) fn fetch() -> Sources {
+    thread::scope(|s| {
+        ["omp", "agy", "agy2"]
+            .map(|name| s.spawn(move || (name, usage(name))))
+            .map(|task| task.join().unwrap())
+    })
+}
+
+pub(super) fn save(
+    recorder: &mut Recorder<'_>,
+    time: i64,
+    sources: Sources,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    for (name, source) in sources {
+        let reason = match source {
+            Err(reason) => reason,
+            Ok(value) => {
+                let complete = if name == "omp" {
+                    omp(recorder, time, &value)?
+                } else {
+                    agy(recorder, time, name, &value)?
+                };
+                if complete {
+                    continue;
+                }
+                "incomplete response"
+            }
+        };
+        errors.push(format!("{} usage: {reason}", name.to_ascii_uppercase()));
+    }
+    Ok(())
+}
+
+fn identity(provider: &str, meta: &Value) -> Option<String> {
+    let mut hash = Sha256::new().chain_update(provider);
+    if let Some(text) = ["accountId", "email"]
+        .into_iter()
+        .find_map(|k| meta[k].as_str().filter(|s| !s.is_empty()))
+    {
+        hash.update(text);
+    } else {
+        let number = meta["credentialId"]
+            .as_i64()
+            .or_else(|| meta["id"].as_i64())?;
+        hash.update(number.to_be_bytes());
+    }
+    let mut key = format!("{:x}", hash.finalize());
+    key.truncate(24);
+    Some(key)
+}
+
+fn omp_kind(provider: &str, limit: &Value) -> Option<usize> {
+    match (provider, limit["id"].as_str()?) {
+        ("claude", "anthropic:7d") => Some(0),
+        ("claude", "anthropic:5h") => Some(2),
+        ("claude", "anthropic:7d:fable") => Some(3),
+        ("codex", key @ ("openai-codex:primary" | "openai-codex:secondary")) => {
+            let window = &limit["window"];
+            match (window["durationMs"].as_i64(), window["id"].as_str()) {
+                (Some(18_000_000), _) | (_, Some("5h")) => Some(4),
+                (Some(604_800_000), _) | (_, Some("7d")) => Some(1),
+                (None, None) if key == "openai-codex:primary" => Some(1),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fraction(left: Option<f64>) -> Option<f64> {
+    left.filter(|v| (0.0..=1.0).contains(v))
+}
+
+fn omp(rec: &mut Recorder<'_>, time: i64, source: &Value) -> Result<bool> {
+    let mut profiles = BTreeMap::new();
+    let mut complete = source["reports"].is_array();
+    for key in ["reports", "accountsWithoutUsage"] {
+        for entry in source[key].as_array().into_iter().flatten() {
+            let (vendor, provider) = match entry["provider"].as_str() {
+                Some("anthropic") => ("anthropic", "claude"),
+                Some("openai-codex") => ("openai-codex", "codex"),
+                _ => continue,
+            };
+            let meta = if key == "reports" {
+                &entry["metadata"]
+            } else if entry["type"].as_str().is_none_or(|t| t == "oauth") {
+                entry
+            } else {
+                continue;
+            };
+            let Some(id) = identity(vendor, meta) else {
+                complete = false;
+                continue;
+            };
+            let fetched = entry["fetchedAt"].as_i64().unwrap_or(0);
+            let profile = profiles.entry(id).or_insert((provider, fetched, entry));
+            if fetched > profile.1 {
+                *profile = (provider, fetched, entry);
+            }
+        }
+    }
+    if profiles.is_empty() {
+        return Ok(false);
+    }
+    for (id, (provider, fetched, entry)) in profiles {
+        let num = rec.account(provider, &id)?;
+        let mut limits = [None; 5];
+        for limit in entry["limits"].as_array().into_iter().flatten() {
+            if let Some(kind) = omp_kind(provider, limit) {
+                limits[kind] = Some(limit);
+            }
+        }
+        let weekly = usize::from(provider == "codex");
+        if limits[weekly].is_none() {
+            complete = false;
+            limits[weekly] = Some(&Value::Null);
+        }
+        let double = limits[2].is_none();
+        for (kind, limit) in limits.into_iter().enumerate() {
+            let Some(limit) = limit else { continue };
+            let disabled = limit["disabled"] == true || limit["status"] == "disabled";
+            let amount = &limit["amount"];
+            let left = if disabled {
+                None
+            } else {
+                fraction(amount["remainingFraction"].as_f64())
+                    .or_else(|| fraction(amount["usedFraction"].as_f64()).map(|v| 1.0 - v))
+            };
+            complete &= disabled || (left.is_some() && fetched > 0);
+            rec.record(
+                time,
+                kind,
+                num,
+                Reading {
+                    left,
+                    fetched,
+                    reset: limit["window"]["resetsAt"].as_i64().filter(|&t| t > 0),
+                    weight: if kind == 0 && double { 2 } else { 1 },
+                    disabled,
+                },
+            )?;
+        }
+    }
+    Ok(complete)
+}
+
+fn agy(rec: &mut Recorder<'_>, time: i64, name: &str, source: &Value) -> Result<bool> {
+    let Some(groups) = source["command"]["data"]["groups"].as_array() else {
+        return Ok(false);
+    };
+    if source["status"] != "SUCCESS" {
+        return Ok(false);
+    }
+    let num = rec.account(name, name)?;
+    let mut complete = true;
+    for (kind, key) in [
+        (5, "gemini-weekly"),
+        (6, "gemini-5h"),
+        (7, "3p-weekly"),
+        (8, "3p-5h"),
+    ] {
+        let bucket = groups
+            .iter()
+            .flat_map(|g| g["buckets"].as_array().into_iter().flatten())
+            .find(|b| b["id"] == key)
+            .unwrap_or(&Value::Null);
+        let disabled = bucket["disabled"] == true;
+        let left = if disabled {
+            None
+        } else {
+            fraction(bucket["remaining_fraction"].as_f64())
+        };
+        complete &= disabled || left.is_some();
+        let reset = match bucket["reset_time"].as_str() {
+            Some(stamp) if !disabled => rec.c.query_row(
+                "SELECT CAST(round((julianday(?)-2440587.5)*86400000) AS INTEGER)",
+                [stamp],
+                |r| r.get(0),
+            )?,
+            _ => None,
+        };
+        rec.record(
+            time,
+            kind,
+            num,
+            Reading {
+                fetched: time,
+                left,
+                reset,
+                weight: 1,
+                disabled,
+            },
+        )?;
+    }
+    Ok(complete)
+}

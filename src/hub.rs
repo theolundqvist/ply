@@ -1,3 +1,4 @@
+mod registry;
 mod stdio;
 
 use crate::Result;
@@ -30,6 +31,18 @@ pub fn cli(args: &[String]) -> Result<Value> {
 
 pub fn shutdown() {
     stdio::shutdown();
+}
+
+pub fn services() -> Result<Value> {
+    let source = registry::Source::current()?;
+    if source.external() {
+        let hub = stdio::shared()?;
+        let catalog = unpack(hub.receive(hub.call(json!({}))?)?)?;
+        return Ok(rows(&catalog)?
+            .map(|name| json!({"name":name,"source":"OMP"}))
+            .collect());
+    }
+    source.services()
 }
 
 pub fn handle(args: &[String]) -> Result<Value> {

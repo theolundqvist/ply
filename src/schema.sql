@@ -1,3 +1,4 @@
+CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agents(
  id TEXT PRIMARY KEY, title TEXT NOT NULL, cwd TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
  parent TEXT, creator TEXT, state TEXT NOT NULL DEFAULT 'idle', status TEXT NOT NULL DEFAULT '',
@@ -14,6 +15,8 @@ CREATE TABLE IF NOT EXISTS events(
  data TEXT, time INTEGER NOT NULL, key TEXT UNIQUE
 );
 CREATE INDEX IF NOT EXISTS transcript ON events(agent,seq);
+CREATE INDEX IF NOT EXISTS deliveries ON events(agent,seq) WHERE kind='delivery';
+CREATE INDEX IF NOT EXISTS responses ON events(agent,seq) WHERE kind='assistant';
 CREATE INDEX IF NOT EXISTS activity ON events(agent,seq) WHERE kind IN ('user','assistant','shell','tool_call','error');
 CREATE VIEW IF NOT EXISTS searchable AS SELECT seq,body FROM events WHERE kind IN ('user','assistant','shell','tool_call') AND body<>'';
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(body,content='searchable',content_rowid='seq',tokenize='trigram');

@@ -1,4 +1,4 @@
-use super::{Emit, Result, check, count, field, media, messages, pipe::Pipe, usage};
+use super::{Emit, Result, check, field, media, messages, pipe::Pipe, previous_request, usage};
 use serde_json::{Value, json, to_writer};
 use std::{
     collections::HashSet, env, ffi::OsString, path::PathBuf, process::Command,
@@ -84,6 +84,7 @@ fn history(m: &Value, model: &str, cancel: &AtomicBool) -> Result<Value> {
             blocks.push(media(item, false, cancel)?);
         }
     }
+    blocks.extend(previous_request(m));
     let mut message = match role {
         "user" => json!({"role":"user"}),
         "tool" => {
@@ -96,8 +97,16 @@ fn history(m: &Value, model: &str, cancel: &AtomicBool) -> Result<Value> {
                     blocks.push(json!({"type":"toolCall","id":field(call,"id")?,"name":field(call,"name")?,"arguments":call["arguments"]}));
                 }
             }
-            let (provider, id) = model.split_once('/').unwrap();
-            json!({"role":"assistant", "api":if provider == "anthropic" { "anthropic-messages" } else { "openai-codex-responses" },
+            let (provider, id) = model.split_once('/').ok_or("missing gateway provider")?;
+            let api = match provider {
+                "anthropic" => "anthropic-messages",
+                "openai-codex" => "openai-codex-responses",
+                "openai" => "openai-responses",
+                "openrouter" => "openrouter",
+                "google" => "google-generative-ai",
+                _ => "openai-completions",
+            };
+            json!({"role":"assistant", "api":api,
                 "provider":provider, "model":id, "stopReason":if m["calls"].as_array().is_some_and(|c| !c.is_empty()) {"toolUse"} else {"stop"},
                 "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}})
         }
@@ -110,8 +119,10 @@ fn history(m: &Value, model: &str, cancel: &AtomicBool) -> Result<Value> {
 
 fn request(model: &str, req: &Value, cancel: &AtomicBool) -> Result<Vec<u8>> {
     let agent = field(req, "agent")?;
-    let options =
-        json!({"sessionId":agent,"promptCacheKey":agent,"reasoning":field(req,"effort")?});
+    let mut options = json!({"sessionId":agent,"promptCacheKey":agent});
+    if let Some(effort) = req["effort"].as_str() {
+        options["reasoning"] = effort.into();
+    }
     // Serialize each message independently to avoid cloning native history or retaining
     // a second copy of every attachment while building the request.
     let mut buf = Vec::new();
@@ -199,13 +210,15 @@ fn answer(message: Value, streamed: usize, emit: &mut Emit<'_>) -> Result<Value>
     let mut result = json!({"role":"assistant"});
     let u = &message["usage"];
     if u.is_object() {
-        let cached = count(&u["cacheRead"]);
-        let write = count(&u["cacheWrite"]);
-        usage(
-            &mut result,
-            json!({"input":count(&u["input"]) + cached + write,"cached":cached,"cache_write":write,"output":count(&u["output"]),"reasoning":count(&u["reasoningTokens"])}),
-            emit,
-        )?;
+        let cached = u["cacheRead"].as_u64();
+        let write = u["cacheWrite"].as_u64();
+        let input = u["input"].as_u64().and_then(|n| Some(n + cached? + write?));
+        let mut tokens = json!({"input":input,"cached":cached,"cache_write":write,
+            "output":u["output"],"reasoning":u["reasoningTokens"]});
+        if let Some(cost) = u["cost"]["total"].as_f64().filter(|n| *n > 0.) {
+            tokens["gateway_estimate_usd"] = cost.into();
+        }
+        usage(&mut result, tokens, emit)?;
     }
     match message["stopReason"].as_str() {
         Some("length") => return Err("gateway response reached the model output limit".into()),

@@ -170,7 +170,7 @@ pub fn reply(result: Result<Value>) -> Value {
     };
     Value::Object(map)
 }
-fn request(c: &mut Connection, mut q: Value) -> Result<Value> {
+fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Result<Value> {
     let args: Vec<String> = if q["args"].is_null() {
         vec![]
     } else {
@@ -180,6 +180,52 @@ fn request(c: &mut Connection, mut q: Value) -> Result<Value> {
         Some("hello") => Ok(
             json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
         ),
+        Some("workspace") => {
+            if let Some(state) = q.get("state") {
+                let text = state.as_str().ok_or("expected workspace snapshot")?;
+                c.execute("INSERT INTO workspace VALUES(1,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state",[text])?;
+                return Ok(Value::Bool(true));
+            }
+            Ok(
+                c.query_row("SELECT state FROM workspace WHERE id=1", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+                .into(),
+            )
+        }
+        Some("desktop") => desktop::snapshot(c, &q, usage),
+        Some("services") => hub::services(),
+        Some("catalog") => crate::catalog::discover(c),
+        Some("refresh-usage") => {
+            quota::refresh();
+            Ok(Value::Null)
+        }
+        Some("quota") => {
+            if let Some(after) = q["after"].as_i64()
+                && !c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM quota_ticks WHERE time>? AND errors IS NOT NULL)",
+                    [after],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Ok(Value::Null);
+            }
+            quota::report(c)
+        }
+        Some("account") => {
+            let id = q["id"].as_str().ok_or("Select an account")?;
+            let label = q["label"].as_str().map(str::trim);
+            if label.is_some_and(|s| s.is_empty() || s.chars().any(char::is_control)) {
+                return Err("Enter a non-empty account name".into());
+            }
+            let enabled = q["enabled"].as_bool();
+            if c.execute("UPDATE quota_accounts SET enabled=coalesce(?,enabled),label=coalesce(?,label) WHERE id=?", (enabled,label,id))? == 0 {
+                return Err("Account no longer available".into());
+            }
+            quota::report(c)
+        }
+        Some("sessions") => desktop::sessions(c, &q),
         Some("upload" | "media") => media::transfer(&q),
         Some("mcp") => hub::handle(&args),
         Some("job") => {
@@ -224,13 +270,14 @@ fn request(c: &mut Connection, mut q: Value) -> Result<Value> {
 }
 fn connection(s: UnixStream) -> Result<()> {
     let mut c = db()?;
+    let mut usage = desktop::Usage::default();
     let mut r = BufReader::new(&s);
     let mut line = String::new();
     let mut out = io::BufWriter::new(&s);
     while r.read_line(&mut line)? != 0 {
         let result = serde_json::from_str(&line)
             .map_err(Into::into)
-            .and_then(|q| request(&mut c, q));
+            .and_then(|q| request(&mut c, &mut usage, q));
         serde_json::to_writer(&mut out, &reply(result))?;
         out.write_all(b"\n")?;
         out.flush()?;
@@ -255,6 +302,7 @@ pub fn serve() -> Result<()> {
         libc::signal(libc::SIGTERM, shutdown as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, shutdown as *const () as libc::sighandler_t);
     }
+    quota::start();
     thread::Builder::new()
         .name("requests".into())
         .spawn(move || {

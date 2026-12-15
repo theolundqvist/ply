@@ -1,0 +1,203 @@
+use super::*;
+use std::{cell::OnceCell, time::Instant};
+
+#[derive(Default)]
+pub(super) struct Stream {
+    text: String,
+    parsed: OnceCell<Block>,
+    pub working: bool,
+}
+
+impl Stream {
+    pub fn push_str(&mut self, text: &str) {
+        self.working = false;
+        self.text.push_str(text);
+        self.parsed.take();
+    }
+
+    pub fn clear(&mut self) {
+        self.working = false;
+        self.text.clear();
+        self.parsed.take();
+    }
+
+    fn block(&self) -> Option<&Block> {
+        (!self.text.is_empty()).then(|| {
+            self.parsed
+                .get_or_init(|| Block::new("assistant", &self.text))
+        })
+    }
+}
+
+enum Row {
+    Block(usize),
+    Work {
+        start: usize,
+        tools: usize,
+        open: bool,
+    },
+}
+
+impl Pane {
+    pub(super) fn at_bottom(&self) -> bool {
+        self.following && self.page.is_none()
+    }
+
+    // Only the projection folds. Search and prompt navigation keep stable block indices.
+    fn visible_rows(&self) -> impl Iterator<Item = Row> + '_ {
+        let mut end = 0;
+        let mut hidden = false;
+        self.blocks.iter().enumerate().flat_map(move |(i, block)| {
+            let mut header = None;
+            if block.work && i >= end {
+                end = i;
+                let mut tools = 0;
+                while let Some(b) = self.blocks.get(end).filter(|b| b.work || b.is_media()) {
+                    tools += usize::from(b.is_tool());
+                    end += 1;
+                }
+                let active =
+                    end == self.blocks.len() && self.stream.working && self.state == "running";
+                hidden = !active && !self.expanded.contains(&i);
+                if !active {
+                    header = Some(Row::Work {
+                        start: i,
+                        tools,
+                        open: !hidden,
+                    });
+                }
+            }
+            header
+                .into_iter()
+                .chain((!hidden || !block.work).then_some(Row::Block(i)))
+        })
+    }
+
+    pub(super) fn top_block(&self) -> usize {
+        match self.visible_rows().nth(self.scroll.top_item()) {
+            Some(Row::Block(i) | Row::Work { start: i, .. }) => i,
+            None => self.blocks.len(),
+        }
+    }
+
+    pub(super) fn inspect(&mut self, index: usize) {
+        let start = self.blocks[..=index]
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, b)| b.work || b.is_media())
+            .filter(|(_, b)| b.work)
+            .last()
+            .unwrap()
+            .0;
+        self.expanded.insert(start);
+        self.blocks[index].expand();
+    }
+
+    pub(super) fn reveal(&mut self, index: usize) -> usize {
+        if self.blocks[index].work {
+            self.inspect(index);
+        }
+        self.visible_rows()
+            .position(|row| matches!(row, Row::Block(i) if i == index))
+            .unwrap()
+    }
+
+    pub(super) fn transcript<'a>(
+        &'a self,
+        id: usize,
+        cx: &'a mut Context<Preview>,
+    ) -> impl Iterator<Item = Div> + 'a {
+        let stream = self
+            .stream
+            .block()
+            .map(|b| b.draw(self.blocks.len(), id, cx));
+        self.visible_rows()
+            .map(move |row| match row {
+                Row::Block(i) => self.blocks[i]
+                    .draw(i, id, cx)
+                    .when(self.page == Some(i), |d| d.bg(rgb(0x303030))),
+                Row::Work { start, tools, open } => {
+                    let label = match tools {
+                        0 => "Work".into(),
+                        1 => "1 tool call".into(),
+                        n => format!("{n} tool calls"),
+                    };
+                    div().child(
+                        div()
+                            .id(("work", start))
+                            .flex()
+                            .items_center()
+                            .gap(unit(8.))
+                            .px(unit(6.))
+                            .py(unit(2.))
+                            .rounded(unit(5.))
+                            .text_size(unit(14.))
+                            .line_height(unit(22.))
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgb(0x2b2b2b)).text_color(rgb(FG)))
+                            .child(if open { "▾" } else { "▸" })
+                            .child(label)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let p = v.panes.get_mut(&id).unwrap();
+                                p.smooth = None;
+                                p.page = (!open).then_some(start);
+                                if open {
+                                    p.expanded.remove(&start);
+                                } else {
+                                    p.expanded.insert(start);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                }
+            })
+            .chain(stream)
+    }
+}
+
+impl Preview {
+    pub(super) fn follow_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.panes.values().any(|p| p.smooth.is_some()) {
+            return;
+        }
+        // The scroll extent includes this batch only after GPUI has laid it out.
+        let frame = Instant::now();
+        cx.on_next_frame(window, move |v, _, cx| {
+            let now = Instant::now();
+            let mut moved = false;
+            for (id, p) in &mut v.panes {
+                let Some(last) = p.smooth else { continue };
+                if last > frame {
+                    continue;
+                }
+                if !v.rects.iter().any(|(visible, _)| visible == id) {
+                    p.smooth = None;
+                    p.scroll.scroll_to_bottom();
+                    continue;
+                }
+                let mut offset = p.scroll.offset();
+                let bottom = -p.scroll.max_offset().y;
+                let gap = offset.y - bottom;
+                if gap <= px(0.) {
+                    p.smooth = None;
+                    continue;
+                }
+                let remaining = gap * (-16. * now.duration_since(last).as_secs_f32()).exp();
+                if remaining < px(0.5) || cx.reduce_motion() {
+                    offset.y = bottom;
+                    p.smooth = None;
+                } else {
+                    offset.y = bottom + remaining;
+                    p.smooth = Some(now);
+                }
+                p.scroll.set_offset(offset);
+                moved = true;
+            }
+            if moved {
+                cx.notify();
+            }
+        });
+    }
+}

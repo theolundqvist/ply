@@ -237,20 +237,24 @@ fn models(c: &Connection, a: &Args) -> Result<Value> {
         .map(str::to_owned)
         .unwrap_or(setting(c, "default", "astra")?);
     let list = enabled.split(',').collect::<Vec<_>>();
-    if !list.contains(&selected.as_str())
-        || list.iter().any(|m| !MODELS.split(',').any(|s| s == *m))
-    {
-        return Err("select a default from enabled models: neon,astra,fable,opus,sol".into());
-    }
     if a.has("enable") || a.has("default") {
+        if !list.contains(&selected.as_str()) {
+            return Err("select a default from enabled models".into());
+        }
+        for &model in &list {
+            if !MODELS.split(',').any(|id| id == model) && !crate::catalog::known(c, model)? {
+                return Err(format!(
+                    "unknown model: {model}; list available models with plywake catalog"
+                )
+                .into());
+            }
+        }
         c.execute(
             "INSERT OR REPLACE INTO settings VALUES ('enabled',?),('default',?)",
             (&enabled, &selected),
         )?;
     }
-    Ok(
-        json!({"enabled":list,"default":selected,"models":{"neon":"Gemini 4 Neon","astra":"GPT-6.3 Astra","sol":"GPT-6.2 Sol","opus":"Claude Opus 5.5","fable":"Claude Fable 5.2"}}),
-    )
+    Ok(json!({"enabled":list,"default":selected,"models":crate::catalog::names()}))
 }
 pub fn selection(c: &Connection, a: &Args, explicit: bool) -> Result<(String, String)> {
     if explicit && (!a.has("model") || !a.has("effort")) {
@@ -264,6 +268,7 @@ pub fn selection(c: &Connection, a: &Args, explicit: bool) -> Result<(String, St
     if !setting(c, "enabled", MODELS)?
         .split(',')
         .any(|m| m == model)
+        && !crate::catalog::known(c, &model)?
     {
         return Err(format!("model not enabled: {model}").into());
     }

@@ -1,61 +1,18 @@
+use super::registry::Source;
 use crate::Result;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    env, fs,
+    env,
     io::{self, BufRead, BufReader, Write},
-    os::unix::{fs::MetadataExt, process::CommandExt},
-    path::{Path, PathBuf},
+    os::unix::process::CommandExt,
+    path::PathBuf,
     process::{ChildStdin, ChildStdout, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
 };
 
 static HUB: Mutex<Option<Arc<Hub>>> = Mutex::new(None);
-
-// The installed hub snapshots its registry at startup. Watch metadata only;
-// credentials, environment expansion and downstream OAuth all stay in the hub.
-#[derive(PartialEq)]
-struct Source {
-    path: PathBuf,
-    script: (u64, i64, i64),
-    registry: Option<(u64, i64, i64)>,
-}
-
-fn stamp(path: &Path) -> io::Result<(u64, i64, i64)> {
-    let m = fs::metadata(path)?;
-    Ok((m.ino(), m.ctime(), m.ctime_nsec()))
-}
-
-impl Source {
-    fn current() -> Result<Self> {
-        let path = if let Some(path) = env::var_os("PLYWAKE_MCP_HUB") {
-            PathBuf::from(path)
-        } else {
-            let home = PathBuf::from(env::var_os("HOME").ok_or("HOME missing")?);
-            let config = env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".config"));
-            config.join("omp/agent/mcp-hub/hub.ts")
-        };
-        let script = stamp(&path).map_err(|e| {
-            format!(
-                "MCP hub {}: {e}; set PLYWAKE_MCP_HUB to the installed hub executable",
-                path.display()
-            )
-        })?;
-        let registry = match stamp(&path.with_file_name("servers.json")) {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        Ok(Self {
-            path,
-            script,
-            registry,
-        })
-    }
-}
 
 pub(super) struct Hub {
     source: Source,
@@ -100,7 +57,11 @@ pub(super) fn shutdown() {
 
 impl Hub {
     fn start(source: Source) -> Result<Self> {
-        let mut cmd = Command::new(&source.path);
+        let overlay = source.overlay()?;
+        let mut cmd = Command::new(overlay.as_ref().map_or(&source.path, |o| &o.path));
+        if overlay.is_some() {
+            cmd.current_dir(env::var_os("HOME").ok_or("HOME missing")?);
+        }
         cmd.process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
