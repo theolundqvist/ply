@@ -336,10 +336,7 @@ pub(super) fn turn(
         return Err(format!("upgrade {profile}: ACP v1 systemPrompt.append is required").into());
     }
     let agent = field(req, "agent")?;
-    let append = format!(
-        "Plywake launched this Antigravity session as agent {agent}. Use only the terminal command runner to run Plywake's shell and CLI tools. Do not use Antigravity's other native tools, subagents, MCP servers, scheduling, file editors or browser. Use Plywake for those operations.\n{}",
-        req["system"].as_str().unwrap_or_default()
-    );
+    let append = field(req, "system")?;
     let mut open = json!({"cwd":field(req,"cwd")?,"mcpServers":[],"_meta":{"antigravity":{"systemPrompt":{"append":append}}}});
     let method = if let Some(id) = existing {
         open["sessionId"] = id.into();

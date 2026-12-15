@@ -130,7 +130,7 @@ impl<'s, 'env> Tools<'s, 'env> {
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) if self.steering(c)? => {
                             self.pending.push(worker);
-                            break json!({"isError":false,"status":"backgrounded","message":"Still running. The result will arrive separately. Do not repeat this call."});
+                            break json!({"isError":false,"status":"backgrounded","message":"Still running. The result will arrive separately."});
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }

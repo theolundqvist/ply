@@ -770,7 +770,8 @@ fn large_shell_streams_keep_exact_files_and_bounded_previews() {
             .trim_end_matches("]\n")
             .split_once(" more chars in ")
             .unwrap();
-        assert!(prefix.len() < 32000 && text.starts_with(prefix));
+        assert_eq!(prefix.chars().count(), 16_384);
+        assert!(text.starts_with(prefix));
         assert_eq!(
             count.parse::<usize>().unwrap(),
             text[prefix.len()..].chars().count()
@@ -781,6 +782,35 @@ fn large_shell_streams_keep_exact_files_and_bounded_previews() {
         assert_eq!(rendered, shown);
     }
     assert_ne!(row["stdout"], row["stderr"]);
+    let batch = json!({"parallel":true,"commands":[
+        {"command":"printf 'a水🌊z'","limit":3},
+        {"command":"cat input","limit":0},
+        {"command":"printf 'a水🌊z'","limit":4},
+        {"command":"cat input","limit":null}
+    ]});
+    let result = host.call(&["shell", &batch.to_string()], Some(&id));
+    let rows = &result["results"];
+    let path = rows[0]["stdout"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("a水🌊\n[… 1 more chars in ")
+        .unwrap()
+        .strip_suffix("]\n")
+        .unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "a水🌊z");
+    assert_eq!(rows[1]["stdout"], text);
+    assert_eq!(rows[2]["stdout"], "a水🌊z");
+    assert_eq!(
+        rows[3]["stdout"]
+            .as_str()
+            .unwrap()
+            .split_once("\n[… ")
+            .unwrap()
+            .0
+            .chars()
+            .count(),
+        16_384
+    );
 }
 
 #[test]

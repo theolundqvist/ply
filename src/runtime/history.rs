@@ -453,7 +453,7 @@ impl History {
                 "user" => {
                     msg["role"] = "user".into();
                     if data["compact"] == "manual" {
-                        body="Compact your working context now. Use context meter and context list to identify stale output, then context drop or context replace to remove redundant detail while preserving the goal, user constraints, decisions, open work, and recent evidence. Report briefly what changed, then stop.".into();
+                        body="Manual compaction requested. Available: context meter, list, drop, replace. Priority: user messages, goals, constraints, decisions, open work and recent evidence. Expected result: a leaner working context and a brief change summary.".into();
                     } else if data["mode"] != "steer" {
                         self.recent_turn = Some((cursor, self.messages.len()));
                     }
@@ -575,9 +575,6 @@ pub fn context(args: &[String]) -> Result<Value> {
     match op.as_str() {
         "meter" if args.is_empty() => {
             let mut meter = history.meter.report(&history.model);
-            if let Some((_, pricing)) = super::meter::catalog(&history.model) {
-                meter["context_pricing"] = pricing.into();
-            }
             let mut count = 0;
             let mut bytes = 0;
             for e in entries.iter().filter(|e| !e.hidden) {

@@ -7,7 +7,7 @@ pub(super) struct Meter {
     pub(super) last: Value,
     pub(super) writes_by_ttl: Value,
     totals: [Option<u64>; 5],
-    window: Option<u64>,
+    pub(super) window: Option<u64>,
     pub(super) preferred: u64,
     route_cost: Value,
     model: String,
@@ -18,27 +18,11 @@ pub(super) struct Meter {
 
 const COUNTERS: [&str; 5] = ["input", "output", "cached", "cache_write", "reasoning"];
 
-// OMP 19.6.1 `models --json`, by the deployed provider, not the model name alone.
-pub(super) fn catalog(model: &str) -> Option<(u64, &'static str)> {
-    const CODEX: &str = "Codex subscription, no context surcharge. Only direct OpenAI API input above 272,000 tokens including cache costs 2× input/cache and 1.5× output";
-    match crate::catalog::route(model) {
-        "openai-codex/gpt-6.3-astra" => Some((922_000, CODEX)),
-        "openai-codex/gpt-6.2-sol" => Some((500_000, CODEX)),
-        "anthropic/claude-opus-5-5" | "anthropic/claude-fable-5-2" => {
-            Some((1_000_000, "Anthropic: no context surcharge listed"))
-        }
-        "antigravity-cli/gemini-4-neon" | "agy2/gemini-4-neon" => {
-            Some((1_048_576, "Antigravity: no context surcharge listed"))
-        }
-        _ => None,
-    }
-}
-
 impl Meter {
-    pub(super) fn near_limit(&self) -> bool {
-        self.last["input"]
-            .as_u64()
-            .is_some_and(|n| n >= self.preferred * 9 / 10)
+    pub(super) fn reminder(&self, usage: &Value) -> Option<String> {
+        (usage["input"].as_u64()? >= self.preferred * 9 / 10).then(||format!(
+            "Input at or above 90% of the {}-token preference. Preferred after compaction: <{} tokens.", self.preferred, self.preferred / 3
+        ))
     }
     pub fn new(db: &rusqlite::Connection, model: &str) -> crate::Result<Self> {
         let rates = match fs::read(home().join("pricing.json")) {
@@ -48,9 +32,7 @@ impl Meter {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
             Err(e) => json!({"error":e.to_string()}),
         };
-        let mut window = rates[model]["context"]
-            .as_u64()
-            .or_else(|| catalog(model).map(|v| v.0));
+        let mut window = rates[model]["context"].as_u64();
         let mut route_cost = Value::Null;
         if let Some((provider, id)) = crate::catalog::route(model).split_once('/') {
             let provider = if provider == "agy2" {
@@ -65,6 +47,7 @@ impl Meter {
                 route_cost = entry["cost"].take();
             }
         }
+        let window = window.or_else(|| super::capacity(model));
         let preferred = u64::from(super::preferred_context(db)?) * 1000;
         Ok(Self {
             window,
@@ -156,6 +139,10 @@ impl Meter {
             && crate::catalog::route(&self.model).starts_with("anthropic/")
         {
             price.push_str(", 5m write 1.25×, 1h write 2×");
+        } else if !custom["input"].is_number()
+            && crate::catalog::route(&self.model).starts_with("openai-codex/")
+        {
+            price.push_str(" (Codex credits)");
         } else if let Some(write) = write.filter(|n| *n > 0.) {
             price.push_str(&format!(", write {}×", write / input));
         }
@@ -187,8 +174,12 @@ impl Meter {
             "elapsed_ms":now().saturating_sub(self.started),"context_window":self.window,
             "remaining_at_last_request":self.remaining()});
         report["preferred_max_context"] = self.preferred.into();
-        if self.near_limit() {
-            report["context_reminder"]=format!("Compact redundant history toward <{} tokens. Keep all user messages, objectives, key facts and open work.",self.preferred/3).into();
+        if let Some(reminder) = self.reminder(&self.last) {
+            report["last"]
+                .as_object_mut()
+                .unwrap()
+                .remove("context_reminder");
+            report["context_reminder"] = reminder.into();
         }
         if let Some(price) = self.cache_price() {
             report["cache_price"] = price.into();

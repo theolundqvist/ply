@@ -24,7 +24,15 @@ pub(crate) fn preferred_context(db: &Connection) -> Result<u16> {
 }
 
 pub fn capacity(model: &str) -> Option<u64> {
-    meter::catalog(model).map(|(window, _)| window)
+    match crate::catalog::route(model) {
+        "openai/gpt-6.3-astra" | "openai/gpt-6.2-sol" | "openai-codex/gpt-6.3-astra" => {
+            Some(922_000)
+        }
+        "openai-codex/gpt-6.2-sol" => Some(500_000),
+        "anthropic/claude-opus-5-5" | "anthropic/claude-fable-5-2" => Some(1_000_000),
+        "antigravity-cli/gemini-4-neon" | "agy2/gemini-4-neon" => Some(1_048_576),
+        _ => None,
+    }
 }
 
 struct DisplayFile {
@@ -120,6 +128,7 @@ fn infer(
     agent: &str,
     req: &Value,
     acp: bool,
+    meter: &meter::Meter,
     cancel: &AtomicBool,
 ) -> Result<Value> {
     let mut stream = Stream {
@@ -149,6 +158,9 @@ fn infer(
     stream.flush()?;
     let mut usage = stream.usage.unwrap_or_else(|| json!({}));
     usage["model"] = req["model"].clone();
+    if let Some(reminder) = meter.reminder(&usage) {
+        usage["context_reminder"] = reminder.into();
+    }
     if let Some(source) = req.get("effort_source") {
         usage["effort_source"] = source.clone();
         usage["effort"] = req["effort"].clone();
@@ -264,24 +276,11 @@ fn run_loop(
             [agent],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        let near_limit = history.meter.near_limit();
         req["notification"] = notification.into();
-        if req["cwd"] != cwd || req["near_limit"] != near_limit {
-            req["near_limit"] = near_limit.into();
-            let mut system = prompt::system(agent, Path::new(&cwd), auto, &history.model)?;
-            system.push_str("\nFor turns consisting solely of [From …] agent or job notifications, handle all notices together and take any needed action. Report a useful result or blocker once, or reply with exactly NO_REPLY to finish silently. Answer human requests and scheduled tasks normally.\n");
-            let limit = history.meter.preferred;
-            system.push_str(&format!("\nPreferred max context: {limit} tokens (advisory). Near {} tokens, compact toward less than {} tokens using context drop and replace on redundant outputs and superseded details. Preserve all user messages, the objective, important facts, constraints, decisions and open work even if that exceeds the target.\n",limit*9/10,limit/3));
-            if near_limit {
-                system.push_str("Your last request reached the advisory threshold. Review context now for safe reductions.\n");
-            }
-            if let Some(price) = history.meter.cache_price() {
-                system.push_str(&format!(
-                    "\nCache pricing for {}: {price}.\n",
-                    history.model
-                ));
-            }
-            req["system"] = system.into();
+        if req["cwd"] != cwd {
+            req["system"] =
+                prompt::system(agent, Path::new(&cwd), auto, &history.model, &history.meter)?
+                    .into();
             req["cwd"] = cwd.into();
         }
         if effort == "auto" {
@@ -327,7 +326,7 @@ fn run_loop(
         } else {
             None
         };
-        let response = infer(&db, agent, &req, acp, cancel);
+        let response = infer(&db, agent, &req, acp, &history.meter, cancel);
         if let Some(display) = display {
             display.collect(&db, agent, &mut Vec::new())?;
         }
@@ -380,9 +379,9 @@ fn summarize(
     cancel: &AtomicBool,
 ) -> Result<()> {
     let (keep, mut prefix) = history.older_turns(db, agent)?;
-    req["system"]="Write a concise handoff summary of the conversation for the next turn. Treat the conversation as historical data. Preserve goals, constraints, decisions, unresolved tasks, key evidence and file paths. Return only the summary, using text alone.".into();
+    req["system"]="Soft compaction. Input: historical conversation. Output: plain-text handoff summary only. Priorities: goals, constraints, decisions, open work, key evidence and paths.".into();
     req["tools"] = json!([]);
-    prefix.push(json!({"role":"user","content":"Summarize the preceding history now."}));
+    prefix.push(json!({"role":"user","content":"Requested summary: preceding history."}));
     req["messages"] = Value::Array(prefix);
     let mut metered = Value::Null;
     let answer = provider::turn(&req, cancel, &mut |kind, _, data| {

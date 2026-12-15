@@ -73,10 +73,7 @@ fn capacity(pricing: &Value, model: &str) -> Option<u64> {
     let (provider, id) = provider_model(model)?;
     pricing[provider][id]["capacity"]
         .as_u64()
-        .or_else(|| match (provider, id) {
-            ("openai", "gpt-6.3-astra" | "gpt-6.2-sol") => Some(272_000),
-            _ => runtime::capacity(model),
-        })
+        .or_else(|| runtime::capacity(model))
 }
 
 fn estimate(

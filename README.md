@@ -47,7 +47,7 @@ agent join-pane -v  -s D  -t C
 
 The desktop keeps your focused pane and moves open panes with their drafts intact. Requests wait for the desktop if it’s offline. Moving a session doesn't restart it or change its parent.
 
-Large shell results show a preview, the number of characters left out and a path to the full output on the host. The agent can read just the part it needs.
+Each Bash command can set `limit` in characters per stream (stdout and stderr separately). The default is 16,384; `null` uses the default and `0` is unlimited. A truncated preview includes the omitted character count and a path to the full output on the host.
 
 For a side-by-side comparison in chat, use `display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'`. Click a file to open it. Only the row and file counts go back to the model.
 

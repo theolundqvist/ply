@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 pub(super) fn schema() -> Value {
     json!({
         "name":"shell", "strict":true,
-        "description":"Run one or more fresh Bash commands (-eo pipefail). Each timeout is in seconds; 0 means no timeout. Sequential by default, stopping on failure. Set parallel only for independent commands. Results preserve input order.",
+        "description":"Fresh Bash (-eo pipefail). Timeout in seconds; 0 is unlimited. Sequential batches stop on failure. Parallel commands run independently. Results follow input order.",
         "parameters":{
             "type":"object", "additionalProperties":false, "required":["commands","parallel"],
             "properties":{
                 "commands":{"type":"array","minItems":1,"items":{
-                    "type":"object","additionalProperties":false,"required":["command","timeout"],
-                    "properties":{"command":{"type":"string"},"timeout":{"type":"number","minimum":0}}
+                    "type":"object","additionalProperties":false,"required":["command","timeout","limit"],
+                    "properties":{"command":{"type":"string"},"timeout":{"type":"number","minimum":0},
+                        "limit":{"type":["integer","null"],"minimum":0,"description":format!("Characters per stdout/stderr preview. null: {PREVIEW}; 0: unlimited. Truncated streams include the full file path.")}}
                 }},
                 "parallel":{"type":"boolean"}
             }
@@ -68,11 +69,35 @@ pub(super) fn shorten_recorded(body: &mut String) -> Result<()> {
     Ok(())
 }
 
+// Each invalid UTF-8 sequence renders as one replacement character; the spill keeps the raw bytes.
+fn preview_bytes(bytes: &[u8], remaining: &mut usize) -> usize {
+    let mut end = 0;
+    for chunk in bytes.utf8_chunks() {
+        let text = chunk.valid();
+        if text.len() > *remaining
+            && let Some((cut, _)) = text.char_indices().nth(*remaining)
+        {
+            *remaining = 0;
+            return end + cut;
+        }
+        *remaining -= text.chars().count();
+        end += text.len();
+        if !chunk.invalid().is_empty() {
+            if *remaining == 0 {
+                break;
+            }
+            *remaining -= 1;
+            end += chunk.invalid().len();
+        }
+    }
+    end
+}
+
 struct Stream {
     pipe: Option<std::fs::File>,
     bytes: Vec<u8>,
     sent: usize,
-    limit: usize,
+    remaining: usize,
     spill: Option<(std::fs::File, PathBuf, usize)>,
 }
 
@@ -89,7 +114,7 @@ impl Stream {
             pipe: Some(file),
             bytes: Vec::new(),
             sent: 0,
-            limit,
+            remaining: if limit == 0 { usize::MAX } else { limit },
             spill: None,
         })
     }
@@ -142,14 +167,14 @@ impl Stream {
             )
         };
         let end = self.sent + complete;
-        let mut cut = end;
-        if self.spill.is_some() {
-            cut = self.sent;
-        } else if end > self.limit {
-            cut = self.limit;
-            while cut > self.sent && self.bytes[cut] & 0xc0 == 0x80 && self.limit - cut < 3 {
-                cut -= 1;
-            }
+        let cut = if self.remaining == usize::MAX {
+            end
+        } else if self.remaining == 0 {
+            self.sent
+        } else {
+            self.sent + preview_bytes(&pending[..complete], &mut self.remaining)
+        };
+        if cut < end && self.spill.is_none() {
             let path = home().join(format!("output-{}-{stream}.log", crate::id()));
             let mut file = output_file(&path)?;
             file.write_all(&self.bytes[..cut])?;
@@ -162,7 +187,12 @@ impl Stream {
         if let Some((file, path, omitted)) = &mut self.spill {
             let tail = &self.bytes[cut..end];
             file.write_all(tail)?;
-            *omitted += String::from_utf8_lossy(tail).chars().count();
+            *omitted += tail
+                .utf8_chunks()
+                .map(|chunk| {
+                    chunk.valid().chars().count() + usize::from(!chunk.invalid().is_empty())
+                })
+                .sum::<usize>();
             self.bytes.drain(cut..end);
             if final_chunk {
                 let note = notice(*omitted, path);
@@ -344,7 +374,7 @@ impl Running {
     }
 }
 
-fn specification(item: &Value) -> Result<(&str, Option<Duration>)> {
+fn specification(item: &Value) -> Result<(&str, Option<Duration>, usize)> {
     let cmd = item["command"].as_str().ok_or("command must be a string")?;
     let timeout = match item.get("timeout") {
         None => None,
@@ -359,7 +389,15 @@ fn specification(item: &Value) -> Result<(&str, Option<Duration>)> {
             }
         }
     };
-    Ok((cmd, timeout))
+    let limit = match &item["limit"] {
+        Value::Null => PREVIEW,
+        value => usize::try_from(
+            value
+                .as_u64()
+                .ok_or("limit must be a nonnegative integer or null")?,
+        )?,
+    };
+    Ok((cmd, timeout, limit))
 }
 
 impl Batch<'_> {
@@ -395,7 +433,7 @@ impl Batch<'_> {
         let mut fds = Vec::new();
         let mut buf = [0; 65536];
         let mut failed = false;
-        for (index, (command, timeout)) in specs.into_iter().enumerate() {
+        for (index, (command, timeout, limit)) in specs.into_iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) || (failed && !parallel) {
                 results.push(json!({"index":index,"status":"skipped","exit":null,"signal":null,"stderr":"","stdout":""}));
                 failed = true;
@@ -406,10 +444,10 @@ impl Batch<'_> {
                     "shell",
                     command,
                     Some(
-                        &json!({"id":self.id,"index":index,"parallel":parallel,"timeout":timeout.map_or(0.0, |t| t.as_secs_f64())}),
+                        &json!({"id":self.id,"index":index,"parallel":parallel,"timeout":timeout.map_or(0.0, |t| t.as_secs_f64()),"limit":limit}),
                     ),
                 )?;
-                match Running::spawn(self, index, command, timeout, PREVIEW / commands.len()) {
+                match Running::spawn(self, index, command, timeout, limit) {
                     Ok(child) => {
                         running.push(child);
                         results.push(Value::Null);

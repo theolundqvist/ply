@@ -8,9 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const COMMANDS: &str = "Bash commands start fresh here (-eo pipefail; separate stdout/stderr, timeout seconds, 0 unlimited). A shell call takes {commands:[{command,timeout}],parallel:false}; sequential stops on failure, parallel runs independent commands. Multiple calls per step work. For persistent processes: job run 'COMMAND' or job pty; job list [--all|--by ID], logs, input, wait, stop, detach.\n\
-context list, read [ID...], drop ID..., replace ID TEXT, restore ID..., meter. IDs or A..B. Drop/restore group whole tool exchanges. No automatic pruning. display FILE... publishes artifacts and returns images. For a human-only comparison: display --table '[[\"Case\",\"Before\",\"After\"],[\"Home\",{\"file\":\"a.png\"},{\"file\":\"b.png\"}]]'.\n\
-agent list [--all|--by ID], search QUERY, tree [ID], show ID, logs ID, spawn -m MODEL -e EFFORT [--title TITLE] [--notify] PROMPT, send ID TEXT [--steer|--interrupt], wait ID, watch ID, status TEXT, schedule --cron EXPR --agent ID PROMPT, automations [--all|--by ID]. When choosing a spawn model, prefer stable aliases (-m neon, astra, fable, opus, sol) so upgrades follow the catalog. Use provider/model[/version] for other models or explicit pins. Effort: auto low medium high xhigh. agent --help for syntax. Board: vb read CHANNEL, vb post CHANNEL TEXT, vb reply THREAD TEXT. mcp lists services; mcp SERVICE lists tools; mcp SERVICE TOOL --help or JSON.\n";
+const COMMANDS: &str = "Shell: Bash, separate stdout/stderr. Persistent jobs: job. Agents, messaging, schedules and panes: agent --help, agent commands QUERY. Model aliases: astra sol opus fable neon. Board: vb. MCP: mcp [SERVICE [TOOL --help]]. Artifacts: display FILE...; display --table JSON is human-only.\n\
+Context: context meter/list/read/drop/replace/restore. Edits change replay, not the transcript. Cache reuse depends on an unchanged prefix; edits can invalidate everything from the first change onward.\n\
+Batched agent/job notices support silent completion via NO_REPLY.\n";
 
 fn describe(path: &Path) -> io::Result<String> {
     let mut lines = BufReader::new(fs::File::open(path)?).lines();
@@ -60,23 +60,30 @@ fn discover(root: &Path, skills: &mut BTreeMap<String, PathBuf>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn system(agent: &str, cwd: &Path, title_auto: bool, model: &str) -> Result<String> {
+pub(super) fn system(
+    agent: &str,
+    cwd: &Path,
+    title_auto: bool,
+    model: &str,
+    meter: &super::meter::Meter,
+) -> Result<String> {
     let mut text = format!(
-        "You are Plywake agent {agent}. Working directory: {}.\n{COMMANDS}",
+        "Ply agent {agent} · {model} · {}\n{COMMANDS}",
         cwd.display()
     );
-    if let Some((window, pricing)) = super::meter::catalog(model) {
-        writeln!(
-            text,
-            "Your active route ({model}, {window} tokens): {pricing}."
-        )?;
+    if let Some(window) = meter.window {
+        writeln!(text, "Route input limit: {window} tokens.")?;
     }
-    text.push_str("Preserve cached history while there is room. Check context meter before editing: uncached input includes cache writes, and changing an early message can force the whole suffix to be processed again. Trim for a concrete space or relevance need.\n");
+    if let Some(price) = meter.cache_price() {
+        writeln!(text, "Relative cache rates: {price}.")?;
+    }
     if title_auto {
-        text.push_str("On your first step set your tab title with agent title --auto 'SEARCH INDEX' (example). Choose 1–2 uppercase words naming the durable subsystem, not the task or opening words. No punctuation.\n");
+        text.push_str(
+            "Automatic tab title: agent title --auto 'SEARCH INDEX' (1–2 uppercase words).\n",
+        );
     }
     if crate::provider::acp_profile(model).is_some() {
-        text.push_str("You were launched by Plywake. Use only its shell and CLI tools. From the host shell run plywake shell '{\"commands\":[{\"command\":\"pwd\",\"timeout\":0}],\"parallel\":false}' for Bash batches. AGY owns this session: context edits take effect on the next Plywake turn in a fresh AGY session. display publishes to the user; its output gives the saved paths.\n");
+        text.push_str("AGY terminal bridge: ply shell '{\"commands\":[{\"command\":\"pwd\",\"timeout\":0,\"limit\":null}],\"parallel\":false}'. Schema: ply shell --help. Context edits start a fresh AGY session next turn.\n");
     }
     let mut skills = BTreeMap::new();
     let mut seen = HashSet::new();
@@ -119,10 +126,16 @@ pub(super) fn system(agent: &str, cwd: &Path, title_auto: bool, model: &str) -> 
         }
     }
     if !skills.is_empty() {
-        text.push_str("\nAvailable skills (read SKILL.md with Bash):\n");
+        text.push_str("\nSkills:\n");
         for (name, path) in skills {
             writeln!(text, "{name}: {} — {}", path.display(), describe(&path)?)?;
         }
     }
+    let limit = meter.preferred;
+    writeln!(
+        text,
+        "\nPreferred context: {limit} tokens (advisory); after compaction: <{}. Priority: user messages, goals, constraints, decisions, key facts and open work.",
+        limit / 3
+    )?;
     Ok(text)
 }
