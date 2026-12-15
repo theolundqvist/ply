@@ -177,17 +177,13 @@ impl TextInput {
         let range = self.selected_range.clone();
         let index = self.files.partition_point(|f| f.span.end <= range.start);
         let mut text = String::with_capacity(files.len() * 10);
-        let mut space = self.content[..range.start].ends_with(|c: char| !c.is_whitespace());
+        if self.content[..range.start].ends_with(|c: char| !c.is_whitespace()) {
+            text.push(' ');
+        }
         for (i, file) in files.iter_mut().enumerate() {
-            if space {
-                text.push(' ');
-            }
             let start = range.start + text.len();
             text.push_str(&file.marker(index + i));
             file.span = start..range.start + text.len();
-            space = true;
-        }
-        if self.content[range.end..].starts_with(|c: char| !c.is_whitespace()) {
             text.push(' ');
         }
         self.replace(range, &text);
