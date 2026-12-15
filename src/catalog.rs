@@ -43,12 +43,22 @@ fn source(program: &str, out: &mut Value) -> Result<()> {
     if program == "omp" {
         let data: Value = serde_json::from_slice(&result.stdout)?;
         for model in data["models"].as_array().ok_or("missing model list")? {
-            if model["kind"] != "chat" || model["provider"] == "antigravity-cli" {
+            if model["kind"] != "chat" {
                 continue;
             }
             if let (Some(selector), Some(name)) =
                 (model["selector"].as_str(), model["name"].as_str())
             {
+                if let Some((provider, id)) = selector.split_once('/') {
+                    let pricing = &mut out["pricing"][provider][id];
+                    pricing["capacity"] = model["contextWindow"].clone();
+                    if model["pricingStatus"] == "fixed" {
+                        pricing["cost"] = model["cost"].clone();
+                    }
+                }
+                if model["provider"] == "antigravity-cli" {
+                    continue;
+                }
                 insert(out, selector, name);
                 if model["reasoning"] == false {
                     out["thinking"][selector] = json!([]);
@@ -96,6 +106,7 @@ pub fn discover(c: &Connection) -> Result<Value> {
     for (_, selector, label) in ALIASES {
         insert(&mut catalog, selector, label);
     }
+    let mut pricing = Value::Null;
     thread::scope(|scope| {
         let jobs = ["omp", "agy", "agy2"].map(|program| {
             scope.spawn(move || {
@@ -112,6 +123,9 @@ pub fn discover(c: &Connection) -> Result<Value> {
                     .unwrap()
                     .push(format!("{program}: {e}").into());
             } else {
+                if program == "omp" {
+                    pricing = out["pricing"].take();
+                }
                 for key in ["routes", "models", "thinking"] {
                     catalog[key]
                         .as_object_mut()
@@ -129,6 +143,13 @@ pub fn discover(c: &Connection) -> Result<Value> {
         })
     .into();
     let levels = catalog.as_object_mut().unwrap().remove("thinking").unwrap();
+    if !pricing.is_null() {
+        c.execute(
+            "INSERT OR REPLACE INTO settings SELECT 'pricing',?1
+             WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key='pricing' AND value=?1)",
+            [pricing.to_string()],
+        )?;
+    }
     c.execute(
         "INSERT OR REPLACE INTO settings VALUES ('catalog',?),('thinking',?)",
         (catalog.to_string(), levels.to_string()),

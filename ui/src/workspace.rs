@@ -74,6 +74,8 @@ struct View {
     effort: String,
     cwd: String,
     job: Option<String>,
+    #[serde(default)]
+    owned: bool,
     draft: String,
     selection: (Range<usize>, bool),
     files: Vec<(String, Range<usize>, String)>,
@@ -95,6 +97,7 @@ impl View {
             effort: p.effort.clone(),
             cwd: p.cwd.clone(),
             job: p.term.as_ref().map(|t| t.job.clone()),
+            owned: p.term.as_ref().is_some_and(|t| t.owned),
             draft: input.value().into(),
             selection: input.selection(),
             files: input
@@ -120,7 +123,9 @@ impl View {
         p.expanded = self.expanded;
         p.page = self.page;
         if let Some(job) = self.job {
-            p.term = Some(terminal::Terminal::new(Some(job)));
+            let mut term = terminal::Terminal::new(Some(job));
+            term.owned = self.owned;
+            p.term = Some(term);
             p.title = "Terminal".into();
         }
         let (selection, reversed) = self.selection;
@@ -130,11 +135,17 @@ impl View {
         let files = self
             .files
             .into_iter()
-            .map(|(key, span, name)| {
-                if self.draft.get(span.clone()) != Some(format!("[{name}]").as_str()) {
+            .enumerate()
+            .map(|(i, (key, span, name))| {
+                let file = Attachment::recover(key, span, name)?;
+                let tag = self
+                    .draft
+                    .get(file.span.clone())
+                    .ok_or_else(|| io::Error::other("Invalid attachment range"))?;
+                if tag != file.marker(i) && tag != format!("[{}]", file.name) {
                     return Err(io::Error::other("Invalid file tag"));
                 }
-                Attachment::recover(key, span, name)
+                Ok(file)
             })
             .collect::<io::Result<_>>()?;
         p.input.update(cx, |field, cx| {
@@ -144,15 +155,41 @@ impl View {
     }
 }
 impl Preview {
-    pub fn close_pane(&mut self, cx: &mut Context<Self>) {
-        let tab = &self.tabs[self.current];
-        let id = tab.focus;
+    pub fn close_pane(&mut self, id: usize, detach: bool, cx: &mut Context<Self>) {
+        let p = self.panes.get_mut(&id).unwrap();
+        if let Some(t) = &mut p.term {
+            if detach && !t.job.is_empty() && !t.closing {
+                t.owned = false;
+            }
+            if t.owned && t.active() {
+                if !t.closing
+                    && !t.job.is_empty()
+                    && self
+                        .tx
+                        .send((id, json!({"op":"job","args":["stop",t.job]})))
+                        .is_err()
+                {
+                    self.error = Some("Unable to stop terminal".into());
+                    return;
+                }
+                t.closing = true;
+                return;
+            }
+        }
         let mut ids = vec![];
-        tab.tree.order(&mut ids);
-        if ids.len() == 1 && self.tabs.len() == 1 {
+        let index = self
+            .tabs
+            .iter()
+            .position(|tab| {
+                ids.clear();
+                tab.tree.order(&mut ids);
+                ids.contains(&id)
+            })
+            .unwrap();
+        let tab = &self.tabs[index];
+        if ids.len() == 1 && self.tabs.len() == 1 && p.term.is_none() {
             return;
         }
-        let p = &self.panes[&id];
         if p.pending.is_some() || p.term.as_ref().is_some_and(|t| t.job.is_empty()) {
             self.error = Some("Waiting for server receipt".into());
             return;
@@ -163,21 +200,30 @@ impl Preview {
                 return;
             }
         }
-        self.closed.push(Closed {
-            tab: tab.clone(),
-            index: self.current,
-            pane: View::capture(p, cx),
-        });
+        if p.term.as_ref().is_none_or(|t| t.active()) {
+            self.closed.push(Closed {
+                tab: tab.clone(),
+                index,
+                pane: View::capture(p, cx),
+            });
+        }
         self.panes.remove(&id);
-        if ids.len() == 1 {
-            self.tabs.remove(self.current);
-            self.select(self.current.min(self.tabs.len() - 1));
+        if ids.len() == 1 && self.tabs.len() == 1 {
+            let next = self.new_pane(cx);
+            self.tabs[0] = Tab::new("New tab", next);
+        } else if ids.len() == 1 {
+            self.tabs.remove(index);
+            self.select(
+                (self.current - usize::from(index < self.current)).min(self.tabs.len() - 1),
+            );
         } else {
-            let t = &mut self.tabs[self.current];
+            let t = &mut self.tabs[index];
             let pos = ids.iter().position(|&i| i == id).unwrap();
             t.tree.close(id);
-            t.focus = ids[if pos == 0 { 1 } else { pos - 1 }];
-            t.zoom = false;
+            if t.focus == id {
+                t.focus = ids[if pos == 0 { 1 } else { pos - 1 }];
+                t.zoom = false;
+            }
         }
     }
     pub fn undo_close(&mut self, cx: &mut Context<Self>) {
@@ -280,11 +326,12 @@ impl Preview {
         {
             return;
         }
-        if self
-            .panes
-            .values()
-            .any(|p| p.pending.is_some() || p.term.as_ref().is_some_and(|t| t.job.is_empty()))
-        {
+        if self.panes.values().any(|p| {
+            p.pending.is_some()
+                || p.term
+                    .as_ref()
+                    .is_some_and(|t| t.job.is_empty() || t.closing)
+        }) {
             return;
         }
         let state = serde_json::to_string(&Workspace {

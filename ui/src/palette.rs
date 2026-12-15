@@ -6,6 +6,7 @@ mod accounts;
 pub(super) mod models;
 mod typography;
 
+const PR_FILTERS: [&str; 6] = ["All", "Open", "Ready", "Merging", "Merged", "Closed"];
 pub struct Palette {
     parent: Option<Box<Palette>>,
     pub page: Page,
@@ -17,6 +18,8 @@ pub struct Palette {
     search: Option<Task<()>>,
     slider: Option<typography::Slider>,
     account: String,
+    pr_filter: usize,
+    breakdown: bool,
 }
 #[derive(Clone)]
 enum Pick {
@@ -39,6 +42,7 @@ enum Pick {
     Remove(usize),
     Size(usize, f32),
     Info,
+    Breakdown,
 }
 struct Entry {
     title: String,
@@ -119,6 +123,8 @@ impl Preview {
             search: None,
             slider: typography::Slider::new(page),
             account: String::new(),
+            pr_filter: 0,
+            breakdown: false,
         });
         if matches!(page, Model | DefaultModel) {
             self.models.request(&self.tx);
@@ -439,11 +445,10 @@ impl Preview {
                 for (key, url) in self.pr_links() {
                     let state = &self.pr_states[&key];
                     let title = state["title"].as_str().unwrap_or(&key);
-                    let status = [s(&state["state"]), s(&state["ci"])]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
+                    let status = cockpit::Badge::from_record(state).map_or("", |b| b.label);
+                    if menu.pr_filter != 0 && status != PR_FILTERS[menu.pr_filter] {
+                        continue;
+                    }
                     out.push(Entry::new(title, status, Pick::Link(url)).detail(key));
                 }
             }
@@ -453,12 +458,18 @@ impl Preview {
             Usage => {}
             SessionUsage => {
                 out.push(
-                    Entry::new(model_name(&p.model), p.effort.clone(), Pick::Info).detail(usage(
-                        &self.usage,
-                        &p.agent,
-                        false,
-                    )),
+                    Entry::new(
+                        model_name(&p.model),
+                        format!("{}  {}", p.effort, if menu.breakdown { "▾" } else { "▸" }),
+                        Pick::Breakdown,
+                    )
+                    .detail(usage(&self.usage, &p.agent, false)),
                 );
+                if menu.breakdown {
+                    for (title, value) in live::breakdown(&self.usage, &p.agent) {
+                        out.push(Entry::new(title, value, Pick::Info));
+                    }
+                }
                 for r in rows(&self.sessions)
                     .iter()
                     .filter(|r| r["parent"] == p.agent)
@@ -524,6 +535,11 @@ impl Preview {
         let id = self.tabs[self.current].focus;
         let mut save = false;
         match pick {
+            Pick::Breakdown => {
+                let mut menu = menu;
+                menu.breakdown = !menu.breakdown;
+                self.panel = Some(menu);
+            }
             Pick::Run(action) => {
                 self.run_action(action, w, cx);
                 if let Some(child) = &mut self.panel {
@@ -648,6 +664,15 @@ impl Preview {
         }
         self.refocus(w, cx);
     }
+    fn filter_prs(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.panel {
+            menu.pr_filter = index;
+            menu.index = 0;
+            menu.scroll.scroll_to_item(0);
+            cx.notify();
+        }
+    }
+
     pub fn palette_key(
         &mut self,
         key: &str,
@@ -658,6 +683,14 @@ impl Preview {
         let menu = self.panel.as_ref().unwrap();
         if menu.input.read(cx).composing() {
             return false;
+        }
+        if menu.page == Pulls
+            && cmd
+            && let Ok(i) = key.parse::<usize>()
+            && i < PR_FILTERS.len()
+        {
+            self.filter_prs(i, cx);
+            return true;
         }
         if let Some(list) = &menu.models
             && cmd
@@ -772,7 +805,9 @@ impl Preview {
         let active = menu.index.min(rows.len().saturating_sub(1));
         let small = matches!(page, Effort | DefaultEffort);
         let height = f32::from(w.viewport_size().height);
-        let max_h = (height * 0.8 - 64. * self.settings.scale()).max(96.);
+        let max_h = (height * 0.8
+            - (if page == Pulls { 110. } else { 64. }) * self.settings.scale())
+        .max(96.);
         let mut list = div()
             .id("results")
             .max_h(px(max_h))
@@ -893,14 +928,20 @@ impl Preview {
                 .max_w(relative(0.55))
                 .truncate()
                 .child(e.hint);
-            list = list.child(line.child(label).child(hint).on_click(cx.listener(
-                move |v, _, w, cx| {
-                    if let Some(menu) = &mut v.panel {
-                        menu.index = i;
-                    }
-                    v.pick(e.pick.clone(), w, cx);
-                },
-            )));
+            line = line.child(label);
+            if let Pick::Link(url) = &e.pick
+                && let Some(badge) = cockpit::Badge::for_url(url, cx)
+            {
+                line = line.child(badge.draw(unit(13.).to_pixels(w.rem_size())));
+            } else {
+                line = line.child(hint);
+            }
+            list = list.child(line.on_click(cx.listener(move |v, _, w, cx| {
+                if let Some(menu) = &mut v.panel {
+                    menu.index = i;
+                }
+                v.pick(e.pick.clone(), w, cx);
+            })));
         }
         let header = div()
             .flex()
@@ -1011,7 +1052,49 @@ impl Preview {
             ))
             .into_any_element()
         } else {
-            div().child(header).child(list).into_any_element()
+            div()
+                .child(header)
+                .child(list)
+                .when(page == Pulls, |d| {
+                    let modifier = if cfg!(target_os = "macos") {
+                        "⌘"
+                    } else {
+                        "Ctrl+"
+                    };
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(unit(4.))
+                            .p(unit(8.))
+                            .border_t_1()
+                            .border_color(rgb(RULE))
+                            .children(PR_FILTERS.iter().enumerate().map(|(i, label)| {
+                                div()
+                                    .id(("pr-filter", i))
+                                    .flex()
+                                    .items_center()
+                                    .gap(unit(4.))
+                                    .px(unit(6.))
+                                    .rounded(unit(4.))
+                                    .cursor_pointer()
+                                    .text_size(unit(13.))
+                                    .text_color(rgb(if i == menu.pr_filter { ACCENT } else { FG }))
+                                    .when(i == menu.pr_filter, |d| d.bg(rgb(0x383838)))
+                                    .hover(|d| d.bg(rgb(RULE)))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(DIM))
+                                            .text_size(unit(11.))
+                                            .child(format!("{modifier}{i}")),
+                                    )
+                                    .child(*label)
+                                    .on_click(cx.listener(move |v, _, _, cx| v.filter_prs(i, cx)))
+                            })),
+                    )
+                })
+                .into_any_element()
         };
         let card = div()
             .id("palette")

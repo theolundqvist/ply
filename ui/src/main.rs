@@ -73,7 +73,7 @@ impl TextInput {
                             .text_color(rgb(FG))
                             .text_size(unit(12.))
                             .line_height(unit(16.))
-                            .child(f.name.clone()),
+                            .child(format!("#{}  {}", i + 1, f.name)),
                     )
                     .child(
                         div()
@@ -199,14 +199,8 @@ impl Pane {
             .flex_none()
             .text_size(unit(16.))
             .line_height(unit(22.))
-            .px(unit(9.))
             .mx(unit(10.))
             .mb(unit(8.))
-            .py(unit(5.))
-            .rounded(unit(7.))
-            .bg(rgb(0x252525))
-            .border_1()
-            .border_color(rgb(if active { 0x616161 } else { RULE }))
             .child(
                 div()
                     .flex_1()
@@ -438,7 +432,10 @@ impl Preview {
         let terminal = self.panes[&id].term.is_some();
         self.moving = None;
         self.drag = None;
-        if cmd && !m.alt {
+        if cmd
+            && !m.alt
+            && !(key == "0" && self.panel.as_ref().is_some_and(|p| p.page == Page::Pulls))
+        {
             let zoom = match key {
                 "+" | "=" | "plus" | "add" => Some(ZoomIn),
                 "-" | "_" | "minus" | "subtract" => Some(ZoomOut),
@@ -495,6 +492,21 @@ impl Preview {
                 self.show(page, cx);
             }
             return true;
+        }
+        if (m.alt || m.platform)
+            && matches!(
+                key,
+                "left" | "right" | "up" | "down" | "backspace" | "delete"
+            )
+            && (!terminal || self.panel.is_some() || self.rename.is_some())
+        {
+            let input = self
+                .panel
+                .as_ref()
+                .map(|m| &m.input)
+                .or(self.rename.as_ref())
+                .unwrap_or(&self.panes[&id].input);
+            return input.update(cx, |field, cx| field.modified_key(stroke, w, cx));
         }
         if self.panel.is_some() {
             return self.palette_key(key, cmd, w, cx);

@@ -2,6 +2,9 @@ use crate::{Connection, Result, Value, agents::rows, json};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{io::Read, path::Path};
 
+mod usage;
+pub use usage::Usage;
+
 fn inline_small_media(item: &mut Value, budget: &mut usize) {
     if *budget == 0 || item["mime"] != "image/svg+xml" || item["data"].is_string() {
         return;
@@ -64,7 +67,7 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     Ok(json!({"query":query,"rows":result,"now":crate::now()}))
 }
 
-pub fn snapshot(db: &Connection, req: &Value) -> Result<Value> {
+pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     let mut reply = json!({"sessions":[],"events":{}});
     let directory = req["directory"].as_bool() == Some(true);
@@ -123,13 +126,8 @@ pub fn snapshot(db: &Connection, req: &Value) -> Result<Value> {
             reply["events"][id] = events;
         }
     }
-    if refresh_usage {
-        reply["usage"]=rows(&tx,"WITH calls AS (
-            SELECT agent,seq,json_extract(data,'$.native.usage.cost.total') cost,
-            json_extract(data,'$.usage.input') tokens,
-            (SELECT json_extract(u.data,'$.sender') FROM events d JOIN events u ON u.seq=json_extract(d.data,'$.seq') WHERE d.agent=e.agent AND d.kind='delivery' AND d.seq<e.seq ORDER BY d.seq DESC LIMIT 1) sender
-            FROM events e WHERE kind='assistant' AND agent IN (SELECT id FROM agents WHERE source IS NULL AND ?2 UNION SELECT key FROM json_each(?1))
-        ) SELECT agent,max(seq) last,tokens,CASE WHEN count(cost)=count(*) THEN sum(cost) END usd,CASE WHEN sender LIKE 'schedule:%' THEN substr(sender,10) END cron FROM calls GROUP BY agent,cron",(&ids,directory))?;
+    if let Some(rows) = usage.rows(&tx, reply["sessions"].as_array().unwrap(), refresh_usage)? {
+        reply["usage"] = rows;
     }
     tx.commit()?;
     // Avoid a second SSH handshake for small SVGs without front-loading large previews.

@@ -31,6 +31,24 @@ enum Source {
 }
 
 impl Attachment {
+    pub fn marker(&self, index: usize) -> String {
+        let ext = Path::new(&self.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        let icon = if [
+            "png", "jpg", "jpeg", "webp", "bmp", "ico", "gif", "svg", "tiff", "tif", "heic",
+            "avif", "pnm",
+        ]
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case(ext))
+        {
+            "\u{1f4f7}"
+        } else {
+            "File"
+        };
+        format!("{icon}\u{a0}#{}", index + 1)
+    }
     fn file(path: PathBuf) -> Result<Self, String> {
         let name = path
             .file_name()

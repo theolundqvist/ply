@@ -76,21 +76,74 @@ fn load(keys: Vec<String>) -> Value {
 #[derive(Default)]
 pub struct States(Value);
 impl Global for States {}
-pub fn badge(url: &str, cx: &App) -> Option<(String, u32)> {
-    let (o, r, n, _) = parts(url)?;
-    let record = &cx.try_global::<States>()?.0[&format!("{o}/{r}#{n}")];
-    let status = record["state"].as_str()?;
-    let ink = match status {
-        "merged" => 0xbdbdbd,
-        "open" => ACCENT,
-        "closed" => 0xf69596,
-        _ => ACCENT,
-    };
-    let text = match record["ci"].as_str() {
-        Some(ci) => format!("\u{a0}·\u{a0}{status} · {ci}"),
-        None => format!("\u{a0}·\u{a0}{status}"),
-    };
-    Some((text, ink))
+#[derive(Clone, Copy)]
+pub struct Badge {
+    pub label: &'static str,
+    ink: u32,
+    tint: u32,
+    dot: Option<u32>,
+}
+
+impl Badge {
+    pub fn from_record(record: &Value) -> Option<Self> {
+        let (label, ink, tint) = match record["state"].as_str()? {
+            "merged" => ("Merged", 0xce65e0, 0xcb30e024),
+            "closed" => ("Closed", 0xf77778, 0xff383c20),
+            "merging" => ("Merging", 0xce65e0, 0xcb30e024),
+            _ if record["kitchen"] == "Burnt" => ("Burnt", 0xff7375, 0xff383c24),
+            "ordered" => ("Ordered", 0xe7be82, 0xd99a391a),
+            "approved" => ("Approved", 0x54aaff, 0x0088ff24),
+            "open" | "draft" if record["ready"] == true => ("Ready", 0x37d4cc, 0x00c7be26),
+            "open" => ("Open", 0x59d076, 0x34c75921),
+            "draft" => ("Draft", 0xaaaaae, 0x98989d1f),
+            _ => return None,
+        };
+        let dot = match record["ci"].as_str() {
+            Some("passing") => Some(0x34c759),
+            Some("failing") => Some(0xff383c),
+            Some("running") => Some(0xff8d28),
+            _ => None,
+        };
+        Some(Self {
+            label,
+            ink,
+            tint,
+            dot,
+        })
+    }
+
+    pub fn for_url(url: &str, cx: &App) -> Option<Self> {
+        let (o, r, n, _) = parts(url)?;
+        Self::from_record(&cx.try_global::<States>()?.0[&format!("{o}/{r}#{n}")])
+    }
+
+    pub fn draw(self, font: Pixels) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .whitespace_nowrap()
+            .text_size(font)
+            .font_weight(FontWeight::MEDIUM)
+            .line_height(font * 1.4)
+            .px(font * 0.4)
+            .gap(font * 0.35)
+            .rounded(font * 0.28)
+            .bg(rgba(self.tint))
+            .text_color(rgb(self.ink))
+            .child(self.label)
+            .when_some(self.dot, |d, color| {
+                d.child(div().size(font * 0.5).rounded_full().bg(rgb(color)))
+            })
+    }
+
+    pub fn suffix(self) -> &'static str {
+        if self.dot.is_some() {
+            "\u{a0}\u{a0}\u{a0}"
+        } else {
+            "\u{a0}"
+        }
+    }
 }
 impl Preview {
     pub fn pr_links(&self) -> BTreeMap<String, String> {

@@ -170,7 +170,7 @@ pub fn reply(result: Result<Value>) -> Value {
     };
     Value::Object(map)
 }
-fn request(c: &mut Connection, mut q: Value) -> Result<Value> {
+fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Result<Value> {
     let args: Vec<String> = if q["args"].is_null() {
         vec![]
     } else {
@@ -194,7 +194,7 @@ fn request(c: &mut Connection, mut q: Value) -> Result<Value> {
                 .into(),
             )
         }
-        Some("desktop") => desktop::snapshot(c, &q),
+        Some("desktop") => desktop::snapshot(c, &q, usage),
         Some("services") => hub::services(),
         Some("catalog") => crate::catalog::discover(c),
         Some("refresh-usage") => {
@@ -270,13 +270,14 @@ fn request(c: &mut Connection, mut q: Value) -> Result<Value> {
 }
 fn connection(s: UnixStream) -> Result<()> {
     let mut c = db()?;
+    let mut usage = desktop::Usage::default();
     let mut r = BufReader::new(&s);
     let mut line = String::new();
     let mut out = io::BufWriter::new(&s);
     while r.read_line(&mut line)? != 0 {
         let result = serde_json::from_str(&line)
             .map_err(Into::into)
-            .and_then(|q| request(&mut c, q));
+            .and_then(|q| request(&mut c, &mut usage, q));
         serde_json::to_writer(&mut out, &reply(result))?;
         out.write_all(b"\n")?;
         out.flush()?;

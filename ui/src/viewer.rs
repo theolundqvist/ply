@@ -205,6 +205,7 @@ mod playback {
                 }
                 let view = NativeView::new(NonNull::from(&*native).cast(), w, cx)
                     .map_err(io::Error::other)?;
+                let _: () = msg_send![&*player, setVolume: 0.5_f32];
                 let _: () = msg_send![&*player, play];
                 Ok(Self {
                     view,
@@ -324,9 +325,10 @@ mod playback {
                 })
                 .detach();
             }
-            player
-                .children
-                .push(start("/usr/bin/ffplay", &["-nodisp", "-autoexit", path])?);
+            player.children.push(start(
+                "/usr/bin/ffplay",
+                &["-nodisp", "-autoexit", "-volume", "50", path],
+            )?);
             Ok(player)
         }
         pub fn draw(&self) -> AnyElement {

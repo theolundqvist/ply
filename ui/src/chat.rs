@@ -108,6 +108,7 @@ impl Rich {
         let links = links.clone();
         let mut ranges = Vec::with_capacity(links.len());
         let mut decorated = Draft::default();
+        let mut badges = Vec::new();
         let mut offset = 0;
         for run in &self.runs {
             let end = offset + run.len;
@@ -117,19 +118,69 @@ impl Rich {
                 && span.end == end
             {
                 let start = decorated.text.len() - span.len();
-                if let Some((status, ink)) = super::cockpit::badge(url, cx) {
-                    decorated.push(&status, &style(UI, ink));
+                if let Some(badge) = super::cockpit::Badge::for_url(url, cx) {
+                    // Reserve an unbroken, clickable span; the smaller chip follows its wrapped line.
+                    let spacer = TextRun {
+                        color: transparent_black(),
+                        ..style(UI, FG)
+                    };
+                    decorated.push(" \u{a0}", &spacer);
+                    decorated.push(badge.label, &spacer);
+                    decorated.push(badge.suffix(), &spacer);
+                    badges.push((decorated.text.len(), badge));
                 }
                 ranges.push(start..decorated.text.len());
             }
         }
         super::Theme::current(cx).paint(&mut decorated.runs);
         let text = StyledText::new(decorated.text).with_runs(decorated.runs);
-        InteractiveText::new(("link", id), text)
-            .on_click(ranges, move |i, _, cx| {
-                cx.stop_propagation();
-                cx.open_url(&links[i].1);
-            })
+        let layout = text.layout().clone();
+        let body = InteractiveText::new(("link", id), text).on_click(ranges, move |i, _, cx| {
+            cx.stop_propagation();
+            cx.open_url(&links[i].1);
+        });
+        if badges.is_empty() {
+            return body.into_any_element();
+        }
+        div()
+            .relative()
+            .min_w_0()
+            .child(body)
+            .child(
+                canvas(
+                    move |_, w, cx| {
+                        badges
+                            .into_iter()
+                            .filter_map(|(end, badge)| {
+                                let at = layout.position_for_index(end)?;
+                                let font = layout.line_layout_for_index(end)?.font_size();
+                                let mut chip = badge.draw(font * 0.8).into_any_element();
+                                let bounds = chip.layout_as_root(
+                                    size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                                    w,
+                                    cx,
+                                );
+                                chip.prepaint_at(
+                                    point(
+                                        at.x - bounds.width,
+                                        at.y + (layout.line_height() - bounds.height) * 0.5,
+                                    ),
+                                    w,
+                                    cx,
+                                );
+                                Some(chip)
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    |_, chips, w, cx| {
+                        for mut chip in chips {
+                            chip.paint(w, cx);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .into_any_element()
     }
 }

@@ -14,32 +14,98 @@ pub fn rows(v: &Value) -> &[Value] {
 pub fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
+fn tokens_short(n: u64) -> String {
+    if n < 1000 {
+        return n.to_string();
+    }
+    let (unit, suffix) = if n >= 1_000_000 {
+        (1_000_000., "M")
+    } else {
+        (1000., "K")
+    };
+    let v = n as f64 / unit;
+    if v >= 100. || (v * 10.).round() % 10. == 0. {
+        format!("{v:.0}{suffix}")
+    } else {
+        format!("{v:.1}{suffix}")
+    }
+}
+
+#[derive(Default)]
+struct Price {
+    subtotal: f64,
+    missing: u64,
+}
+
+impl Price {
+    fn add(&mut self, row: &Value) {
+        if let Some(full) = row["usd"].as_f64() {
+            self.subtotal += full;
+        } else {
+            self.subtotal += row["priced_usd"].as_f64().unwrap_or_default();
+            self.missing += row["unpriced_calls"].as_u64().unwrap_or(1);
+        }
+    }
+    fn label(&self) -> String {
+        match (self.missing, self.subtotal) {
+            (0, n) => format!("${n:.3}"),
+            (_, 0.) => "Unpriced".into(),
+            (_, n) => format!("≥${n:.3}"),
+        }
+    }
+}
+
+pub fn breakdown(data: &Value, id: &str) -> Vec<(&'static str, String)> {
+    let calls = || rows(data).iter().filter(|r| r["agent"] == id);
+    let mut result = Vec::new();
+    for (name, key) in [
+        ("Input including cache", "input"),
+        ("Cache reads", "cached"),
+        ("Cache writes", "written"),
+        ("Output", "output"),
+    ] {
+        let total: Option<u64> = calls().map(|r| r[key].as_u64()).sum();
+        result.push((
+            name,
+            total.map_or_else(|| "—".into(), |n| format!("{n} tokens")),
+        ));
+    }
+    let mut price = Price::default();
+    for row in calls() {
+        price.add(row);
+    }
+    result.push(("Estimated API equivalent", price.label()));
+    if price.missing > 0 {
+        result.push(("Unpriced requests", price.missing.to_string()));
+    }
+    result
+}
+
 pub fn usage(data: &Value, id: &str, cron: bool) -> String {
-    let mut cost = Some(0.);
+    let mut cost = Price::default();
     let mut last = 0;
     let mut tokens = None;
+    let mut capacity = None;
     for row in rows(data)
         .iter()
         .filter(|r| r[if cron { "cron" } else { "agent" }] == id)
     {
-        cost = cost.zip(row["usd"].as_f64()).map(|(a, b)| a + b);
-        if let Some(seq) = row["last"].as_i64().filter(|&x| x > last) {
+        cost.add(row);
+        if let Some(seq) = row["last"].as_i64().filter(|&x| x >= last) {
             last = seq;
             tokens = row["tokens"].as_u64();
+            capacity = row["capacity"].as_u64();
         }
     }
-    let price = cost
-        .map(|v| format!("${v:.3}"))
-        .unwrap_or_else(|| "cost unavailable".into());
+    let price = format!("{} API", cost.label());
     if cron {
         return price;
     }
-    format!(
-        "{} context  ·  {price}",
-        tokens
-            .map(|n| format!("{:.1}K", n as f64 / 1000.))
-            .unwrap_or_else(|| if last == 0 { "0K" } else { "—" }.into())
-    )
+    let used = tokens
+        .map(tokens_short)
+        .unwrap_or_else(|| if last == 0 { "0" } else { "—" }.into());
+    let limit = capacity.map(tokens_short).unwrap_or_else(|| "—".into());
+    format!("{used}/{limit} · {price}")
 }
 impl Pane {
     pub(super) fn new(settings: &Preferences, cx: &mut App) -> Self {
@@ -307,6 +373,11 @@ impl Preview {
                         p.pending = None;
                         if let Some(t) = &mut p.term {
                             t.failed();
+                            if t.job.is_empty() {
+                                p.term = None;
+                                p.title = "New agent".into();
+                                self.refocus_needed = true;
+                            }
                         }
                     }
                     return;
@@ -345,8 +416,14 @@ impl Preview {
                 }
                 if id != SNAPSHOT {
                     if let Some(t) = self.panes.get_mut(&id).and_then(|p| p.term.as_mut()) {
+                        let pending_close = t.closing && t.job.is_empty();
                         if let Err(err) = t.reply(data, id, &self.tx) {
+                            t.failed();
                             self.error = Some(err.into());
+                        } else if pending_close || (t.closing && !t.active()) {
+                            t.closing = false;
+                            self.close_pane(id, false, cx);
+                            self.refocus_needed = true;
                         }
                         return;
                     }
@@ -585,7 +662,18 @@ impl Preview {
                     })),
             )
             .when(self.settings.metrics && remaining >= 470., |d| {
-                d.child(usage(&self.usage, &p.agent, false))
+                d.child(
+                    div()
+                        .id(("usage", id))
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(rgb(ACCENT)))
+                        .child(usage(&self.usage, &p.agent, false))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.tabs[v.current].focus = id;
+                            v.show(Page::SessionUsage, cx);
+                            v.refocus_needed = true;
+                        })),
+                )
             })
             .when(
                 remaining >= 520. && p.blocks.iter().any(|b| !b.pr_links().is_empty()),

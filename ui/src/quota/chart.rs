@@ -9,23 +9,22 @@ struct Plot {
     high: f64,
     future: i64,
     resets: Vec<i64>,
-    compact: bool,
+    relative: bool,
     color: u32,
 }
 
 impl Plot {
     fn start(&self) -> f32 {
-        if self.compact { 4. } else { 35. }
+        35.
     }
     fn end(&self) -> f32 {
-        self.width - if self.compact { 4. } else { 9. }
+        self.width - 9.
     }
     fn present(&self) -> f32 {
         if self.future == 0 {
             self.end()
         } else {
-            self.end()
-                - ((self.end() - self.start()) / 8.).max(if self.compact { 12. } else { 48. })
+            self.end() - ((self.end() - self.start()) / 8.).max(48.)
         }
     }
     fn x(&self, t: i64) -> f32 {
@@ -39,6 +38,10 @@ impl Plot {
         origin + (t - self.now) as f32 * scale
     }
 
+    fn reset_width(&self) -> f32 {
+        if self.relative { 62. } else { 38. }
+    }
+
     fn axes(&self, mut graph: Div) -> Div {
         for (i, tick) in [self.high, self.high / 2., 0.].into_iter().enumerate() {
             graph = graph.child(
@@ -50,8 +53,10 @@ impl Plot {
                     .text_right(),
             );
         }
-        let mut last = -50.;
-        let left = |t| (self.x(t) - 19.).min(self.width - 38.);
+        let width = self.reset_width();
+        let spacing = width + 6.;
+        let mut last = -spacing;
+        let left = |t| (self.x(t) - width / 2.).min(self.width - width);
         let next = self
             .resets
             .iter()
@@ -59,15 +64,15 @@ impl Plot {
             .map(|&t| left(t));
         for &t in &self.resets {
             let x = left(t);
-            if t <= self.now && (x - last < 44. || next.is_some_and(|n| n - x < 44.)) {
+            if t <= self.now && (x - last < spacing || next.is_some_and(|n| n - x < spacing)) {
                 continue;
             }
             graph = graph.child(
-                label(stamp(t, "%H:%M"), GOLD)
+                label(reset_time(t, self.now, self.relative, "%H:%M"), GOLD)
                     .absolute()
                     .left(unit(x))
                     .top_0()
-                    .w(unit(38.))
+                    .w(unit(width))
                     .text_center(),
             );
             if t > self.now {
@@ -105,7 +110,7 @@ impl Plot {
     }
 
     fn readout(&self, x: f32, y: f32, samples: &[Value]) -> Option<(f32, String)> {
-        let radius = if !self.compact && y < 20. { 19. } else { 5. };
+        let radius = if y < 20. { self.reset_width() / 2. } else { 5. };
         if let Some(&t) = self
             .resets
             .iter()
@@ -113,12 +118,8 @@ impl Plot {
             .filter(|&&t| (self.x(t) - x).abs() <= radius)
         {
             let event = if t > self.now { "Resets" } else { "Reset" };
-            let format = if self.compact {
-                "%-d %b %H:%M"
-            } else {
-                "%a %-d %b %H:%M %Z"
-            };
-            return Some((self.x(t), format!("{event}  ·  {}", stamp(t, format))));
+            let time = reset_time(t, self.now, self.relative, "%a %-d %b %H:%M %Z");
+            return Some((self.x(t), format!("{event}  ·  {time}")));
         }
         if x < self.start() || x > self.present() {
             return None;
@@ -134,24 +135,20 @@ impl Plot {
         let (t, value) = sample
             .filter(|(t, _)| (self.x(*t) - x).abs() <= 3.)
             .unwrap_or((time, None));
-        let amount = value.map_or_else(|| "No sample".into(), |v| format!("{v:.2} left"));
-        let format = if self.compact {
-            "%a %H:%M"
-        } else {
-            "%-d %b %H:%M %Z"
-        };
-        Some((self.x(t), format!("{}  ·  {amount}", stamp(t, format))))
+        let amount = value.map_or_else(|| "No sample".into(), |v| format!("{v:.2} remaining"));
+        Some((
+            self.x(t),
+            format!("{}  ·  {amount}", stamp(t, "%-d %b %H:%M %Z")),
+        ))
     }
 
     fn paint(&self, bounds: Bounds<Pixels>, samples: &[Value], hover: Option<f32>, w: &mut Window) {
         let scale = f32::from(bounds.size.width) / self.width;
-        let (top, height) = if self.compact { (4., 22.) } else { (22., 112.) };
-        let xy = |x, y| bounds.origin + point(px(x * scale), px((top + y * height) * scale));
-        if !self.compact {
-            for y in [0., 0.5, 1.] {
-                let extent = size(px((self.end() - self.start()) * scale), px(scale));
-                w.paint_quad(fill(Bounds::new(xy(self.start(), y), extent), rgb(LINE)));
-            }
+        let height = 112.;
+        let xy = |x, y| bounds.origin + point(px(x * scale), px((22. + y * height) * scale));
+        for y in [0., 0.5, 1.] {
+            let extent = size(px((self.end() - self.start()) * scale), px(scale));
+            w.paint_quad(fill(Bounds::new(xy(self.start(), y), extent), rgb(LINE)));
         }
         let split = self.resets.partition_point(|&t| t <= self.now);
         for (resets, ink) in [
@@ -191,7 +188,7 @@ impl Plot {
                 .corner_radii(r),
             );
         };
-        let mut curve = PathBuilder::stroke(px(if self.compact { 1.4 } else { 1.9 }) * scale);
+        let mut curve = PathBuilder::stroke(px(1.9 * scale));
         let mut last = None;
         let mut connected = false;
         for sample in samples {
@@ -222,13 +219,13 @@ impl Plot {
             w.paint_path(path, rgb(self.color));
         }
         if let Some(p) = last {
-            dot(w, p, if self.compact { 2. } else { 3.5 });
+            dot(w, p, 3.5);
         }
     }
 }
 
 impl Pool<'_> {
-    pub(super) fn chart(&self, width: f32, compact: bool, cx: &Context<Preview>) -> Div {
+    pub(super) fn chart(&self, width: f32, cx: &Context<Preview>) -> Div {
         let samples = rows(&self.series["points"]);
         let peak = samples
             .iter()
@@ -254,7 +251,7 @@ impl Pool<'_> {
             width,
             now,
             resets,
-            compact,
+            relative: self.usage.relative,
             color: self.color,
             high: self.capacity.max(peak.unwrap_or_default().ceil()).max(1.),
             future: (horizon + tick - 1) / tick * tick,
@@ -263,7 +260,7 @@ impl Pool<'_> {
             .relative()
             .flex_none()
             .w(unit(width))
-            .h(unit(if compact { 30. } else { 168. }))
+            .h(unit(168.))
             .text_size(unit(12.))
             .line_height(unit(16.))
             .hover(|d| d.bg(rgba(0xffffff03)))
@@ -274,22 +271,20 @@ impl Pool<'_> {
                     .absolute()
                     .left(unit(plot.present()))
                     .w(unit(plot.end() - plot.present()))
-                    .top(unit(if compact { 4. } else { 22. }))
-                    .h(unit(if compact { 22. } else { 112. }))
+                    .top(unit(22.))
+                    .h(unit(112.))
                     .bg(rgba(0xe7be8209)),
             );
         }
-        if !compact {
-            graph = plot.axes(graph);
-            if peak.is_none() {
-                graph = graph.child(
-                    label("No samples", DIM)
-                        .absolute()
-                        .top(unit(58.))
-                        .w_full()
-                        .text_center(),
-                );
-            }
+        graph = plot.axes(graph);
+        if peak.is_none() {
+            graph = graph.child(
+                label("No samples", DIM)
+                    .absolute()
+                    .top(unit(58.))
+                    .w_full()
+                    .text_center(),
+            );
         }
         let view = cx.weak_entity();
         let key = self.key;
@@ -318,12 +313,12 @@ impl Pool<'_> {
                             w,
                             cx,
                         );
-                        let left = (mouse.x + px(10.)).min(bounds.right() - size.width);
+                        let left = (mouse.x + px(10.))
+                            .min(bounds.right() - size.width)
+                            .max(bounds.left());
                         let top = bounds.top()
                             + bounds.size.height
-                                * if compact {
-                                    0.04
-                                } else if mouse.y > bounds.center().y {
+                                * if mouse.y > bounds.center().y {
                                     0.2
                                 } else {
                                     0.56

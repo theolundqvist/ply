@@ -18,6 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub fn capacity(model: &str) -> Option<u64> {
+    meter::catalog(model).map(|(window, _)| window)
+}
+
 struct DisplayFile {
     path: PathBuf,
 }

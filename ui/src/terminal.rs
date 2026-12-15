@@ -31,6 +31,8 @@ impl vt100::Callbacks for Responses {
 }
 pub struct Terminal {
     pub job: String,
+    pub owned: bool,
+    pub closing: bool,
     parser: vt100::Parser<Responses>,
     replay: bool,
     cursor: u64,
@@ -59,6 +61,8 @@ impl Terminal {
     pub fn new(job: Option<String>) -> Self {
         Self {
             replay: job.is_some(),
+            owned: job.is_none(),
+            closing: false,
             job: job.unwrap_or_default(),
             parser: vt100::Parser::new_with_callbacks(36, 120, 10000, Responses::default()),
             cursor: 0,
@@ -106,6 +110,7 @@ impl Terminal {
         Ok(())
     }
     pub fn failed(&mut self) {
+        self.closing = false;
         self.reading = false;
     }
     pub fn active(&self) -> bool {

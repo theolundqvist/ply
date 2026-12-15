@@ -143,6 +143,7 @@ impl TextInput {
         self.selected_range = selection;
         self.selection_reversed = reversed;
         self.files = files;
+        self.number_files();
         self.marked_range = None;
         self.offset = Point::default();
         self.is_selecting = false;
@@ -159,8 +160,7 @@ impl TextInput {
         let shift = |i: usize| i - i.min(range.end).saturating_sub(range.start);
         let selection = shift(self.selected_range.start)..shift(self.selected_range.end);
         let reversed = self.selection_reversed;
-        self.replace(range, "");
-        self.selected_range = selection;
+        self.replace_with_selection(range, "", selection);
         self.selection_reversed = reversed && !self.selected_range.is_empty();
         self.text_changed(window, cx);
     }
@@ -175,31 +175,63 @@ impl TextInput {
             return;
         }
         let range = self.selected_range.clone();
-        let mut text =
-            String::with_capacity(files.iter().map(|f| f.name.len() + 3).sum::<usize>() + 1);
+        let index = self.files.partition_point(|f| f.span.end <= range.start);
+        let mut text = String::with_capacity(files.len() * 10);
         let mut space = self.content[..range.start].ends_with(|c: char| !c.is_whitespace());
-        for file in &mut files {
+        for (i, file) in files.iter_mut().enumerate() {
             if space {
                 text.push(' ');
             }
             let start = range.start + text.len();
-            text.push('[');
-            text.push_str(&file.name);
-            text.push(']');
+            text.push_str(&file.marker(index + i));
             file.span = start..range.start + text.len();
             space = true;
         }
         if self.content[range.end..].starts_with(|c: char| !c.is_whitespace()) {
             text.push(' ');
         }
-        let start = range.start;
         self.replace(range, &text);
-        let index = self.files.partition_point(|f| f.span.end <= start);
         self.files.splice(index..index, files);
+        self.number_files();
         self.text_changed(window, cx);
     }
 
+    fn number_files(&mut self) {
+        let mut changed = None;
+        let mut shift = 0isize;
+        for (i, file) in self.files.iter_mut().enumerate() {
+            let marker = file.marker(i);
+            let old = file.span.clone();
+            let start = old.start.checked_add_signed(shift).unwrap();
+            file.span = start..start + marker.len();
+            if self.content[old.clone()] == marker {
+                continue;
+            }
+            let content = changed.get_or_insert_with(|| self.content.to_string());
+            let end = start + old.len();
+            content.replace_range(start..end, &marker);
+            let delta = marker.len() as isize - old.len() as isize;
+            shift += delta;
+            for index in [&mut self.selected_range.start, &mut self.selected_range.end] {
+                if *index >= end {
+                    *index = index.checked_add_signed(delta).unwrap();
+                } else if *index > start {
+                    *index = file.span.end;
+                }
+            }
+        }
+        if let Some(text) = changed {
+            self.content = text.into();
+        }
+    }
+
     fn replace(&mut self, range: Range<usize>, text: &str) {
+        let end = range.start + text.len();
+        self.replace_with_selection(range, text, end..end);
+    }
+
+    fn replace_with_selection(&mut self, range: Range<usize>, text: &str, selection: Range<usize>) {
+        let old_count = self.files.len();
         if !range.is_empty() || !text.is_empty() {
             self.files.retain_mut(|file| {
                 if file.span.end <= range.start {
@@ -222,10 +254,12 @@ impl TextInput {
             content.push_str(&self.content[range.end..]);
             self.content = content.into();
         }
-        let end = range.start + text.len();
-        self.selected_range = end..end;
+        self.selected_range = selection;
         self.selection_reversed = false;
         self.marked_range = None;
+        if old_count != self.files.len() {
+            self.number_files();
+        }
     }
 
     fn reset_layout(&mut self) {
@@ -283,6 +317,59 @@ impl TextInput {
             self.content[..cursor].rfind('\n').map_or(0, |n| n + 1)
         };
         self.set_caret(offset, end, extend, window, cx);
+    }
+
+    pub fn modified_key(
+        &mut self,
+        stroke: &gpui::Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composing() {
+            return false;
+        }
+        let m = stroke.modifiers;
+        let key = stroke.key.as_str();
+        let forward = matches!(key, "right" | "down" | "delete");
+        let delete = matches!(key, "backspace" | "delete");
+        let cursor = self.cursor_offset();
+        if !delete || self.selected_range.is_empty() {
+            if matches!(key, "up" | "down") {
+                let at = if m.platform {
+                    if forward { self.content.len() } else { 0 }
+                } else if forward {
+                    self.content[cursor..]
+                        .find('\n')
+                        .map_or(self.content.len(), |i| cursor + i + 1)
+                } else {
+                    self.content[..cursor]
+                        .strip_suffix('\n')
+                        .unwrap_or(&self.content[..cursor])
+                        .rfind('\n')
+                        .map_or(0, |i| i + 1)
+                };
+                self.set_caret(at, false, m.shift, w, cx);
+            } else if m.platform {
+                self.line_edge(forward, delete || m.shift, w, cx);
+            } else {
+                let at = if forward {
+                    self.content[cursor..]
+                        .unicode_word_indices()
+                        .next()
+                        .map_or(self.content.len(), |(i, word)| cursor + i + word.len())
+                } else {
+                    self.content[..cursor]
+                        .unicode_word_indices()
+                        .next_back()
+                        .map_or(0, |(i, _)| i)
+                };
+                self.set_caret(at, false, delete || m.shift, w, cx);
+            }
+        }
+        if delete && !self.selected_range.is_empty() {
+            self.replace_text_in_range(None, "", w, cx);
+        }
+        true
     }
 
     fn vertical(&mut self, down: bool, extend: bool, window: &Window, cx: &mut Context<Self>) {
@@ -453,6 +540,17 @@ impl TextInput {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let offset = self
+            .files
+            .iter()
+            .find(|f| f.span.start < offset && offset < f.span.end)
+            .map_or(offset, |f| {
+                if offset > self.cursor_offset() {
+                    f.span.end
+                } else {
+                    f.span.start
+                }
+            });
         let anchor = if !extend {
             offset
         } else if self.selection_reversed {
@@ -794,7 +892,32 @@ impl TextInput {
     fn runs(&self, window: &Window) -> Vec<TextRun> {
         let run = window.text_style().to_run(self.content.len());
         let Some(mark) = &self.marked_range else {
-            return vec![run];
+            if self.files.is_empty() {
+                return vec![run];
+            }
+            let mut runs = Vec::with_capacity(self.files.len() * 2 + 1);
+            let mut start = 0;
+            for file in &self.files {
+                if start < file.span.start {
+                    runs.push(TextRun {
+                        len: file.span.start - start,
+                        ..run.clone()
+                    });
+                }
+                let mut marker = run.clone();
+                marker.len = file.span.len();
+                marker.font.weight = gpui::FontWeight::BOLD;
+                marker.color = rgb(0xf5b66d).into();
+                runs.push(marker);
+                start = file.span.end;
+            }
+            if start < self.content.len() {
+                runs.push(TextRun {
+                    len: self.content.len() - start,
+                    ..run
+                });
+            }
+            return runs;
         };
         vec![
             TextRun {
@@ -992,7 +1115,7 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = div()
             .flex()
             .key_context(if self.multiline {
@@ -1029,6 +1152,22 @@ impl Render for TextInput {
             .w_full()
             .overflow_hidden()
             .child(TextElement { input: cx.entity() });
+        let field = div()
+            .min_w_0()
+            .w_full()
+            .when(self.multiline, |d| {
+                d.px(unit(9.))
+                    .py(unit(5.))
+                    .rounded(unit(7.))
+                    .bg(rgb(0x252525))
+                    .border_1()
+                    .border_color(rgb(if self.focus_handle.is_focused(window) {
+                        0x616161
+                    } else {
+                        super::RULE
+                    }))
+            })
+            .child(field);
         self.with_previews(field, cx)
     }
 }
