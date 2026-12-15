@@ -18,6 +18,7 @@ pub const UI: &str = if cfg!(target_os = "macos") {
     "Lato"
 };
 const CODE: u32 = 0xa7e69b;
+const LINK: u32 = 0x09b3ff;
 
 type Links = Vec<(Range<usize>, String)>;
 
@@ -72,7 +73,7 @@ impl Draft {
             self.push(
                 &text[range],
                 &TextRun {
-                    color: rgb(ACCENT).into(),
+                    color: rgb(LINK).into(),
                     ..run.clone()
                 },
             );
@@ -218,7 +219,7 @@ impl<'a> Markdown<'a> {
         });
         let start = self.draft.text.len();
         if target.is_some() {
-            run.color = rgb(ACCENT).into();
+            run.color = rgb(LINK).into();
             run.underline = Some(UnderlineStyle {
                 thickness: px(1.),
                 ..Default::default()
