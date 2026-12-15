@@ -738,11 +738,22 @@ impl Preview {
                     })),
             )
         }
+        // Only blank titlebar space should hand a press back to AppKit.
+        let window_grip = || {
+            div().h_full().when(cfg!(target_os = "macos"), |d| {
+                d.on_mouse_down(MouseButton::Left, |event, window, _| {
+                    if event.click_count == 2 {
+                        window.titlebar_double_click();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+            })
+        };
         // The empty space after the last tab is also a drop target.
         bar = bar.child(
-            div()
+            window_grip()
                 .flex_1()
-                .h_full()
                 .drag_over::<drag::TabDrag>(move |d, _, _, _| {
                     d.border_l_2().border_color(rgb(accent))
                 })
@@ -830,6 +841,10 @@ impl Preview {
                 d.pl(px(76.))
             })
             .child(bar.relative().flex_1().min_w_0())
+            // Keep a grip accessible even when tabs overflow the scroll area.
+            .when(cfg!(target_os = "macos"), |d| {
+                d.child(window_grip().flex_none().w(unit(20.)))
+            })
             .child(tools)
     }
 }
@@ -1006,6 +1021,7 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(580.), px(360.))),
+            app_owns_titlebar_drag: cfg!(target_os = "macos"),
             titlebar: cfg!(target_os = "macos").then(|| TitlebarOptions {
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(10.), px(6.))),
