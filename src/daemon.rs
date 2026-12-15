@@ -125,11 +125,11 @@ pub fn wait(c: &Connection, id: &str) -> Result<Value> {
 fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) -> Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let delivery = if state == "idle" { "done" } else { state };
-    tx.execute(
+    let claimed = tx.execute(
         "UPDATE inbox SET state=? WHERE seq=? AND state='running'",
         (delivery, seq),
     )?;
-    tx.execute("UPDATE agents SET state=?,updated=?,attention=max(attention,?) WHERE id=? AND state='running'",params![state,now(),state!="idle",agent])?;
+    let running = tx.execute("UPDATE agents SET state=?,updated=?,attention=max(attention,?) WHERE id=? AND state='running'",params![state,now(),state!="idle",agent])?;
     // A user stop or explicit interrupt wins even if it races the restart.
     let stopped = tx.execute("DELETE FROM settings WHERE key='stop:' || ?", [seq])? != 0;
     let end = emit(
@@ -141,9 +141,14 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
     )?;
     if state == "interrupted"
         && !stopped
-        && tx
-            .prepare("SELECT 1 FROM settings WHERE key='update_after'")?
-            .exists([])?
+        && claimed == 1
+        && running == 1
+        && tx.execute(
+            "INSERT OR REPLACE INTO settings(key,value)
+         SELECT 'restart:'||id,?2 FROM agents WHERE id=?1 AND state='interrupted'
+         AND (parent IS NOT NULL OR EXISTS (SELECT 1 FROM settings WHERE key='update_after'))",
+            (agent, end),
+        )? != 0
     {
         tx.commit()?;
         return Ok(());
@@ -243,7 +248,8 @@ fn recover(c: &mut Connection) -> Result<()> {
         // the original input, not a continuation with no user request in context.
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if tx.execute("UPDATE inbox SET state='pending' WHERE seq=?1
-            AND EXISTS (SELECT 1 FROM settings WHERE key='update_after')
+            AND (EXISTS (SELECT 1 FROM settings WHERE key='update_after')
+                 OR EXISTS (SELECT 1 FROM agents WHERE id=?2 AND parent IS NOT NULL))
             AND NOT EXISTS (SELECT 1 FROM settings WHERE key='stop:' || ?1)
             AND EXISTS (SELECT 1 FROM agents WHERE id=?2 AND state='running')
             AND NOT EXISTS (SELECT 1 FROM events WHERE agent=?2 AND seq>?1 AND kind='delivery' AND json_extract(data,'$.seq')=?1)", (seq,&agent))? != 0 {
@@ -262,26 +268,32 @@ fn recover(c: &mut Connection) -> Result<()> {
     }
     jobs::recover(c)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(after) = tx
-        .query_row(
-            "DELETE FROM settings WHERE key='update_after' RETURNING CAST(value AS INTEGER)",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
+    tx.execute("UPDATE agents SET state='killed' WHERE id IN (SELECT agent FROM import_moves WHERE acked=1)
+        AND parent IS NOT NULL AND state='idle'
+        AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=agents.id)
+        AND NOT EXISTS(SELECT 1 FROM import_continuations WHERE agent=agents.id)
+        AND NOT EXISTS(SELECT 1 FROM settings WHERE key='closed_imports')",[])?;
+    tx.execute(
+        "INSERT OR IGNORE INTO settings VALUES('closed_imports','1')",
+        [],
+    )?;
     {
+        // The retiring daemon may predate exact restart receipts.
         let mut stmt = tx.prepare(
-            "WITH latest AS (
-                SELECT agent,max(seq) seq FROM events WHERE seq>? AND kind='end' GROUP BY agent
-             )
-             SELECT e.agent,e.seq FROM latest l JOIN events e ON e.seq=l.seq JOIN agents a ON a.id=e.agent
-             WHERE a.state='interrupted' AND json_extract(e.data,'$.state')='interrupted'
-               AND coalesce(json_extract(e.data,'$.stopped'),0)=0
-               AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=e.agent AND state='pending' AND mode='interrupt')",
+            "SELECT a.id,e.seq FROM settings s JOIN agents a ON a.id=substr(s.key,9)
+             JOIN events e ON e.seq=CAST(s.value AS INTEGER) AND e.agent=a.id
+             WHERE s.key GLOB 'restart:*' AND a.state='interrupted'
+               AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=a.id AND state='pending' AND mode='interrupt')
+             UNION
+             SELECT e.agent,e.seq FROM settings s JOIN events e ON e.seq>CAST(s.value AS INTEGER)
+             JOIN agents a ON a.id=e.agent JOIN inbox i ON i.seq=json_extract(e.data,'$.seq') AND i.agent=a.id
+             WHERE s.key='update_after' AND e.kind='end' AND a.state='interrupted'
+               AND i.state='interrupted' AND json_extract(e.data,'$.state')='interrupted'
+               AND json_extract(e.data,'$.stopped')=0
+               AND NOT EXISTS (SELECT 1 FROM events n WHERE n.agent=e.agent AND n.kind='end' AND n.seq>e.seq)
+               AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=e.agent AND state='pending' AND mode='interrupt')"
         )?;
-        for row in stmt.query_map([after], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })? {
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
             let (id, seq) = row?;
             enqueue(
                 &tx,
@@ -293,6 +305,10 @@ fn recover(c: &mut Connection) -> Result<()> {
             )?;
         }
     }
+    tx.execute(
+        "DELETE FROM settings WHERE key='update_after' OR key GLOB 'restart:*'",
+        [],
+    )?;
     tx.commit()?;
     // Drop the read snapshot before stop_owned writes via another connection.
     let killing = c

@@ -6,7 +6,7 @@ mod native;
 mod omp;
 mod paseo;
 
-pub(crate) use control::{continue_children, handoff, notify_source, request};
+pub(crate) use control::{continue_children, request};
 
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -281,6 +281,7 @@ struct Store {
     duplicates: HashSet<String>,
     report: Report,
     desktop: bool,
+    readers: agy::Readers,
 }
 impl Store {
     fn open() -> Result<Self> {
@@ -299,6 +300,7 @@ impl Store {
             duplicates: HashSet::new(),
             report: Report::default(),
             desktop: false,
+            readers: agy::Readers::default(),
         })
     }
 

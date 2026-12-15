@@ -104,6 +104,8 @@ struct Workspace {
 #[derive(Serialize, Deserialize)]
 struct View {
     agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    import_source: Option<String>,
     model: String,
     effort: String,
     // Desktop defaults only. The session itself has its own cwd on the host.
@@ -143,6 +145,7 @@ impl View {
         let input = p.input.read(cx);
         Self {
             agent: p.agent.clone(),
+            import_source: p.import_source.clone(),
             model: p.model.clone(),
             effort: p.effort.clone(),
             cwd: tab.cwd.clone(),
@@ -177,6 +180,10 @@ impl View {
     fn open(self, pref: &Preferences, cx: &mut App) -> io::Result<Pane> {
         let mut p = Pane::new(pref, cx);
         p.agent = self.agent;
+        p.import_source = self.import_source;
+        if p.import_source.is_some() {
+            p.title = "Import".into();
+        }
         p.agent_cwd = self.pane_cwd;
         p.model = self.model;
         p.effort = self.effort;
@@ -275,7 +282,7 @@ impl Preview {
                 return;
             }
         }
-        if p.term.as_ref().is_none_or(|t| t.active()) {
+        if p.import_source.is_none() && p.term.as_ref().is_none_or(|t| t.active()) {
             self.closed.push(Closed {
                 placeholder: (ids.len() == 1 && self.tabs.len() == 1).then_some(self.next),
                 tab: Tab {

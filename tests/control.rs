@@ -296,10 +296,8 @@ fn live_paseo_handoff_is_per_session_and_replay_safe() {
         &paseo,
         r#"#!/bin/sh
 set -eu
-[ "$1 $2 $3 $4 $5" = 'agent send --behavior queue --no-wait' ]
-[ "$8 $9 ${10}" = "--json --home $PASEO_HOME" ]
-printf '%s %s\n' "$6" "$7" >> "$PLYWAKE_HOME/notices"
-printf '{"agentId":"old-id","status":"queued"}'
+echo "$2" >> "$PLYWAKE_HOME/notices"
+exit 1
 "#,
     )
     .unwrap();
@@ -346,10 +344,7 @@ printf '{"agentId":"old-id","status":"queued"}'
             .unwrap()
     };
     let sent = messages(&first);
-    assert_eq!(sent.len(), 1);
-    assert!(sent[0].contains("Paseo old-id"));
-    assert!(sent[0].contains(&format!("plywake agent send {first} --")));
-    assert!(sent[0].contains("paseo send --behavior queue --no-wait"));
+    assert_eq!(sent, [message]);
     assert!(messages(&second).is_empty() && messages(&history).is_empty());
     host.request(&json!({"op":"send","key":other,"args":[second,"--",message]}));
     assert_eq!(messages(&second), [message]);
@@ -359,39 +354,7 @@ printf '{"agentId":"old-id","status":"queued"}'
         host.call(&["wait", id], None);
     }
     assert_eq!(messages(&history), [message]);
-    let notices = fs::read_to_string(host.dir.join("notices")).unwrap();
-    assert_eq!(notices.lines().count(), 1);
-    assert!(notices.starts_with("old-id "));
-    assert!(notices.contains(&format!("plywake agent send {first} --")));
-    assert!(notices.contains("pending or future follow-ups"));
-    assert!(notices.contains("agents actively talking to you"));
-    assert!(notices.contains("Do not resume the task"));
-
-    let failed = host.root();
-    let key = "move:paseo:other-id:three";
-    db.execute(
-        "INSERT INTO import_moves(agent,key) VALUES(?,?)",
-        (&failed, key),
-    )
-    .unwrap();
-    let send = json!({"op":"send","key":key,"args":[failed,"--",message]});
-    let accepted = host.request(&send);
-    assert_eq!(accepted["ok"]["accepted"], true);
-    host.call(&["wait", &failed], None);
-    assert!(
-        messages(&failed)
-            .last()
-            .unwrap()
-            .contains("could not confirm delivery")
-    );
-    assert_eq!(host.request(&send), accepted);
-    assert_eq!(
-        fs::read_to_string(host.dir.join("notices"))
-            .unwrap()
-            .lines()
-            .count(),
-        2
-    );
+    assert!(!host.dir.join("notices").exists());
 }
 
 #[test]
@@ -1440,6 +1403,58 @@ esac
         .unwrap(),
         0
     );
+}
+
+#[test]
+fn restart_only_continues_the_child_that_was_working() {
+    let mut host = Host::new("recover-child");
+    let parent = host.root();
+    let child = || {
+        host.call(&["spawn", "-m", "astra", "-e", "high"], Some(&parent))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let active = child();
+    let idle = child();
+    let stopped = child();
+    let closed = child();
+    host.call(&["kill", &closed], None);
+    let curl = host.dir.join("curl");
+    fs::write(&curl,r#"#!/bin/sh
+set -eu
+cd "$PLYWAKE_HOME"
+input=$(cat)
+case "$input" in
+    *'server updated'*) echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}' ;;
+    *'pause here'*) touch paused; exec sleep 15 ;;
+    *) touch working; exec sleep 15 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(&["send", &stopped, "pause here"], None);
+    host.wait_for_file("paused");
+    host.call(&["stop", &stopped], None);
+    host.call(&["wait", &stopped], None);
+    host.call(&["send", &active, "start"], None);
+    host.wait_for_file("working");
+    host.crash();
+    host.start();
+    assert_eq!(host.call(&["wait", &active], None)["state"], "idle");
+    host.crash();
+    host.start();
+    let db = host.db();
+    let resumed = db
+        .prepare("SELECT agent FROM events WHERE key LIKE 'update:%'")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(resumed, [active]);
+    for (id, state) in [(idle, "idle"), (stopped, "interrupted"), (closed, "killed")] {
+        assert_eq!(host.call(&["show", &id], None)["state"], state);
+    }
 }
 
 #[test]

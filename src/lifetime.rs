@@ -66,7 +66,8 @@ pub fn ready(c: &Connection, agent: &str) -> Result<bool> {
         return Ok(true);
     }
     c.execute("INSERT INTO placements(data) SELECT json_object('agents',json_array(id),'tab',title,'cwd',cwd)
-        FROM agents WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM placements p,json_each(p.data,'$.agents') j WHERE j.value=?1)", [agent])?;
+        FROM agents WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM import_moves WHERE agent=?1 AND acked=0)
+        AND NOT EXISTS (SELECT 1 FROM placements p,json_each(p.data,'$.agents') j WHERE j.value=?1)", [agent])?;
     Ok(false)
 }
 

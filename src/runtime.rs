@@ -202,7 +202,6 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, notification: &mut bool)
          WHERE i.agent=?1 AND i.state='pending' AND (
              (i.mode='steer' AND ?2) OR
              (i.mode='queue' AND ?3 AND json_extract(e.data,'$.compact') IS NULL
-              AND json_extract(e.data,'$.paseoHandoff') IS NULL
               AND coalesce(json_extract(e.data,'$.sender') NOT LIKE 'schedule:%',?4))
          ) ORDER BY i.seq",
         )?
@@ -243,7 +242,6 @@ fn run_loop(
     let mut db = crate::daemon::worker_db()?;
     let mut history = History::new(&db, agent)?;
     deliver(&db, agent, seq)?;
-    crate::import::notify_source(&db, agent, seq)?;
     let acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"model":history.model});
     let mut automatic: Option<(Value, &str)> = None;

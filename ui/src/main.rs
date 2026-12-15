@@ -152,6 +152,7 @@ struct Pane {
     tool_view: ToolView,
     blocks: Vec<Block>,
     stream: transcript::Stream,
+    import_source: Option<String>,
     continuing: bool,
     outbox: outbox::Outbox,
     page: Option<i64>,
@@ -169,7 +170,7 @@ impl Pane {
         self.term.is_none() && !self.is_view()
     }
     fn is_view(&self) -> bool {
-        self.view.is_some()
+        self.view.is_some() || self.import_source.is_some()
     }
     fn pending(&self) -> bool {
         self.continuing || !self.outbox.is_empty()
@@ -242,6 +243,9 @@ impl Pane {
                 }),
             )
             .child(title);
+        if self.import_source.is_some() {
+            return pane.child(view.import_progress(id, cx));
+        }
         if let Some(content) = &self.view {
             return pane.child(content.draw(id, view.online, cx));
         }
@@ -597,6 +601,14 @@ impl Preview {
         let is_view = self.panes[&id].is_view();
         self.moving = None;
         self.drag = None;
+        if cmd
+            && !m.shift
+            && !m.alt
+            && key == "p"
+            && self.panel.as_ref().is_some_and(|p| p.page == Page::Import)
+        {
+            return self.palette_key(key, cmd, w, cx);
+        }
         if let Some(action @ (ZoomIn | ZoomOut | ResetZoom | Quit)) = binding {
             self.run_action(action, w, cx);
             return true;

@@ -8,7 +8,6 @@ mod panel;
 pub(super) const STATUS: usize = usize::MAX - 9;
 pub(super) const PREVIEW: usize = usize::MAX - 10;
 pub(super) const CONTINUE: usize = usize::MAX - 11;
-const MESSAGE: &str = "Moved to Ply, continue.";
 
 #[derive(Deserialize)]
 struct Source {
@@ -50,6 +49,7 @@ struct Session {
 }
 #[derive(Deserialize)]
 struct Moved {
+    id: Option<String>,
     message: Option<String>,
     #[serde(default)]
     cwd: String,
@@ -76,9 +76,9 @@ pub(super) struct Imports {
     error: Option<String>,
     live: bool,
     excluded: BTreeSet<String>,
-    selected: BTreeSet<String>,
+    selected: Vec<String>,
     current_pane: bool,
-    destination: Option<usize>,
+    moving: bool,
     visible: Vec<usize>,
     scroll: UniformListScrollHandle,
     source_scroll: ScrollHandle,
@@ -86,7 +86,6 @@ pub(super) struct Imports {
     focus: Option<usize>,
     sending: VecDeque<(usize, String)>,
     accepted: Vec<String>,
-    grouped: bool,
     history: bool,
     opened: bool,
 }
@@ -96,7 +95,7 @@ impl Imports {
         self.status.scanning || self.status.busy || !self.sending.is_empty()
     }
     fn editable(&self) -> bool {
-        !self.busy() && self.request.is_none() && self.error.is_none()
+        !self.busy() && self.request.is_none() && self.accepted.is_empty() && self.error.is_none()
     }
     fn sources(&self) -> impl Iterator<Item = &Source> {
         self.status
@@ -105,10 +104,12 @@ impl Imports {
             .filter(|s| !self.excluded.contains(&s.id))
     }
     fn sessions(&self) -> impl Iterator<Item = &Session> {
-        self.status
-            .sessions
+        self.selected
             .iter()
-            .filter(|s| self.selected.contains(&s.id))
+            .filter_map(|id| self.status.sessions.iter().find(|s| &s.id == id))
+    }
+    fn can_switch(&self) -> bool {
+        !self.selected.is_empty() && !self.busy() && !self.moving && self.error.is_none()
     }
     fn toggle_all(&mut self) {
         if !self.editable() {
@@ -125,20 +126,24 @@ impl Imports {
         if !self.editable() {
             return;
         }
-        let (set, id) = if self.live {
+        if self.live {
             let row = &self.status.sessions[index];
             if row.blocked.is_some() {
                 return;
             }
-            (&mut self.selected, &row.id)
+            if let Some(pos) = self.selected.iter().position(|id| id == &row.id) {
+                self.selected.remove(pos);
+                if self.selected.is_empty() {
+                    self.current_pane = false;
+                }
+            } else {
+                self.selected.push(row.id.clone());
+            }
         } else {
-            (&mut self.excluded, &self.status.sources[index].id)
-        };
-        if !set.remove(id) {
-            set.insert(id.clone());
-        }
-        if self.live {
-            self.current_pane = false;
+            let id = &self.status.sources[index].id;
+            if !self.excluded.remove(id) {
+                self.excluded.insert(id.clone());
+            }
         }
     }
 }
@@ -152,6 +157,19 @@ fn grid(ids: &[usize]) -> Layout {
     Layout::grid(ids, (ids.len() as f32).sqrt().ceil() as usize)
 }
 
+fn replace_with_grid(tree: &mut Layout, target: usize, ids: &[usize]) -> bool {
+    match tree {
+        Layout::Pane(id) if *id == target => {
+            *tree = grid(ids);
+            true
+        }
+        Layout::Pane(_) => false,
+        Layout::Split { first, second, .. } => {
+            replace_with_grid(first, target, ids) || replace_with_grid(second, target, ids)
+        }
+    }
+}
+
 impl Preview {
     fn importing(&self) -> bool {
         self.panel.as_ref().is_some_and(|p| p.page == Page::Import)
@@ -161,12 +179,15 @@ impl Preview {
             return None;
         }
         let i = &self.imports;
-        if !i.opened && !i.grouped && (i.status.scanning || !i.busy()) {
+        if !i.opened && (i.status.scanning || !i.busy()) {
             return None;
         }
         if i.error.is_some() || !i.status.errors.is_empty() {
             Some("Import · Review")
-        } else if i.busy() || matches!(i.request, Some("move" | "history" | "ack")) {
+        } else if i.busy()
+            || !i.accepted.is_empty()
+            || matches!(i.request, Some("move" | "history"))
+        {
             Some("Importing…")
         } else {
             None
@@ -181,9 +202,7 @@ impl Preview {
         if !self.imports.accepted.is_empty() {
             return;
         }
-        if !self.imports.grouped {
-            self.imports.error = None;
-        }
+        self.imports.error = None;
         self.import_request("status");
     }
     pub(super) fn poll_import(&mut self) {
@@ -192,6 +211,7 @@ impl Preview {
             && self.workspace.loaded
             && i.error.is_none()
             && (i.busy()
+                || i.moving
                 || (self.importing()
                     && i.checked
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))))
@@ -204,45 +224,76 @@ impl Preview {
             self.import_request("ack");
         }
     }
-    fn import_request(&mut self, action: &'static str) {
+    fn import_request(&mut self, action: &'static str) -> bool {
         let i = &mut self.imports;
         if i.request.is_some()
             || !i.sending.is_empty()
             || (action != "ack" && !i.accepted.is_empty())
         {
-            return;
+            return false;
         }
         let mut q = json!({"op":"import","action":action});
         match action {
-            "move" if i.editable() && !i.selected.is_empty() => {
-                q["ids"] = i.sessions().map(|s| Value::from(s.id.as_str())).collect();
-            }
+            "move" if i.editable() && !i.selected.is_empty() => q["ids"] = json!(i.selected),
             "history" if i.editable() && i.sources().next().is_some() => {
                 q["sources"] = i.sources().map(|s| Value::from(s.id.as_str())).collect();
             }
-            "history" | "move" => return,
-            "scan" if i.busy() => return,
+            "history" | "move" => return false,
+            "scan" if i.busy() => return false,
             "ack" => q["ids"] = json!(i.accepted),
             _ => (),
         }
-        if self.tx.send((STATUS, q)).is_ok() {
-            if matches!(action, "scan" | "history" | "move") {
-                i.history = action == "history";
-                i.destination = (action == "move" && i.current_pane && i.selected.len() == 1)
-                    .then(|| self.tabs[self.current].focus);
-            }
-            i.request = Some(action);
-        } else {
+        if self.tx.send((STATUS, q)).is_err() {
             i.error = Some("Import connection closed. Restart Ply to reconnect.".into());
+            return false;
         }
+        if matches!(action, "scan" | "history" | "move") {
+            i.history = action == "history";
+            i.status.errors.clear();
+        }
+        i.request = Some(action);
+        true
+    }
+    fn submit_import(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        if !self.import_request(action) || action != "move" {
+            return;
+        }
+        self.panel = None;
+        self.apply_name(cx);
+        self.imports.moving = true;
+        let mut ids = Vec::with_capacity(self.imports.selected.len());
+        for session in self.imports.sessions() {
+            let id = self.next;
+            self.next += 1;
+            let mut pane = Pane::new(&self.settings, cx);
+            pane.import_source = Some(session.id.clone());
+            pane.title = session.title.as_str().into();
+            self.panes.insert(id, pane);
+            ids.push(id);
+        }
+        if std::mem::take(&mut self.imports.current_pane) {
+            self.place_import(&ids, cx);
+        } else {
+            let cwd = &self.imports.sessions().next().unwrap().cwd;
+            let cwd = if cwd.is_empty() {
+                &self.tabs[self.current].cwd
+            } else {
+                cwd
+            };
+            self.import_tab_grid(&ids, cwd.clone());
+            self.select(self.tabs.len() - 1);
+        }
+        self.refocus_needed = true;
     }
     fn retry_import(&mut self) {
         if self.imports.request.is_some() || !self.imports.sending.is_empty() {
             return;
         }
-        let action = if !self.imports.accepted.is_empty() {
-            "ack"
-        } else if self.imports.grouped || self.imports.error.is_some() {
+        if !self.imports.accepted.is_empty() {
+            self.imports.error = None;
+            return;
+        }
+        let action = if self.imports.error.is_some() {
             "status"
         } else if self.imports.history {
             "history"
@@ -305,12 +356,14 @@ impl Preview {
                 .iter()
                 .any(|r| &r.id == id && r.blocked.is_none())
         });
-        if !i.busy() && !i.status.moved.is_empty() && i.error.is_none() {
+        if !i.busy() {
+            let moving = std::mem::take(&mut i.moving);
             let moved = std::mem::take(&mut i.status.moved);
-            self.open_moved(moved, cx);
-        } else if !i.busy() && i.status.moved.is_empty() {
-            i.grouped = false;
-            i.destination = None;
+            if !moved.is_empty() {
+                i.opened = true;
+                self.open_moved(moved, moving, cx);
+            }
+            self.finish_import(cx);
             if was_busy && let Some(p) = self.panel.as_ref().filter(|m| m.page == Page::Sessions) {
                 let query = p.input.read(cx).value().trim();
                 let _ = self.tx.send((
@@ -321,114 +374,124 @@ impl Preview {
         }
         self.refresh_filter(cx);
     }
-    fn place_import(&mut self, target: usize, id: usize, cx: &mut Context<Self>) {
-        if id != target {
-            let original = self
-                .tabs
-                .iter()
-                .find(|t| t.tree.contains(target))
-                .unwrap()
-                .sibling("Draft", target);
-            let mut swapped = false;
-            let mut members = Vec::new();
-            for tab in &mut self.tabs {
-                members.clear();
-                tab.tree.order(&mut members);
-                swapped |= members.contains(&id);
-                tab.tree.swap(target, id);
-                if tab.focus == id {
-                    tab.focus = target;
-                }
-                if let Layout::Pane(p) = tab.tree
-                    && p != members[0]
-                    && (tab.title == self.panes[&members[0]].title
-                        || matches!(tab.title.as_ref(), "New session" | "New tab"))
-                {
-                    tab.title = self.panes[&p].title.clone();
-                }
-            }
-            if !swapped {
-                let previous = &self.panes[&target];
-                if previous.blank(cx) {
-                    self.panes.remove(&target);
-                } else {
-                    let input = previous.input.read(cx);
-                    let preserve = !previous.is_chat()
-                        || previous.pending()
-                        || !input.value().is_empty()
-                        || !input.files.is_empty();
-                    let mut tab = original;
-                    if !previous.title.is_empty() {
-                        tab.title = previous.title.clone();
-                    }
-                    self.tabs.push(tab);
-                    if !preserve {
-                        self.close_pane(target, false, cx);
-                    }
-                }
-            }
-        }
-        self.focus_existing(id);
-        self.refocus_needed = true;
-        self.imports.grouped = true;
+    fn import_tab_grid(&mut self, ids: &[usize], cwd: String) {
+        let mut tab = Tab::new("Imported", ids[0], cwd);
+        tab.tree = grid(ids);
+        self.tabs.push(tab);
     }
-    fn open_moved(&mut self, moved: Vec<Moved>, cx: &mut Context<Self>) {
-        self.apply_name(cx);
-        let cwd = if moved[0].cwd.is_empty() {
-            self.tabs[self.current].cwd.clone()
-        } else {
-            moved[0].cwd.clone()
-        };
-        let mut ids = Vec::with_capacity(moved.len());
-        let mut group = !self.imports.grouped;
-        for item in &moved {
-            let id = match self.panes.iter().find(|(_, p)| p.agent == item.agent) {
-                Some((&id, _)) => id,
-                None => {
-                    group = true;
-                    let id = self.new_pane(cx);
-                    let pane = self.panes.get_mut(&id).unwrap();
-                    pane.agent.clone_from(&item.agent);
-                    pane.title = item.title.as_str().into();
-                    id
-                }
-            };
-            ids.push(id);
-        }
-        if let Some(target) = self
-            .imports
-            .destination
-            .take()
-            .filter(|target| ids.len() == 1 && self.panes.contains_key(target))
+    fn place_import(&mut self, ids: &[usize], cx: &mut Context<Self>) {
+        let tab = &mut self.tabs[self.current];
+        let target = tab.focus;
+        let previous = &self.panes[&target];
+        if matches!(tab.tree, Layout::Pane(_))
+            && (tab.title == previous.title
+                || matches!(tab.title.as_ref(), "New session" | "New tab"))
         {
-            self.place_import(target, ids[0], cx);
-            self.imports.current_pane = false;
-        } else if group {
-            // Reparent only the chosen agents, retaining their unsent drafts and scroll state.
-            let mut members = Vec::new();
-            for index in (0..self.tabs.len()).rev() {
-                members.clear();
-                self.tabs[index].tree.order(&mut members);
-                for &id in &ids {
-                    if members.contains(&id) {
-                        self.remove_from_tab(index, id, &members);
-                        members.retain(|&other| other != id);
+            tab.title = if ids.len() == 1 {
+                self.panes[&ids[0]].title.clone()
+            } else {
+                "Imported".into()
+            };
+        }
+        replace_with_grid(&mut tab.tree, target, ids);
+        tab.focus = ids[0];
+        tab.zoom &= ids.len() == 1;
+        if previous.blank(cx) {
+            self.panes.remove(&target);
+            return;
+        }
+        let mut displaced = tab.sibling("Draft", target);
+        if !previous.agent.is_empty() || !previous.is_chat() {
+            displaced.title = previous.title.clone();
+        }
+        let input = previous.input.read(cx);
+        let preserve = !previous.is_chat()
+            || previous.pending()
+            || !input.value().is_empty()
+            || !input.files.is_empty();
+        self.tabs.push(displaced);
+        if !preserve {
+            self.close_pane(target, false, cx);
+        }
+    }
+    fn finish_import(&mut self, cx: &mut Context<Self>) {
+        let i = &mut self.imports;
+        let mut failed = Vec::new();
+        for (&id, pane) in &self.panes {
+            let Some(source) = &pane.import_source else {
+                continue;
+            };
+            i.opened = true;
+            // A committed root awaiting archive has left the catalog but isn't ready to continue.
+            if !i.status.errors.is_empty() && !i.status.sessions.iter().any(|s| &s.id == source) {
+                continue;
+            }
+            failed.push(id);
+        }
+        let focused = failed.contains(&self.tabs[self.current].focus);
+        for id in failed {
+            self.close_pane(id, false, cx);
+        }
+        if focused {
+            if self.panel.is_none() {
+                self.imports.live = true;
+                self.show(Page::Import, cx);
+            }
+            self.refocus_needed = true;
+        }
+    }
+    fn open_moved(&mut self, moved: Vec<Moved>, moving: bool, cx: &mut Context<Self>) {
+        let mut recovered = Vec::new();
+        let mut cwd = None;
+        for item in moved {
+            let target = item.id.as_ref().and_then(|source| {
+                self.panes
+                    .iter()
+                    .find_map(|(&id, p)| (p.import_source.as_ref() == Some(source)).then_some(id))
+            });
+            let existing = self
+                .panes
+                .iter()
+                .find_map(|(&id, p)| (p.agent == item.agent).then_some(id));
+            let id = if let Some(id) = existing {
+                if let Some(target) = target {
+                    let active = &self.tabs[self.current];
+                    if active.focus != id
+                        && (active.tree.contains(target) || !active.tree.contains(id))
+                    {
+                        for tab in &mut self.tabs {
+                            tab.tree.swap(target, id);
+                            if tab.focus == target {
+                                tab.focus = id;
+                            } else if tab.focus == id {
+                                tab.focus = target;
+                            }
+                        }
+                    }
+                    self.close_pane(target, false, cx);
+                    if self.tabs[self.current].focus == id {
+                        self.refocus_needed = true;
                     }
                 }
-            }
-            let mut tab = Tab::new("Imported", ids[0], cwd);
-            tab.tree = grid(&ids);
-            self.tabs.push(tab);
-            self.select(self.tabs.len() - 1);
-            self.imports.grouped = true;
-            self.refocus_needed = true;
-        }
-        if self.importing() && self.imports.status.errors.is_empty() {
-            self.panel = None;
-            self.refocus_needed = true;
-        }
-        for (item, id) in moved.into_iter().zip(ids) {
+                id
+            } else if let Some(id) = target {
+                id
+            } else if moving {
+                self.imports.error = Some(format!(
+                    "The destination for {} closed. Retry to reopen it.",
+                    item.title
+                ));
+                continue;
+            } else {
+                let id = self.new_pane(cx);
+                recovered.push(id);
+                cwd.get_or_insert(item.cwd);
+                id
+            };
             let p = self.panes.get_mut(&id).unwrap();
+            p.import_source = None;
+            p.agent = item.agent;
+            p.title = item.title.into();
             if p.pending() {
                 self.imports.error = Some(format!(
                     "{}: wait for the pending message, then retry.",
@@ -440,7 +503,7 @@ impl Preview {
                 .message
                 .as_deref()
                 .unwrap_or("Moved to Plywake, continue.");
-            let q = json!({"op":"send","key":item.key,"args":[item.agent,"--",message]});
+            let q = json!({"op":"send","key":item.key,"args":[p.agent,"--",message]});
             match remote::send(&self.tx, CONTINUE, q, &[]) {
                 Ok(()) => {
                     p.continuing = true;
@@ -448,6 +511,12 @@ impl Preview {
                 }
                 Err(error) => self.imports.error = Some(error),
             }
+        }
+        if let Some(mut cwd) = cwd {
+            if cwd.is_empty() {
+                cwd.clone_from(&self.tabs[self.current].cwd);
+            }
+            self.import_tab_grid(&recovered, cwd);
         }
         self.poll();
     }
@@ -574,8 +643,7 @@ impl Preview {
             }
             "left" | "p"
                 if i.live
-                    && i.editable()
-                    && i.selected.len() == 1
+                    && i.can_switch()
                     && (if key == "p" {
                         cmd
                     } else {
@@ -585,7 +653,7 @@ impl Preview {
                 i.current_pane = !i.current_pane;
             }
             "enter" if cmd => {
-                self.import_request(if self.imports.live { "move" } else { "history" })
+                self.submit_import(if self.imports.live { "move" } else { "history" }, cx)
             }
             "t" if cmd && (i.error.is_some() || !i.status.errors.is_empty()) => self.retry_import(),
             "1" | "2" if !i.live || cmd => i.live = key == "2",

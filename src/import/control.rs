@@ -68,49 +68,6 @@ fn selection(req: &Value, key: &str) -> Result<Vec<String>> {
 const CONTINUE: &str = "Moved to Ply, continue.";
 const LEGACY_CONTINUE: &str = "Moved to Plywake, continue.";
 
-fn paseo_id(key: &str) -> Option<&str> {
-    key.strip_prefix("move:paseo:")?
-        .split_once(':')
-        .map(|(id, _)| id)
-}
-
-const PEERS: &str = "Identify the agents actively talking to you, including any active coordinator \
-    and subagents. Verify recipients first. Tell each to stop messaging the old Paseo session \
-    and use the Ply command below for future updates, even if they stay in Paseo. \
-    Use `paseo send --behavior queue --no-wait PEER_ID 'notice'` for Paseo peers or \
-    `plywake agent send PEER_ID -- 'notice'` for Ply peers. Do not broadcast, interrupt, \
-    close sessions or change automation.";
-
-pub(crate) fn handoff(
-    db: &Connection,
-    agent: &str,
-    key: &str,
-    body: &str,
-) -> Result<Option<String>> {
-    let Some(id) = paseo_id(key) else {
-        return Ok(None);
-    };
-    if !matches!(body, CONTINUE | LEGACY_CONTINUE)
-        || !db
-            .prepare("SELECT 1 FROM import_moves WHERE agent=? AND key=? AND acked=0")?
-            .exists((agent, key))?
-    {
-        return Ok(None);
-    }
-    Ok(Some(handoff_message(agent, id)))
-}
-
-fn handoff_message(agent: &str, id: &str) -> String {
-    format!(
-        "You moved from Paseo {id} to Ply. You now own the task. Ply is asking the old \
-         session to forward follow-ups and notify active collaborators. Check its report and \
-         cover only missed contacts; do not duplicate notices or message the old session. \
-         For any gaps: {PEERS} Reply address on this host: `plywake agent send {agent} -- 'message'`. \
-         Report who was notified, any unreachable peers and routes still targeting Paseo. \
-         Continue your existing task under the same approval limits."
-    )
-}
-
 pub(crate) fn continue_children(db: &Connection, agent: &str, key: &str, body: &str) -> Result<()> {
     if !matches!(body, CONTINUE | LEGACY_CONTINUE) || !key.starts_with("move:") {
         return Ok(());
@@ -127,54 +84,8 @@ pub(crate) fn continue_children(db: &Connection, agent: &str, key: &str, body: &
         let Some(key) = row.get_ref(1)?.as_str_or_null()? else {
             continue;
         };
-        let mut data = json!({"mode":"queue","sender":null,"attachments":[]});
-        let prompt = paseo_id(key).map(|id| handoff_message(child, id));
-        if prompt.is_some() {
-            data["paseoHandoff"] = true.into();
-        }
-        crate::deliver(
-            db,
-            child,
-            prompt.as_deref().unwrap_or(CONTINUE),
-            "queue",
-            key,
-            data,
-        )?;
-    }
-    Ok(())
-}
-
-// Only the first delivery runs this, never a replayed send, ack or transcript read.
-pub(crate) fn notify_source(db: &Connection, agent: &str, seq: i64) -> Result<()> {
-    let key: Option<String> = db
-        .query_row(
-            "SELECT m.key FROM import_moves m JOIN events e ON e.key=m.key AND e.agent=m.agent
-         WHERE m.agent=? AND e.seq=? AND json_extract(e.data,'$.paseoHandoff')=1",
-            (agent, seq),
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(id) = key.as_deref().and_then(paseo_id) else {
-        return Ok(());
-    };
-    let notice = format!(
-        "Live handoff: this Paseo session {id} moved to Ply {agent}. Do not resume the task \
-         here. Forward any pending or future follow-ups to the new agent, preserving the sender \
-         and context, and redirect each sender there. {PEERS} Use this command on this host: \
-         `plywake agent send {agent} -- 'message'`. Send a brief handoff report there with \
-         contacts notified, misses and any fixed routes still pointing here. Then stay idle \
-         except to forward follow-ups."
-    );
-    if let Err(e) = paseo::notify(id, &notice) {
-        eprintln!("Paseo handoff {id} -> {agent}: {e}");
-        crate::emit(
-            db,
-            agent,
-            "user",
-            "Ply could not confirm delivery to the old Paseo session. Forwarding is unconfirmed. \
-             Tell the user, check for existing notices and redirect active collaborators yourself.",
-            None,
-        )?;
+        let data = json!({"mode":"queue","sender":null,"attachments":[]});
+        crate::deliver(db, child, CONTINUE, "queue", key, data)?;
     }
     Ok(())
 }
@@ -203,7 +114,13 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
     }
     let mut state = STATE.lock().unwrap();
     let job = match action {
-        "status" if req["recover"] != true && state.index.is_none() => "scan",
+        "status"
+            if state.index.is_none()
+                && (req["recover"] != true
+                    || db.prepare("SELECT 1 FROM import_archives")?.exists([])?) =>
+        {
+            "scan"
+        }
         "status" | "ack" => "",
         "scan" | "history" | "move" => action,
         _ => return Err("Unknown import action".into()),
@@ -293,9 +210,11 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
     if state.job != "move" {
         status["moved"] = crate::agents::rows(
             db,
-            "SELECT m.agent,a.title,a.cwd,m.key,coalesce(json_extract(r.request,'$[2][2]'),?1) AS message
+            "SELECT m.agent,a.source||':'||a.external_id AS id,a.title,a.cwd,m.key,
+                    coalesce(json_extract(r.request,'$[2][2]'),?1) AS message
              FROM import_moves m JOIN agents a ON a.id=m.agent LEFT JOIN receipts r ON r.key=m.key
-             WHERE m.acked=0 ORDER BY m.rowid",
+             WHERE m.acked=0 AND NOT EXISTS(SELECT 1 FROM import_archives WHERE root=m.agent)
+             ORDER BY m.rowid",
             [CONTINUE],
         )?;
     }
@@ -338,7 +257,17 @@ fn worker(action: &str, ids: &[String], index: Option<Arc<Index>>) -> Result<(Ar
                     .unwrap_or_default();
                 match migrate(&dest, item, children) {
                     Ok(()) => {
-                        moved += 1;
+                        let root: Option<String> = dest
+                            .db
+                            .prepare_cached(
+                                "SELECT p.root FROM agents a JOIN import_archives p ON p.agent=a.id
+                                 WHERE a.source=? AND a.external_id=? AND p.agent=p.root",
+                            )?
+                            .query_row((provider(item.source), &item.external), |r| r.get(0))
+                            .optional()?;
+                        if root.is_none_or(|root| finish_archive(&dest.db, &root, &item.title)) {
+                            moved += 1;
+                        }
                         for item in std::iter::once(item)
                             .chain(children)
                             .filter(|i| !i.imported)
@@ -368,9 +297,35 @@ fn worker(action: &str, ids: &[String], index: Option<Arc<Index>>) -> Result<(Ar
                 .retain(|row| index.items.contains_key(text(row, "id")));
             return Ok((current, format!("Moved {moved} of {} sessions", ids.len())));
         }
-        _ => "Scanned just now".into(),
+        _ => {
+            let db = crate::db()?;
+            let pending = db
+                .prepare(
+                    "SELECT p.root,a.title FROM import_archives p
+                     JOIN agents a ON a.id=p.root WHERE p.root=p.agent",
+                )?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !pending.is_empty() {
+                let _lock = import_lock()?;
+                for (root, title) in pending {
+                    finish_archive(&db, &root, &title);
+                }
+            }
+            "Scanned just now".into()
+        }
     };
     Ok((Arc::new(catalog::scan()?), message))
+}
+
+fn finish_archive(db: &Connection, root: &str, title: &str) -> bool {
+    if let Err(e) = paseo::archive_tree(db, root) {
+        error(format!(
+            "{title} was imported but could not be archived in Paseo: {e}. Rescan to retry without importing again."
+        ));
+        return false;
+    }
+    true
 }
 
 pub(super) fn stage(item: &Item) -> Result<(Connection, String)> {
@@ -497,7 +452,6 @@ struct Member<'a> {
     staged: Option<String>,
     parent: Option<usize>,
     running: bool,
-    paused: Option<String>,
     version: String,
 }
 
@@ -530,7 +484,38 @@ fn references(db: &Connection, agent: &str, item: &Item) -> Result<Vec<String>> 
     Ok(refs)
 }
 
-fn prepare<'a>(dest: &Store, item: &'a Item) -> Result<Member<'a>> {
+type Roster = HashMap<String, Value>;
+
+fn roster(root: &Item, children: &[Item]) -> Result<Roster> {
+    let owners: HashSet<_> = std::iter::once(root)
+        .chain(children)
+        .filter_map(|item| item.owner.as_ref().map(|m| m.id.as_str()))
+        .collect();
+    if owners.is_empty() {
+        return Ok(Roster::new());
+    }
+    let rows = paseo::list()?;
+    if rows
+        .iter()
+        .any(|(id, row)| owners.contains(paseo::parent(row)) && !owners.contains(id.as_str()))
+    {
+        return Err("Paseo has another subagent. Rescan before moving.".into());
+    }
+    Ok(rows)
+}
+
+fn running_in_paseo(dest: &Store, m: &Meta, roster: &Roster) -> Result<bool> {
+    let current = paseo::check_owner(&dest.db, m)?;
+    let row = roster
+        .get(&m.id)
+        .ok_or("Paseo agent unavailable. Rescan before moving.")?;
+    if current.parent != m.parent {
+        return Err("Paseo ownership changed. Rescan before moving.".into());
+    }
+    Ok(!paseo::idle(m, row)?)
+}
+
+fn prepare<'a>(dest: &Store, item: &'a Item, roster: &Roster) -> Result<Member<'a>> {
     if let Some(reason) = &item.blocked {
         return Err(reason.clone().into());
     }
@@ -595,19 +580,15 @@ fn prepare<'a>(dest: &Store, item: &'a Item) -> Result<Member<'a>> {
         }
         running = current.running;
     }
-    let paused = if let Some(m) = owner {
-        let idle = paseo::inspect(&dest.db, m)?;
-        if source == "agy" && running && idle.is_some() {
+    if let Some(m) = owner {
+        let active = running_in_paseo(dest, m, roster)?;
+        if source == "agy" && running && !active {
             return Err("Antigravity still reports activity".into());
         }
-        running = idle.is_none();
-        idle
-    } else {
-        if running && source != "agy" {
-            return Err("Pause the source first and rescan".into());
-        }
-        None
-    };
+        running = active;
+    } else if running && source != "agy" {
+        return Err("Pause the source first and rescan".into());
+    }
     if running && !item.running && !item.parent.is_empty() {
         return Err("Session started after scanning. Rescan before moving.".into());
     }
@@ -617,7 +598,6 @@ fn prepare<'a>(dest: &Store, item: &'a Item) -> Result<Member<'a>> {
         staged: None,
         parent: None,
         running,
-        paused,
         version: String::new(),
     })
 }
@@ -662,11 +642,11 @@ fn sync(dest: &Store, stage: &mut Store, member: &mut Member) -> Result<Vec<Stri
     Ok(refs)
 }
 
-fn check_idle(dest: &Store, member: &Member) -> Result<()> {
+fn check_idle(dest: &Store, member: &Member, roster: &Roster) -> Result<()> {
     if let Some(m) = &member.item.owner
-        && paseo::inspect(&dest.db, m)? != member.paused
+        && running_in_paseo(dest, m, roster)?
     {
-        return Err("Paseo activity changed during final sync".into());
+        return Err("Paseo resumed work. Pause the session and rescan.".into());
     }
     if signature(&member.item)? != member.version {
         return Err("Source changed during final sync. Rescan and retry.".into());
@@ -678,8 +658,16 @@ fn migrate(dest: &Store, root: &Item, children: &[Item]) -> Result<()> {
     let mut scratch = Store::scratch()?;
     let mut members: Vec<Member> = Vec::with_capacity(children.len() + 1);
     let mut aliases = HashMap::new();
+    let total = children.len() + 1;
+    progress(format!("Checking {total} sessions · {}", root.title));
+    let initial = roster(root, children)?;
     for item in std::iter::once(root).chain(children) {
-        let mut member = prepare(dest, item)?;
+        progress(format!(
+            "Reading {} of {total} · {}",
+            members.len() + 1,
+            item.title
+        ));
+        let mut member = prepare(dest, item, &initial)?;
         if members.is_empty() != item.parent.is_empty() {
             return Err("Invalid session tree. Rescan before moving.".into());
         }
@@ -729,9 +717,11 @@ fn migrate(dest: &Store, root: &Item, children: &[Item]) -> Result<()> {
     if !catalog::task_leases(children.iter())?.is_empty() {
         return Err("An OMP task has a writer. Pause it and rescan.".into());
     }
-    if members.iter().any(|m| m.running) {
+    if members.iter().any(|m| m.running) && members.iter().any(|m| !m.running) {
+        progress(format!("Checking {total} sessions before pausing"));
+        let before = roster(root, children)?;
         for member in members.iter().filter(|m| !m.running) {
-            check_idle(dest, member)?;
+            check_idle(dest, member, &before)?;
         }
     }
     space()?;
@@ -739,29 +729,33 @@ fn migrate(dest: &Store, root: &Item, children: &[Item]) -> Result<()> {
     let result = (|| -> Result<()> {
         for (index, member) in members.iter_mut().enumerate().filter(|(_, m)| m.running) {
             let item = &member.item;
+            progress(format!("Pausing · {}", item.title));
             if let Some(m) = &item.owner {
-                member.paused = Some(match paseo::inspect(&dest.db, m)? {
-                    Some(stamp) => {
-                        member.running = false;
-                        stamp
-                    }
-                    None => {
-                        pausing = true;
-                        paseo::stop(&dest.db, m)?
-                    }
-                });
+                if paseo::inspect(&dest.db, m)? {
+                    member.running = false;
+                } else {
+                    pausing = true;
+                    paseo::stop(&dest.db, m)?;
+                }
             } else {
                 pausing = true;
                 member.running = agy::pause(&item.path, &item.external)?;
             }
+            progress(format!("Syncing · {}", item.title));
             let refs = sync(dest, &mut scratch, member)?;
             if refs.iter().any(|r| aliases.get(r) != Some(&index)) {
                 return Err("Session references changed while pausing".into());
             }
         }
+        progress(format!("Verifying {total} sessions"));
+        let final_state = roster(root, children)?;
         for member in &members {
-            check_idle(dest, member)?;
+            check_idle(dest, member, &final_state)?;
         }
+        progress(format!(
+            "Saving {} events · {total} sessions",
+            scratch.report.events
+        ));
         publish_with(&mut scratch.db, |tx| publish_tree(tx, &members))?;
         Ok(())
     })();
@@ -775,6 +769,7 @@ fn migrate(dest: &Store, root: &Item, children: &[Item]) -> Result<()> {
 
 fn publish_tree(tx: &Connection, members: &[Member]) -> Result<u64> {
     let mut events = 0;
+    let retiring = members.iter().any(|m| m.item.owner.is_some());
     for member in members {
         let agent = member.agent();
         if let Some(staged) = &member.staged {
@@ -784,11 +779,16 @@ fn publish_tree(tx: &Connection, members: &[Member]) -> Result<u64> {
         }
         if let Some(parent) = member.parent {
             let linked = tx.execute(
-                "UPDATE ply.agents SET parent=?1,creator=?1 WHERE id=?2
+                "UPDATE ply.agents SET parent=?1,creator=?1,state=?4 WHERE id=?2
                  AND ((parent IS NULL AND creator IS NULL) OR (parent=?1 AND creator=?1))
                  AND EXISTS(SELECT 1 FROM ply.import_parents p JOIN ply.import_refs r ON r.ref=p.ref
                      WHERE p.agent=?2 AND p.ref=?3 AND r.agent=?1)",
-                params![members[parent].agent(), agent, member.item.parent],
+                params![
+                    members[parent].agent(),
+                    agent,
+                    member.item.parent,
+                    if member.running { "idle" } else { "killed" }
+                ],
             )?;
             if linked != 1 {
                 return Err("Could not verify the imported session parent".into());
@@ -801,6 +801,23 @@ fn publish_tree(tx: &Connection, members: &[Member]) -> Result<u64> {
             }
         }
         claim(tx, agent, &member.item)?;
+        if retiring {
+            let source = member
+                .item
+                .owner
+                .as_ref()
+                .map(|m| paseo::archive_source(m, &member.item, &member.version));
+            tx.prepare_cached(
+                "INSERT INTO ply.import_archives(root,agent,depth,source)
+                 VALUES(?1,?2,coalesce((SELECT depth+1 FROM ply.import_archives WHERE agent=?3),0),?4)",
+            )?
+            .execute(params![
+                members[0].agent(),
+                agent,
+                member.parent.map(|p| members[p].agent()),
+                source
+            ])?;
+        }
     }
     for member in members {
         if signature(&member.item)? != member.version {
@@ -910,26 +927,14 @@ fn claim(tx: &Connection, agent: &str, item: &Item) -> Result<()> {
                 [agent],
             )?;
         }
-        // The Paseo relay still writes to the original Antigravity conversation.
-        if item.owner.is_none() {
-            tx.execute(
-                "INSERT INTO ply.events(agent,kind,body,time,data)
-                 SELECT id,'session',external_id,?2,json_object('profile',?3,'imported',json('true'))
-                 FROM ply.agents WHERE id=?1 AND (model='neon' OR model='agy2/gemini-4-neon')",
-                params![agent, crate::now(), profile],
-            )?;
-        }
+        tx.execute(
+            "INSERT INTO ply.events(agent,kind,body,time,data)
+             SELECT id,'session',external_id,?2,json_object('profile',?3,'imported',json('true'))
+             FROM ply.agents WHERE id=?1 AND (model='neon' OR model='agy2/gemini-4-neon')",
+            params![agent, crate::now(), profile],
+        )?;
     }
-    let key = match &item.owner {
-        Some(owner) => {
-            let id = owner.id.as_str();
-            let safe = id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-            format!("move:paseo:{}:{}", if safe { id } else { "" }, crate::id())
-        }
-        None => format!("move:{}", crate::id()),
-    };
+    let key = format!("move:{}", crate::id());
     tx.execute(
         "INSERT INTO ply.import_moves(agent,key,acked) VALUES(?,?,?)",
         params![agent, key, !item.parent.is_empty()],

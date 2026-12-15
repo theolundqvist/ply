@@ -349,19 +349,8 @@ fn send(
         }
         attachments.push(snapshot(&path, mime)?);
     }
-    let mut data = json!({"mode":mode,"sender":caller,"attachments":attachments});
-    let handoff = crate::import::handoff(c, target, key, text)?;
-    if handoff.is_some() {
-        data["paseoHandoff"] = true.into();
-    }
-    let seq = deliver(
-        c,
-        target,
-        handoff.as_deref().unwrap_or(text),
-        mode,
-        key,
-        data,
-    )?;
+    let data = json!({"mode":mode,"sender":caller,"attachments":attachments});
+    let seq = deliver(c, target, text, mode, key, data)?;
     crate::import::continue_children(c, target, key, text)?;
     Ok(json!({"id":target,"seq":seq,"key":key,"accepted":true}))
 }

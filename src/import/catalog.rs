@@ -178,16 +178,20 @@ pub(super) fn scan() -> Result<Index> {
         .map(|m| (m.id.as_str(), m.parent.as_str()))
         .collect();
     for (id, row) in std::mem::take(&mut scan.statuses) {
-        if row["status"] == "running" && !scan.matched.contains(&id) {
-            let reason = format!(
-                "No matching journal for running {} session",
-                text(&row, "provider")
-            );
-            store.report.error(format!("Paseo {id}"), &reason);
+        let running = row["status"] == "running";
+        let parent = parents
+            .get(id.as_str())
+            .copied()
+            .unwrap_or_else(|| paseo::parent(&row));
+        if !scan.matched.contains(&id) && (running || !parent.is_empty()) {
+            let reason = format!("No matching journal for {} session", text(&row, "provider"));
+            if running {
+                store.report.error(format!("Paseo {id}"), &reason);
+            }
             let mut item = Item {
                 source: "paseo",
                 external: id.clone(),
-                running: true,
+                running,
                 blocked: Some(reason),
                 title: text(&row, "name").into(),
                 cwd: text(&row, "cwd").into(),
@@ -198,10 +202,6 @@ pub(super) fn scan() -> Result<Index> {
             if item.title.is_empty() {
                 item.title = format!("Paseo · {id}");
             }
-            let parent = parents
-                .get(id.as_str())
-                .copied()
-                .unwrap_or_else(|| paseo::parent(&row));
             if !parent.is_empty() {
                 item.parent = format!("paseo:{parent}");
             }

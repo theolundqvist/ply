@@ -64,4 +64,9 @@ CREATE INDEX IF NOT EXISTS import_aliases ON import_refs(agent);
 CREATE TABLE IF NOT EXISTS import_parents(agent TEXT PRIMARY KEY,ref TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS import_moves(agent TEXT PRIMARY KEY,key TEXT NOT NULL UNIQUE,acked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS import_continuations(root TEXT NOT NULL,agent TEXT NOT NULL,PRIMARY KEY(root,agent)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS import_archives(root TEXT NOT NULL,agent TEXT PRIMARY KEY,depth INTEGER NOT NULL,source TEXT);
+CREATE INDEX IF NOT EXISTS archive_tree ON import_archives(root,depth DESC);
+CREATE TRIGGER IF NOT EXISTS await_archive BEFORE INSERT ON inbox WHEN EXISTS(SELECT 1 FROM import_archives WHERE agent=new.agent) BEGIN
+ SELECT RAISE(ABORT,'Paseo archive pending. Rescan in Import to retry.');
+END;
 CREATE TABLE IF NOT EXISTS agent_panes(agent TEXT PRIMARY KEY, deadline INTEGER);

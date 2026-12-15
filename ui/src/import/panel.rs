@@ -68,7 +68,7 @@ fn action<T: Into<SharedString>>(
             d.cursor_pointer()
                 .hover(|d| d.bg(rgb(0xa6e9a9)))
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    v.import_request(action);
+                    v.submit_import(action, cx);
                     cx.notify();
                 }))
         })
@@ -159,9 +159,11 @@ fn panes(count: usize) -> Div {
 }
 
 impl Imports {
-    fn header(&self, cx: &Context<Preview>) -> Div {
-        let progress = if !self.sending.is_empty() || self.request == Some("ack") {
+    fn progress(&self) -> &str {
+        if !self.sending.is_empty() {
             "Sending continuations…"
+        } else if !self.accepted.is_empty() {
+            "Saving workspace…"
         } else if self.request == Some("move") {
             "Moving sessions…"
         } else if self.request == Some("history") {
@@ -170,20 +172,21 @@ impl Imports {
             || self.status.scanning && self.status.progress.is_empty()
         {
             "Scanning…"
-        } else if self.checked.is_none() || self.request.is_some() && self.status.sources.is_empty()
-        {
+        } else if self.checked.is_none() {
             "Checking sources…"
         } else if self.status.progress.is_empty() {
             "Ready"
         } else {
             self.status.progress.as_str()
-        };
+        }
+    }
+    fn header(&self, cx: &Context<Preview>) -> Div {
         let title = row()
             .h(unit(54.))
             .gap(unit(14.))
             .child(bold("Import").text_size(unit(19.)))
             .child(
-                small(progress.to_owned(), DIM)
+                small(self.progress().to_owned(), DIM)
                     .flex_1()
                     .min_w_0()
                     .truncate()
@@ -491,23 +494,32 @@ impl Imports {
             .rsplit('/')
             .next()
             .unwrap_or_default();
-        let mut text = col().flex_1().child(
+        let mut text = col().flex_1().overflow_hidden().child(
             inline()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .gap(unit(8.))
-                .child(label(s.title.clone(), PAPER).truncate())
+                .child(
+                    label(s.title.clone(), PAPER)
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .truncate(),
+                )
                 .when(s.subagents > 0, |d| {
                     let suffix = if s.subagents == 1 { "" } else { "s" };
-                    d.child(small(format!("+{} subagent{suffix}", s.subagents), SOFT).flex_none())
+                    d.child(small(format!("+{} subagent{suffix}", s.subagents), SOFT))
                 }),
         );
         if let Some(reason) = &s.blocked {
-            text = text.child(small(reason.clone(), GOLD).truncate());
+            text = text.child(small(reason.clone(), GOLD).w_full().truncate());
         } else if compact {
             text = text.child(
                 small(
                     format!("{project}   ·   {}   ·   {}", s.source, s.model),
                     SOFT,
                 )
+                .w_full()
                 .truncate(),
             );
         }
@@ -584,18 +596,17 @@ impl Imports {
     }
     fn footer(&self, width: f32, cx: &Context<Preview>) -> Div {
         let n = self.selected.len();
-        let running: usize = self
-            .sessions()
-            .map(|s| s.running_agents.unwrap_or(usize::from(s.running)))
-            .sum();
-        let children: usize = self.sessions().map(|s| s.subagents).sum();
-        let plural = if n == 1 { "" } else { "s" };
-        let title = if n == 0 {
-            "Select sessions to move".into()
+        let mut running = 0;
+        let mut children = 0;
+        let mut paseo = false;
+        for s in self.sessions() {
+            running += s.running_agents.unwrap_or(usize::from(s.running));
+            children += s.subagents;
+            paseo |= s.paseo_handoff;
+        }
+        let destination = if n == 0 {
+            inline().child(bold("Select sessions to move"))
         } else {
-            format!("1 new tab  ·  {n} pane{plural}")
-        };
-        let destination = if n == 1 {
             inline()
                 .gap(unit(4.))
                 .children(
@@ -607,7 +618,7 @@ impl Imports {
                             .px(unit(9.))
                             .rounded(unit(5.))
                             .bg(rgb(if active { 0x304536 } else { 0x323232 }))
-                            .when(self.editable(), |d| {
+                            .when(self.can_switch(), |d| {
                                 d.cursor_pointer().hover(|d| d.bg(rgb(0x424242))).on_click(
                                     cx.listener(move |v, _, _, cx| {
                                         v.imports.current_pane = current;
@@ -620,85 +631,67 @@ impl Imports {
                 .child(
                     small(
                         if cfg!(target_os = "macos") {
-                            "⌘P Switch"
+                            "⌘P"
                         } else {
-                            "Ctrl+P Switch"
+                            "Ctrl+P"
                         },
                         DIM,
                     )
                     .ml(unit(5.)),
                 )
-        } else {
-            inline().child(bold(title))
         };
-        let body = if n == 0 {
-            "↑↓ Navigate    ↵ Select    → Preview".into()
-        } else if children > 0 {
+        let mut summary = if n == 0 {
+            "↑↓ Navigate    ↵ Select    → Preview".to_owned()
+        } else {
+            format!("{n} pane{}", if n == 1 { "" } else { "s" })
+        };
+        if running > 0 {
+            summary.push_str(&format!("  ·  {running} running"));
+        }
+        if children > 0 {
             let suffix = if children == 1 { "" } else { "s" };
-            let pause = if running > 0 {
-                format!("Pause {running} running  ·  ")
-            } else {
-                String::new()
-            };
-            format!("{pause}Include {children} subagent{suffix} without extra panes")
-        } else if width < 700. {
-            format!("Pause {running} running  ·  Final sync for {n} selected")
-        } else if running == 0 {
-            format!("Sync {n} session{plural} one last time before opening.")
-        } else {
-            format!(
-                "Pause {running} running session{}, then sync {} one last time before opening.",
-                if running == 1 { "" } else { "s" },
-                if n == 1 {
-                    "it".into()
-                } else {
-                    format!("all {n}")
-                }
-            )
-        };
+            summary.push_str(&format!("  ·  {children} subagent{suffix}"));
+        }
         let button = action(
-            if n > 0 {
-                format!("Move {n} session{plural}  ⌘↵")
+            if n == 0 {
+                "Move  ⌘↵".into()
+            } else if width < 610. {
+                format!("Move {n}  ⌘↵")
             } else {
-                "Move sessions  ⌘↵".into()
+                format!("Move {n} session{}  ⌘↵", if n == 1 { "" } else { "s" })
             },
             "move",
             self.editable() && n > 0,
             cx,
         );
-        let message = if self.sessions().any(|s| s.paseo_handoff) {
-            small(
-                "Ask Paseo to forward replies and redirect active agents.",
-                FG,
-            )
-        } else {
-            inline()
-                .gap(unit(6.))
-                .when(width >= 560., |d| d.child(small("Send to each pane:", DIM)))
-                .child(small(format!("“{MESSAGE}”"), FG))
-        };
-        if width < 560. {
+        let summary = small(summary, TEXT)
+            .id("import-summary")
+            .w_full()
+            .truncate()
+            .when(paseo, |d| {
+                d.tooltip(|_, cx| {
+                    cx.new(|_| Tip("Moving archives the original sessions in Paseo.".into()))
+                        .into()
+                })
+            });
+        if width < 760. {
             return col()
-                .h(unit(102.))
+                .h(unit(76.))
                 .justify_center()
                 .gap(unit(4.))
                 .child(row().child(destination).child(space()).child(button))
-                .child(small(body, TEXT))
-                .child(message);
+                .child(summary);
         }
         row()
-            .h(unit(102.))
+            .h(unit(76.))
             .gap(unit(17.))
-            .when(width >= 780. && (1..=16).contains(&n), |d| {
-                d.child(panes(n))
-            })
+            .when((2..=16).contains(&n), |d| d.child(panes(n)))
             .child(
                 col()
-                    .gap(unit(2.))
                     .flex_1()
+                    .gap(unit(5.))
                     .child(destination)
-                    .child(label(body, TEXT).text_size(unit(14.)).truncate())
-                    .child(message),
+                    .child(summary),
             )
             .child(button)
     }
@@ -784,6 +777,80 @@ impl Imports {
 }
 
 impl Preview {
+    pub(crate) fn import_progress(&self, id: usize, cx: &Context<Self>) -> Div {
+        let i = &self.imports;
+        let body = col()
+            .flex_1()
+            .min_h_0()
+            .p(unit(14.))
+            .gap(unit(10.))
+            .items_center()
+            .justify_center()
+            .text_center()
+            .text_size(unit(14.))
+            .line_height(unit(20.))
+            .text_color(rgb(TEXT))
+            .overflow_hidden();
+        let error = if i.status.busy || i.moving {
+            i.error.as_ref()
+        } else {
+            i.error.as_ref().or(i.status.errors.first())
+        };
+        if let Some(error) = error {
+            return body
+                .child(bold("Import needs attention"))
+                .child(
+                    div()
+                        .w_full()
+                        .max_h(relative(0.5))
+                        .overflow_hidden()
+                        .text_color(rgb(GOLD))
+                        .child(error.clone()),
+                )
+                .child(
+                    quiet("Retry")
+                        .id(("retry-import", id))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(RULE)))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.retry_import();
+                            cx.notify();
+                        })),
+                );
+        }
+        let spinner = div().size(unit(24.)).flex_none().with_animation(
+            ("import-spinner", id),
+            Animation::new(Duration::from_millis(950)).repeat(),
+            |d, phase| {
+                d.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, w, _| {
+                            let r = f32::from(bounds.size.width) / 2.;
+                            let center = bounds.origin + point(px(r), px(r));
+                            let mut arc = PathBuilder::stroke(px(r * 0.18));
+                            let at = |j| {
+                                let a = std::f32::consts::TAU * (phase + j as f32 / 32.);
+                                center + point(px(r * 0.88 * a.cos()), px(r * 0.88 * a.sin()))
+                            };
+                            arc.move_to(at(0));
+                            for j in 1..=24 {
+                                arc.line_to(at(j));
+                            }
+                            w.paint_path(arc.build().unwrap(), rgb(ACCENT));
+                        },
+                    )
+                    .size_full(),
+                )
+            },
+        );
+        body.child(spinner)
+            .child(div().w_full().max_w(unit(540.)).child(if self.online {
+                i.progress().to_owned()
+            } else {
+                "Reconnecting…".into()
+            }))
+    }
     fn read_session(&self, reading: &Reading, height: f32, cx: &mut Context<Self>) -> Div {
         let back = quiet("←  Back")
             .id("import-back")

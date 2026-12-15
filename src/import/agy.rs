@@ -306,16 +306,12 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
             },
         )?;
     }
-    let mut acp = match Acp::start(home, &root, shared) {
-        Ok(a) => Some(a),
-        Err(e) => {
-            store.report.error(root.display(), e);
-            None
-        }
-    };
+    let profile = (root.clone(), shared);
     if !single
-        && let Some(client) = &mut acp
-        && let Err(e) = client.list(&store.db, &mut items, discover)
+        && let Err(e) = store
+            .readers
+            .client(home, &profile)
+            .and_then(|client| client.list(&store.db, &mut items, discover))
     {
         store.report.error(root.display(), e);
     }
@@ -370,7 +366,8 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
         }
         let mut replay = Replay::default();
         if item.steps != Some(0) {
-            let load = if let Some(client) = &mut acp {
+            let load = {
+                let client = store.readers.client(home, &profile)?;
                 let cwd = if Path::new(&item.cwd).is_dir() {
                     Path::new(&item.cwd)
                 } else {
@@ -378,13 +375,23 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
                 };
                 let tx = store.db.unchecked_transaction()?;
                 tx.execute("DELETE FROM replay", [])?;
-                let result = client.load(&id, cwd, |update| replay.update(&tx, update));
+                let result = client.load(&id, cwd, |update| {
+                    let before = replay.events;
+                    replay.update(&tx, update)?;
+                    if single && replay.events != before && replay.events.is_multiple_of(250) {
+                        control::progress(format!(
+                            "Reading {} events · {}",
+                            replay.events, item.title
+                        ));
+                    }
+                    Ok(())
+                });
                 if result.is_ok() {
                     tx.commit()?;
+                } else {
+                    store.readers.0.remove(&profile);
                 }
                 result
-            } else {
-                Err("ACP unavailable".into())
             };
             match load {
                 Ok(result) if replay.events > 0 => {
@@ -605,6 +612,20 @@ impl Replay {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Readers(HashMap<(PathBuf, bool), Acp>);
+
+impl Readers {
+    fn client(&mut self, home: &Path, profile: &(PathBuf, bool)) -> Result<&mut Acp> {
+        Ok(match self.0.entry(profile.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(Acp::start(home, &profile.0, profile.1)?)
+            }
+        })
     }
 }
 

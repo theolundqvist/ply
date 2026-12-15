@@ -181,6 +181,7 @@ impl Pane {
             tool_view: Default::default(),
             blocks: vec![],
             stream: Default::default(),
+            import_source: None,
             continuing: false,
             outbox: Default::default(),
             scroll: ListState::new(0, ListAlignment::Top, px(900.)),
