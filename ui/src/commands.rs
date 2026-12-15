@@ -294,14 +294,7 @@ impl Preview {
             Copy => p.last_reply.is_some(),
             Send => p.pending.is_none() && !p.input.read(cx).value().trim().is_empty(),
             Balance | Stack | Columns | Swap(_) | Zoom | Show(Panes) => split,
-            Show(MoveTab) => {
-                split
-                    || self
-                        .tabs
-                        .iter()
-                        .enumerate()
-                        .any(|(i, tab)| i != self.current && tab.directory() == t.directory())
-            }
+            Show(MoveTab) => split || self.tabs.len() > 1,
             Show(Resize) => split && !t.zoom,
             Direction(key, _) => neighbor(&self.rects, t.focus, key).is_some(),
             Close => split || self.tabs.len() > 1 || p.term.is_some(),
