@@ -494,7 +494,12 @@ impl Preview {
             Sessions => {}
             Subagents => {
                 for r in rows(&self.sessions) {
-                    if r["parent"].is_null() {
+                    if r["parent"].is_null()
+                        || menu
+                            .session_parent
+                            .as_deref()
+                            .is_some_and(|parent| r["parent"] != parent)
+                    {
                         continue;
                     }
                     let id = s(&r["id"]);
@@ -1172,6 +1177,8 @@ impl Preview {
                     } else if menu.input.read(cx).value().is_empty() {
                         if page == Mcp {
                             "No MCP servers".into()
+                        } else if page == Subagents {
+                            "None".into()
                         } else {
                             format!("No {}", page.title().to_lowercase())
                         }

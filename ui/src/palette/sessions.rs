@@ -15,11 +15,23 @@ pub(crate) fn session_request(input: &str, after: Value, parent: Option<&str>) -
     json!({"op":"sessions", "query":query(input), "limit":100, "after":after,"parent":parent})
 }
 
+// Older daemons omit the parent field and return top-level sessions even
+// for a scoped request. Never display those rows as children.
+fn needs_directory(parent: Option<&str>, data: &Value) -> bool {
+    parent.is_some() && data.get("parent").is_none()
+}
+
 impl Preview {
     pub(crate) fn session_reply(&mut self, data: &mut Value, cx: &App) {
-        let Some(menu) = self.panel.as_ref().filter(|m| m.page == Sessions) else {
+        let Some(menu) = self.panel.as_mut().filter(|m| m.page == Sessions) else {
             return;
         };
+        if needs_directory(menu.session_parent.as_deref(), data) {
+            menu.page = Subagents;
+            menu.search = None;
+            self.poll();
+            return;
+        }
         if data["parent"].as_str() != menu.session_parent.as_deref()
             || data["query"] != query(menu.input.read(cx).value())
         {
@@ -64,7 +76,7 @@ impl Preview {
                 {
                     "Searching…"
                 } else if q.is_empty() && menu.session_parent.is_some() {
-                    "No subagents in this session"
+                    "None"
                 } else if q.is_empty() {
                     "No sessions"
                 } else {
@@ -192,7 +204,20 @@ fn highlight(value: String, needle: &str) -> StyledText {
 
 #[cfg(test)]
 mod tests {
-    use super::{json, query, session_request};
+    use super::{json, needs_directory, query, session_request};
+
+    #[test]
+    fn only_legacy_scoped_replies_need_the_directory() {
+        let old = json!({"query":"", "rows":[{"id":"root"}]});
+        assert!(needs_directory(Some("root"), &old));
+        assert!(!needs_directory(None, &old));
+        for parent in [json!(null), json!("other"), json!("root")] {
+            assert!(!needs_directory(
+                Some("root"),
+                &json!({"parent":parent,"rows":[]})
+            ));
+        }
+    }
 
     #[test]
     fn short_queries_use_titles_and_paging_preserves_the_search() {
