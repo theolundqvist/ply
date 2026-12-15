@@ -84,16 +84,15 @@ fn judge(reply: &str) -> Option<String> {
 
 fn fallback(reply: &str) -> &'static str {
     let text = reply.to_lowercase();
-    if text.trim_end_matches(['*', ' ', '\n']).ends_with('?')
-        || [
-            "awaiting your",
-            "need your approval",
-            "waiting for your",
-            "do you authorize",
-            "ready for your approval",
-        ]
-        .iter()
-        .any(|s| text.contains(s))
+    if [
+        "awaiting your",
+        "need your approval",
+        "waiting for your",
+        "do you authorize",
+        "ready for your approval",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
     {
         "waiting_user"
     } else if [
@@ -359,7 +358,7 @@ mod tests {
     fn inference_is_outside_read_transaction_and_cannot_override_new_work() {
         let c = fixture();
         event(&c, "user", "private prompt", Value::Null);
-        event(&c, "assistant", "Which option?", Value::Null);
+        event(&c, "assistant", "I need your approval to merge.", Value::Null);
         event(&c, "end", "", json!({"state":"idle","seq":1}));
         c.execute_batch("UPDATE agents SET state='idle'").unwrap();
         let cache = Connection::open_in_memory().unwrap();
@@ -369,7 +368,7 @@ mod tests {
         let read = || observe(&c, Some(&cache), None, 1, |_| None).unwrap()[0].clone();
         assert_eq!(read()["state"], "waiting_user");
         let v = observe(&c, Some(&cache), None, 1, |text| {
-            assert_eq!(text, "Which option?");
+            assert_eq!(text, "I need your approval to merge.");
             assert!(c.is_autocommit());
             c.execute_batch("UPDATE agents SET state='running'")
                 .unwrap();
