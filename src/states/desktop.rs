@@ -83,9 +83,12 @@ fn worker(rx: Receiver<Vec<String>>) {
                     missing = Some((key, reply));
                 }
             }
+            let notice = row["reply_seq"]
+                .as_i64()
+                .or_else(|| crate::desktop::notice(&db, &id).ok());
             labels.insert(
                 id,
-                json!({"state":row["state"],"runtime":row["runtime"],"updated":row["updated"]}),
+                json!({"notice":notice,"state":row["state"],"runtime":row["runtime"],"updated":row["updated"]}),
             );
         }
         if let Ok(mut map) = LABELS.lock() {

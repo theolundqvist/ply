@@ -105,6 +105,11 @@ impl Preview {
                             } else {
                                 Indicator::new(s(&r["state"]), "")
                             };
+                            let notice = info["notice"]
+                                .as_i64()
+                                .max(r["notice"].as_i64())
+                                .unwrap_or_default();
+                            let indicator = indicator.unread(v.workspace.reads.unread(&id, notice));
                             let state = indicator.hint();
                             let unit_name = if steps == 1 { "step" } else { "steps" };
                             let hint = format!("{state}  {steps:>5} {unit_name:<5}  {elapsed:>7}");

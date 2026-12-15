@@ -81,6 +81,7 @@ pub fn instance() -> io::Result<Option<fs::File>> {
 pub struct Sync {
     pub loaded: bool,
     pub placement: i64,
+    pub reads: indicator::Reads,
     saving: bool,
     quitting: bool,
     warned_quit: Option<std::time::Instant>,
@@ -92,6 +93,8 @@ pub struct Sync {
 struct Workspace {
     #[serde(default)]
     placement: i64,
+    #[serde(default)]
+    reads: indicator::Reads,
     tabs: Vec<(String, Layout, usize, bool)>,
     current: usize,
     panes: BTreeMap<usize, View>,
@@ -370,6 +373,7 @@ impl Preview {
             }
         }
         self.workspace.placement = snap.placement;
+        self.workspace.reads = snap.reads;
         self.panes = panes;
         self.tabs = tabs;
         self.select(current);
@@ -492,6 +496,7 @@ impl Preview {
         let placement = self.workspace.placement;
         let state = serde_json::to_string(&Workspace {
             placement,
+            reads: self.workspace.reads.clone(),
             tabs: self
                 .tabs
                 .iter()
@@ -557,6 +562,11 @@ impl Preview {
                     return;
                 }
                 self.workspace.last = s.into();
+            } else if let Some(s) = reply["ok"].as_str()
+                && let Ok(snap) = serde_json::from_str::<Workspace>(s)
+            {
+                // Read receipts are independent of the reopen-tabs preference.
+                self.workspace.reads = snap.reads;
             }
             self.workspace.loaded = true;
             self.error = None;

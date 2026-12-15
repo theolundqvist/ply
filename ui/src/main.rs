@@ -160,6 +160,7 @@ impl Pane {
         active: bool,
         window: &Window,
         details: Div,
+        unread: bool,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         let ink = if active {
@@ -187,7 +188,7 @@ impl Pane {
                 cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
             )
             .when(!self.agent.is_empty(), |d| {
-                d.child(self.indicator.dot(("pane-state", id)))
+                d.child(self.indicator.unread(unread).dot(("pane-state", id)))
             })
             .child(
                 div()
@@ -970,6 +971,25 @@ impl Render for Preview {
             );
         for &(id, r) in &self.rects {
             let pane = &self.panes[&id];
+            let notice = self.indicators[&pane.agent]["notice"]
+                .as_i64()
+                .unwrap_or_default();
+            if tab.focus == id
+                && window.is_window_active()
+                && self.panel.is_none()
+                && self.viewer.is_none()
+                && pane.term.is_none()
+                && pane.at_bottom()
+                && pane.history.loading.is_none()
+                && pane.smooth.is_none()
+            {
+                // Use rendered content, not the server head: it can be ahead of
+                // this pane when replaying a backlog or fetching older pages.
+                self.workspace
+                    .reads
+                    .mark(&pane.agent, pane.history.result_seq);
+            }
+            let unread = self.workspace.reads.unread(&pane.agent, notice);
             if pane.term.is_none()
                 && !pane.restore_anchor(window)
                 && pane.smooth.is_none()
@@ -1003,6 +1023,7 @@ impl Render for Preview {
                     id == tab.focus,
                     window,
                     self.details(id, r.size()[0] / self.settings.scale(), cx),
+                    unread,
                     cx,
                 ));
             }

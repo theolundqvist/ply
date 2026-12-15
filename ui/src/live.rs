@@ -296,7 +296,7 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                json!({"op":"desktop","indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
+                json!({"op":"desktop","read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
             ))
             .is_ok();
     }
@@ -430,6 +430,9 @@ impl Preview {
                     }
                     self.poll();
                     return;
+                }
+                if self.workspace.reads.baseline.is_none() {
+                    self.workspace.reads.baseline = data["read_baseline"].as_i64();
                 }
                 self.indicators = data["indicators"].take();
                 let first = self.initial;

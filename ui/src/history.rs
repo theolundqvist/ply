@@ -23,6 +23,7 @@ pub(super) struct History {
     pub older: bool,
     pub newer: bool,
     pub polled: i64,
+    pub result_seq: i64,
     pub loading: Option<Task<()>>,
     pub error: Option<(String, Fetch)>,
     pub restore: Option<Anchor>,
@@ -216,6 +217,12 @@ impl Pane {
                         }
                         self.stream.clear();
                         self.stream.working = work;
+                    }
+                    if !work && !matches!(body.trim(), "" | "NO_REPLY") {
+                        self.history.result_seq = self
+                            .history
+                            .result_seq
+                            .max(e["seq"].as_i64().unwrap_or_default());
                     }
                     if !body.trim().is_empty() {
                         let mut block = Block::new(kind, body);

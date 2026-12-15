@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct Indicator {
     label: &'static str,
     color: u32,
+    unread: bool,
 }
 
 impl Indicator {
@@ -18,10 +19,27 @@ impl Indicator {
             ("running", _) | (_, "working") => ("Working", 0x64b5ff),
             _ => ("Done", 0x9299a4),
         };
-        Self { label, color }
+        Self {
+            label,
+            color,
+            unread: false,
+        }
+    }
+
+    pub fn unread(mut self, unread: bool) -> Self {
+        self.unread = unread;
+        if unread && self.label == "Done" {
+            self.color = 0x64dc91;
+        }
+        self
     }
 
     pub fn dot(self, key: (&'static str, usize)) -> impl IntoElement + use<> {
+        let tooltip: SharedString = if self.unread {
+            format!("{} · Unread", self.label).into()
+        } else {
+            self.label.into()
+        };
         div()
             .id(key)
             .flex_none()
@@ -30,12 +48,21 @@ impl Indicator {
             .justify_center()
             .w(unit(10.))
             .h(unit(18.))
-            .child(div().size(unit(8.)).rounded_full().bg(rgb(self.color)))
-            .tooltip(move |_, cx| cx.new(|_| quota::Tip(self.label.into())).into())
+            .child(
+                div()
+                    .size(unit(8.))
+                    .rounded_full()
+                    .bg(rgb(self.color))
+                    .when(self.unread && self.label != "Done", |d| {
+                        d.size(unit(10.)).border_1().border_color(rgb(0xfafafa))
+                    }),
+            )
+            .tooltip(move |_, cx| cx.new(|_| quota::Tip(tooltip.clone())).into())
     }
 
     pub fn hint(self) -> &'static str {
         match self.label {
+            "Done" if self.unread => "Unread",
             "Done" => "",
             "Waiting on something else" => "Waiting",
             other => other,
@@ -43,9 +70,53 @@ impl Indicator {
     }
 }
 
+// One cursor per conversation, including panes that have since been closed.
+// First launch with this feature treats existing history as already read.
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct Reads {
+    pub baseline: Option<i64>,
+    seen: BTreeMap<String, i64>,
+}
+
+impl Reads {
+    pub fn unread(&self, id: &str, seq: i64) -> bool {
+        self.baseline
+            .is_some_and(|start| seq > self.seen.get(id).copied().unwrap_or(start))
+    }
+
+    pub fn mark(&mut self, id: &str, seq: i64) {
+        if self.unread(id, seq) {
+            self.seen.insert(id.into(), seq);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Indicator;
+    use super::{Indicator, Reads};
+
+    #[test]
+    fn unread_is_per_session_and_survives_reopen() {
+        let mut reads = Reads::default();
+        reads.baseline = Some(10);
+        assert!(!reads.unread("a", 10));
+        assert!(reads.unread("a", 11));
+        reads.mark("a", 11);
+        reads.mark("a", 9);
+        reads.mark("b", 20);
+        let reads: Reads = serde_json::from_str(&serde_json::to_string(&reads).unwrap()).unwrap();
+        assert!(!reads.unread("a", 11));
+        assert!(reads.unread("a", 12));
+        assert!(!reads.unread("b", 20));
+        let done = Indicator::new("idle", "done");
+        assert_eq!(done.unread(true).hint(), "Unread");
+        assert_ne!(done.unread(true).color, done.color);
+        for state in ["waiting_user", "waiting_other", "erroring", "working"] {
+            let i = Indicator::new("idle", state);
+            assert_eq!(i.unread(true).color, i.color);
+        }
+    }
+
     #[test]
     fn distinct_states_and_old_daemon_fallback() {
         let colors = [

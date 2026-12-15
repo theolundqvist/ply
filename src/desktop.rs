@@ -35,6 +35,25 @@ fn inline_small_media(item: &mut Value, budget: &mut usize) {
     }
 }
 
+// Only native turn results can be unread. Look past silent completions and
+// interrupted turns without scanning tool output or imported history.
+pub(crate) fn notice(db: &Connection, agent: &str) -> Result<i64> {
+    Ok(db
+        .prepare_cached(
+            "SELECT coalesce((SELECT CASE WHEN e.kind='error' THEN e.seq ELSE r.seq END
+         FROM events e INDEXED BY completed_streams
+         LEFT JOIN events r ON e.kind='end' AND r.seq=(SELECT max(seq) FROM events
+             WHERE agent=?1 AND kind='assistant' AND seq<e.seq)
+         WHERE e.agent=?1 AND e.seq>(SELECT min(seq) FROM events WHERE agent=?1 AND kind='delivery')
+           AND e.kind IN ('assistant','error','end') AND e.kind!='assistant'
+           AND (e.kind='error' OR (json_extract(e.data,'$.state')='idle'
+             AND r.seq>json_extract(e.data,'$.seq')
+             AND trim(r.body, char(9,10,13,32)) NOT IN ('','NO_REPLY')))
+         ORDER BY e.seq DESC LIMIT 1),0)",
+        )?
+        .query_row([agent], |r| r.get(0))?)
+}
+
 pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     let query = req["query"].as_str().unwrap_or("").trim();
     let title = query.strip_prefix("title:").map(str::trim);
@@ -88,6 +107,11 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         items.pop();
         let last = items.last().unwrap();
         next = json!({"updated":last["updated"],"id":last["id"]});
+    }
+    if limit.is_some() {
+        for item in items {
+            item["notice"] = notice(db, item["id"].as_str().unwrap())?.into();
+        }
     }
     Ok(json!({"query":query,"rows":result,"now":crate::now(),"after":after,"next":next}))
 }
@@ -147,6 +171,13 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
             "SELECT seq,data FROM placements WHERE seq>? ORDER BY seq LIMIT 64",
             [after],
         )?;
+    }
+    if req["read_baseline"] == true {
+        reply["read_baseline"] = tx
+            .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .into();
     }
     let directory = req["directory"].as_bool() == Some(true);
     let opened = &req["opened"];
@@ -264,5 +295,33 @@ fn inline_media(events: &mut [Value], budget: &mut usize) {
                 inline_small_media(item, budget);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Connection, notice};
+
+    #[test]
+    fn only_visible_turn_results_advance_notices() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','','',1,1);
+        INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','assistant','Imported',1,NULL),('a','error','Imported error',1,NULL);"#).unwrap();
+        assert_eq!(notice(&db, "a").unwrap(), 0);
+        db.execute_batch(r#"INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','delivery','',1,'{"seq":2}'),('a','assistant','Done',1,NULL),('a','end','',1,'{"state":"idle","seq":2}');"#).unwrap();
+        assert_eq!(notice(&db, "a").unwrap(), 4);
+        db.execute_batch(r#"INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','assistant',' NO_REPLY ',1,NULL),('a','end','',1,'{"state":"idle","seq":5}'),
+         ('a','assistant','',1,NULL),('a','end','',1,'{"state":"idle","seq":7}'),
+         ('a','assistant','Tool',1,NULL),('a','end','Stopped',1,'{"state":"interrupted","seq":9}');"#).unwrap();
+        assert_eq!(notice(&db, "a").unwrap(), 4);
+        db.execute_batch(
+            "INSERT INTO events(agent,kind,body,time) VALUES('a','error','Failed',1);",
+        )
+        .unwrap();
+        assert_eq!(notice(&db, "a").unwrap(), 12);
     }
 }
