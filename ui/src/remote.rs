@@ -24,24 +24,89 @@ impl Drop for Bridge {
         let _ = self.child.wait();
     }
 }
+fn host_command(program: &str) -> Command {
+    if cfg!(target_os = "macos") {
+        let mut cmd = Command::new("/usr/bin/ssh");
+        cmd.args([
+            "-T",
+            "-oBatchMode=yes",
+            "-oConnectTimeout=6",
+            "-oServerAliveInterval=5",
+            "-oServerAliveCountMax=2",
+            "scape-agent",
+            program,
+        ]);
+        cmd
+    } else {
+        Command::new(program)
+    }
+}
+
+fn install_daemon(progress: &async_channel::Sender<String>) -> io::Result<()> {
+    let mut child = host_command("python3")
+        .args(["-u", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let sent = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(include_bytes!("../../deploy/update-daemon.py"));
+    let mut reported = false;
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let Ok(line) = line else { break };
+        let _ = progress.send_blocking(line);
+        reported = true;
+    }
+    let status = child.wait()?;
+    sent?;
+    if !reported || !(status.success() || status.code() == Some(2)) {
+        return Err(io::Error::other("check SSH and Python 3 on the host"));
+    }
+    Ok(())
+}
+
+impl crate::Preview {
+    pub(super) fn update_daemon(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.daemon_status.is_some() {
+            return;
+        }
+        let (send, recv) = async_channel::unbounded();
+        if let Err(e) = std::thread::Builder::new()
+            .name("daemon-update".into())
+            .spawn(move || {
+                if let Err(e) = install_daemon(&send) {
+                    let _ = send.send_blocking(format!("Daemon update failed · {e}"));
+                }
+            })
+        {
+            self.error = Some(e.to_string().into());
+            return;
+        }
+        self.daemon_status = Some("Checking daemon…".into());
+        cx.spawn(async move |view, cx| {
+            while let Ok(status) = recv.recv().await {
+                let _ = view.update(cx, |v, cx| {
+                    v.daemon_status = Some(status.into());
+                    cx.notify();
+                });
+            }
+            cx.background_executor()
+                .timer(Duration::from_secs(12))
+                .await;
+            let _ = view.update(cx, |v, cx| {
+                v.daemon_status = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 impl Bridge {
     fn connect() -> io::Result<Self> {
-        let mut cmd = if cfg!(target_os = "macos") {
-            let mut c = Command::new("/usr/bin/ssh");
-            c.args([
-                "-T",
-                "-oBatchMode=yes",
-                "-oConnectTimeout=6",
-                "-oServerAliveInterval=5",
-                "-oServerAliveCountMax=2",
-                "scape-agent",
-                "plywake",
-            ]);
-            c
-        } else {
-            Command::new("plywake")
-        };
-        let mut child = cmd
+        let mut child = host_command("plywake")
             .arg("bridge")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -122,6 +122,7 @@ pub enum Action {
     UndoClose,
     DetachTerminal,
     CheckUpdates,
+    UpdateDaemon,
     Restart,
     Switch(bool),
     Rename,
@@ -222,6 +223,7 @@ commands![
     (Close, "Close pane or tab", "close", "⌘W"),
     (UndoClose, "Reopen closed pane", "reopen", "⌘Z"),
     (CheckUpdates, "Check for updates", "", "Update now"),
+    (UpdateDaemon, "Update daemon", "", "Server · when idle"),
     (Restart, "Restart Plywake", "", ""),
     (Send, "Send draft", "", "Enter"),
     (Show(Commands), "Browse all commands", "help", "⌘K"),
@@ -324,6 +326,7 @@ impl Preview {
             DetachTerminal => p.term.as_ref().is_some_and(|t| !t.closing && t.active()),
             UndoClose => !self.closed.is_empty(),
             CheckUpdates => self.running_revision.is_some(),
+            UpdateDaemon => self.online && self.daemon_status.is_none(),
             Switch(_) => self.tabs.len() > 1,
             Jump(_) | Bottom | Show(Find) => {
                 !p.blocks.is_empty() || p.history.older || p.history.newer
@@ -337,6 +340,7 @@ impl Preview {
             Show(page) => self.show(page, cx),
             Quit => self.quit(cx),
             CheckUpdates => self.check_updates(cx),
+            UpdateDaemon => self.update_daemon(cx),
             Restart => self.restart(cx),
             UndoClose => self.undo_close(cx),
             Close | DetachTerminal => self.close_pane(focus, matches!(a, DetachTerminal), cx),

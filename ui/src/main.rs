@@ -298,6 +298,7 @@ struct Preview {
     workspace: workspace::Sync,
     closed: Vec<workspace::Closed>,
     update_status: Option<SharedString>,
+    daemon_status: Option<SharedString>,
     running_revision: Option<String>,
     update_available: bool,
     session_results: Value,
@@ -350,6 +351,7 @@ impl Preview {
             workspace: Default::default(),
             closed: Vec::new(),
             update_status: None,
+            daemon_status: None,
             running_revision,
             update_available: false,
             session_results: Value::Null,
@@ -724,7 +726,9 @@ impl Preview {
             .text_size(unit(13.))
             .text_color(rgb(DIM))
             .when(self.leader, |d| d.child("^B"));
-        if let Some(error) = &self.error {
+        if let Some(status) = &self.daemon_status {
+            tools = tools.child(status.clone());
+        } else if let Some(error) = &self.error {
             tools = tools.child(div().text_color(rgb(0xff9285)).child(error.clone()));
         } else if !self.online {
             tools = tools.child("Connecting…");

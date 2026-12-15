@@ -78,3 +78,7 @@ rustup toolchain install 1.100.1 --profile minimal
 ```
 
 This installs `~/Applications/Plywake.app` and builds updates from `main`. Choose **Restart Plywake** from ⌘K to switch to the latest build.
+
+**⌘K → Update daemon** updates the server, not the desktop. It builds `main` on the host in a separate directory, waits up to 30 minutes for agents and imports to finish, then restarts `plywake.service`. The desktop reconnects automatically. If the new daemon fails its health check, the updater restores the previous binary. Build logs are in `~/.cache/plywake/daemon/update.log` on the host.
+
+The [daemon updater](deploy/update-daemon.py) needs Python 3, Git, Cargo, and a running systemd service with `KillMode=process`. It supports a user service or the system service when connected as root. The binary must be `~/.local/bin/plywake` or `/usr/local/bin/plywake` (non-interactive sudo required if the latter directory is not writable).
