@@ -127,6 +127,18 @@ impl Preview {
             )
             .detail(cwd),
         );
+        if let Some(path) = tab.project_path()
+            && let Some(project) = self.settings.projects.get(path)
+        {
+            entries.push(
+                Entry::new(
+                    "Rename project",
+                    "Enter",
+                    Pick::Project(ProjectAction::Rename),
+                )
+                .detail(&project.name),
+            );
+        }
         entries
     }
 }
@@ -135,6 +147,9 @@ impl Preview {
 pub(super) enum ProjectAction {
     Select(String),
     Directory(String),
+    Clear,
+    Rename,
+    RenameTo(String),
     Edit(String),
     Name(String),
     Icon,
@@ -194,6 +209,9 @@ impl Palette {
                     .project_path()
                     .and_then(|path| view.settings.projects.get(path))
                 {
+                    entries.push(
+                        action("Clear tab project", Clear).detail("Keep the working directory"),
+                    );
                     entries.push(action(
                         &format!("Edit {}", project.name),
                         Edit(tab.cwd.clone()),
@@ -207,6 +225,9 @@ impl Palette {
             }
             ProjectPath if input.starts_with('/') => {
                 vec![action("Next: project name", Name(input.into()))]
+            }
+            ProjectRename if !input.is_empty() => {
+                vec![action("Save project name", RenameTo(input.into()))]
             }
             ProjectName if !input.is_empty() => vec![action("Next: project icon", Icon)],
             ProjectIcon => {
@@ -303,6 +324,27 @@ impl Preview {
             false
         };
         let path = match action {
+            Clear => {
+                self.tabs[self.current].project = false;
+                return false;
+            }
+            Rename => {
+                let name = self
+                    .settings
+                    .project_name(&self.tabs[self.current].cwd)
+                    .to_owned();
+                return step(self, menu, ProjectRename, name, cx);
+            }
+            RenameTo(name) => {
+                if let Some(project) = self
+                    .settings
+                    .projects
+                    .get_mut(self.tabs[self.current].directory())
+                {
+                    project.name = name;
+                }
+                return true;
+            }
             Edit(path) => return step(self, menu, ProjectPath, path, cx),
             Name(path) => {
                 let name = self.settings.project_name(&path).to_owned();

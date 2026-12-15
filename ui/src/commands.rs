@@ -17,6 +17,7 @@ pub enum Page {
     Projects,
     ProjectPath,
     ProjectName,
+    ProjectRename,
     ProjectIcon,
     Font,
     LineSpacing,
@@ -69,6 +70,7 @@ impl Page {
             Projects => "Projects",
             ProjectPath => "Project directory",
             ProjectName => "Project name",
+            ProjectRename => "Rename project",
             ProjectIcon => "Project icon (optional)",
             Font => "Font size",
             LineSpacing => "Line spacing",
@@ -96,6 +98,7 @@ impl Page {
             self,
             Self::Folder
                 | Self::ProjectPath
+                | Self::ProjectRename
                 | Self::ProjectName
                 | Self::ProjectIcon
                 | Self::Title

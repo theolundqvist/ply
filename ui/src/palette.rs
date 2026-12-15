@@ -246,7 +246,7 @@ impl Preview {
                     out.push(row);
                 }
             }
-            Projects | ProjectPath | ProjectName | ProjectIcon => {
+            Projects | ProjectPath | ProjectName | ProjectRename | ProjectIcon => {
                 out = menu.project_entries(self, cx);
             }
             Settings => {
@@ -976,7 +976,7 @@ impl Preview {
                         "Searching…".to_owned()
                     } else if matches!(page, Folder | ProjectPath) {
                         "Use an absolute path on scape-agent".to_owned()
-                    } else if page == ProjectName {
+                    } else if matches!(page, ProjectName | ProjectRename) {
                         "Enter a project name".into()
                     } else if menu.input.read(cx).value().is_empty() {
                         if page == Mcp {
