@@ -112,6 +112,37 @@ Only `version`, `title` and `groups` are required at the top level. Each group n
 
 Replace the file atomically as the data changes. Use a regular `.json` file (no symlink), up to 512 KiB, 64 groups and 500 rows total. While visible, the pane checks roughly once a second. If a read fails, it marks the last good table stale and retries automatically. Closing the pane leaves the file and its producer alone.
 
+## Tab filters
+
+Open **⌘K → Filter tabs** or `/filter`. Type a query to preview the match count, then choose **Apply filter** or **Save filter as…**. Saved filters live in desktop settings. Pick one by name in Filter tabs. Click the active filter to edit it or **×** to show all tabs.
+
+```text
+project:work project:personal
+-project:games
+(status:waiting_user status:errored) AND project:"My App"
+name:"release notes" AND -cwd:/archive
+```
+
+Spaces mean **OR**. **AND** binds more tightly. Use parentheses to group terms and `-` to negate a term or group. Matching ignores case. Bare text and `name:` match part of the tab title. `cwd:` matches part of the tab directory or any pane’s working directory. `project:` matches a selected project's full name or absolute path.
+
+The tab dot and `status:` use the highest-priority pane, including panes hidden by zoom: `waiting_user` → `errored` → `working` → `unread` (green) → `waiting_other` → `idle`. `status:done` matches unread or idle. Toggle tab and pane dots in **Settings → Status bar → State**. Hiding dots doesn't affect matching.
+
+The strip, numbered shortcuts, next/previous tab and tab pickers follow live matches. Filtering never closes a tab. If there are no matches or your current tab stops matching while you're reading, it stays open outside the results.
+
+From the host, with a desktop connected:
+
+```sh
+agent filter save 'needs me' 'status:waiting_user status:errored'
+agent filter use 'needs me'
+agent filter list
+agent filter rename 'needs me' urgent
+agent filter apply 'project:work AND -status:idle'
+agent filter clear
+agent filter delete urgent
+```
+
+`save` replaces a query with the same name. `use` activates a saved filter; `apply` runs a one-off query. `plywake filter` works too.
+
 ## Session state
 
 [Customize the status bar and Sessions list](docs/desktop-extensions.md) independently. This changes presentation only, not state inference or read tracking.

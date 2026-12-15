@@ -4,6 +4,7 @@ mod commands;
 mod costs;
 mod daemon;
 mod desktop;
+mod filters;
 mod hub;
 mod import;
 mod jobs;
@@ -376,6 +377,7 @@ fn run() -> Result<Value> {
                 "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
                 | "split-window" | "new-window" | "join-pane" | "break-pane",
             ) => Ok(panes::help().into()),
+            Some("filter" | "filters") => Ok(filters::HELP.into()),
             Some("project" | "projects") => Ok(projects::HELP.into()),
             _ => Ok(commands::help()),
         },
@@ -386,6 +388,14 @@ fn run() -> Result<Value> {
             ) =>
         {
             Ok(projects::HELP.into())
+        }
+        "filter" | "filters"
+            if matches!(
+                rest.first().map(String::as_str),
+                Some("help" | "--help" | "-h")
+            ) =>
+        {
+            Ok(filters::HELP.into())
         }
         "commands" => Ok(commands::list(rest)),
         "init" => {

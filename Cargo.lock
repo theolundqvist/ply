@@ -178,6 +178,7 @@ dependencies = [
  "libc",
  "plywake-plugin",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "toml",

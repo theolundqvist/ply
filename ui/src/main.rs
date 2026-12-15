@@ -14,6 +14,7 @@ use commands::{Action, Page, Preferences};
 mod artifact;
 mod chat;
 mod extensions;
+mod filters;
 mod history;
 mod import;
 mod indicator;
@@ -206,10 +207,6 @@ impl Pane {
                 MouseButton::Left,
                 cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
             );
-        let notice = view.indicators[&self.agent]["notice"]
-            .as_i64()
-            .unwrap_or_default();
-        let unread = view.workspace.reads.unread(&self.agent, notice);
         let title = view
             .with_extensions(
                 title,
@@ -224,7 +221,7 @@ impl Pane {
                 extensions::Session {
                     agent: &self.agent,
                     index: id,
-                    indicator: self.indicator.unread(unread),
+                    indicator: view.pane_indicator(self),
                     row: None,
                 },
                 cx,
@@ -395,6 +392,7 @@ struct Preview {
     children: subagents::Children,
     visible_sessions: Vec<usize>,
     next: usize,
+    filter: Option<filters::Active>,
     tabs: Vec<Tab>,
     current: usize,
     leader: Option<Keystroke>,
@@ -474,6 +472,7 @@ impl Preview {
             pr_refresh: None,
             moving: None,
             next: 1,
+            filter: None,
             tabs: vec![Tab::new("Workspace", 0, settings.folder.clone())],
             settings,
             current: 0,
@@ -549,7 +548,7 @@ impl Preview {
     fn select(&mut self, i: usize) {
         self.moving = None;
         self.current = i;
-        self.strip.scroll_to_item(i);
+        self.reveal_tab(i);
         self.drag = None;
     }
     fn strip_height(&self) -> f32 {
@@ -690,9 +689,13 @@ impl Preview {
             return true;
         }
         let action = if let Some(number) = shortcuts::tab_number(stroke) {
-            let n = number.checked_sub(1).unwrap_or(self.tabs.len() - 1);
-            if n < self.tabs.len() {
-                self.select(n);
+            let visible = self.visible_tabs();
+            if let Some(&i) = if number == 0 {
+                visible.last()
+            } else {
+                visible.get(number - 1)
+            } {
+                self.select(i);
             }
             return true;
         } else if let Some(action) = binding.filter(|a| match a {
@@ -750,8 +753,18 @@ impl Preview {
             .text_size(unit(13.))
             .text_color(rgb(DIM));
         let current = self.tabs[self.current].project_path();
-        let mixed = self.tabs.iter().any(|tab| tab.project_path() != current);
-        for (i, t) in self.tabs.iter().enumerate() {
+        let mut visible = self.visible_tabs();
+        // Keep the text editor mounted even if a live status change hides its tab.
+        if self.rename.is_some()
+            && let Err(pos) = visible.binary_search(&self.current)
+        {
+            visible.insert(pos, self.current);
+        }
+        let mixed = visible
+            .iter()
+            .any(|&i| self.tabs[i].project_path() != current);
+        for (position, &i) in visible.iter().enumerate() {
+            let t = &self.tabs[i];
             let active = i == self.current;
             if active && let Some(input) = &self.rename {
                 bar = bar.child(
@@ -800,7 +813,10 @@ impl Preview {
                     .flex()
                     .items_center()
                     .gap(unit(if mixed { 5. } else { 10. }))
-                    .child(shortcuts::tab_label(i))
+                    .child(shortcuts::tab_label(position))
+                    .when(self.shown(extensions::Field::State), |d| {
+                        d.child(self.tab_indicator(t).dot(("tab-dot", i)))
+                    })
                     .when(mixed && t.project, |d| {
                         d.child(self.settings.project_tile(&t.cwd, 16.))
                     })
@@ -849,7 +865,9 @@ impl Preview {
                     d.border_l_2().border_color(rgb(accent))
                 })
                 .on_drop(cx.listener(|this, drag: &drag::TabDrag, _, cx| {
-                    this.drop_tab(drag, this.tabs.len() - 1, cx);
+                    if let Some(&target) = this.visible_tabs().last() {
+                        this.drop_tab(drag, target, cx);
+                    }
                 })),
         );
         let mut tools = div()
@@ -862,6 +880,40 @@ impl Preview {
             .when_some(self.leader.as_ref(), |d, k| {
                 d.child(k.display(shortcuts::OS).to_string())
             });
+        if let Some(filter) = &self.filter {
+            let label = filter.name.as_deref().unwrap_or(&filter.source);
+            let outside = !visible.contains(&self.current);
+            tools = tools
+                .child(
+                    div()
+                        .id("active-filter")
+                        .cursor_pointer()
+                        .text_color(rgb(accent))
+                        .max_w(unit(215.))
+                        .truncate()
+                        .child(format!(
+                            "{} · {}{}",
+                            label,
+                            visible.len(),
+                            if outside { " · current outside" } else { "" }
+                        ))
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.show(Page::FilterTabs, cx);
+                            v.refocus(w, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("clear-filter")
+                        .cursor_pointer()
+                        .child("×")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.filter = None;
+                            v.reveal_tab(v.current);
+                            v.refocus(w, cx);
+                        })),
+                );
+        }
         if let Some(status) = &self.daemon_status {
             tools = tools.child(status.clone());
         } else if let Some(error) = &self.error {

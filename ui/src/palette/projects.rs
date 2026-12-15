@@ -51,7 +51,7 @@ fn symbol(name: &str, icon: &str) -> String {
 }
 
 impl Preferences {
-    pub(super) fn project_name<'a>(&'a self, path: &'a str) -> &'a str {
+    pub(crate) fn project_name<'a>(&'a self, path: &'a str) -> &'a str {
         self.projects
             .get(Path::new(path))
             .map(|p| p.name.as_str())
