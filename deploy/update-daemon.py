@@ -28,9 +28,20 @@ def property_of_service(name):
     return run(*service, 'show', 'plywake.service', '-p', name, '--value')
 
 
-def connected(pid, binary):
-    if not os.path.samefile(f'/proc/{pid}/exe', binary):
-        return False
+def service_binary(pid):
+    # Atomic replacement leaves the old process running with a " (deleted)" exe link.
+    link = os.readlink(f'/proc/{pid}/exe')
+    binary = Path(link.removesuffix(' (deleted)'))
+    if binary not in (home / '.local/bin/plywake', Path('/usr/local/bin/plywake')):
+        raise SystemExit('Unsupported daemon install path: ' + str(binary))
+    if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
+        raise SystemExit('Missing or invalid daemon binary: ' + str(binary))
+    if link != str(binary) and f'path={binary} ;' not in property_of_service('ExecStart'):
+        raise SystemExit('Daemon install path does not match plywake.service')
+    return binary
+
+
+def connected(pid):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(2)
         client.connect(str(state / 'server.sock'))
@@ -59,7 +70,7 @@ def wait_for_idle(db, lock):
     raise SystemExit('Daemon busy for 30 min · retry when idle')
 
 
-def install(binary, built, pid):
+def install(binary, built, pid, original):
     admin = []
     if not os.access(binary.parent, os.W_OK):
         if binary != Path('/usr/local/bin/plywake'):
@@ -71,7 +82,8 @@ def install(binary, built, pid):
         with (state / 'import.lock').open('a') as lock, sqlite3.connect(state / 'sessions.db') as db:
             print('Waiting for idle agents and imports…')
             wait_for_idle(db, lock)
-            if not connected(pid, binary) or int(property_of_service('MainPID')) != pid:
+            if (int(property_of_service('MainPID')) != pid or service_binary(pid) != binary
+                    or not os.path.samestat(original, binary.stat()) or not connected(pid)):
                 raise SystemExit('Daemon changed · run Update daemon again')
             print('Restarting daemon…')
             run(*admin, 'ln', binary, stage / 'previous')
@@ -81,7 +93,8 @@ def install(binary, built, pid):
                 db.rollback()
                 for _ in range(50):
                     try:
-                        if connected(int(property_of_service('MainPID')), binary):
+                        current = int(property_of_service('MainPID'))
+                        if os.path.samefile(f'/proc/{current}/exe', binary) and connected(current):
                             return
                     except OSError:
                         pass
@@ -102,22 +115,24 @@ def update():
     pid = int(property_of_service('MainPID'))
     if pid < 1 or property_of_service('KillMode') != 'process':
         raise SystemExit('Requires a running plywake.service with KillMode=process')
-    binary = Path(os.readlink(f'/proc/{pid}/exe'))
-    if binary not in (home / '.local/bin/plywake', Path('/usr/local/bin/plywake')) or not connected(pid, binary):
-        raise SystemExit('Cannot verify Plywake service and installation path')
+    binary = service_binary(pid)
+    original = binary.stat()
+    if not connected(pid):
+        raise SystemExit('Plywake service does not match the connected daemon')
     os.environ.update(GIT_TERMINAL_PROMPT='0', PATH=str(home / '.cargo/bin') + ':' + os.environ['PATH'])
     print('Fetching daemon from main…')
     with tempfile.TemporaryDirectory(dir=cache) as source:
         run('git', 'clone', '--quiet', '--depth=1', '--branch=main', repo, source, timeout=90)
         rev = run('git', '-C', source, 'rev-parse', 'HEAD')
         receipt = cache / 'installed'
-        if receipt.exists() and receipt.read_text() == rev + ':' + hashlib.sha256(binary.read_bytes()).hexdigest():
+        if (receipt.exists() and os.path.samefile(f'/proc/{pid}/exe', binary)
+                and receipt.read_text() == rev + ':' + hashlib.sha256(binary.read_bytes()).hexdigest()):
             print('Daemon up to date · ' + rev[:7])
             return
         print('Building daemon · ' + rev[:7])
         run('nice', '-n', '12', 'cargo', 'build', '--locked', '--release', '-j', '3',
             '--manifest-path', Path(source) / 'Cargo.toml', '--target-dir', cache / 'target', timeout=1200)
-        install(binary, cache / 'target/release/plywake', pid)
+        install(binary, cache / 'target/release/plywake', pid, original)
         receipt.write_text(rev + ':' + hashlib.sha256(binary.read_bytes()).hexdigest())
         print('Daemon updated · ' + rev[:7])
 
