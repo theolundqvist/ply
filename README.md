@@ -29,9 +29,11 @@ Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `a
 
 Press **⌘K** to find any command, setting or project, or type `/` in an empty composer.
 
-Each tab has one working directory. **⌘T** inherits the active tab’s directory, and **⌘N** starts a separate agent there. To switch, press **⌘K** and type the project name. If any pane already has a session or terminal, Plywake opens another tab instead of moving it.
+Projects are optional desktop shortcuts for host directories. **Projects → Create project** starts with the focused pane’s directory. Choose a name and paste a logo, type a symbol or press Enter for the initial. Custom directories and imported worktrees never create projects.
 
-Choose **Add project** in **⌘K** to save a host directory and name. Paste a logo, type a symbol or press Enter to use the first letter. When tabs span multiple projects, the icons appear between the tab numbers and titles. Use **Projects** or `/project` to edit or forget a preset.
+**⌘T** inherits the active tab’s project and default directory. Use **⌘K → Change project** or search by name to set a different one. **Rename project** changes its display name. **⌘N** opens another agent. Before its first message, **Working directory** can give that pane a different path. Panes from different checkouts can share a tab.
+
+Changing a tab’s project doesn’t move files, create worktrees, change existing sessions or add project details to prompts. An agent can run `agent cwd` to print its directory or `agent cwd DIR` to change it for future shell commands. Already running commands and jobs stay where they started.
 
 ![Finding terminal commands with ⌘K](docs/images/commands.png)
 

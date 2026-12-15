@@ -95,13 +95,20 @@ fn tile(path: &str, name: &str, icon: &str, logo: Option<&Logo>, edge: f32) -> D
         .child(symbol(name, icon))
 }
 
+impl Pane {
+    pub(crate) fn working_directory<'a>(&'a self, tab: &'a Tab) -> &'a str {
+        self.agent_cwd.as_deref().unwrap_or(&tab.cwd)
+    }
+
+    pub(super) fn can_set_directory(&self) -> bool {
+        self.agent.is_empty() && self.term.is_none() && self.pending.is_none()
+    }
+}
+
 impl Preview {
     pub(super) fn project_choices(&self) -> Vec<Entry> {
         let tab = &self.tabs[self.current];
-        let cwd = self.panes[&tab.focus]
-            .agent_cwd
-            .as_ref()
-            .unwrap_or(&tab.cwd);
+        let cwd = self.panes[&tab.focus].working_directory(tab);
         let mut entries = Vec::new();
         for path in self.settings.projects.keys() {
             let hint = if Some(path.as_path()) == tab.project_path() {
@@ -123,7 +130,7 @@ impl Preview {
             Entry::new(
                 "Create project",
                 "Enter",
-                Pick::Project(ProjectAction::Edit(cwd.clone())),
+                Pick::Project(ProjectAction::Edit(cwd.to_owned())),
             )
             .detail(cwd),
         );
@@ -203,7 +210,7 @@ impl Palette {
                         "Edit",
                         Pick::Run(Action::Show(Folder)),
                     )
-                    .detail(&tab.cwd),
+                    .detail(view.panes[&tab.focus].working_directory(tab)),
                 );
                 if let Some(project) = tab
                     .project_path()
@@ -383,8 +390,17 @@ impl Preview {
                 return true;
             }
             Directory(path) => {
-                self.tabs[self.current].project = false;
-                self.tabs[self.current].cwd.clone_from(&path);
+                let tab = &mut self.tabs[self.current];
+                let pane = self.panes.get_mut(&tab.focus).unwrap();
+                if pane.can_set_directory() {
+                    if matches!(tab.tree, Layout::Split { .. }) {
+                        pane.agent_cwd = Some(path);
+                        return false;
+                    }
+                    pane.agent_cwd = None;
+                }
+                tab.project = false;
+                tab.cwd.clone_from(&path);
                 self.settings.folder = path;
                 return true;
             }
@@ -393,6 +409,10 @@ impl Preview {
         let tab = &mut self.tabs[self.current];
         tab.project = true;
         tab.cwd.clone_from(&path);
+        let pane = self.panes.get_mut(&tab.focus).unwrap();
+        if pane.can_set_directory() {
+            pane.agent_cwd = None;
+        }
         self.settings.folder = path;
         true
     }

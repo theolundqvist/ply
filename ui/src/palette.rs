@@ -89,7 +89,10 @@ impl Preview {
         self.drag = None;
         let p = &self.panes[&self.tabs[self.current].focus];
         let initial = match page {
-            Folder => self.tabs[self.current].cwd.clone().into(),
+            Folder => p
+                .working_directory(&self.tabs[self.current])
+                .to_owned()
+                .into(),
             Font => self.settings.font.to_string().into(),
             Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
             LineSpacing => format!("{:.2}", self.settings.spacing as f32 / 100.).into(),
@@ -266,7 +269,11 @@ impl Preview {
                         },
                         Projects,
                     ),
-                    ("Working directory", t.cwd.clone(), Folder),
+                    (
+                        "Working directory",
+                        p.working_directory(t).to_owned(),
+                        Folder,
+                    ),
                     (Font.title(), format!("{} px", pref.font), Font),
                     (Colours.title(), "Customise".into(), Colours),
                     (
@@ -327,7 +334,11 @@ impl Preview {
                 if !input.is_empty() && (page != Folder || input.starts_with('/')) {
                     out.push(Entry::new(
                         if page == Folder {
-                            "Use remote directory"
+                            if p.can_set_directory() && matches!(t.tree, Layout::Split { .. }) {
+                                "Use for this pane only"
+                            } else {
+                                "Use for new agents in this tab"
+                            }
                         } else {
                             "Save session name"
                         },

@@ -101,6 +101,8 @@ struct View {
     cwd: String,
     #[serde(default)]
     project: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pane_cwd: Option<String>,
     job: Option<String>,
     #[serde(default)]
     owned: bool,
@@ -126,6 +128,7 @@ impl View {
             effort: p.effort.clone(),
             cwd: tab.cwd.clone(),
             project: tab.project,
+            pane_cwd: p.agent_cwd.clone(),
             job: p.term.as_ref().map(|t| t.job.clone()),
             owned: p.term.as_ref().is_some_and(|t| t.owned),
             draft: input.value().into(),
@@ -150,6 +153,7 @@ impl View {
     fn open(self, pref: &Preferences, cx: &mut App) -> io::Result<Pane> {
         let mut p = Pane::new(pref, cx);
         p.agent = self.agent;
+        p.agent_cwd = self.pane_cwd;
         p.model = self.model;
         p.effort = self.effort;
         p.restore_offset = self.offset;

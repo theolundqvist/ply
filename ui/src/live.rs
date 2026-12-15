@@ -453,7 +453,7 @@ impl Preview {
             }
         };
         let q = if p.agent.is_empty() {
-            json!({"op":"spawn","key":key,"cwd":self.tabs[self.current].cwd,"args":["-m",p.model,"-e",p.effort,"--",message]})
+            json!({"op":"spawn","key":key,"cwd":p.working_directory(&self.tabs[self.current]),"args":["-m",p.model,"-e",p.effort,"--",message]})
         } else {
             json!({"op":"send","key":key,"args":[p.agent,"--steer","--",message]})
         };
