@@ -29,6 +29,22 @@ agent tab --title Reviews --children     # Move them into their own tab
 agent tab --title Tests ID1 ID2 ID3 ID4  # Pick four sessions for a 2×2 grid
 ```
 
+To move the **main chat and workers together**, ask “Move this chat into a new tab and put each major subagent in its own pane.” The agent can pick the four relevant IDs or use `--children` for every direct child:
+
+```bash
+agent tab --layout grid ID1 ID2 ID3 ID4  # Main left, 2×2 workers right
+agent tab --layout stack --children       # Main left, workers in one column
+agent tab --layout row --children         # All chats side by side
+```
+
+For the same splits as ⌘N and ⇧⌘N, use `agent pane --right` or `agent pane --down`. Without an ID you get a blank pane. These commands split only the requested pane:
+
+```bash
+agent spawn -m astra -e high --right 'Review the migration.'
+agent pane --down ID               # Move an existing worker below the caller
+agent pane --down --from ID1 ID2   # Put ID2 below ID1
+```
+
 `agent pane ID1 ID2` also works. `agent tab` alone creates a blank tab. The desktop keeps your focused pane and moves open panes with their drafts intact. Requests wait for the desktop if it’s offline. Moving a session doesn't restart it or change its parent. `--children` includes completed workers but skips detached or killed ones.
 
 Large shell results show a preview, the number of characters left out and a path to the full output on the host. The agent can read just the part it needs.

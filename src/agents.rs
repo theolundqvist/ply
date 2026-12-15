@@ -26,10 +26,12 @@ impl Args {
             };
             let v = match flag {
                 "steer" | "interrupt" | "queue" | "detach" | "attention" | "all" | "auto"
-                | "pane" | "children" | "notify" | "mine" | "unread" => String::new(),
+                | "right" | "down" | "pane" | "children" | "notify" | "mine" | "unread" => {
+                    String::new()
+                }
                 "key" | "title" | "by" | "agent" | "cron" | "every" | "at" | "kind" | "model"
                 | "effort" | "cwd" | "after" | "before" | "limit" | "offset" | "image"
-                | "enable" | "default" | "cursor" => iter
+                | "enable" | "default" | "cursor" | "from" | "layout" => iter
                     .next()
                     .ok_or_else(|| format!("missing value for {s}"))?
                     .clone(),
@@ -427,13 +429,17 @@ fn place(
     cwd: &str,
     tab: Option<&str>,
     ids: &[String],
+    direction: Option<&str>,
+    layout: Option<&str>,
 ) -> Result<Value> {
     if tab.is_some_and(|t| t.trim().is_empty() || t.chars().any(char::is_control)) {
         return Err("invalid tab title".into());
     }
-    let data = json!({"caller":caller,"cwd":cwd,"tab":tab,"agents":ids});
+    let data = json!({"caller":caller,"cwd":cwd,"tab":tab,"direction":direction,"layout":layout,"agents":ids});
     c.execute("INSERT INTO placements(data) VALUES(?)", [data.to_string()])?;
-    Ok(json!({"queued":c.last_insert_rowid(),"agents":ids,"tab":tab}))
+    Ok(
+        json!({"queued":c.last_insert_rowid(),"agents":ids,"tab":tab,"direction":direction,"layout":layout}),
+    )
 }
 
 pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Result<Value> {
@@ -441,6 +447,24 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let op = req["op"].as_str().ok_or("missing operation")?;
     let a = Args::parse(raw)?;
     let caller = req["caller"].as_str();
+    let layout = a.get("layout");
+    if let Some(style) = layout
+        && (op != "tab" || !matches!(style, "grid" | "stack" | "row"))
+    {
+        return Err("expected agent tab --layout grid|stack|row".into());
+    }
+    let direction = match (a.has("right"), a.has("down")) {
+        (true, true) => return Err("choose --right or --down".into()),
+        (true, false) => Some("right"),
+        (false, true) => Some("down"),
+        _ => None,
+    };
+    if (direction.is_some() || a.has("from") || a.has("pane")) && !matches!(op, "spawn" | "pane") {
+        return Err("pane placement requires agent spawn or agent pane".into());
+    }
+    if a.has("from") && direction.is_none() {
+        return Err("--from requires --right or --down".into());
+    }
     let cwd = a.get("cwd").or(req["cwd"].as_str()).unwrap_or(".");
     let target = || resolve(c, a.first()?);
     match op {
@@ -515,6 +539,8 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         alive(c, owner)?;
     }
     let target = || resolve(c, a.first()?);
+    let from = a.get("from").map(|id| resolve(c, id)).transpose()?;
+    let anchor = from.as_deref().or(caller);
     let mut killed = vec![];
     let mut interrupt = None;
     let result = match op {
@@ -522,7 +548,8 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         "tab" | "pane" => {
             let tab = (op == "tab").then(|| a.get("title").unwrap_or("New tab"));
             if a.flags.keys().any(|k| {
-                !matches!(k.as_str(), "key" | "children") && !(op == "tab" && k == "title")
+                !matches!(k.as_str(), "key" | "children" | "right" | "down" | "from")
+                    && !(op == "tab" && matches!(k.as_str(), "title" | "layout"))
             }) {
                 return Err("expected agent pane (ID... | --children) or agent tab [--title TITLE] [ID... | --children]".into());
             }
@@ -548,10 +575,18 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                     }
                 }
             }
-            if tab.is_none() && ids.is_empty() {
+            if tab.is_none() && direction.is_none() && ids.is_empty() {
                 return Err("expected agent pane ID... or --children".into());
             }
-            place(c, caller, cwd, tab, &ids)?
+            if direction.is_some() && ids.iter().any(|id| Some(id.as_str()) == anchor) {
+                return Err("cannot split a pane with itself".into());
+            }
+            if layout.is_some() {
+                let main = caller.ok_or("--layout requires a calling agent")?;
+                ids.retain(|id| id != main);
+                ids.insert(0, main.to_owned());
+            }
+            place(c, anchor, cwd, tab, &ids, direction, layout)?
         }
         "spawn" => {
             let (model, effort) = selection(c, &a, caller.is_some())?;
@@ -564,8 +599,16 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                 a.get("title"),
                 a.has("detach"),
             )?;
-            if a.has("pane") {
-                place(c, caller, cwd, None, std::slice::from_ref(&id))?;
+            if a.has("pane") || direction.is_some() {
+                place(
+                    c,
+                    anchor,
+                    cwd,
+                    None,
+                    std::slice::from_ref(&id),
+                    direction,
+                    None,
+                )?;
             }
             if a.has("notify") {
                 subscribe(c, caller.ok_or("--notify requires a parent")?, &id)?;

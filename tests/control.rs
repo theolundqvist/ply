@@ -94,6 +94,41 @@ impl Drop for Host {
 }
 
 #[test]
+fn directional_panes_and_main_chat_layouts_keep_ownership() {
+    let host = Host::new("splits");
+    let root = host.root();
+    let anchor = host.root();
+    let worker = host.call(
+        &[
+            "spawn", "-m", "astra", "-e", "high", "--right", "--from", &anchor,
+        ],
+        Some(&root),
+    );
+    let id = worker["id"].as_str().unwrap();
+    assert_eq!(host.call(&["show", id], None)["parent"], root);
+    host.call(&["pane", "--down", id], Some(&root));
+    host.call(&["pane", "--right"], Some(&root));
+    let bad = host.request(&json!({"op":"pane","key":"bad","args":["--right","--down"]}));
+    assert!(bad["error"].is_string());
+    let tab = host.call(
+        &["tab", "--title", "Review", "--layout", "grid", "--children"],
+        Some(&root),
+    );
+    assert_eq!(tab["agents"], json!([root, id]));
+    let requests =
+        host.request(&json!({"op":"desktop","opened":{},"placement_after":0}))["ok"]["placements"]
+            .take();
+    assert_eq!(requests.as_array().unwrap().len(), 4);
+    assert_eq!(requests[0]["data"]["direction"], "right");
+    assert_eq!(requests[0]["data"]["caller"], anchor);
+    assert_eq!(requests[1]["data"]["direction"], "down");
+    assert_eq!(requests[1]["data"]["agents"], json!([id]));
+    assert_eq!(requests[2]["data"]["agents"], json!([]));
+    assert_eq!(requests[3]["data"]["layout"], "grid");
+    assert_eq!(requests[3]["data"]["agents"], json!([root, id]));
+}
+
+#[test]
 fn pane_requests_follow_spawns_and_survive_until_workspace_save() {
     let mut host = Host::new("placements");
     let root = host.root();

@@ -341,9 +341,11 @@ ply import paseo --agent ID  Copy one conversation without starting it
 ply models [--enable astra,opus,... --default astra]
 ply catalog  List available provider/model IDs
 ply quota | refresh-usage  Read quota history or request a fresh account sample
-agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane] [PROMPT]
+agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]
 agent pane (ID... | --children)  Tile in the caller’s tab
+agent pane (--right | --down) [--from ID] [ID... | --children]  Split the caller or specified agent; omit IDs for a blank pane
 agent tab [--title TITLE] [ID... | --children]  Create a desktop tab
+agent tab --layout grid|stack|row [--title TITLE] [ID... | --children]  Move this chat to the left, workers to the right
 agent cwd [DIR]  Print or change the current agent’s directory for future commands
 agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
 agent states [ID] [--limit N] [--local]  Infer session states outside the daemon

@@ -413,7 +413,7 @@ impl Preview {
                     ids.push(id);
                 }
             }
-            if ids.is_empty() {
+            if live::rows(&data["agents"]).is_empty() {
                 ids.push(self.new_pane(cx));
             }
             let target = if title.is_some() || (caller.is_some() && anchor.is_none()) {
@@ -429,13 +429,20 @@ impl Preview {
                     .and_then(|id| self.tabs.iter().position(|t| t.tree.contains(id)))
                     .unwrap_or(self.current)
             };
-            tile_agents(&mut self.tabs, target, &ids);
+            let split = data["direction"].as_str().map(|direction| {
+                (
+                    anchor.unwrap_or(self.tabs[target].focus),
+                    direction == "right",
+                )
+            });
+            tile_agents(&mut self.tabs, target, &ids, split, data["layout"].as_str());
             self.current = self
                 .tabs
                 .iter()
                 .position(|t| t.tree.contains(active))
                 .unwrap();
             self.tabs[self.current].focus = active;
+            self.strip.scroll_to_item(self.current);
             self.workspace.placement = seq;
         }
         true
@@ -728,17 +735,48 @@ fn remove_from_tab(tabs: &mut Vec<Tab>, index: usize, id: usize, ids: &[usize]) 
         }
     }
 }
-fn tile_agents(tabs: &mut Vec<Tab>, target: usize, ids: &[usize]) {
+fn tile_agents(
+    tabs: &mut Vec<Tab>,
+    target: usize,
+    ids: &[usize],
+    split: Option<(usize, bool)>,
+    layout: Option<&str>,
+) {
     // Move the existing pane itself, including its draft, scroll and pending sends.
     let tab = &mut tabs[target];
-    let mut cells = vec![];
-    tab.tree.order(&mut cells);
-    for &id in ids {
-        if !cells.contains(&id) {
-            cells.push(id);
+    if let Some(style) = layout
+        && ids.len() > 1
+    {
+        let workers = &ids[1..];
+        let columns = match style {
+            "stack" => 1,
+            "row" => workers.len(),
+            _ => (workers.len() as f64).sqrt().ceil() as usize,
+        };
+        tab.tree = Layout::pair(
+            Layout::Pane(ids[0]),
+            Layout::grid(workers, columns),
+            true,
+            1. / (columns + 1) as f32,
+        );
+    } else if let Some((anchor, right)) = split {
+        let next: Vec<_> = ids.iter().copied().filter(|&id| id != anchor).collect();
+        for &id in &next {
+            if tab.tree.close(id) && tab.focus == id {
+                tab.focus = anchor;
+            }
         }
+        tab.tree.split_group(anchor, &next, right);
+    } else {
+        let mut cells = vec![];
+        tab.tree.order(&mut cells);
+        for &id in ids {
+            if !cells.contains(&id) {
+                cells.push(id);
+            }
+        }
+        tab.tree = Layout::grid(&cells, (cells.len() as f64).sqrt().ceil() as usize);
     }
-    tab.tree = Layout::grid(&cells, (cells.len() as f64).sqrt().ceil() as usize);
     tab.zoom = false;
     for index in (0..tabs.len()).rev().filter(|&i| i != target) {
         let mut source = vec![];
@@ -756,6 +794,39 @@ fn tile_agents(tabs: &mut Vec<Tab>, target: usize, ids: &[usize]) {
 mod placement_tests {
     use super::{Layout, Tab, tile_agents};
     #[test]
+    fn main_chat_moves_with_four_workers_and_leaves_unrelated_panes_behind() {
+        for (style, cols) in [("grid", 2), ("stack", 1), ("row", 4)] {
+            let mut tabs = vec![
+                Tab::new("Old", 0, "/".into()),
+                Tab::new("Team", 0, "/".into()),
+            ];
+            tabs[0].tree = Layout::grid(&[0, 1, 5], 2);
+            tile_agents(&mut tabs, 1, &[0, 1, 2, 3, 4], None, Some(style));
+            assert!(tabs[0].tree == Layout::Pane(5));
+            assert_eq!(tabs[0].focus, 5);
+            assert!(
+                tabs[1].tree
+                    == Layout::pair(
+                        Layout::Pane(0),
+                        Layout::grid(&[1, 2, 3, 4], cols),
+                        true,
+                        1. / (cols + 1) as f32
+                    )
+            );
+        }
+    }
+    #[test]
+    fn directional_splits_preserve_other_branches_and_reuse_existing_panes() {
+        let mut tabs = vec![Tab::new("Parent", 0, "/".into())];
+        tabs[0].tree = Layout::pair(Layout::Pane(0), Layout::Pane(1), true, 0.3);
+        tile_agents(&mut tabs, 0, &[2], Some((1, false)), None);
+        let mut expected = Layout::pair(Layout::Pane(0), Layout::grid(&[1, 2], 1), true, 0.3);
+        assert!(tabs[0].tree == expected);
+        tile_agents(&mut tabs, 0, &[2, 3], Some((0, true)), None);
+        expected = Layout::pair(Layout::grid(&[0, 2, 3], 3), Layout::Pane(1), true, 0.3);
+        assert!(tabs[0].tree == expected);
+    }
+    #[test]
     fn moving_workers_reuses_panes_and_leaves_valid_tabs() {
         let mut tabs = vec![
             Tab::new("Parent", 1, "/".into()),
@@ -763,12 +834,12 @@ mod placement_tests {
         ];
         tabs[0].tree = Layout::grid(&[0, 1, 2], 2);
         tabs.push(Tab::new("Workers", 1, "/".into()));
-        tile_agents(&mut tabs, 2, &[1, 2, 3, 4]);
+        tile_agents(&mut tabs, 2, &[1, 2, 3, 4], None, None);
         assert_eq!(tabs.len(), 2);
         assert_eq!(tabs[0].focus, 0);
         assert!(tabs[0].tree == Layout::Pane(0));
         assert!(tabs[1].tree == Layout::grid(&[1, 2, 3, 4], 2));
-        tile_agents(&mut tabs, 1, &[1, 2, 3, 4]);
+        tile_agents(&mut tabs, 1, &[1, 2, 3, 4], None, None);
         assert!(tabs[1].tree == Layout::grid(&[1, 2, 3, 4], 2));
     }
 }
