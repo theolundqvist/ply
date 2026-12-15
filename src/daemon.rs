@@ -350,6 +350,7 @@ fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Resu
                 .into(),
             )
         }
+        Some("dashboard-read") => desktop::dashboard::read(&q),
         Some("desktop") => desktop::snapshot(c, &q, usage),
         Some("transcript") => desktop::transcript(c, &q),
         Some("import") => import::request(c, &q),

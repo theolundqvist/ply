@@ -3,6 +3,7 @@ mod cockpit;
 mod colours;
 use colours::Colours as Theme;
 mod commands;
+mod dashboard;
 mod drag;
 mod palette;
 mod terminal;
@@ -146,10 +147,14 @@ struct Pane {
     last_reply: Option<String>,
     parent: bool,
     term: Option<terminal::Terminal>,
+    dashboard: Option<dashboard::Dashboard>,
     started: Option<u64>,
     interrupt_scroll: bool,
 }
 impl Pane {
+    fn is_chat(&self) -> bool {
+        self.term.is_none() && self.dashboard.is_none()
+    }
     fn pending(&self) -> bool {
         self.continuing || !self.outbox.is_empty()
     }
@@ -157,12 +162,11 @@ impl Pane {
         &self,
         id: usize,
         r: Rect,
-        active: bool,
         window: &Window,
-        details: Div,
-        unread: bool,
+        view: &Preview,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
+        let active = view.tabs[view.current].focus == id;
         let ink = if active {
             Theme::current(cx).accent()
         } else {
@@ -188,6 +192,10 @@ impl Pane {
                 cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
             )
             .when(!self.agent.is_empty(), |d| {
+                let notice = view.indicators[&self.agent]["notice"]
+                    .as_i64()
+                    .unwrap_or_default();
+                let unread = view.workspace.reads.unread(&self.agent, notice);
                 d.child(self.indicator.unread(unread).dot(("pane-state", id)))
             })
             .child(
@@ -200,7 +208,25 @@ impl Pane {
                     .truncate()
                     .child(self.title.clone()),
             )
-            .child(details);
+            .child(view.details(id, r.size()[0] / view.settings.scale(), cx));
+        let pane = at(r)
+            .id(("pane", id))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, w, cx| {
+                    this.apply_name(cx);
+                    this.panel = None;
+                    this.tabs[this.current].focus = id;
+                    this.refocus(w, cx);
+                }),
+            )
+            .child(title);
+        if let Some(dashboard) = &self.dashboard {
+            return pane.child(dashboard.draw(id, cx));
+        }
         let output = div()
             .id(("output", id))
             .flex_1()
@@ -238,22 +264,7 @@ impl Pane {
                         .border_color(rgb(Theme::current(cx).accent())),
                 )
             });
-        at(r)
-            .id(("pane", id))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, w, cx| {
-                    this.apply_name(cx);
-                    this.panel = None;
-                    this.tabs[this.current].focus = id;
-                    this.refocus(w, cx);
-                }),
-            )
-            .child(title)
-            .child(output)
+        pane.child(output)
             .when(self.interrupt_scroll, |d| {
                 d.child(
                     canvas(
@@ -550,6 +561,7 @@ impl Preview {
         }
         use Action::*;
         let terminal = self.panes[&id].term.is_some();
+        let dashboard = self.panes[&id].dashboard.is_some();
         self.moving = None;
         self.drag = None;
         if let Some(action @ (ZoomIn | ZoomOut | ResetZoom | Quit)) = binding
@@ -583,6 +595,9 @@ impl Preview {
             return false;
         }
         if let Some(Show(page @ (Page::Commands | Page::Settings | Page::Find))) = binding {
+            if dashboard && page == Page::Find {
+                return true;
+            }
             if self.panel.as_ref().is_some_and(|p| p.page == page) {
                 self.panel = None;
             } else {
@@ -620,7 +635,7 @@ impl Preview {
                 key,
                 "left" | "right" | "up" | "down" | "backspace" | "delete"
             )
-            && (!terminal || self.panel.is_some() || self.rename.is_some())
+            && (self.panes[&id].is_chat() || self.panel.is_some() || self.rename.is_some())
         {
             let input = self
                 .panel
@@ -663,6 +678,8 @@ impl Preview {
             _ => true,
         }) {
             action
+        } else if dashboard {
+            return true;
         } else if terminal {
             self.terminal_key(id, stroke);
             return true;
@@ -680,7 +697,9 @@ impl Preview {
         } else {
             return false;
         };
-        self.run_action(action, w, cx);
+        if !dashboard || self.available(action, cx) {
+            self.run_action(action, w, cx);
+        }
         true
     }
     fn strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -971,14 +990,11 @@ impl Render for Preview {
             );
         for &(id, r) in &self.rects {
             let pane = &self.panes[&id];
-            let notice = self.indicators[&pane.agent]["notice"]
-                .as_i64()
-                .unwrap_or_default();
             if tab.focus == id
                 && window.is_window_active()
                 && self.panel.is_none()
                 && self.viewer.is_none()
-                && pane.term.is_none()
+                && pane.is_chat()
                 && pane.at_bottom()
                 && pane.history.loading.is_none()
                 && pane.smooth.is_none()
@@ -989,8 +1005,7 @@ impl Render for Preview {
                     .reads
                     .mark(&pane.agent, pane.history.result_seq);
             }
-            let unread = self.workspace.reads.unread(&pane.agent, notice);
-            if pane.term.is_none()
+            if pane.is_chat()
                 && !pane.restore_anchor(window)
                 && pane.smooth.is_none()
                 && pane.restore_offset.is_none()
@@ -1017,15 +1032,7 @@ impl Render for Preview {
             if let Some(term) = self.panes.get_mut(&id).unwrap().term.as_mut() {
                 root = root.child(term.render(id, r, id == tab.focus, &self.tx, window, cx));
             } else {
-                root = root.child(self.panes[&id].draw(
-                    id,
-                    r,
-                    id == tab.focus,
-                    window,
-                    self.details(id, r.size()[0] / self.settings.scale(), cx),
-                    unread,
-                    cx,
-                ));
+                root = root.child(self.panes[&id].draw(id, r, window, self, cx));
             }
         }
         for &h in &self.handles {

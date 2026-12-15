@@ -3,6 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{io::Read, path::Path};
 
 pub(crate) mod agy_usage;
+pub(crate) mod dashboard;
 mod transcript;
 pub(crate) use transcript::transcript;
 mod usage;
@@ -171,6 +172,16 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
             "SELECT seq,data FROM placements WHERE seq>? ORDER BY seq LIMIT 64",
             [after],
         )?;
+        // Placement acknowledgements are cumulative. Older desktops would turn
+        // a dashboard into an empty chat and acknowledge it, so stop at it.
+        if req["dashboard_version"] != 1
+            && let Some(items) = reply["placements"].as_array_mut()
+            && let Some(i) = items
+                .iter()
+                .position(|p| p["data"]["dashboard"].is_string())
+        {
+            items.truncate(i);
+        }
     }
     if req["read_baseline"] == true {
         reply["read_baseline"] = tx

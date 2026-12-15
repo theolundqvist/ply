@@ -110,6 +110,8 @@ struct View {
     project: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pane_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dashboard: Option<String>,
     job: Option<String>,
     #[serde(default)]
     owned: bool,
@@ -138,6 +140,7 @@ impl View {
             cwd: tab.cwd.clone(),
             project: tab.project,
             pane_cwd: p.agent_cwd.clone(),
+            dashboard: p.dashboard.as_ref().map(|d| d.path.clone()),
             job: p.term.as_ref().map(|t| t.job.clone()),
             owned: p.term.as_ref().is_some_and(|t| t.owned),
             draft: input.value().into(),
@@ -172,7 +175,10 @@ impl View {
         p.tool_view = self.tool_view;
         p.expanded = self.expanded;
         p.page = self.page;
-        if let Some(job) = self.job {
+        if let Some(path) = self.dashboard {
+            p.title = "Dashboard".into();
+            p.dashboard = Some(dashboard::Dashboard::new(path));
+        } else if let Some(job) = self.job {
             let mut term = terminal::Terminal::new(Some(job));
             term.owned = self.owned;
             p.term = Some(term);
@@ -237,7 +243,7 @@ impl Preview {
             })
             .unwrap();
         let tab = &self.tabs[index];
-        if ids.len() == 1 && self.tabs.len() == 1 && p.term.is_none() {
+        if ids.len() == 1 && self.tabs.len() == 1 && p.is_chat() {
             return;
         }
         if p.pending() || p.term.as_ref().is_some_and(|t| t.job.is_empty()) {
@@ -281,6 +287,9 @@ impl Preview {
         let id = tab.focus;
         if let Some((&other, _)) = self.panes.iter().find(|(_, p)| {
             (!pane.agent.is_empty() && p.agent == pane.agent)
+                || p.dashboard
+                    .as_ref()
+                    .is_some_and(|d| Some(&d.path) == pane.dashboard.as_ref())
                 || p.term
                     .as_ref()
                     .is_some_and(|t| Some(&t.job) == pane.job.as_ref())
@@ -357,7 +366,7 @@ impl Preview {
         let draft = &self.panes[&self.tabs[self.current].focus].input;
         if !draft.read(cx).value().is_empty() {
             let focused = panes.get_mut(&tabs[current].focus).unwrap();
-            if focused.term.is_none() && focused.input.read(cx).value().is_empty() {
+            if focused.is_chat() && focused.input.read(cx).value().is_empty() {
                 focused.input = draft.clone();
             } else {
                 let mut pane = Pane::new(&self.settings, cx);
@@ -417,7 +426,22 @@ impl Preview {
                     ids.push(id);
                 }
             }
-            if live::rows(&data["agents"]).is_empty() {
+            if let Some(path) = data["dashboard"].as_str() {
+                let existing = self.panes.iter().find_map(|(&id, p)| {
+                    p.dashboard
+                        .as_ref()
+                        .is_some_and(|d| d.path == path)
+                        .then_some(id)
+                });
+                let id = existing.unwrap_or_else(|| {
+                    let id = self.new_pane(cx);
+                    let pane = self.panes.get_mut(&id).unwrap();
+                    pane.title = "Dashboard".into();
+                    pane.dashboard = Some(dashboard::Dashboard::new(path.into()));
+                    id
+                });
+                ids.push(id);
+            } else if live::rows(&data["agents"]).is_empty() {
                 ids.push(self.new_pane(cx));
             }
             let target = if title.is_some() || (caller.is_some() && anchor.is_none()) {

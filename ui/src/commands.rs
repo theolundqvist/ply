@@ -345,8 +345,9 @@ impl Preview {
             Show(Tools) => {
                 p.history.older || p.history.newer || p.blocks.iter().any(Block::is_tool)
             }
-            Show(Collapse) => p.term.is_none(),
-            Show(Model | Effort | SessionUsage) if p.term.is_some() => false,
+            Show(Collapse) => p.is_chat(),
+            Paste if p.dashboard.is_some() => false,
+            Show(Model | Effort | SessionUsage) if !p.is_chat() => false,
             Show(Title) | Fork => !p.agent.is_empty(),
             Compact(_) => !p.agent.is_empty() && !p.pending() && p.state != "killed",
             Show(Model) => p.state != "running" && !p.pending(),
@@ -360,7 +361,7 @@ impl Preview {
             Show(MoveTab) => split || self.tabs.len() > 1,
             Show(Resize) => split && !t.zoom,
             Direction(key, _) => neighbor(&self.rects, t.focus, key).is_some(),
-            Close => split || self.tabs.len() > 1 || p.term.is_some(),
+            Close => split || self.tabs.len() > 1 || !p.is_chat(),
             DetachTerminal => p.term.as_ref().is_some_and(|t| !t.closing && t.active()),
             UndoClose => !self.closed.is_empty(),
             CheckUpdates => self.running_revision.is_some(),

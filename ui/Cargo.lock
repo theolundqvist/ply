@@ -3691,6 +3691,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unicode-segmentation",
+ "url",
  "vt100",
 ]
 

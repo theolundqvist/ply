@@ -11,6 +11,7 @@ gpui = { version = "0.3", default-features = false }
 gpui_platform = { version = "0.3", default-features = false, features = ["x11", "runtime_shaders", "font-kit"] }
 async-channel = "2"
 serde_json = "1"
+url = "2"
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 vt100 = "0.16.2"

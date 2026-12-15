@@ -148,6 +148,7 @@ impl Pane {
     pub(super) fn new(settings: &Preferences, cx: &mut App) -> Self {
         Self {
             term: None,
+            dashboard: None,
             parent: false,
             last_reply: None,
             started: None,
@@ -206,6 +207,15 @@ impl Preview {
                         tick = std::time::Instant::now();
                         v.save_workspace(cx);
                         v.poll_import();
+                        if v.online {
+                            for &(id, _) in &v.rects {
+                                if let Some(dashboard) =
+                                    v.panes.get_mut(&id).and_then(|p| p.dashboard.as_mut())
+                                {
+                                    dashboard.request(id, &v.tx);
+                                }
+                            }
+                        }
                         if v.online
                             && v.panel.as_ref().is_some_and(|p| {
                                 matches!(p.page, Page::Usage | Page::Accounts | Page::AddAccount)
@@ -296,7 +306,7 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                json!({"op":"desktop","read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
+                json!({"op":"desktop","dashboard_version":1,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
             ))
             .is_ok();
     }
@@ -319,6 +329,9 @@ impl Preview {
             }
             Update::Offline(e) => {
                 self.online = false;
+                for dashboard in self.panes.values_mut().filter_map(|p| p.dashboard.as_mut()) {
+                    dashboard.offline();
+                }
                 self.error = Some(e.into());
             }
             Update::Delivery(id, request, reply) => {
@@ -333,6 +346,12 @@ impl Preview {
                 }
             }
             Update::Reply(id, mut reply) => {
+                if let Some(p) = self.panes.get_mut(&id)
+                    && let Some(dashboard) = &mut p.dashboard
+                {
+                    p.title = dashboard.receive(reply);
+                    return;
+                }
                 if matches!(id, import::STATUS | import::CONTINUE) {
                     self.import_reply(id, reply, cx);
                     return;
@@ -570,6 +589,9 @@ impl Preview {
     }
     pub(super) fn details(&self, id: usize, width: f32, cx: &mut Context<Self>) -> Div {
         let p = &self.panes[&id];
+        if let Some(dashboard) = &p.dashboard {
+            return dashboard.details();
+        }
         let running = p.state == "running";
         let compact = width < 320.;
         let reserve = if running { 45. } else { 0. };

@@ -58,6 +58,36 @@ Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `a
 
 If Codex is temporarily at capacity before a reply starts, Ply shows a countdown and retries the same model request up to ten times. It uses `retry-after-ms` when provided, otherwise waits 1, 2, 4, 8 seconds and so on, doubling each time. Stop cancels the wait. Other errors and partial replies are surfaced instead of replayed.
 
+## Live dashboards
+
+Run `agent dashboard /absolute/path.json` once from an agent to open a read-only table to its right. Update both the daemon and the desktop first. The path is on the host, even when the desktop runs on another machine. The workspace remembers the path, not a copy of the data.
+
+```json
+{
+  "version": 1,
+  "title": "PR triage",
+  "updated_at": "12:30 UTC",
+  "summary": "One change ready to review",
+  "groups": [{
+    "title": "Review now",
+    "collapsed": false,
+    "summary": "Reply in chat with your decision.",
+    "rows": [{
+      "label": "#42",
+      "title": "Restore offline maps on launch",
+      "url": "https://github.com/example/project/pull/42",
+      "status": "Ready",
+      "tone": "success",
+      "summary": "All checks passed."
+    }]
+  }]
+}
+```
+
+Only `version`, `title` and `groups` are required at the top level. Each group needs `title` and `rows`; each row needs `title`. Text is plain and order is preserved. `tone` colours the status: `neutral`, `success`, `warning`, `danger` or `info`. Click a group to collapse it or a linked row to open its HTTP(S) URL. GitHub PR links open in PR Cockpit as they do in chat.
+
+Replace the file atomically as the data changes. Use a regular `.json` file (no symlink), up to 512 KiB, 64 groups and 500 rows total. While visible, the pane checks roughly once a second. If a read fails, it marks the last good table stale and retries automatically. Closing the pane leaves the file and its producer alone.
+
 ## Session state
 
 The Sessions picker and each pane’s status bar use the same dot: blue for working, gray for done or stopped, amber for waiting for you, purple for other waits, and red for errors. A green dot means done with an unread reply. A white ring marks unread replies in other states. Hover for the label. The desktop asks for open panes and visible results only. A background observer checks these sessions and fills the same cache as the CLI. The desktop never waits for Jev. Older daemons show only runtime state.

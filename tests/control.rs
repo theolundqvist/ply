@@ -1314,3 +1314,58 @@ echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","co
     assert!(requests.contains("unseen message"));
     assert!(!requests.contains("server updated"));
 }
+
+#[test]
+fn dashboard_waits_for_a_capable_desktop_and_reads_only_changed_host_json() {
+    let host = Host::new("dashboard");
+    let root = host.root();
+    let path = host.dir.join("live board.json");
+    let args = ["dashboard", path.to_str().unwrap(), "--key", "live-board"];
+    let queued = host.call(&args, Some(&root));
+    assert_eq!(queued["dashboard"], json!(path));
+    assert_eq!(host.call(&args, Some(&root)), queued);
+    host.call(&["tab"], Some(&root));
+    let mut poll = json!({"op":"desktop","opened":{},"placement_after":0});
+    assert_eq!(host.request(&poll)["ok"]["placements"], json!([]));
+    poll["dashboard_version"] = 1.into();
+    let placements = host.request(&poll)["ok"]["placements"].take();
+    assert_eq!(placements.as_array().unwrap().len(), 2);
+    assert_eq!(placements[0]["data"]["caller"], root);
+    assert_eq!(placements[0]["data"]["dashboard"], json!(path));
+    assert_eq!(placements[0]["data"]["direction"], "right");
+
+    let mut read = json!({"op":"dashboard-read","path":path});
+    assert!(host.request(&read)["error"].is_string());
+    let original = json!({"version":1,"title":"First","groups":[]});
+    fs::write(&path, original.to_string()).unwrap();
+    let first = host.request(&read)["ok"].take();
+    assert_eq!(first["document"], original);
+    read["revision"] = first["revision"].clone();
+    assert_eq!(host.request(&read), json!({"ok":null}));
+    let next = host.dir.join("next");
+    fs::write(&next, original.to_string().replace("First", "Other")).unwrap();
+    fs::rename(next, &path).unwrap();
+    assert_eq!(host.request(&read)["ok"]["document"]["title"], "Other");
+    for invalid in ["{", "{}", &" ".repeat(512 * 1024 + 1)] {
+        fs::write(&path, invalid).unwrap();
+        assert!(host.request(&read)["error"].is_string());
+    }
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+    assert!(host.request(&read)["error"].is_string());
+    for invalid in [
+        "relative.json",
+        "/tmp/note.txt",
+        "https://example.com/a.json",
+    ] {
+        assert!(
+            !host
+                .cmd()
+                .args(["dashboard", invalid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}

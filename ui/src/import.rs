@@ -348,7 +348,7 @@ impl Preview {
                     self.panes.remove(&target);
                 } else {
                     let input = previous.input.read(cx);
-                    let preserve = previous.term.is_some()
+                    let preserve = !previous.is_chat()
                         || previous.pending()
                         || !input.value().is_empty()
                         || !input.files.is_empty();

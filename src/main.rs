@@ -348,6 +348,7 @@ agent tab --layout 'A | (B / C)'  Side by side with |, stack with /, group with 
 agent split right|down [ID...] [--from ID]  Split the caller or specified agent; omit IDs for a blank pane
 agent pane ID...  Tile in the caller’s tab
 agent tab --layout grid|stack|row MAIN_ID [ID...]  First agent on the left, others on the right
+agent dashboard /absolute/path.json  Open a live read-only pane beside the caller
 agent cwd [DIR]  Print or change the current agent’s directory for future commands
 agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
 agent states [ID] [--limit N] [--local]  Infer session states outside the daemon
@@ -449,7 +450,7 @@ fn run() -> Result<Value> {
             let mut q = json!({"op":op,"args":rest,"caller":env::var("PLYWAKE_AGENT").ok(),"cwd":env::current_dir()?});
             if matches!(
                 op.as_str(),
-                "spawn" | "pane" | "tab" | "send" | "fork" | "schedule" | "compact"
+                "spawn" | "pane" | "tab" | "dashboard" | "send" | "fork" | "schedule" | "compact"
             ) {
                 q["key"] = id().into();
             }

@@ -85,7 +85,7 @@ impl Layout {
 impl Pane {
     pub(super) fn blank(&self, cx: &App) -> bool {
         self.agent.is_empty()
-            && self.term.is_none()
+            && self.is_chat()
             && !self.pending()
             && self.input.read(cx).value().is_empty()
             && self.input.read(cx).files.is_empty()

@@ -421,6 +421,10 @@ pub fn finish_kill(c: &Connection, target: &str) -> Result<()> {
     )?;
     Ok(())
 }
+fn enqueue_placement(c: &Connection, data: Value) -> Result<i64> {
+    c.execute("INSERT INTO placements(data) VALUES(?)", [data.to_string()])?;
+    Ok(c.last_insert_rowid())
+}
 fn place(
     c: &Connection,
     caller: Option<&str>,
@@ -434,10 +438,8 @@ fn place(
         return Err("invalid tab title".into());
     }
     let data = json!({"caller":caller,"cwd":cwd,"tab":tab,"direction":direction,"layout":layout,"agents":ids});
-    c.execute("INSERT INTO placements(data) VALUES(?)", [data.to_string()])?;
-    Ok(
-        json!({"queued":c.last_insert_rowid(),"agents":ids,"tab":tab,"direction":direction,"layout":layout}),
-    )
+    let queued = enqueue_placement(c, data)?;
+    Ok(json!({"queued":queued,"agents":ids,"tab":tab,"direction":direction,"layout":layout}))
 }
 
 pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Result<Value> {
@@ -511,7 +513,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let key = a.get("key").or(req["key"].as_str());
     let stored = matches!(
         op,
-        "send" | "spawn" | "pane" | "tab" | "fork" | "schedule" | "compact"
+        "send" | "spawn" | "pane" | "tab" | "dashboard" | "fork" | "schedule" | "compact"
     );
     let mut signature = String::new();
     if stored {
@@ -548,6 +550,15 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let mut interrupt = None;
     let result = match op {
         "models" => models(c, &a)?,
+        "dashboard" => {
+            if a.words.len() != 1 || a.flags.keys().any(|k| k != "key") {
+                return Err("expected agent dashboard /absolute/path.json".into());
+            }
+            let path = desktop::dashboard::path(a.first()?)?;
+            let data = json!({"caller":caller,"cwd":cwd,"dashboard":path,"direction":"right"});
+            let queued = enqueue_placement(c, data)?;
+            json!({"queued":queued,"dashboard":path})
+        }
         "tab" | "pane" => {
             let tab = (op == "tab").then(|| a.get("title").unwrap_or("New tab"));
             if a.flags.keys().any(|k| {
