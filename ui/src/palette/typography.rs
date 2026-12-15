@@ -57,7 +57,8 @@ impl Palette {
         match self.page {
             Font => value.parse().ok().filter(|v| (1..=256).contains(v)),
             PreferredContext => value
-                .trim_end_matches(['k', 'K'])
+                .strip_suffix(['k', 'K'])
+                .or_else(|| value.strip_suffix("000"))?
                 .parse()
                 .ok()
                 .filter(|&n| n > 0),
@@ -76,6 +77,8 @@ impl Palette {
             let base = self.hex(cx).unwrap_or_else(|| Theme::current(cx).0[i]);
             let rgb = base & !(255 << shift) | ((value as u32) << shift);
             format!("#{rgb:06X}")
+        } else if self.page == PreferredContext {
+            format!("{value}000")
         } else if self.page == LineSpacing {
             format!("{:.2}", value as f32 / 100.)
         } else {
@@ -291,7 +294,7 @@ impl Preview {
             .child(div().text_color(rgb(DIM)).child(if colour {
                 ""
             } else if menu.page == PreferredContext {
-                "k tokens"
+                "tokens"
             } else if menu.page == Font {
                 "px"
             } else {
@@ -360,7 +363,7 @@ impl Preview {
                     .child(field),
             )
             .when(menu.page==PreferredContext, |d|d.child(div().text_size(unit(13.)).text_color(rgb(DIM)).child(
-                typed.map_or_else(||"Enter a positive number of thousands.".to_owned(),|v|format!("Advisory · At {} tokens, aim below {} while keeping user messages and key facts.",u32::from(v)*900,u32::from(v)*1000/3))
+                typed.map_or_else(||"Use multiples of 1,000 tokens, e.g. 300000 or 300k.".to_owned(),|v|format!("Advisory · At {} tokens, aim below {} while keeping user messages and key facts.",u32::from(v)*900,u32::from(v)*1000/3))
             )))
             .child(
                 div()

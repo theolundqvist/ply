@@ -208,6 +208,12 @@ impl Pane {
                 "assistant" | "error" => {
                     let work = e["calls"].as_u64().is_some_and(|n| n > 0);
                     if tail {
+                        if self.stream.working
+                            && !body.trim().is_empty()
+                            && self.tool_view == ToolView::Grouped
+                        {
+                            self.reset_tools();
+                        }
                         self.stream.clear();
                         self.stream.working = work;
                     }

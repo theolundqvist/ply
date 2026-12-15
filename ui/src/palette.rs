@@ -95,7 +95,7 @@ impl Preview {
                 .to_owned()
                 .into(),
             Font => self.settings.font.to_string().into(),
-            PreferredContext => self.preferred_context.to_string().into(),
+            PreferredContext => format!("{}000", self.preferred_context).into(),
             Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
             LineSpacing => format!("{:.2}", self.settings.spacing as f32 / 100.).into(),
             Title => p.title.clone(),
