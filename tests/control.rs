@@ -1536,6 +1536,38 @@ fn dashboard_waits_for_a_capable_desktop_and_reads_only_changed_host_json() {
 }
 
 #[test]
+fn filter_cli_preserves_quoted_queries_and_returns_desktop_json() {
+    let host = Host::new("filter-cli");
+    let query = r#"(status:waiting_user status:errored) AND -project:"My games""#;
+    let child = host
+        .cmd()
+        .args(["agent", "filter", "save", "needs me", query])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let request = loop {
+        let req =
+            host.request(&json!({"op":"desktop","opened":{},"commands":true}))["ok"]["command"]
+                .take();
+        if req.is_object() {
+            break req;
+        }
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(request["filter"], json!({"Save":["needs me", query]}));
+    let result = json!({"saved":{"needs me":query},"matches":3});
+    host.request(&json!({"op":"command-result","id":request["id"],"result":result}));
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        result
+    );
+}
+
+#[test]
 fn project_cli_targets_the_callers_tab_and_returns_desktop_json() {
     let host = Host::new("project-cli");
     let agent = host.root();

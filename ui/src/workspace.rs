@@ -290,9 +290,15 @@ impl Preview {
         } else {
             self.remove_from_tab(index, id, &ids);
             if ids.len() == 1 {
-                self.select(
-                    (self.current - usize::from(index < self.current)).min(self.tabs.len() - 1),
-                );
+                let mut next =
+                    (self.current - usize::from(index < self.current)).min(self.tabs.len() - 1);
+                if index == self.current && self.filter.is_some() {
+                    let visible = self.visible_tabs();
+                    if let Some(&i) = visible.iter().find(|&&i| i >= index).or(visible.last()) {
+                        next = i;
+                    }
+                }
+                self.select(next);
             }
         }
     }
@@ -486,7 +492,7 @@ impl Preview {
                 .position(|t| t.tree.contains(active))
                 .unwrap();
             self.tabs[self.current].focus = active;
-            self.strip.scroll_to_item(self.current);
+            self.reveal_tab(self.current);
             self.workspace.placement = seq;
         }
         true

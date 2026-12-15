@@ -3,6 +3,7 @@ use commands::Page::*;
 use live::{rows, s, usage};
 
 mod accounts;
+mod filters;
 mod mcp;
 pub(super) mod models;
 pub(super) mod projects;
@@ -54,6 +55,7 @@ enum Pick {
     Host(&'static registry::HostCommand, Vec<String>),
     Run(Action),
     Visibility(ToolView),
+    Filter(crate::filters::FilterAction),
     ToggleField(extensions::Field),
     Project(projects::ProjectAction),
     Session(String),
@@ -158,6 +160,11 @@ impl Preview {
             PreferredContext => format!("{}000", self.preferred_context).into(),
             Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
             LineSpacing => format!("{:.2}", self.settings.spacing as f32 / 100.).into(),
+            FilterTabs => self
+                .filter
+                .as_ref()
+                .map(|f| SharedString::from(f.source.clone()))
+                .unwrap_or_default(),
             Title => p.title.clone(),
             _ => SharedString::default(),
         };
@@ -379,6 +386,7 @@ impl Preview {
                     out.push(entry);
                 }
             }
+            FilterTabs | FilterName => return self.filter_entries(menu, input, cx),
             Projects | ProjectPath | ProjectName | ProjectRename | ProjectIcon => {
                 out = menu.project_entries(self, cx);
             }
@@ -576,14 +584,15 @@ impl Preview {
                 }
             }
             Tabs | MoveTab => {
-                for (i, tab) in self.tabs.iter().enumerate() {
+                for (position, i) in self.visible_tabs().into_iter().enumerate() {
+                    let tab = &self.tabs[i];
                     if page == MoveTab && i == self.current {
                         continue;
                     }
                     out.push(
                         Entry::new(
                             tab.title.to_string(),
-                            format!("Tab {}", i + 1),
+                            format!("Tab {}", position + 1),
                             Pick::Tab(i),
                         )
                         .detail(if tab.project {
@@ -776,6 +785,18 @@ impl Preview {
         let mut save = false;
         match pick {
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
+            Pick::Filter(action) => {
+                let result = self.filter_action(action.clone()).and_then(|_| {
+                    if let crate::filters::FilterAction::Save(name, _) = action {
+                        self.filter_action(crate::filters::FilterAction::Use(name))?;
+                    }
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    self.error = Some(e.into());
+                    self.panel = Some(menu);
+                }
+            }
             Pick::ToggleField(field) => {
                 self.extensions.status_bar.toggle(&mut self.settings, field);
                 self.panel = Some(menu);
@@ -1354,11 +1375,16 @@ impl Preview {
                     .relative()
                     .when(
                         menu.input.read(cx).value().is_empty()
-                            && (!page.editing() || page == ProjectIcon),
+                            && (!page.editing()
+                                || matches!(page, ProjectIcon | FilterTabs | FilterName)),
                         |d| {
                             d.child(div().absolute().left_0().text_color(rgb(DIM)).child(
                                 if page == Commands {
                                     "Search commands, shortcuts or projects…"
+                                } else if page == FilterTabs {
+                                    "project:work AND status:working"
+                                } else if page == FilterName {
+                                    "Filter name…"
                                 } else if page == ProjectIcon {
                                     "Paste an image or type a symbol…"
                                 } else if page == Sessions {

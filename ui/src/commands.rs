@@ -39,6 +39,8 @@ impl Page {
             PreferredContext => "Preferred max context",
             Colours => "Colours",
             Colour(i) => colours::NAMES[i],
+            FilterTabs => "Filter tabs",
+            FilterName => "Save filter as",
             Tabs => "Switch tab",
             MoveTab => "Move pane to tab",
             Panes => "Focus pane",
@@ -59,7 +61,9 @@ impl Page {
     pub fn editing(self) -> bool {
         matches!(
             self,
-            Self::Folder
+            Self::FilterTabs
+                | Self::FilterName
+                | Self::Folder
                 | Self::ProjectPath
                 | Self::ProjectRename
                 | Self::ProjectName
@@ -80,6 +84,8 @@ pub struct Preferences {
     pub folder: String,
     #[serde(default)]
     pub projects: BTreeMap<PathBuf, palette::projects::Project>,
+    #[serde(default)]
+    pub filters: BTreeMap<String, String>,
     pub font: u16,
     #[serde(default = "default_spacing")]
     pub spacing: u16,
@@ -126,6 +132,7 @@ impl Preferences {
                 effort: "high".into(),
                 folder: "/root/dev".into(),
                 projects: BTreeMap::new(),
+                filters: Default::default(),
                 font: 18,
                 spacing: default_spacing(),
                 colours: Default::default(),
@@ -178,7 +185,7 @@ impl Preview {
             UndoClose => !self.closed.is_empty(),
             CheckUpdates => self.running_revision.is_some(),
             UpdateDaemon => self.online && self.daemon_status.is_none(),
-            Switch(_) => self.tabs.len() > 1,
+            Switch(_) => self.visible_tabs().iter().any(|&i| i != self.current),
             Jump(_) | Bottom | Show(Find) => {
                 !p.blocks.is_empty() || p.history.older || p.history.newer
             }
@@ -240,8 +247,9 @@ impl Preview {
                 self.select(self.tabs.len() - 1);
             }
             Switch(prev) => {
-                let n = self.tabs.len();
-                self.select((self.current + if prev { n - 1 } else { 1 }) % n);
+                if let Some(i) = self.next_visible(prev) {
+                    self.select(i);
+                }
             }
             Rename => self.rename(cx),
             Split(right) => {
@@ -354,7 +362,20 @@ impl Preview {
 impl Preview {
     pub(super) fn remote_action(&mut self, request: Value, w: &mut Window, cx: &mut Context<Self>) {
         let project = request["project"].is_string();
-        let result = if project {
+        let filter = request.get("filter");
+        let result = if let Some(value) = filter {
+            serde_json::from_value(value.clone())
+                .map_err(|e| e.to_string())
+                .and_then(|action| {
+                    if matches!(action, filters::FilterAction::List) {
+                        return self.filter_action(action);
+                    }
+                    self.check_remote_ready()?;
+                    let result = self.filter_action(action)?;
+                    self.refocus(w, cx);
+                    Ok(result)
+                })
+        } else if project {
             self.remote_project(&request)
         } else {
             self.dispatch_remote(&request, w, cx)
@@ -363,7 +384,13 @@ impl Preview {
         };
         let mut reply = json!({"op":"command-result", "id":request["id"]});
         match result {
-            Ok(value) => reply[if project { "result" } else { "status" }] = value,
+            Ok(value) => {
+                reply[if project || filter.is_some() {
+                    "result"
+                } else {
+                    "status"
+                }] = value
+            }
             Err(error) => reply["error"] = error.into(),
         }
         let _ = self.tx.send((live::COMMAND_RESULT, reply));
