@@ -620,10 +620,17 @@ impl Imports {
             self.editable() && n > 0,
             cx,
         );
-        let message = inline()
-            .gap(unit(6.))
-            .when(width >= 560., |d| d.child(small("Send to each pane:", DIM)))
-            .child(small(format!("“{MESSAGE}”"), FG));
+        let message = if self.sessions().any(|s| s.paseo_handoff) {
+            small(
+                "Ask Paseo to forward replies and redirect active agents.",
+                FG,
+            )
+        } else {
+            inline()
+                .gap(unit(6.))
+                .when(width >= 560., |d| d.child(small("Send to each pane:", DIM)))
+                .child(small(format!("“{MESSAGE}”"), FG))
+        };
         if width < 560. {
             return col()
                 .h(unit(102.))

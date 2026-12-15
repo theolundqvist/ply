@@ -174,6 +174,7 @@ fn run_loop(
     let cwd = Path::new(&cwd);
     let mut history = History::new(&db, agent)?;
     deliver(&db, agent, seq)?;
+    crate::import::notify_source(&db, agent, seq)?;
     let acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"cwd":cwd,"model":history.model});
     req["effort"] = if !acp && let Some(levels) = crate::catalog::thinking(&db, &history.model)? {

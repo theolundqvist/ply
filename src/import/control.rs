@@ -63,6 +63,82 @@ fn selection(req: &Value, key: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+const CONTINUE: &str = "Moved to Plywake, continue.";
+
+fn paseo_id(key: &str) -> Option<&str> {
+    key.strip_prefix("move:paseo:")?
+        .split_once(':')
+        .map(|(id, _)| id)
+}
+
+const PEERS: &str = "Identify the agents actively talking to you, including any active coordinator \
+    and subagents. Verify recipients first. Tell each to stop messaging the old Paseo session \
+    and use the Plywake command below for future updates, even if they stay in Paseo. \
+    Use `paseo send --behavior queue --no-wait PEER_ID 'notice'` for Paseo peers or \
+    `plywake agent send PEER_ID -- 'notice'` for Plywake peers. Do not broadcast, interrupt, \
+    close sessions or change automation.";
+
+pub(crate) fn handoff(
+    db: &Connection,
+    agent: &str,
+    key: &str,
+    body: &str,
+) -> Result<Option<String>> {
+    let Some(id) = paseo_id(key) else {
+        return Ok(None);
+    };
+    if body != CONTINUE
+        || !db
+            .prepare("SELECT 1 FROM import_moves WHERE agent=? AND key=? AND acked=0")?
+            .exists((agent, key))?
+    {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "You moved from Paseo {id} to Plywake. You now own the task. Plywake is asking the old \
+         session to forward follow-ups and notify active collaborators. Check its report and \
+         cover only missed contacts; do not duplicate notices or message the old session. \
+         For any gaps: {PEERS} Reply address on this host: `plywake agent send {agent} -- 'message'`. \
+         Report who was notified, any unreachable peers and routes still targeting Paseo. \
+         Continue your existing task under the same approval limits."
+    )))
+}
+
+// Only the first delivery runs this, never a replayed send, ack or transcript read.
+pub(crate) fn notify_source(db: &Connection, agent: &str, seq: i64) -> Result<()> {
+    let key: Option<String> = db
+        .query_row(
+            "SELECT m.key FROM import_moves m JOIN events e ON e.key=m.key AND e.agent=m.agent
+         WHERE m.agent=? AND e.seq=? AND json_extract(e.data,'$.paseoHandoff')=1",
+            (agent, seq),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = key.as_deref().and_then(paseo_id) else {
+        return Ok(());
+    };
+    let notice = format!(
+        "Live handoff: this Paseo session {id} moved to Plywake {agent}. Do not resume the task \
+         here. Forward any pending or future follow-ups to the new agent, preserving the sender \
+         and context, and redirect each sender there. {PEERS} Use this command on this host: \
+         `plywake agent send {agent} -- 'message'`. Send a brief handoff report there with \
+         contacts notified, misses and any fixed routes still pointing here. Then stay idle \
+         except to forward follow-ups."
+    );
+    if let Err(e) = paseo::notify(id, &notice) {
+        eprintln!("Paseo handoff {id} -> {agent}: {e}");
+        crate::emit(
+            db,
+            agent,
+            "user",
+            "Plywake could not confirm delivery to the old Paseo session. Forwarding is unconfirmed. \
+             Tell the user, check for existing notices and redirect active collaborators yourself.",
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
     let action = text(req, "action");
     if action == "preview" {
@@ -82,7 +158,8 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
         let keys = selection(req, "ids")?;
         db.execute("UPDATE import_moves SET acked=1 WHERE key IN (SELECT value FROM json_each(?))
             AND EXISTS(SELECT 1 FROM events e WHERE e.key=import_moves.key AND e.agent=import_moves.agent
-                AND e.kind='user' AND e.body='Moved to Plywake, continue.')", [serde_json::to_string(&keys)?])?;
+                AND e.kind='user' AND (e.body=? OR json_extract(e.data,'$.paseoHandoff')=1))",
+            params![serde_json::to_string(&keys)?, CONTINUE])?;
     }
     let mut state = STATE.lock().unwrap();
     let job = match action {
@@ -454,16 +531,29 @@ pub(super) fn publish(
                     [agent],
                 )?;
             }
-            tx.execute(
-                "INSERT INTO ply.events(agent,kind,body,time,data)
-                SELECT id,'session',external_id,?2,json_object('profile',?3,'imported',json('true'))
-                FROM ply.agents WHERE id=?1 AND (model='neon' OR model='agy2/gemini-4-neon')",
-                params![agent, crate::now(), profile],
-            )?;
+            // The Paseo relay still writes to the original Antigravity conversation.
+            if item.owner.is_none() {
+                tx.execute(
+                    "INSERT INTO ply.events(agent,kind,body,time,data)
+                    SELECT id,'session',external_id,?2,json_object('profile',?3,'imported',json('true'))
+                    FROM ply.agents WHERE id=?1 AND (model='neon' OR model='agy2/gemini-4-neon')",
+                    params![agent, crate::now(), profile],
+                )?;
+            }
         }
+        let key = match &item.owner {
+            Some(owner) => {
+                let id = owner.id.as_str();
+                let safe = id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+                format!("move:paseo:{}:{}", if safe { id } else { "" }, crate::id())
+            }
+            None => format!("move:{}", crate::id()),
+        };
         tx.execute(
             "INSERT INTO ply.import_moves(agent,key) VALUES(?,?)",
-            params![agent, format!("move:{}", crate::id())],
+            params![agent, key],
         )?;
         if signature(item)? != version {
             return Err("Source changed during final sync. Rescan and retry.".into());

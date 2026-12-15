@@ -6,7 +6,7 @@ mod native;
 mod omp;
 mod paseo;
 
-pub(crate) use control::request;
+pub(crate) use control::{handoff, notify_source, request};
 
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};

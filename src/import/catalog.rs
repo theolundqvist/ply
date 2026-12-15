@@ -49,6 +49,7 @@ impl Item {
             source.into()
         };
         json!({"id":self.key(),"title":self.title,"cwd":self.cwd,"source":source,"model":self.model,
+            "paseoHandoff":self.owner.is_some(),
             "steps":self.steps,"updated":self.updated,"running":self.running,"blocked":self.blocked})
     }
 }

@@ -136,6 +136,17 @@ fn cli(args: &[&str]) -> Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
+pub(super) fn notify(id: &str, notice: &str) -> Result<()> {
+    if id.is_empty() {
+        return Err("Missing Paseo agent ID".into());
+    }
+    let receipt = cli(&["send", "--behavior", "queue", "--no-wait", id, notice])?;
+    if receipt["agentId"] != id || !matches!(text(&receipt, "status"), "sent" | "queued") {
+        return Err("Paseo did not confirm the handoff".into());
+    }
+    Ok(())
+}
+
 pub(super) fn list() -> Result<HashMap<String, Value>> {
     let Value::Array(rows) = cli(&["ls", "--global", "--background"])? else {
         return Err("Expected a list of Paseo agents".into());

@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     path::PathBuf,
     process::{Child, Command},
     time::{Duration, Instant},
@@ -25,6 +25,8 @@ impl Host {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_plywake"));
         cmd.current_dir(&self.dir)
             .env("PLYWAKE_HOME", &self.dir)
+            .env("PASEO_HOME", self.dir.join("paseo-home"))
+            .env("PATH", format!("{}:/usr/bin:/bin", self.dir.display()))
             .env_remove("PLYWAKE_AGENT")
             .env("PLYWAKE_GATEWAY_URL", "http://127.0.0.1:0")
             .env("PLYWAKE_GATEWAY_TOKEN_FILE", "");
@@ -82,6 +84,111 @@ impl Drop for Host {
         }
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+#[test]
+fn live_paseo_handoff_is_per_session_and_replay_safe() {
+    let mut host = Host::new("handoff");
+    let paseo = host.dir.join("paseo");
+    fs::write(
+        &paseo,
+        r#"#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4 $5" = 'agent send --behavior queue --no-wait' ]
+[ "$8 $9 ${10}" = "--json --home $PASEO_HOME" ]
+printf '%s %s\n' "$6" "$7" >> "$PLYWAKE_HOME/notices"
+printf '{"agentId":"old-id","status":"queued"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&paseo, fs::Permissions::from_mode(0o700)).unwrap();
+    let first = host.root();
+    let second = host.root();
+    let history = host.root();
+    let db = host.db();
+    let message = "Moved to Plywake, continue.";
+    let key = "move:paseo:old-id:one";
+    let other = "move:two";
+    db.execute(
+        "INSERT INTO import_moves(agent,key) VALUES(?,?),(?,?)",
+        (&first, key, &second, other),
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO import_refs VALUES('paseo:history',?)",
+        [&history],
+    )
+    .unwrap();
+    let ack = json!({"op":"import","action":"ack","ids":[key,other]});
+    assert_eq!(
+        host.request(&ack)["ok"]["moved"].as_array().unwrap().len(),
+        2
+    );
+    let send = json!({"op":"send","key":key,"args":[first,"--",message]});
+    let accepted = host.request(&send);
+    assert_eq!(accepted["ok"]["accepted"], true);
+    host.call(&["wait", &first], None);
+    host.crash();
+    host.start();
+    assert_eq!(host.request(&send), accepted);
+    let pending = host.request(&ack);
+    assert_eq!(pending["ok"]["moved"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["ok"]["moved"][0]["agent"], second);
+    let messages = |id: &str| {
+        db.prepare("SELECT body FROM events WHERE agent=? AND kind='user'")
+            .unwrap()
+            .query_map([id], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let sent = messages(&first);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("Paseo old-id"));
+    assert!(sent[0].contains(&format!("plywake agent send {first} --")));
+    assert!(sent[0].contains("paseo send --behavior queue --no-wait"));
+    assert!(messages(&second).is_empty() && messages(&history).is_empty());
+    host.request(&json!({"op":"send","key":other,"args":[second,"--",message]}));
+    assert_eq!(messages(&second), [message]);
+    assert_eq!(host.request(&ack)["ok"]["moved"], json!([]));
+    host.request(&json!({"op":"send","key":"move:paseo:fake:x","args":[history,"--",message]}));
+    for id in [&first, &second, &history] {
+        host.call(&["wait", id], None);
+    }
+    assert_eq!(messages(&history), [message]);
+    let notices = fs::read_to_string(host.dir.join("notices")).unwrap();
+    assert_eq!(notices.lines().count(), 1);
+    assert!(notices.starts_with("old-id "));
+    assert!(notices.contains(&format!("plywake agent send {first} --")));
+    assert!(notices.contains("pending or future follow-ups"));
+    assert!(notices.contains("agents actively talking to you"));
+    assert!(notices.contains("Do not resume the task"));
+
+    let failed = host.root();
+    let key = "move:paseo:other-id:three";
+    db.execute(
+        "INSERT INTO import_moves(agent,key) VALUES(?,?)",
+        (&failed, key),
+    )
+    .unwrap();
+    let send = json!({"op":"send","key":key,"args":[failed,"--",message]});
+    let accepted = host.request(&send);
+    assert_eq!(accepted["ok"]["accepted"], true);
+    host.call(&["wait", &failed], None);
+    assert!(
+        messages(&failed)
+            .last()
+            .unwrap()
+            .contains("could not confirm delivery")
+    );
+    assert_eq!(host.request(&send), accepted);
+    assert_eq!(
+        fs::read_to_string(host.dir.join("notices"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
 }
 
 #[test]
