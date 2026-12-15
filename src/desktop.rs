@@ -231,6 +231,9 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
         reply["usage"] = rows;
     }
     tx.commit()?;
+    if let Some(visible) = req["indicators"].as_array() {
+        reply["indicators"] = crate::states::indicators(opened, visible);
+    }
     // Avoid a second SSH handshake for small SVGs without front-loading large previews.
     let mut budget = 64 * 1024;
     for batch in reply["events"].as_object_mut().unwrap().values_mut() {

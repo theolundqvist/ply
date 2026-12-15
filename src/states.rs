@@ -181,6 +181,14 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
     Ok(out)
 }
 
+fn cached_label(cache: Option<&Connection>, key: &str) -> Option<String> {
+    cache?
+        .prepare_cached("SELECT label FROM verdict WHERE hash=?")
+        .ok()?
+        .query_row([key], |r| r.get(0))
+        .ok()
+}
+
 fn observe(
     c: &Connection,
     cache: Option<&Connection>,
@@ -193,12 +201,7 @@ fn observe(
     let mut refresh = false;
     let mut unavailable = false;
     for (key, reply) in &view.replies {
-        let cached = cache.and_then(|db| {
-            db.query_row("SELECT label FROM verdict WHERE hash=?", [key], |r| {
-                r.get::<_, String>(0)
-            })
-            .ok()
-        });
+        let cached = cached_label(cache, key);
         if let Some(label) = cached {
             predictions.insert(key.clone(), label);
             continue;
@@ -232,6 +235,21 @@ fn observe(
     Ok(view.rows.into())
 }
 
+fn cache_db() -> Option<Connection> {
+    Connection::open(home().join("state-cache.db"))
+        .and_then(|db| {
+            db.busy_timeout(Duration::ZERO)?;
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS verdict(hash TEXT PRIMARY KEY,label TEXT NOT NULL)",
+            )?;
+            Ok(db)
+        })
+        .ok()
+}
+
+mod desktop;
+pub(crate) use desktop::indicators;
+
 pub fn run(args: &[String]) -> Result<Value> {
     let local = args.iter().any(|s| s == "--local");
     let args = agents::Args::parse(
@@ -254,15 +272,7 @@ pub fn run(args: &[String]) -> Result<Value> {
         .first()
         .map(|s| agents::resolve(&db, s))
         .transpose()?;
-    let cache = Connection::open(home().join("state-cache.db"))
-        .and_then(|db| {
-            db.busy_timeout(Duration::ZERO)?;
-            db.execute_batch(
-                "CREATE TABLE IF NOT EXISTS verdict(hash TEXT PRIMARY KEY,label TEXT NOT NULL)",
-            )?;
-            Ok(db)
-        })
-        .ok();
+    let cache = cache_db();
     observe(&db, cache.as_ref(), id.as_deref(), limit.into(), |reply| {
         if local { None } else { judge(reply) }
     })

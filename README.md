@@ -47,6 +47,8 @@ If Codex is temporarily at capacity before a reply starts, Ply shows a countdown
 
 ## Session state
 
+The Sessions picker and each pane’s status bar use the same dot: blue for working, gray for done or stopped, amber for waiting for you, purple for other waits, and red for errors. Hover for the label. The desktop asks for open panes and visible results only. A background observer checks these sessions and fills the same cache as the CLI. The desktop never waits for Jev. Older daemons show only runtime state.
+
 Run `agent states` on the host for a JSON snapshot of the 50 most recently updated Ply sessions, or `agent states ID` for one. `--limit N` changes the count. History-only imports are excluded from the list. The [observer](src/states.rs) reads the session database on demand, outside the daemon. It never schedules, stops or wakes an agent.
 
 Each row has `state` (`working`, `done`, `waiting_user`, `waiting_other` or `erroring`), `reason` and the original `runtime` state. `done` means inactive, not necessarily successful: `reason: stopped` distinguishes interruptions and kills. Turn errors and active provider backoff count as `erroring`. A failed shell command alone doesn't. Recognizable waits like `job wait`, `sleep` and `pr-cockpit listen` count as `waiting_other` after 30 seconds if all foreground commands are waits. Long builds still count as work.

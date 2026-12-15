@@ -11,7 +11,9 @@ mod artifact;
 mod chat;
 mod history;
 mod import;
+mod indicator;
 mod live;
+use indicator::Indicator;
 mod outbox;
 mod quota;
 mod remote;
@@ -124,6 +126,7 @@ struct Pane {
     effort: String,
     resolved_effort: Option<String>,
     state: String,
+    indicator: Indicator,
     activity: String,
     queued: Vec<SharedString>,
     smooth: Option<std::time::Instant>,
@@ -166,6 +169,7 @@ impl Pane {
         };
         let title = div()
             .flex()
+            .items_center()
             .gap(unit(12.))
             .h(unit(ROW))
             .flex_none()
@@ -182,6 +186,9 @@ impl Pane {
                 MouseButton::Left,
                 cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
             )
+            .when(!self.agent.is_empty(), |d| {
+                d.child(self.indicator.dot(("pane-state", id)))
+            })
             .child(
                 div()
                     .when(self.state != "running" && !self.pending(), |label| {
@@ -348,6 +355,8 @@ struct Preview {
     running_revision: Option<String>,
     update_available: bool,
     session_results: Value,
+    indicators: Value,
+    visible_sessions: std::ops::Range<usize>,
     next: usize,
     tabs: Vec<Tab>,
     current: usize,
@@ -403,6 +412,8 @@ impl Preview {
             running_revision,
             update_available: false,
             session_results: Value::Null,
+            indicators: Value::Null,
+            visible_sessions: 0..0,
             refocus_needed: false,
             panel: None,
             viewer: None,

@@ -84,6 +84,7 @@ impl Preview {
                         let after = v.session_results["next"].take();
                         let _ = v.tx.send((live::SESSIONS, session_request(&q, after)));
                     }
+                    v.visible_sessions = range.clone();
                     let current = &v.panes[&v.tabs[v.current].focus].agent;
                     let now = v.session_results["now"].as_i64().unwrap_or_default();
                     range
@@ -98,10 +99,13 @@ impl Preview {
                             };
                             let steps = r["steps"].as_i64().unwrap_or_default();
                             let elapsed = age(now - r["updated"].as_i64().unwrap_or(now));
-                            let state = match s(&r["state"]) {
-                                "idle" => "",
-                                other => other,
+                            let info = &v.indicators[&id];
+                            let indicator = if info["updated"].as_i64() >= r["updated"].as_i64() {
+                                Indicator::new(s(&info["runtime"]), s(&info["state"]))
+                            } else {
+                                Indicator::new(s(&r["state"]), "")
                             };
+                            let state = indicator.hint();
                             let unit_name = if steps == 1 { "step" } else { "steps" };
                             let hint = format!("{state}  {steps:>5} {unit_name:<5}  {elapsed:>7}");
                             let mut label = div()
@@ -131,6 +135,7 @@ impl Preview {
                                 .when(i == active, |d| d.bg(rgb(0x393939)))
                                 .hover(|h| h.bg(rgb(0x303030)))
                                 .cursor_pointer()
+                                .child(indicator.dot(("session-state", i)))
                                 .child(label)
                                 .child(
                                     div()

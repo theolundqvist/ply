@@ -1052,3 +1052,47 @@ fn sessions_page_by_activity_then_id() {
         }
     }
 }
+
+#[test]
+fn desktop_indicators_are_optional_and_do_not_block_on_jev() {
+    let host = Host::new("indicators");
+    let curl = host.dir.join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+cat > "$PLYWAKE_HOME/asked"
+while [ ! -f "$PLYWAKE_HOME/release" ]; do sleep 0.01; done
+echo '{"answers":{"state":{"type":"choice","choice":"waiting_user"}}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let id = host.root();
+    let other = host.root();
+    let db = host.db();
+    db.execute(
+        "INSERT INTO events(agent,kind,body,time) VALUES(?,'assistant','Approval required.',1)",
+        [&id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO events(agent,kind,body,data,time) VALUES(?,'end','',?,2)",
+        (&id, json!({"state":"idle","seq":0}).to_string()),
+    )
+    .unwrap();
+    db.execute("UPDATE agents SET state='error' WHERE id=?", [&other])
+        .unwrap();
+    let req = json!({"op":"desktop","opened":{(&id):0},"indicators":[other]});
+    let read = || host.request(&req)["ok"].clone();
+    read();
+    host.wait_for_file("asked");
+    let live = read();
+    assert_eq!(live["indicators"][&other]["state"], "erroring");
+    assert_eq!(live["sessions"][0]["state"], "idle");
+    fs::write(host.dir.join("release"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while read()["indicators"][&id]["state"] != "waiting_user" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
