@@ -3,9 +3,58 @@ use std::{io, sync::Arc};
 use tempfile::TempPath;
 
 pub enum Viewer {
-    Image(SharedString, Arc<RenderImage>),
+    Image(SharedString, Arc<RenderImage>, Zoom),
     Text(SharedString, SharedString),
     Player(SharedString, playback::Player),
+}
+pub struct Zoom {
+    scale: f32,
+    offset: Point<f32>,
+    bounds: std::cell::Cell<Bounds<Pixels>>,
+}
+impl Default for Zoom {
+    fn default() -> Self {
+        Self {
+            scale: 1.,
+            offset: Point::default(),
+            bounds: Default::default(),
+        }
+    }
+}
+impl Zoom {
+    fn scroll(&mut self, e: &ScrollEvent, image: &RenderImage) {
+        let delta = f32::from(e.delta.pixel_delta(px(36.)).y);
+        let next = (self.scale * (delta / 240.).exp()).clamp(1., 16.);
+        if next == self.scale {
+            return;
+        }
+        let bounds = self.bounds.get();
+        let cursor = e.position - bounds.origin;
+        let size = image.size(0);
+        let aspect = i32::from(size.width) as f32 / i32::from(size.height) as f32;
+        let frame = bounds.size.width / bounds.size.height;
+        let axis = |position: Pixels, length: Pixels, offset: f32, fraction: f32| {
+            let half = fraction * 0.5;
+            let anchor = ((position / length - 0.5 - offset) / self.scale).clamp(-half, half);
+            let edge = half * (next - 1.);
+            (offset + anchor * (self.scale - next)).clamp(-edge, edge)
+        };
+        self.offset = point(
+            axis(
+                cursor.x,
+                bounds.size.width,
+                self.offset.x,
+                (aspect / frame).min(1.),
+            ),
+            axis(
+                cursor.y,
+                bounds.size.height,
+                self.offset.y,
+                (frame / aspect).min(1.),
+            ),
+        );
+        self.scale = next;
+    }
 }
 impl Viewer {
     pub fn play(
@@ -22,13 +71,47 @@ impl Viewer {
     }
     pub fn draw(&self, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
         let (name, content) = match self {
-            Self::Image(name, image) => (
-                name,
-                img(image.clone())
-                    .id("full-image")
-                    .size_full()
-                    .into_any_element(),
-            ),
+            Self::Image(name, image, zoom) => {
+                let view = cx.weak_entity();
+                let origin = (1. - zoom.scale) * 0.5;
+                (
+                    name,
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(
+                            canvas(
+                                move |bounds, _, cx| {
+                                    if let Some(view) = view.upgrade()
+                                        && let Some(Self::Image(_, _, zoom)) = &view.read(cx).viewer
+                                    {
+                                        zoom.bounds.set(bounds);
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(
+                            img(image.clone())
+                                .id("full-image")
+                                .absolute()
+                                .left(relative(origin + zoom.offset.x))
+                                .top(relative(origin + zoom.offset.y))
+                                .size(relative(zoom.scale))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .on_scroll(cx.listener(|v, e, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(Self::Image(_, image, zoom)) = &mut v.viewer {
+                                zoom.scroll(e, image);
+                                cx.notify();
+                            }
+                        }))
+                        .into_any_element(),
+                )
+            }
             Self::Text(name, text) => (
                 name,
                 div()

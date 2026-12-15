@@ -231,9 +231,9 @@ impl<'a> Markdown<'a> {
                 run.font.weight = FontWeight::BOLD;
             }
             Node::Strong(_) => {
-                run.font.weight = FontWeight::EXTRA_BOLD;
+                run.font.weight = FontWeight::BOLD;
                 if run.color == rgb(FG).into() {
-                    run.color = rgb(0xffffff).into();
+                    run.color = rgb(0xf2f2f2).into();
                 }
             }
             Node::Emphasis(_) => run.font.style = FontStyle::Italic,
@@ -294,8 +294,38 @@ struct Column {
     width: f32,
     align: TextAlign,
 }
+pub(super) struct TableDrag {
+    scroll: ScrollHandle,
+    grab: Pixels,
+}
+
+impl TableDrag {
+    pub(super) fn update(&self, x: Pixels) {
+        let bounds = self.scroll.bounds();
+        let max = self.scroll.max_offset().x;
+        let width = bounds.size.width;
+        let target = (x - bounds.left() - self.grab) * ((width + max) / width);
+        self.scroll
+            .set_offset(point(-target.clamp(px(0.), max), px(0.)));
+    }
+}
+
+fn table_thumb(scroll: &ScrollHandle) -> Option<Bounds<Pixels>> {
+    let overflow = scroll.max_offset().x;
+    if overflow <= px(0.) {
+        return None;
+    }
+    let b = scroll.bounds();
+    let ratio = b.size.width / (b.size.width + overflow);
+    Some(Bounds::new(
+        point(b.left() - scroll.offset().x * ratio, b.bottom() - px(7.)),
+        size(b.size.width * ratio, px(6.)),
+    ))
+}
+
 struct Table {
     columns: Vec<Column>,
+    scroll: ScrollHandle,
     rows: Vec<Vec<Rich>>,
     order: Vec<usize>,
     sort: Option<(usize, bool)>,
@@ -365,6 +395,7 @@ impl Table {
             .collect();
         Self {
             columns,
+            scroll: ScrollHandle::new(),
             order: (1..rows.len()).collect(),
             rows,
             sort: None,
@@ -388,7 +419,9 @@ impl Table {
     }
 
     fn draw(&self, part: usize, index: usize, pane: usize, cx: &mut Context<Preview>) -> Div {
-        let width = self.columns.iter().map(|c| c.width).sum::<f32>();
+        let width = self.columns.iter().map(|c| c.width.min(144.)).sum::<f32>();
+        let track = self.scroll.clone();
+        let handle = self.scroll.clone();
         let rows = std::iter::once(0)
             .chain(self.order.iter().copied())
             .enumerate()
@@ -413,8 +446,7 @@ impl Table {
                     let rich = &self.rows[r][i];
                     let cell = div()
                         .flex()
-                        .flex_shrink_0()
-                        .min_w_0()
+                        .min_w(unit(col.width.min(144.)))
                         .w(unit(col.width))
                         .flex_grow(col.width)
                         .gap(unit(6.))
@@ -463,6 +495,7 @@ impl Table {
                 }))
             });
         div()
+            .relative()
             .w_full()
             .min_w_0()
             .overflow_hidden()
@@ -480,6 +513,7 @@ impl Table {
                     .id(("table", part))
                     .w_full()
                     .overflow_x_scroll()
+                    .track_scroll(&self.scroll)
                     .restrict_scroll_to_axis()
                     .child(
                         div()
@@ -490,6 +524,42 @@ impl Table {
                             .line_height(unit(23.))
                             .children(rows),
                     ),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, w, _| {
+                        if let Some(thumb) = table_thumb(&track) {
+                            w.paint_quad(fill(thumb, rgb(0x939393)).corner_radii(px(3.)));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                    let Some(thumb) = table_thumb(&handle) else {
+                        return;
+                    };
+                    if e.position.y < thumb.top() - px(3.) {
+                        return;
+                    }
+                    let grab = if e.position.x >= thumb.left() && e.position.x <= thumb.right() {
+                        e.position.x - thumb.left()
+                    } else {
+                        thumb.size.width * 0.5
+                    };
+                    let drag = TableDrag {
+                        scroll: handle.clone(),
+                        grab,
+                    };
+                    drag.update(e.position.x);
+                    v.table_drag = Some(drag);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             )
     }
 }

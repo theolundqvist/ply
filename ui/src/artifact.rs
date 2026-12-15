@@ -18,6 +18,7 @@ use std::{
 use tempfile::TempPath;
 
 const EDGE: u32 = 1600;
+const PREVIEW_HEIGHT: f32 = 320.;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -162,7 +163,6 @@ impl Artifact {
             .flex()
             .flex_col()
             .w_full()
-            .max_w(gpui::px(EDGE as f32))
             .min_w_0()
             .overflow_hidden()
             .rounded(unit(7.))
@@ -252,7 +252,9 @@ impl Artifact {
                                 w,
                                 cx,
                             ),
-                            (Content::Image(image), _) => Ok(Viewer::Image(name, image.clone())),
+                            (Content::Image(image), _) => {
+                                Ok(Viewer::Image(name, image.clone(), Default::default()))
+                            }
                             (Content::Csv(text), _) => Ok(Viewer::Text(name, text.clone())),
                             _ => return,
                         };
@@ -267,12 +269,16 @@ impl Artifact {
                         let dimensions = image.size(0);
                         let width = i32::from(dimensions.width) as f32;
                         let height = i32::from(dimensions.height) as f32;
-                        card.child(
+                        let ratio = width / height;
+                        let preview_width = width.min(PREVIEW_HEIGHT * ratio);
+                        card.max_w(gpui::px(preview_width.max(160.) + 2.)).child(
                             div()
                                 .relative()
                                 .flex_none()
+                                .self_center()
                                 .w_full()
-                                .aspect_ratio(width / height)
+                                .max_w(gpui::px(preview_width))
+                                .aspect_ratio(ratio)
                                 .child(
                                     img(image.clone())
                                         .id(("media", id))

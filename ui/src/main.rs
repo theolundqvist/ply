@@ -293,6 +293,7 @@ struct Preview {
     refocus_needed: bool,
     panel: Option<palette::Palette>,
     viewer: Option<viewer::Viewer>,
+    table_drag: Option<chat::TableDrag>,
     settings: Preferences,
     jobs: Value,
     pr_states: Value,
@@ -324,6 +325,7 @@ impl Preview {
             refocus_needed: false,
             panel: None,
             viewer: None,
+            table_drag: None,
             error: None,
             models: Value::Null,
             sessions: Value::Null,
@@ -698,6 +700,14 @@ impl Render for Preview {
             .text_size(unit(self.settings.font as f32))
             .line_height(unit(self.settings.font as f32 * 1.65))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if let Some(drag) = &this.table_drag {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        drag.update(e.position.x);
+                        cx.notify();
+                        return;
+                    }
+                    this.table_drag = None;
+                }
                 if this.moving.is_some() {
                     this.move_drag(e, cx);
                     return;
@@ -721,6 +731,7 @@ impl Render for Preview {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.drag = None;
+                    this.table_drag = None;
                     this.finish_drag(cx);
                 }),
             );
@@ -733,7 +744,9 @@ impl Render for Preview {
             {
                 if pane.at_bottom() {
                     pane.scroll.scroll_to_bottom();
-                } else if (f32::from(pane.scroll.bounds().size.width) - r.size()[0]).abs() > 1. {
+                } else if pane.scroll.bounds().size.width > px(0.)
+                    && (f32::from(pane.scroll.bounds().size.width) - r.size()[0]).abs() > 1.
+                {
                     let scroll = pane.scroll.clone();
                     let (i, offset) = scroll.logical_scroll_top();
                     window.on_next_frame(move |w, _| {
