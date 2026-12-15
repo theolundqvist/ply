@@ -10,6 +10,7 @@ mod provider;
 mod quota;
 mod runtime;
 mod schedule;
+mod states;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -343,6 +344,7 @@ ply quota | refresh-usage  Read quota history or request a fresh account sample
 agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [PROMPT]
 agent cwd [DIR]  Print or change the current agent’s directory for future commands
 agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
+agent states [ID] [--limit N] [--local]  Infer session states outside the daemon
 agent search QUERY [--by ID] [--kind user|assistant|tool_call|title] [--limit N] [--offset N]
 agent logs ID [--after SEQ|--before SEQ] [--limit N] | wait ID | watch ID
 agent send ID TEXT [--steer|--interrupt|--queue] [--key KEY] [--image FILE]
@@ -416,6 +418,7 @@ fn run() -> Result<Value> {
         "rpc" => rpc(&serde_json::from_str(
             rest.first().ok_or("expected JSON request")?,
         )?),
+        "states" => states::run(rest),
         "job" => jobs::cli(rest),
         "context" => runtime::context(rest),
         "shell" => runtime::shell(rest),

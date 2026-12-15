@@ -11,6 +11,7 @@ mod agy;
 mod auto;
 pub use auto::auto_effort;
 mod gateway;
+pub(crate) use gateway::judge;
 mod pipe;
 
 type Emit<'a> = dyn FnMut(&str, &str, Option<&Value>) -> Result<()> + 'a;

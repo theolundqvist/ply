@@ -35,6 +35,14 @@ Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `a
 
 If Codex is temporarily at capacity before a reply starts, Ply shows a countdown and retries the same model request up to ten times. It uses `retry-after-ms` when provided, otherwise waits 1, 2, 4, 8 seconds and so on, doubling each time. Stop cancels the wait. Other errors and partial replies are surfaced instead of replayed.
 
+## Session state
+
+Run `agent states` on the host for a JSON snapshot of the 50 most recently updated Ply sessions, or `agent states ID` for one. `--limit N` changes the count. History-only imports are excluded from the list. The [observer](src/states.rs) reads the session database on demand, outside the daemon. It never schedules, stops or wakes an agent.
+
+Each row has `state` (`working`, `done`, `waiting_user`, `waiting_other` or `erroring`), `reason` and the original `runtime` state. `done` means inactive, not necessarily successful: `reason: stopped` distinguishes interruptions and kills. Turn errors and active provider backoff count as `erroring`. A failed shell command alone doesn't. Recognizable waits like `job wait`, `sleep` and `pr-cockpit listen` count as `waiting_other` after 30 seconds if all foreground commands are waits. Long builds still count as work.
+
+For completed turns, the observer asks Jev through the OMP gateway about the final assistant reply (first and last 2,048 characters for long replies). It sends no separate prompt, command history or tool results. Only reply hashes and labels are cached in `state-cache.db`. Use `--local` to skip network requests and use cached labels or keyword rules. If Jev fails, the observer falls back to those rules for the rest of the snapshot. See [evaluation notes](docs/session-state.md).
+
 ## Desktop
 
 Press **⌘K** to find any command, setting or project, or type `/` in an empty composer.
