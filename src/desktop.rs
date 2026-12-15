@@ -79,10 +79,13 @@ fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> 
             "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' ELSE kind END kind,body,
                 CASE WHEN kind='user' THEN json_extract(data,'$.attachments') WHEN kind='media' THEN data END data,
                 CASE WHEN kind='assistant' THEN json_array_length(data,'$.calls') END calls,
-                CASE WHEN kind IN ('shell','output') THEN json_extract(data,'$.id')
+                CASE WHEN kind IN ('shell','tool_call') AND key IS NULL THEN time END tool_started,
+                CASE WHEN kind='shell_end' THEN json_extract(data,'$.elapsed_ms')
+                     WHEN kind='tool_result' THEN json_extract(data,'$.observed_tool_ms') END tool_ms,
+                CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.id')
                      WHEN kind IN ('tool_call','tool_result','tool') THEN json_extract(data,'$.toolCallId') END tool_id,
-                CASE WHEN kind IN ('shell','output') THEN json_extract(data,'$.index') END tool_index
-             FROM events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','error','end','tool_call','tool_result','media')
+                CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.index') END tool_index
+             FROM events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
              OR (kind='tool' AND key GLOB 'i:*')) AND seq{order}"
         ),
         (id, cursor),
@@ -110,7 +113,7 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
             CASE WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
             CASE WHEN a.state='running' THEN coalesce((
                 SELECT CASE
-                    WHEN e.kind IN ('shell','output','tool_call') THEN 'Running tool'
+                    WHEN e.kind IN ('shell','output','shell_end','tool_call') THEN 'Running tool'
                     WHEN e.kind IN ('delta','media') THEN 'Generating'
                     WHEN e.kind IN ('delivery','session','tool','tool_result') THEN 'Thinking'
                     WHEN e.kind='background' THEN 'Background tool'

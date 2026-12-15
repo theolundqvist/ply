@@ -283,6 +283,16 @@ fn specification(item: &Value) -> Result<(&str, Option<Duration>)> {
 }
 
 impl Batch<'_> {
+    fn finished(&self, index: usize, elapsed: &Value) -> Result<()> {
+        emit(
+            self.db,
+            self.agent,
+            "shell_end",
+            "",
+            Some(&json!({"id":self.id,"index":index,"elapsed_ms":elapsed})),
+        )?;
+        Ok(())
+    }
     pub fn run(&self, args: &Value, media: &mut Vec<Value>) -> Result<Value> {
         let parallel = match args.get("parallel") {
             Some(v) => v.as_bool().ok_or("parallel must be boolean")?,
@@ -327,6 +337,7 @@ impl Batch<'_> {
                     Err(err) => {
                         failed = true;
                         results.push(json!({"index":index,"status":"spawn_error","exit":null,"signal":null,"stderr":err.to_string(),"stdout":""}));
+                        self.finished(index, &Value::Null)?;
                     }
                 }
             }
@@ -369,7 +380,9 @@ impl Batch<'_> {
                 for pos in (0..running.len()).rev() {
                     if let Some(res) = running[pos].tick(self, &mut buf, media)? {
                         failed |= res["exit"] != 0 || res["status"] != "exited";
-                        results[running.swap_remove(pos).index] = res;
+                        let index = running.swap_remove(pos).index;
+                        self.finished(index, &res["elapsed_ms"])?;
+                        results[index] = res;
                     }
                 }
             }

@@ -57,21 +57,40 @@ impl Price {
 pub fn breakdown(data: &Value, id: &str) -> Vec<(&'static str, String)> {
     let calls = || rows(data).iter().filter(|r| r["agent"] == id);
     let mut result = Vec::new();
-    for (name, key) in [
-        ("Input including cache", "input"),
-        ("Cache reads", "cached"),
-        ("Cache writes", "written"),
-        ("Output", "output"),
-    ] {
-        let total: Option<u64> = calls().map(|r| r[key].as_u64()).sum();
-        result.push((
-            name,
-            total.map_or_else(|| "—".into(), |n| format!("{n} tokens")),
-        ));
-    }
     let mut price = Price::default();
     for row in calls() {
         price.add(row);
+    }
+    for (name, key, cost) in [
+        ("Uncached input", "input", "uncached_usd"),
+        ("    of which cache writes", "written", "written_usd"),
+        ("Cache reads", "cached", "cached_usd"),
+        ("Output", "output", "output_usd"),
+    ] {
+        let total: Option<u64> = calls()
+            .map(|r| {
+                let count = r[key].as_u64()?;
+                if key == "input" {
+                    count.checked_sub(r["cached"].as_u64()?)
+                } else {
+                    Some(count)
+                }
+            })
+            .sum();
+        let subtotal: Option<f64> = calls().map(|r| r[cost].as_f64()).sum();
+        let tokens = total.map_or_else(|| "—".into(), |n| format!("{n} tokens"));
+        let value = match subtotal {
+            None => tokens,
+            Some(subtotal) => format!(
+                "{tokens} · {}",
+                Price {
+                    subtotal,
+                    missing: price.missing
+                }
+                .label()
+            ),
+        };
+        result.push((name, value));
     }
     result.push(("Estimated API equivalent", price.label()));
     if price.missing > 0 {
@@ -153,7 +172,7 @@ impl Pane {
                     self.stream.working = true;
                     self.blocks.push(Block::tool(e, body));
                 }
-                "output" | "tool_result" | "tool" => {
+                "output" | "shell_end" | "tool_result" | "tool" => {
                     if !self
                         .blocks
                         .iter_mut()
@@ -574,16 +593,8 @@ impl Preview {
     pub(super) fn details(&self, id: usize, width: f32, cx: &mut Context<Self>) -> Div {
         let p = &self.panes[&id];
         let running = p.state == "running";
-        let sending = p.pending.is_some();
-        let live = running || sending || p.activity == "Queued";
         let compact = width < 320.;
-        let reserve = if running {
-            if compact { 160. } else { 195. }
-        } else if live {
-            80.
-        } else {
-            0.
-        };
+        let reserve = if running { 45. } else { 0. };
         let remaining = width - reserve;
         let mut details = div()
             .flex()
@@ -592,57 +603,21 @@ impl Preview {
             .gap(unit(if compact { 6. } else { 10. }))
             .items_center()
             .text_color(rgb(DIM));
-        if live {
-            let activity = if running {
-                match p.activity.as_str() {
-                    _ if p.thinking() => "",
-                    "Running tool" if compact => "Tool",
-                    activity => activity,
-                }
-            } else if sending {
-                "Sending…"
-            } else {
-                "Queued"
-            };
-            let status = if running && let Some(start) = p.started {
-                let now = std::time::UNIX_EPOCH
-                    .elapsed()
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                let seconds = now.saturating_sub(start) / 1000;
-                let prefix = if activity.is_empty() { "" } else { " " };
-                format!("{activity}{prefix}{}:{:02}", seconds / 60, seconds % 60)
-            } else {
-                activity.to_owned()
-            };
-            let badge = div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(unit(5.))
-                .px(unit(5.))
-                .rounded(unit(4.))
-                .bg(rgb(0x2c2c2c))
-                .text_color(rgb(ACCENT))
-                .text_size(unit(if compact { 12. } else { 14. }))
-                .child(div().size(unit(6.)).rounded_full().bg(rgb(ACCENT)))
-                .child(status);
-            details = details.child(badge).when(running, |d| {
-                d.child(
-                    div()
-                        .id(("cancel", id))
-                        .flex_none()
-                        .cursor_pointer()
-                        .text_color(rgb(FG))
-                        .hover(|d| d.text_color(rgb(0xff9285)))
-                        .child("Stop")
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |v, _, _, _| {
-                            let _ =
-                                v.tx.send((id, json!({"op":"stop","args":[v.panes[&id].agent]})));
-                        })),
-                )
-            });
+        if running {
+            details = details.child(
+                div()
+                    .id(("cancel", id))
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(rgb(FG))
+                    .hover(|d| d.text_color(rgb(0xff9285)))
+                    .child("Stop")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |v, _, _, _| {
+                        let _ =
+                            v.tx.send((id, json!({"op":"stop","args":[v.panes[&id].agent]})));
+                    })),
+            );
         }
         let label = if p.model.contains('/') {
             p.model.as_str()

@@ -187,10 +187,10 @@ pub(super) fn series(
     let mut curves: [Curve; WINDOWS.len()] = Default::default();
     let mut stmt = c.prepare(
         "SELECT t.time,r.kind,r.account,r.fetched,r.remaining,r.reset,r.weight,r.disabled
-         FROM quota_ticks t LEFT JOIN quota_readings r ON r.time=t.time
-         WHERE t.time>=? ORDER BY t.time",
+         FROM quota_ticks t LEFT JOIN quota_readings r ON r.time=t.time AND r.kind<?1
+         WHERE t.time>=?2 ORDER BY t.time",
     )?;
-    let mut rows = stmt.query([now - WEEK])?;
+    let mut rows = stmt.query((WINDOWS.len(), now - WEEK))?;
     let mut last = None;
     while let Some(row) = rows.next()? {
         let time: i64 = row.get(0)?;

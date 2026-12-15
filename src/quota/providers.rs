@@ -179,12 +179,7 @@ fn agy(rec: &mut Recorder<'_>, time: i64, name: &str, source: &Value) -> Result<
     }
     let num = rec.account(name, name)?;
     let mut complete = true;
-    for (kind, key) in [
-        (5, "gemini-weekly"),
-        (6, "gemini-5h"),
-        (7, "3p-weekly"),
-        (8, "3p-5h"),
-    ] {
+    for (kind, key) in [(5, "gemini-weekly"), (6, "gemini-5h")] {
         let bucket = groups
             .iter()
             .flat_map(|g| g["buckets"].as_array().into_iter().flatten())

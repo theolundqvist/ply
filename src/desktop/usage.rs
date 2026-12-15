@@ -21,7 +21,7 @@ struct Totals {
     last: i64,
     tokens: Option<u64>,
     counts: [Option<u64>; 4],
-    priced: f64,
+    priced: [f64; 4],
     unpriced: u64,
 }
 
@@ -29,7 +29,7 @@ const EMPTY: Totals = Totals {
     last: 0,
     tokens: Some(0),
     counts: [Some(0); 4],
-    priced: 0.,
+    priced: [0.; 4],
     unpriced: 0,
 };
 
@@ -54,7 +54,12 @@ fn capacity(pricing: &Value, model: &str) -> Option<u64> {
         })
 }
 
-fn estimate(pricing: &Value, model: &str, counts: [Option<u64>; 4], one_hour: u64) -> Option<f64> {
+fn estimate(
+    pricing: &Value,
+    model: &str,
+    counts: [Option<u64>; 4],
+    one_hour: u64,
+) -> Option<[f64; 4]> {
     let [Some(input), Some(cached), Some(output), Some(written)] = counts else {
         return None;
     };
@@ -68,12 +73,13 @@ fn estimate(pricing: &Value, model: &str, counts: [Option<u64>; 4], one_hour: u6
     let cost = &pricing[api][id]["cost"];
     let [fresh, read, generated, write] = crate::catalog::api_rates(model, cost, input)?;
     Some(
-        (fresh * uncached as f64
-            + read * cached as f64
-            + generated * output as f64
-            + write * written.checked_sub(one_hour)? as f64
-            + 2. * fresh * one_hour as f64)
-            / 1e6,
+        [
+            fresh * uncached as f64,
+            read * cached as f64,
+            generated * output as f64,
+            write * written.checked_sub(one_hour)? as f64 + 2. * fresh * one_hour as f64,
+        ]
+        .map(|amount| amount / 1e6),
     )
 }
 
@@ -94,7 +100,9 @@ impl Totals {
         }
         let one_hour = u["cttl"]["ephemeral1h"].as_u64().unwrap_or_default();
         if let Some(usd) = estimate(pricing, model, counts, one_hour) {
-            self.priced += usd;
+            for (total, amount) in self.priced.iter_mut().zip(usd) {
+                *total += amount;
+            }
         } else {
             self.unpriced += 1;
         }
@@ -102,9 +110,12 @@ impl Totals {
 
     fn row(&self, agent: &str, cron: Option<&str>, capacity: Option<u64>) -> Value {
         let [input, cached, output, written] = self.counts;
+        let [fresh, read, generated, write] = self.priced;
+        let priced = fresh + read + generated + write;
         json!({"agent":agent,"cron":cron,"last":self.last,"tokens":self.tokens,"capacity":capacity,
             "input":input,"cached":cached,"output":output,"written":written,
-            "usd":(self.unpriced == 0).then_some(self.priced),"priced_usd":self.priced,"unpriced_calls":self.unpriced})
+            "uncached_usd":fresh+write,"cached_usd":read,"output_usd":generated,"written_usd":write,
+            "usd":(self.unpriced == 0).then_some(priced),"priced_usd":priced,"unpriced_calls":self.unpriced})
     }
 }
 

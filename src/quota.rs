@@ -33,7 +33,7 @@ const INTERVAL: i64 = 300_000;
 const WEEK: i64 = 7 * 86_400_000;
 
 // Persisted indices; the first three also match Paseo's daily files.
-const WINDOWS: [(&str, &str); 9] = [
+const WINDOWS: [(&str, &str); 7] = [
     ("claude", "weekly"),
     ("codex", "weekly"),
     ("claude", "5h"),
@@ -41,8 +41,6 @@ const WINDOWS: [(&str, &str); 9] = [
     ("codex", "5h"),
     ("gemini", "weekly"),
     ("gemini", "5h"),
-    ("third_party", "weekly"),
-    ("third_party", "5h"),
 ];
 
 struct Reading {

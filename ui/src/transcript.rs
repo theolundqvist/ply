@@ -52,12 +52,14 @@ impl Pane {
             if block.work && i >= end {
                 end = i;
                 let mut tools = 0;
+                let mut running = false;
                 while let Some(b) = self.blocks.get(end).filter(|b| b.work || b.is_media()) {
                     tools += usize::from(b.is_tool());
+                    running |= b.running_since(self.started);
                     end += 1;
                 }
-                let active =
-                    end == self.blocks.len() && self.stream.working && self.state == "running";
+                let active = self.state == "running"
+                    && (running || end == self.blocks.len() && self.stream.working);
                 hidden = !active && !self.expanded.contains(&i);
                 if !active {
                     header = Some(Row::Work {
@@ -107,8 +109,38 @@ impl Pane {
             .unwrap()
     }
 
-    pub(super) fn thinking(&self) -> bool {
-        self.state == "running" && matches!(self.activity.as_str(), "" | "Thinking" | "Queued")
+    fn progress(&self) -> Option<String> {
+        if self.state != "running" {
+            return if self.pending.is_some() {
+                Some("Sending…".into())
+            } else {
+                (self.activity == "Queued").then(|| "Queued".into())
+            };
+        }
+        let label = match self.activity.as_str() {
+            "Running tool" | "Background tool" => {
+                if self
+                    .blocks
+                    .iter()
+                    .rev()
+                    .any(|b| b.running_since(self.started))
+                {
+                    return None;
+                }
+                "Thinking"
+            }
+            "" | "Queued" | "Thinking" => "Thinking",
+            other => other,
+        };
+        let Some(start) = self.started else {
+            return Some(format!("{label}…"));
+        };
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let seconds = now.saturating_sub(start) / 1000;
+        Some(format!("{label}…  {}:{:02}", seconds / 60, seconds % 60))
     }
 
     pub(super) fn transcript<'a>(
@@ -116,14 +148,15 @@ impl Pane {
         id: usize,
         cx: &'a mut Context<Preview>,
     ) -> impl Iterator<Item = Div> + 'a {
+        let progress = self.progress();
         let stream = self
             .stream
             .block()
-            .map(|b| b.draw(self.blocks.len(), id, cx));
+            .map(|b| b.draw(self.blocks.len(), id, None, cx));
         self.visible_rows()
             .map(move |row| match row {
                 Row::Block(i) => self.blocks[i]
-                    .draw(i, id, cx)
+                    .draw(i, id, self.started, cx)
                     .when(self.page == Some(i), |d| d.bg(rgb(0x303030))),
                 Row::Work { start, tools, open } => {
                     let label = match tools {
@@ -162,14 +195,14 @@ impl Pane {
                 }
             })
             .chain(stream)
-            .chain(self.thinking().then(|| {
+            .chain(progress.map(|status| {
                 div()
                     .px(unit(6.))
                     .py(unit(2.))
                     .text_size(unit(14.))
                     .line_height(unit(22.))
                     .text_color(rgb(DIM))
-                    .child("Thinking…")
+                    .child(status)
             }))
     }
 }

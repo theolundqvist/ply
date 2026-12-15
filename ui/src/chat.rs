@@ -632,6 +632,8 @@ enum ToolKind {
 }
 struct Tool {
     kind: ToolKind,
+    started: Option<u64>,
+    elapsed: Option<u64>,
     id: Option<String>,
     index: Option<u64>,
     body: String,
@@ -672,13 +674,31 @@ impl Tool {
         first_line(body).into()
     }
 
-    fn draw(&self, index: usize, pane: usize, cx: &mut Context<Preview>) -> Div {
+    fn draw(
+        &self,
+        index: usize,
+        pane: usize,
+        turn_start: Option<u64>,
+        cx: &mut Context<Preview>,
+    ) -> Div {
         let lines = self.breaks + usize::from(!self.body.ends_with('\n'));
         let label = match self.kind {
             ToolKind::Shell => "Shell",
             ToolKind::Call => "Tool",
         };
         let open = self.detail.is_some();
+        let running = self
+            .started
+            .filter(|start| turn_start.is_some_and(|turn| *start >= turn));
+        let elapsed = running
+            .map(|start| {
+                let now = std::time::UNIX_EPOCH
+                    .elapsed()
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                now.saturating_sub(start)
+            })
+            .or(self.elapsed);
         let header = div()
             .id("disclosure")
             .flex()
@@ -724,7 +744,16 @@ impl Tool {
                     .text_color(rgb(DIM))
                     .child(self.preview.clone()),
             )
-            .when(lines > 1, |d| {
+            .when_some(elapsed, |d, ms| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(unit(14.))
+                        .text_color(rgb(if running.is_some() { ACCENT } else { DIM }))
+                        .child(format!("{:.1}s", ms as f64 / 1000.)),
+                )
+            })
+            .when(lines > 1 && elapsed.is_none(), |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -825,6 +854,8 @@ impl Block {
             work: true,
             body: Body::Tool(Tool {
                 kind,
+                started: event["tool_started"].as_u64(),
+                elapsed: None,
                 id: event["tool_id"].as_str().map(str::to_owned),
                 index: event["tool_index"].as_u64(),
                 body: body.to_owned(),
@@ -837,6 +868,9 @@ impl Block {
         }
     }
 
+    pub fn running_since(&self, turn_start: Option<u64>) -> bool {
+        matches!(&self.body,Body::Tool(t) if t.started.zip(turn_start).is_some_and(|(start,turn)|start>=turn))
+    }
     pub fn is_tool(&self) -> bool {
         matches!(self.body, Body::Tool(_))
     }
@@ -849,11 +883,16 @@ impl Block {
         let Body::Tool(tool) = &mut self.body else {
             return false;
         };
-        if (event["kind"] == "output") != (tool.kind == ToolKind::Shell)
+        if (event["kind"] == "output" || event["kind"] == "shell_end")
+            != (tool.kind == ToolKind::Shell)
             || tool.id.as_deref() != event["tool_id"].as_str()
             || tool.index != event["tool_index"].as_u64()
         {
             return false;
+        }
+        if event["kind"] != "output" {
+            tool.started = None;
+            tool.elapsed = event["tool_ms"].as_u64();
         }
         if text.is_empty() || (tool.kind == ToolKind::Call && text == tool.body) {
             return true;
@@ -956,7 +995,13 @@ impl Block {
         })
     }
 
-    pub fn draw(&self, index: usize, pane: usize, cx: &mut Context<Preview>) -> Div {
+    pub fn draw(
+        &self,
+        index: usize,
+        pane: usize,
+        turn_start: Option<u64>,
+        cx: &mut Context<Preview>,
+    ) -> Div {
         let bubble = div()
             .id(("message", index))
             .min_w_0()
@@ -970,7 +1015,7 @@ impl Block {
             });
         let bubble = match &self.body {
             Body::Media(artifact, _) => bubble.child(artifact.draw(cx)),
-            Body::Tool(tool) => bubble.child(tool.draw(index, pane, cx)),
+            Body::Tool(tool) => bubble.child(tool.draw(index, pane, turn_start, cx)),
             Body::Message { sections, .. } => bubble
                 .flex()
                 .flex_col()

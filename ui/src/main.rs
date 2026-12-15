@@ -194,10 +194,7 @@ impl Pane {
                     });
                 }
             }))
-            .children(self.transcript(id, cx))
-            .when(self.pending.is_some(), |d| {
-                d.child(div().text_color(rgb(DIM)).child("Sending…"))
-            });
+            .children(self.transcript(id, cx));
         let input = div()
             .flex()
             .flex_none()

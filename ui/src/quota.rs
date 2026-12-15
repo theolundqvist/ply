@@ -225,7 +225,7 @@ impl Usage {
 
     fn pool(&self, key: &'static str, name: &'static str, color: u32, now: i64) -> Pool<'_> {
         let series = self.series(key);
-        let agy = matches!(key, "gemini" | "third_party");
+        let agy = key == "gemini";
         let mut accounts = Vec::new();
         let mut capacity = 0.;
         let mut remaining = Some(0.);
@@ -483,27 +483,8 @@ impl Preview {
             overview = overview.child(pool.section(column, cx));
         }
         if let Some(gemini) = gemini {
-            let other = usage.pool("third_party", "Claude/GPT", CODEX, now);
             let width = if count > columns { width } else { column };
-            let n = gemini.accounts.len();
-            overview = overview.child(
-                div()
-                    .w(unit(width))
-                    .flex_none()
-                    .child(
-                        row()
-                            .h(unit(32.))
-                            .child(bold("Antigravity").text_size(unit(17.)))
-                            .child(space())
-                            .child(label(
-                                format!("{n} account{}", if n == 1 { "" } else { "s" }),
-                                DIM,
-                            )),
-                    )
-                    .child(gemini.section(width, cx))
-                    .child(rule().mt(unit(12.)))
-                    .child(other.section(width, cx)),
-            );
+            overview = overview.child(gemini.section(width, cx));
         }
         if count == 0 {
             overview = overview.child(
