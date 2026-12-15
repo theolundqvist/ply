@@ -7,6 +7,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+plywake-plugin = { path = "../plugin-sdk" }
 gpui = { version = "0.3", default-features = false }
 gpui_platform = { version = "0.3", default-features = false, features = ["x11", "runtime_shaders", "font-kit"] }
 async-channel = "2"

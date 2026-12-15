@@ -460,10 +460,12 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     if directions.next().is_some() {
         return Err("choose one split direction".into());
     }
-    if (direction.is_some() || a.has("from") || a.has("pane")) && !matches!(op, "spawn" | "pane") {
-        return Err("pane placement requires agent spawn or agent pane".into());
+    if (direction.is_some() || a.has("from") || a.has("pane"))
+        && !matches!(op, "spawn" | "pane" | "plugin")
+    {
+        return Err("pane placement requires agent spawn, agent pane or agent plugin".into());
     }
-    if a.has("from") && direction.is_none() {
+    if op != "plugin" && a.has("from") && direction.is_none() {
         return Err("--from requires --right or --down".into());
     }
     let cwd = a.get("cwd").or(req["cwd"].as_str()).unwrap_or(".");
@@ -516,7 +518,15 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let key = a.get("key").or(req["key"].as_str());
     let stored = matches!(
         op,
-        "send" | "spawn" | "pane" | "tab" | "dashboard" | "fork" | "schedule" | "compact"
+        "send"
+            | "spawn"
+            | "pane"
+            | "tab"
+            | "dashboard"
+            | "plugin"
+            | "fork"
+            | "schedule"
+            | "compact"
     );
     let mut signature = String::new();
     if stored {
@@ -553,6 +563,24 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let mut interrupt = None;
     let result = match op {
         "models" => models(c, &a)?,
+        "plugin" => {
+            if a.words.len() != 1
+                || a.flags.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "key" | "from" | "left" | "right" | "up" | "down"
+                    )
+                })
+            {
+                return Err("expected agent plugin NAME [--right|--down] [--from ID]".into());
+            }
+            let name = a.first()?;
+            crate::plugins::resolve(name)?;
+            let direction = direction.unwrap_or("right");
+            let data = json!({"caller":anchor,"cwd":cwd,"plugin":name,"direction":direction});
+            let queued = enqueue_placement(c, data)?;
+            json!({"queued":queued,"plugin":name,"direction":direction})
+        }
         "dashboard" => {
             if a.words.len() != 1 || a.flags.keys().any(|k| k != "key") {
                 return Err("expected agent dashboard /absolute/path.json".into());

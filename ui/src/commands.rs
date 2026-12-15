@@ -150,7 +150,7 @@ impl Preview {
                 p.history.older || p.history.newer || p.blocks.iter().any(Block::is_tool)
             }
             Show(Collapse) => p.is_chat(),
-            Paste if p.dashboard.is_some() => false,
+            Paste if p.is_view() => false,
             Show(Model | Effort | SessionUsage) if !p.is_chat() => false,
             Show(Title) | Fork => !p.agent.is_empty(),
             Compact(_) => !p.agent.is_empty() && !p.pending() && p.state != "killed",

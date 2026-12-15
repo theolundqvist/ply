@@ -85,7 +85,7 @@ impl Text {
     }
 }
 
-fn color(value: &str) -> Option<u32> {
+pub(super) fn color(value: &str) -> Option<u32> {
     let hex = value.strip_prefix('#')?;
     (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| u32::from_str_radix(hex, 16).ok())

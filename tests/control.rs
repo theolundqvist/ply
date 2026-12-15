@@ -1152,7 +1152,8 @@ fn desktop_counts_direct_children_without_loading_the_directory() {
         .unwrap();
     }
     let poll = || {
-        host.request(&json!({"op":"desktop","opened":{(&parent):0},"children":[parent]}))["ok"].take()
+        host.request(&json!({"op":"desktop","opened":{(&parent):0},"children":[parent]}))["ok"]
+            .take()
     };
     for query in ["", "title:SEARCH", "SEARCH"] {
         let page = host.request(&json!({"op":"sessions","parent":parent,"query":query,"limit":1}))
@@ -1460,4 +1461,112 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
             assert!(String::from_utf8_lossy(&output.stderr).contains("not available"));
         }
     }
+}
+
+#[test]
+fn plugin_placements_require_installation_and_a_capable_desktop() {
+    let host = Host::new("plugin-placement");
+    let parent = host.root();
+    let target = host.root();
+    assert!(
+        !host
+            .cmd()
+            .args(["plugin", "demo"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let dir = host.dir.join("plugins");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("demo");
+    fs::copy("/bin/true", &path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let args = ["plugin", "demo", "--key", "demo1"];
+    let receipt = host.call(&args, Some(&parent));
+    assert_eq!(host.call(&args, Some(&parent)), receipt);
+    host.call(
+        &["split-window", "-bv", "-t", &target, "--plugin", "demo"],
+        Some(&parent),
+    );
+    host.call(&["tab"], Some(&parent));
+    let poll = |version| {
+        host.request(&json!({"op":"desktop","opened":{},"placement_after":0,"dashboard_version":1,"plugin_version":version}))["ok"]["placements"].take()
+    };
+    assert_eq!(poll(0), json!([]));
+    let items = poll(1);
+    assert_eq!(items.as_array().unwrap().len(), 3);
+    assert_eq!(items[0]["data"]["plugin"], "demo");
+    assert_eq!(items[0]["data"]["direction"], "right");
+    assert_eq!(items[0]["data"]["caller"], parent);
+    assert_eq!(items[1]["data"]["caller"], target);
+    assert_eq!(items[1]["data"]["direction"], "up");
+}
+
+#[test]
+fn plugin_renders_with_cli_and_round_trips_only_explicit_state() {
+    let host = Host::new("plugin-render");
+    let dir = host.dir.join("plugins");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("counter");
+    fs::write(&path, r#"#!/bin/sh
+set -eu
+cat > request
+agent list --all > sessions
+case "$(cat request)" in
+  *'"action":"add"'*) count=1 ;;
+  *'"state":1'*) count=1 ;;
+  *) count=0 ;;
+esac
+printf '{"version":1,"title":"Count","root":{"kind":"text","text":"%s","action":"add"},"state":%s}' "$count" "$count"
+"#).unwrap();
+    let query = json!({"op":"plugin-render","plugin":"counter"});
+    assert!(host.request(&query)["error"].is_string());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&path, dir.join("alias")).unwrap();
+    for plugin in ["alias", "../plugins/counter", "counter;x", "/bin/true"] {
+        assert!(host.request(&json!({"op":"plugin-render","plugin":plugin}))["error"].is_string());
+    }
+    assert!(!host.dir.join("request").exists());
+    let agent = host.root();
+    let first = host.request(&query);
+    assert_eq!(first["ok"]["view"]["state"], 0, "{first}");
+    assert!(
+        fs::read_to_string(host.dir.join("sessions"))
+            .unwrap()
+            .contains(&agent)
+    );
+    let mut click = query.clone();
+    click["state"] = first["ok"]["view"]["state"].clone();
+    click["action"] = "add".into();
+    let changed = host.request(&click);
+    assert_eq!(changed["ok"]["view"]["root"]["text"], "1");
+    assert_eq!(host.request(&query), first);
+    let mut refresh = query.clone();
+    refresh["state"] = changed["ok"]["view"]["state"].clone();
+    refresh["revision"] = changed["ok"]["revision"].clone();
+    assert_eq!(host.request(&refresh), json!({"ok":null}));
+    refresh["state"] = "x".repeat(65537).into();
+    assert!(host.request(&refresh)["error"].is_string());
+    for (body, problem) in [
+        (
+            "echo '{\"error\":\"snapshot not ready\"}'",
+            "snapshot not ready",
+        ),
+        ("head -c 1048577 /dev/zero", "1 MiB"),
+        (
+            "echo '{\"version\":2,\"title\":\"Other\",\"root\":{\"kind\":\"row\"}}'",
+            "version 1",
+        ),
+    ] {
+        fs::write(&path, format!("#!/bin/sh\ncat >/dev/null\n{body}\n")).unwrap();
+        let reply = host.request(&query);
+        assert!(
+            reply["error"].as_str().unwrap().contains(problem),
+            "{reply}"
+        );
+    }
+    assert_eq!(host.call(&["show", &agent], None)["state"], "idle");
 }

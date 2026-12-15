@@ -39,7 +39,7 @@ struct Row {
     url: Option<String>,
 }
 
-fn link(url: &str) -> Option<String> {
+pub(super) fn link(url: &str) -> Option<String> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }

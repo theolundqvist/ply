@@ -359,3 +359,45 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
     });
     (tx, recv)
 }
+
+// Keep slow renders off the desktop RPC queue and reuse SSH connections. A
+// broken connection fails that request: never replay an action on reconnect.
+type PluginCall = (Value, async_channel::Sender<crate::plugin::Reply>);
+
+pub(super) async fn render_plugin(request: Value) -> crate::plugin::Reply {
+    static POOL: std::sync::LazyLock<async_channel::Sender<PluginCall>> =
+        std::sync::LazyLock::new(|| {
+            let (send, recv) = async_channel::bounded::<PluginCall>(4);
+            for _ in 0..2 {
+                let calls = recv.clone();
+                std::thread::spawn(move || {
+                    let mut bridge = None;
+                    while let Ok((request, respond)) = calls.recv_blocking() {
+                        if respond.is_closed() {
+                            continue;
+                        }
+                        let result = (|| {
+                            if bridge.is_none() {
+                                bridge = Some(Bridge::connect()?);
+                            }
+                            bridge.as_mut().unwrap().call(&request)
+                        })();
+                        let reply = match result {
+                            Ok(reply) => crate::plugin::decode(reply),
+                            Err(e) => {
+                                bridge = None;
+                                Err(e.to_string())
+                            }
+                        };
+                        let _ = respond.send_blocking(reply);
+                    }
+                });
+            }
+            send
+        });
+    let (respond, reply) = async_channel::bounded(1);
+    POOL.send((request, respond))
+        .await
+        .map_err(|_| "Plugin workers stopped")?;
+    reply.recv().await.map_err(|_| "Plugin worker stopped")?
+}

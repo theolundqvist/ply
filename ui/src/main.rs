@@ -8,6 +8,7 @@ mod commands;
 mod dashboard;
 mod drag;
 mod palette;
+mod plugin;
 mod terminal;
 use commands::{Action, Page, Preferences};
 mod artifact;
@@ -152,12 +153,16 @@ struct Pane {
     parent: bool,
     term: Option<terminal::Terminal>,
     dashboard: Option<dashboard::Dashboard>,
+    plugin: Option<plugin::Plugin>,
     started: Option<u64>,
     interrupt_scroll: bool,
 }
 impl Pane {
     fn is_chat(&self) -> bool {
-        self.term.is_none() && self.dashboard.is_none()
+        self.term.is_none() && !self.is_view()
+    }
+    fn is_view(&self) -> bool {
+        self.dashboard.is_some() || self.plugin.is_some()
     }
     fn pending(&self) -> bool {
         self.continuing || !self.outbox.is_empty()
@@ -234,6 +239,9 @@ impl Pane {
                 }),
             )
             .child(title);
+        if let Some(plugin) = &self.plugin {
+            return pane.child(plugin.draw(id, view.online, cx));
+        }
         if let Some(dashboard) = &self.dashboard {
             return pane.child(dashboard.draw(id, cx));
         }
@@ -577,7 +585,7 @@ impl Preview {
         }
         use Action::*;
         let terminal = self.panes[&id].term.is_some();
-        let dashboard = self.panes[&id].dashboard.is_some();
+        let is_view = self.panes[&id].is_view();
         self.moving = None;
         self.drag = None;
         if let Some(action @ (ZoomIn | ZoomOut | ResetZoom | Quit)) = binding
@@ -611,7 +619,7 @@ impl Preview {
             return false;
         }
         if let Some(Show(page @ (Page::Commands | Page::Settings | Page::Find))) = binding {
-            if dashboard && page == Page::Find {
+            if is_view && page == Page::Find {
                 return true;
             }
             if self.panel.as_ref().is_some_and(|p| p.page == page) {
@@ -694,7 +702,7 @@ impl Preview {
             _ => true,
         }) {
             action
-        } else if dashboard {
+        } else if is_view {
             return true;
         } else if terminal {
             self.terminal_key(id, stroke);
@@ -713,7 +721,7 @@ impl Preview {
         } else {
             return false;
         };
-        if !dashboard || self.available(action, cx) {
+        if !is_view || self.available(action, cx) {
             self.run_action(action, w, cx);
         }
         true

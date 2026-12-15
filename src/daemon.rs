@@ -350,6 +350,7 @@ fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Resu
                 .into(),
             )
         }
+        Some("plugin-render") => crate::plugins::render(q),
         Some("dashboard-read") => desktop::dashboard::read(&q),
         Some("command") => crate::commands::run(c, q["caller"].as_str(), &args),
         Some("command-result") => crate::commands::finish(&q),

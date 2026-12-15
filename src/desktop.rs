@@ -187,13 +187,13 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
             "SELECT seq,data FROM placements WHERE seq>? ORDER BY seq LIMIT 64",
             [after],
         )?;
-        // Placement acknowledgements are cumulative. Older desktops would turn
-        // a dashboard into an empty chat and acknowledge it, so stop at it.
-        if req["dashboard_version"] != 1
-            && let Some(items) = reply["placements"].as_array_mut()
-            && let Some(i) = items
-                .iter()
-                .position(|p| p["data"]["dashboard"].is_string())
+        // Acknowledgements are cumulative. Stop at the first unsupported pane
+        // so older desktops cannot turn it into a blank chat and discard it.
+        if let Some(items) = reply["placements"].as_array_mut()
+            && let Some(i) = items.iter().position(|p| {
+                (req["dashboard_version"] != 1 && p["data"]["dashboard"].is_string())
+                    || (req["plugin_version"] != 1 && p["data"]["plugin"].is_string())
+            })
         {
             items.truncate(i);
         }

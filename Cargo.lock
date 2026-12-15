@@ -176,10 +176,19 @@ dependencies = [
  "base64",
  "jsonc-parser",
  "libc",
+ "plywake-plugin",
  "rusqlite",
  "serde_json",
  "sha2",
  "toml",
+]
+
+[[package]]
+name = "plywake-plugin"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

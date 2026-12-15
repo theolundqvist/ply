@@ -8,6 +8,7 @@ mod import;
 mod jobs;
 mod media;
 mod panes;
+mod plugins;
 mod provider;
 mod quota;
 #[allow(dead_code)] // Some page variants are only constructed on the desktop.
@@ -435,7 +436,15 @@ fn run() -> Result<Value> {
             let mut q = json!({"op":op,"args":rest,"caller":env::var("PLYWAKE_AGENT").ok(),"cwd":env::current_dir()?});
             if matches!(
                 op.as_str(),
-                "spawn" | "pane" | "tab" | "dashboard" | "send" | "fork" | "schedule" | "compact"
+                "spawn"
+                    | "pane"
+                    | "tab"
+                    | "dashboard"
+                    | "plugin"
+                    | "send"
+                    | "fork"
+                    | "schedule"
+                    | "compact"
             ) {
                 q["key"] = id().into();
             }

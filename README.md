@@ -59,6 +59,25 @@ Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `a
 
 If Codex is temporarily at capacity before a reply starts, Ply shows a countdown and retries the same model request up to ten times. It uses `retry-after-ms` when provided, otherwise waits 1, 2, 4, 8 seconds and so on, doubling each time. Stop cancels the wait. Other errors and partial replies are surfaced instead of replayed.
 
+## Plugin panes
+
+`agent plugin pr-triage --right` opens an installed plugin beside the calling agent. `agent split-window -v -t ID --plugin pr-triage` puts it below another agent. Both the daemon and the desktop must support plugin panes. Older desktops leave these requests queued.
+
+A plugin is a **trusted executable on the host**. Its Rust code reads files, calls the same CLI as an agent, handles clicks and builds the view. GPUI draws that view on the desktop. No host code is loaded or executed on the Mac. Unlike a [dashboard](#live-dashboards), there is no prescribed data source, table layout or set of controls. Unlike an in-process extension, it cannot access the desktop's GPUI window or register new native widgets.
+
+Build and install the [example](examples/sessions-plugin.rs) on the host from this checkout:
+
+```bash
+cargo build --locked --release --example sessions-plugin
+dir="${PLYWAKE_HOME:-$HOME/.plywake}/plugins"
+install -d -m700 "$dir"
+install -m700 target/release/examples/sessions-plugin "$dir/.sessions.new"
+mv "$dir/.sessions.new" "$dir/sessions"
+agent plugin sessions
+```
+
+Only install code you trust to run as the daemon user, including on workspace restore. Plugins have shell access and are **not sandboxed**. The host resolves a name, never a path supplied by the desktop. Both the directory and executable must belong to the daemon user, mode `0700`, no symlinks. Use lowercase letters, digits, underscores and hyphens, beginning with a letter or digit, up to 64 bytes. Replace a binary atomically as above to update it without restarting Ply. See the [Rust SDK](plugin-sdk/README.md).
+
 ## Live dashboards
 
 Run `agent dashboard /absolute/path.json` once from an agent to open a read-only table to its right. Update both the daemon and the desktop first. The path is on the host, even when the desktop runs on another machine. The workspace remembers the path, not a copy of the data.

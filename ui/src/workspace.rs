@@ -112,6 +112,8 @@ struct View {
     pane_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dashboard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin: Option<plugin::Source>,
     job: Option<String>,
     #[serde(default)]
     owned: bool,
@@ -141,6 +143,7 @@ impl View {
             project: tab.project,
             pane_cwd: p.agent_cwd.clone(),
             dashboard: p.dashboard.as_ref().map(|d| d.path.clone()),
+            plugin: p.plugin.as_ref().map(|p| p.source.clone()),
             job: p.term.as_ref().map(|t| t.job.clone()),
             owned: p.term.as_ref().is_some_and(|t| t.owned),
             draft: input.value().into(),
@@ -175,7 +178,9 @@ impl View {
         p.tool_view = self.tool_view;
         p.expanded = self.expanded;
         p.page = self.page;
-        if let Some(path) = self.dashboard {
+        if let Some(source) = self.plugin {
+            p.open_plugin(source);
+        } else if let Some(path) = self.dashboard {
             p.title = "Dashboard".into();
             p.dashboard = Some(dashboard::Dashboard::new(path));
         } else if let Some(job) = self.job {
@@ -426,7 +431,17 @@ impl Preview {
                     ids.push(id);
                 }
             }
-            if let Some(path) = data["dashboard"].as_str() {
+            if let Some(name) = data["plugin"].as_str() {
+                let id = self.new_pane(cx);
+                self.panes
+                    .get_mut(&id)
+                    .unwrap()
+                    .open_plugin(plugin::Source {
+                        name: name.into(),
+                        state: Value::Null,
+                    });
+                ids.push(id);
+            } else if let Some(path) = data["dashboard"].as_str() {
                 let existing = self.panes.iter().find_map(|(&id, p)| {
                     p.dashboard
                         .as_ref()

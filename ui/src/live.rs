@@ -150,6 +150,7 @@ impl Pane {
         Self {
             term: None,
             dashboard: None,
+            plugin: None,
             parent: false,
             last_reply: None,
             started: None,
@@ -224,10 +225,14 @@ impl Preview {
                         v.poll_import();
                         if v.online {
                             for &(id, _) in &v.rects {
-                                if let Some(dashboard) =
-                                    v.panes.get_mut(&id).and_then(|p| p.dashboard.as_mut())
-                                {
+                                let Some(p) = v.panes.get_mut(&id) else {
+                                    continue;
+                                };
+                                if let Some(dashboard) = &mut p.dashboard {
                                     dashboard.request(id, &v.tx);
+                                }
+                                if let Some(plugin) = &mut p.plugin {
+                                    plugin.refresh(id, cx);
                                 }
                             }
                         }
@@ -333,7 +338,7 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                json!({"op":"desktop","commands":true,"dashboard_version":1,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
+                json!({"op":"desktop","commands":true,"plugin_version":plywake_plugin::VERSION,"dashboard_version":1,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
             ))
             .is_ok();
     }
@@ -610,6 +615,13 @@ impl Preview {
     }
     pub(super) fn details(&self, id: usize, width: f32, cx: &mut Context<Self>) -> Div {
         let p = &self.panes[&id];
+        if let Some(plugin) = &p.plugin {
+            return div()
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(DIM))
+                .child(plugin.source.name.clone());
+        }
         if let Some(dashboard) = &p.dashboard {
             return dashboard.details();
         }
