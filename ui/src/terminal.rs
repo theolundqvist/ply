@@ -395,10 +395,16 @@ impl Preview {
             self.focus_existing(existing);
             return;
         }
+        let agent = self.panes[&self.tabs[self.current].focus].agent.clone();
         let id = self.split_pane(true, cx);
         if job.is_none() {
             let cwd = &self.tabs[self.current].cwd;
-            let _=self.tx.send((id,json!({"op":"job","args":["pty","--detach","--cwd",cwd,"--","env","TERM=xterm-256color","/usr/bin/fish","-i"]})));
+            let mut args = vec!["pty", "--detach", "--cwd", cwd];
+            if !agent.is_empty() {
+                args.extend(["--by", &agent]);
+            }
+            args.extend(["--", "env", "TERM=xterm-256color", "/usr/bin/fish", "-i"]);
+            let _ = self.tx.send((id, json!({"op":"job","args":args})));
         }
         let p = self.panes.get_mut(&id).unwrap();
         p.title = "Terminal".into();

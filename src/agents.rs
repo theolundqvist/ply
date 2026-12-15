@@ -392,7 +392,7 @@ fn tree(c: &Connection, root: &str) -> Result<Value> {
         [root],
     )
 }
-fn kill(c: &Connection, id: &str) -> Result<Vec<String>> {
+pub fn kill(c: &Connection, id: &str) -> Result<Vec<String>> {
     let mut stmt=c.prepare("WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT a.id FROM agents a JOIN family ON a.parent=family.id) SELECT id FROM family")?;
     let ids = stmt
         .query_map([id], |r| r.get::<_, String>(0))?
@@ -414,13 +414,20 @@ fn kill(c: &Connection, id: &str) -> Result<Vec<String>> {
     }
     Ok(ids)
 }
-pub fn finish_kill(c: &Connection, target: &str) -> Result<()> {
-    cancel(target);
-    jobs::stop_owned(target)?;
-    c.execute(
-        "UPDATE agents SET state='killed' WHERE id=? AND state='killing'",
-        [target],
-    )?;
+pub fn finish_kill(c: &Connection, targets: &[String]) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    for id in targets {
+        cancel(id);
+    }
+    let ids = serde_json::to_string(targets)?;
+    jobs::stop_owned(c, &ids)?;
+    for id in targets {
+        crate::process_group::kill(id)?;
+    }
+    c.execute("UPDATE agents SET state='killed' WHERE state='killing' AND id IN (SELECT value FROM json_each(?))", [&ids])?;
+    daemon::dispatch();
     Ok(())
 }
 pub(crate) fn enqueue_placement(c: &Connection, data: Value) -> Result<i64> {
@@ -531,10 +538,11 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let c = &*tx;
     let key = a.get("key").or(req["key"].as_str());
-    let stored = matches!(
-        op,
-        "send" | "spawn" | "pane" | "tab" | "dashboard" | "fork" | "schedule" | "compact"
-    );
+    let stored = (op == "kill" && key.is_some())
+        || matches!(
+            op,
+            "send" | "spawn" | "pane" | "tab" | "dashboard" | "fork" | "schedule" | "compact"
+        );
     let mut signature = String::new();
     if stored {
         let key = key.ok_or("mutation requires a stable key")?;
@@ -615,6 +623,9 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                 a.get("title"),
                 a.has("detach"),
             )?;
+            if req["desktop_pane"] == true {
+                crate::lifetime::spawning(c, &id)?;
+            }
             if a.has("pane") || direction.is_some() {
                 place(
                     c,
@@ -694,6 +705,9 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         "detach" => {
             let id = target()?;
             c.execute("UPDATE agents SET parent=NULL WHERE id=?", [&id])?;
+            if !crate::lifetime::ready(c, &id)? {
+                crate::lifetime::spawning(c, &id)?;
+            }
             json!({"id":id})
         }
         "model" => {
@@ -769,9 +783,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         cancel(&id);
     }
     tx.commit()?;
-    for id in killed {
-        finish_kill(connection, &id)?;
-    }
+    finish_kill(connection, &killed)?;
     daemon::dispatch();
     Ok(result)
 }

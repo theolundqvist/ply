@@ -160,6 +160,7 @@ fn command(profile: &str, req: &Value) -> Result<Command> {
     let path = env::var_os("PATH").unwrap_or_default();
     let bin = env::join_paths(std::iter::once(home.join("bin")).chain(env::split_paths(&path)))?;
     let mut cmd = Command::new(profile);
+    crate::process_group::attach(&mut cmd, field(req, "agent")?);
     cmd.args(["acp", "--stdio", "--dangerously-skip-permissions"])
         .current_dir(field(req, "cwd")?)
         .env("PLYWAKE_AGENT", field(req, "agent")?)

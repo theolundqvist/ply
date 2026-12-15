@@ -3,6 +3,7 @@ use attachments::Attachment;
 use serde::{Deserialize, Serialize};
 use std::{fs, io, ops::Range};
 
+pub const AGENTS: usize = usize::MAX - 14;
 pub const LOAD: usize = usize::MAX - 4;
 pub const SAVE: usize = usize::MAX - 5;
 #[cfg(target_os = "macos")]
@@ -80,6 +81,7 @@ pub fn instance() -> io::Result<Option<fs::File>> {
 #[derive(Default)]
 pub struct Sync {
     pub loaded: bool,
+    pub agents: Option<Vec<String>>,
     pub placement: i64,
     pub reads: indicator::Reads,
     saving: bool,
@@ -129,6 +131,7 @@ struct View {
     page: Option<i64>,
 }
 pub struct Closed {
+    placeholder: Option<usize>,
     tab: Tab,
     index: usize,
     pane: View,
@@ -251,7 +254,7 @@ impl Preview {
             })
             .unwrap();
         let tab = &self.tabs[index];
-        if ids.len() == 1 && self.tabs.len() == 1 && p.is_chat() {
+        if ids.len() == 1 && self.tabs.len() == 1 && p.is_chat() && p.agent.is_empty() {
             return;
         }
         if p.pending() || p.term.as_ref().is_some_and(|t| t.job.is_empty()) {
@@ -266,12 +269,17 @@ impl Preview {
         }
         if p.term.as_ref().is_none_or(|t| t.active()) {
             self.closed.push(Closed {
-                tab: tab.clone(),
+                placeholder: (ids.len() == 1 && self.tabs.len() == 1).then_some(self.next),
+                tab: Tab {
+                    focus: id,
+                    ..tab.clone()
+                },
                 index,
                 pane: View::capture(p, tab, cx),
             });
         }
         self.panes.remove(&id);
+        self.sync_agents();
         if ids.len() == 1 && self.tabs.len() == 1 {
             let next = self.new_pane(cx);
             self.tabs[0] = self.tabs[0].sibling("New tab", next);
@@ -289,7 +297,13 @@ impl Preview {
         remove_from_tab(&mut self.tabs, index, id, ids);
     }
     pub fn undo_close(&mut self, cx: &mut Context<Self>) {
-        let Some(Closed { tab, index, pane }) = self.closed.pop() else {
+        let Some(Closed {
+            tab,
+            index,
+            pane,
+            placeholder,
+        }) = self.closed.pop()
+        else {
             return;
         };
         let id = tab.focus;
@@ -314,6 +328,13 @@ impl Preview {
         self.panes.insert(id, p);
         let mut remaining = tab.tree.clone();
         if !remaining.close(id) {
+            if let Some(blank) = placeholder
+                && let Some(i) = self.tabs.iter().position(|t| t.tree == Layout::Pane(blank))
+                && self.panes[&blank].blank(cx)
+            {
+                self.tabs.remove(i);
+                self.panes.remove(&blank);
+            }
             let i = index.min(self.tabs.len());
             self.tabs.insert(i, tab);
             self.select(i);
@@ -481,7 +502,36 @@ impl Preview {
         })
     }
 
+    // Pane lifetime must not wait on draft uploads, unrelated outboxes or
+    // terminal receipts that can delay a full workspace save indefinitely.
+    pub(super) fn sync_agents(&mut self) {
+        if !self.workspace.loaded || self.initial {
+            return;
+        }
+        let ids = self
+            .panes
+            .values()
+            .map(|p| &p.agent)
+            .filter(|s| !s.is_empty());
+        if self
+            .workspace
+            .agents
+            .as_ref()
+            .is_some_and(|prev| prev.iter().eq(ids.clone()))
+        {
+            return;
+        }
+        let opened: Vec<_> = ids.cloned().collect();
+        if self
+            .tx
+            .send((AGENTS, json!({"op":"agent-panes","opened":opened})))
+            .is_ok()
+        {
+            self.workspace.agents = Some(opened);
+        }
+    }
     pub fn save_workspace(&mut self, cx: &mut Context<Self>) {
+        self.sync_agents();
         if !self.workspace.loaded
             || self.workspace.saving
             || !self.online

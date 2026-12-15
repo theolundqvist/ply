@@ -71,6 +71,7 @@ pub enum Action {
     Jump(bool),
     Bottom,
     Stop,
+    Kill,
     Resume,
     Fork,
     Compact(&'static str),
@@ -138,6 +139,7 @@ commands![
     (Compact("soft"), "Summarize older turns", "compact soft", ""),
     (Copy, "Copy last reply", "copy", ""),
     (Stop, "Stop current turn", "stop", "Ctrl C"),
+    (Kill, "Kill agent and subagents", "kill", ""),
     (Resume, "Resume stopped session", "resume", ""),
     (Detach, "Detach from parent", "detach", ""),
     (Show(Tabs), "Switch tab", "tabs", "⌘1–9"),
@@ -374,7 +376,14 @@ mod tests {
             };
             assert!(names.insert(invocation.clone()), "{invocation}");
         }
-        for name in ["paste", "copy", "send-draft", "quit-ply", "update-daemon"] {
+        for name in [
+            "kill",
+            "paste",
+            "copy",
+            "send-draft",
+            "quit-ply",
+            "update-daemon",
+        ] {
             assert!(Command::find(name).unwrap().confirm_remote());
         }
     }

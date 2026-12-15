@@ -547,6 +547,7 @@ fn execute(
     };
     command.current_dir(job["cwd"].as_str().unwrap());
     if let Some(owner) = job["owner"].as_str() {
+        crate::process_group::attach(&mut command, owner);
         command.env("PLYWAKE_AGENT", owner);
     } else {
         command.env_remove("PLYWAKE_AGENT");

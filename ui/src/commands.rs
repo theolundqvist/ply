@@ -161,6 +161,7 @@ impl Preview {
             Show(Model) => p.state != "running" && !p.pending(),
             Show(Effort) => !p.pending(),
             Detach => p.parent.is_some(),
+            Kill => !p.agent.is_empty() && !matches!(p.state.as_str(), "killing" | "killed"),
             Stop => p.state == "running",
             Resume => matches!(p.state.as_str(), "killed" | "error" | "interrupted"),
             Copy => p.last_reply.is_some(),
@@ -169,7 +170,7 @@ impl Preview {
             Show(MoveTab) => split || self.tabs.len() > 1,
             Show(Resize) => split && !t.zoom,
             Direction(key, _) => neighbor(&self.rects, t.focus, key).is_some(),
-            Close => split || self.tabs.len() > 1 || !p.is_chat(),
+            Close => !p.agent.is_empty() || split || self.tabs.len() > 1 || !p.is_chat(),
             DetachTerminal => p.term.as_ref().is_some_and(|t| !t.closing && t.active()),
             UndoClose => !self.closed.is_empty(),
             CheckUpdates => self.running_revision.is_some(),
@@ -283,15 +284,16 @@ impl Preview {
                     self.error = Some(e.into());
                 }
             }
-            Stop | Resume | Detach | Fork => {
+            Stop | Kill | Resume | Detach | Fork => {
                 let op = match a {
                     Stop => "stop",
+                    Kill => "kill",
                     Resume => "resume",
                     Detach => "detach",
                     _ => "fork",
                 };
                 let mut q = json!({"op":op,"args":[self.panes[&focus].agent]});
-                if a == Fork {
+                if matches!(a, Fork | Kill) {
                     match remote::key() {
                         Ok(key) => q["key"] = key.into(),
                         Err(e) => {
@@ -300,9 +302,13 @@ impl Preview {
                         }
                     }
                 }
-                let _ = self
+                if self
                     .tx
-                    .send((if a == Fork { live::FORK } else { focus }, q));
+                    .send((if a == Fork { live::FORK } else { focus }, q))
+                    .is_err()
+                {
+                    self.error = Some("Bridge stopped".into());
+                }
             }
             Columns | Swap(_) | Direction(_, _) => {
                 let area = self.area(w);

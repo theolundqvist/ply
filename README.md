@@ -156,6 +156,13 @@ Changing a tab’s project doesn’t move files, create worktrees, change existi
 | ⌃U / ⌃D | Previous / next prompt |
 | ⇧⌘T | Open a remote terminal |
 | ⌘W | Close pane |
+| ⌘Z | Reopen the last closed pane |
+
+Closing a top-level agent’s last pane starts a **30-second** countdown on the server. Reopen it with **⌘Z** or from Sessions to cancel the countdown. Closing a subagent pane only hides it. Quitting with panes open leaves their agents running.
+
+**⌘K → Kill agent and subagents** skips the countdown. Both paths stop the whole tree, including terminals and background jobs (even detached ones). History stays available. Use **Resume stopped session** to work in a killed session again. **Ctrl+C** only stops the current turn.
+
+Once the desktop manages agent lifetimes, a new top-level turn requested outside the desktop waits for its pane to open. Subagents can work without a pane.
 
 Use `/import` to bring over conversations from Paseo, OMP, Claude Code, Codex and Antigravity. Selecting Paseo alone imports its local transcripts with their titles and workspaces. Overlapping sources count once. Use **Live & recent** to move a running session instead.
 

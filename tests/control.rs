@@ -459,7 +459,7 @@ fn typed_search_and_dedup_across_reconnect() {
 }
 
 #[test]
-fn nested_ownership_and_independent_terminal() {
+fn nested_ownership_and_detached_terminal() {
     let mut h = Host::new("owner");
     let root = h.root();
     assert!(
@@ -523,7 +523,7 @@ fn nested_ownership_and_independent_terminal() {
             .unwrap()
             .contains("survived")
     );
-    h.call(&["job", "stop", pty], None);
+    assert_eq!(h.call(&["job", "status", pty], None)["state"], "stopped");
     assert_eq!(
         h.call(&["automations", "--by", id], None)[0]["enabled"],
         false
@@ -1763,4 +1763,95 @@ echo '{"error":"local failure"}'
         fs::write(host.dir.join("plugin-data/slow/release"), "").unwrap();
         assert_eq!(render.join().unwrap()["error"], "local failure");
     });
+}
+
+#[test]
+fn pane_lifetime_is_durable_and_only_the_root_owns_the_tree() {
+    let mut h = Host::new("pane-life");
+    let root = h.root();
+    let other = h.root();
+    let spawn = ["spawn", "-m", "astra", "-e", "high"];
+    let child = h.call(&spawn, Some(&root));
+    let child = child["id"].as_str().unwrap();
+    let grand = h.call(&spawn, Some(child));
+    let grand = grand["id"].as_str().unwrap();
+    let sync = |h: &Host, ids: &[&str]| {
+        assert_eq!(
+            h.request(&json!({"op":"agent-panes","opened":ids})),
+            json!({"ok":true})
+        );
+    };
+    sync(&h, &[&root, child, grand, &other]);
+    let term = h.call(&["job", "pty", "--detach", "cat"], Some(grand));
+    let term = term["id"].as_str().unwrap();
+    let deadline = |h: &Host| {
+        h.db()
+            .query_row("SELECT min(deadline) FROM agent_panes", [], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .unwrap()
+    };
+    sync(&h, &[&root, grand, &other]);
+    assert_eq!(deadline(&h), None);
+    sync(&h, &[grand, &other]);
+    let due = deadline(&h).unwrap();
+    sync(&h, &[grand, &other]);
+    assert_eq!(deadline(&h), Some(due));
+    sync(&h, &[&root, grand, &other]);
+    assert_eq!(deadline(&h), None);
+    assert_eq!(h.call(&["job", "status", term], None)["state"], "running");
+    sync(&h, &[grand, &other]);
+    h.crash();
+    h.db()
+        .execute("UPDATE agent_panes SET deadline=0 WHERE agent=?", [&root])
+        .unwrap();
+    h.start();
+    let until = Instant::now() + Duration::from_secs(5);
+    while h.call(&["show", &root], None)["state"] != "killed" {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for id in [child, grand] {
+        assert_eq!(h.call(&["show", id], None)["state"], "killed");
+    }
+    assert_eq!(h.call(&["job", "status", term], None)["state"], "stopped");
+    assert_eq!(h.call(&["show", &other], None)["state"], "idle");
+}
+
+#[test]
+fn hidden_root_waits_for_a_pane_but_child_runs_and_kill_stops_its_shell() {
+    let h = Host::new("pane-start");
+    let root = h.root();
+    let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&root));
+    let child = child["id"].as_str().unwrap();
+    let curl = h.dir.join("curl");
+    fs::write(&curl,r#"#!/bin/sh
+cat >/dev/null
+echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo $$ > $PLYWAKE_AGENT; exec sleep 60","timeout":60}]}}]}}'
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        h.request(&json!({"op":"agent-panes","opened":[]}))["ok"],
+        true
+    );
+    h.call(&["send", &root, "go"], None);
+    h.call(&["send", child, "go"], None);
+    h.wait_for_file(child);
+    assert_eq!(h.call(&["show", &root], None)["state"], "idle");
+    let placements = h.request(&json!({"op":"desktop","opened":{},"placement_after":0}));
+    assert_eq!(
+        placements["ok"]["placements"][0]["data"]["agents"],
+        json!([root])
+    );
+    assert_eq!(
+        h.request(&json!({"op":"agent-panes","opened":[root]}))["ok"],
+        true
+    );
+    h.wait_for_file(&root);
+    h.call(&["kill", &root], None);
+    for id in [root.as_str(), child] {
+        assert_eq!(h.call(&["wait", id], None)["state"], "killed");
+        let pid = fs::read_to_string(h.dir.join(id)).unwrap();
+        assert!(!PathBuf::from(format!("/proc/{}", pid.trim())).exists());
+    }
 }

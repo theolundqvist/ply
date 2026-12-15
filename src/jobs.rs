@@ -216,14 +216,13 @@ pub fn recover(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn stop_owned(owner: &str) -> Result<()> {
-    let db = db()?;
+pub fn stop_owned(db: &Connection, agents: &str) -> Result<()> {
     let ids = db
         .prepare(
             "UPDATE jobs SET stop_requested=1,notified=1
-        WHERE owner=? AND detached=0 AND ended IS NULL RETURNING id",
+        WHERE ended IS NULL AND (owner IN (SELECT value FROM json_each(?1)) OR creator IN (SELECT value FROM json_each(?1))) RETURNING id",
         )?
-        .query_map([owner], |r| r.get::<_, String>(0))?
+        .query_map([agents], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut failure = None;
     for id in &ids {
@@ -235,7 +234,7 @@ pub fn stop_owned(owner: &str) -> Result<()> {
         return Err(e);
     }
     for id in ids {
-        reconcile(&db, &id, true)?;
+        reconcile(db, &id, true)?;
     }
     Ok(())
 }
@@ -320,7 +319,10 @@ fn launch(db: &Connection, pty: bool, mut args: &[String]) -> Result<Value> {
     match db.execute("INSERT INTO jobs(id,owner,command,cwd,pty,detached,state,created,notified,creator)
         SELECT ?1,?2,?3,?4,?5,?6,'starting',?7,?8,?9
         WHERE ?2 IS NULL OR (EXISTS (SELECT 1 FROM agents WHERE id=?2 AND state NOT IN ('killed','killing'))
-        AND EXISTS (SELECT 1 FROM agents WHERE id=?9 AND state NOT IN ('killed','killing')))",
+        AND EXISTS (SELECT 1 FROM agents WHERE id=?9 AND state NOT IN ('killed','killing'))
+        AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id IN (?2,?9) AND a.parent IS NULL
+          AND EXISTS (SELECT 1 FROM settings WHERE key='pane_lifetime')
+          AND NOT EXISTS (SELECT 1 FROM agent_panes WHERE agent=a.id)))",
         params![id,owner,command,cwd,pty,detached,now(),owner.is_none() || detached,creator]) {
         Ok(1) => (),
         result => {

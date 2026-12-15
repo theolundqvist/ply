@@ -1,0 +1,94 @@
+//! The desktop owns the set of open panes, not a connection lease. Going
+//! offline or quitting with the workspace intact must not close anything.
+use crate::{Connection, Result, Value, agents, daemon, now};
+use rusqlite::TransactionBehavior;
+
+const UNDO_MS: i64 = 30_000;
+
+pub fn sync(c: &mut Connection, opened: &Value) -> Result<Value> {
+    let ids: Vec<String> = serde_json::from_value(opened.clone())?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.execute(
+        "INSERT OR IGNORE INTO settings VALUES('pane_lifetime','1')",
+        [],
+    )? != 0
+    {
+        // Include live trees left behind by a pre-lifecycle desktop, without
+        // treating idle history and imported transcripts as closed panes.
+        tx.execute(
+            "WITH RECURSIVE live(id) AS (
+            SELECT id FROM agents WHERE state='running'
+            UNION SELECT owner FROM jobs WHERE ended IS NULL
+            UNION SELECT parent FROM agents JOIN live ON agents.id=live.id WHERE parent IS NOT NULL
+        ) INSERT OR IGNORE INTO agent_panes(agent) SELECT id FROM live WHERE id IS NOT NULL",
+            [],
+        )?;
+    }
+    // Only the transition from open to closed starts a timer. Replaying a
+    // snapshot after reconnect must never extend the grace period.
+    tx.execute(
+        "UPDATE agent_panes SET deadline=?
+        WHERE deadline IS NULL AND agent NOT IN (SELECT value FROM json_each(?))",
+        (now() + UNDO_MS, opened.to_string()),
+    )?;
+    for id in ids {
+        tx.execute("INSERT OR REPLACE INTO agent_panes VALUES(?,NULL)", [id])?;
+    }
+    tx.execute("DELETE FROM agent_panes WHERE deadline IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM agents WHERE id=agent_panes.agent AND parent IS NULL AND state NOT IN ('killing','killed')
+    )", [])?;
+    tx.commit()?;
+    daemon::dispatch();
+    Ok(true.into())
+}
+
+// A desktop spawn already has a pane but its ID isn't known to the desktop
+// until delivery. Bound the lifetime even if that receipt never arrives.
+pub fn spawning(c: &Connection, agent: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO agent_panes VALUES(?,?)",
+        (agent, now() + UNDO_MS),
+    )?;
+    Ok(())
+}
+
+// Once a workspace manages lifetimes, CLI and scheduled roots must get a
+// pane before running. Don't move a pane that was explicitly requested.
+pub fn ready(c: &Connection, agent: &str) -> Result<bool> {
+    if !c
+        .prepare_cached(
+            "SELECT 1 FROM agents WHERE id=?1 AND parent IS NULL
+        AND EXISTS(SELECT 1 FROM settings WHERE key='pane_lifetime')
+        AND NOT EXISTS(SELECT 1 FROM agent_panes WHERE agent=?1)",
+        )?
+        .exists([agent])?
+    {
+        return Ok(true);
+    }
+    c.execute("INSERT INTO placements(data) SELECT json_object('agents',json_array(id),'tab',title,'cwd',cwd)
+        FROM agents WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM placements p,json_each(p.data,'$.agents') j WHERE j.value=?1)", [agent])?;
+    Ok(false)
+}
+
+pub fn expire(c: &mut Connection) -> Result<()> {
+    let time = now();
+    if !c
+        .prepare_cached("SELECT 1 FROM agent_panes WHERE deadline<=?")?
+        .exists([time])?
+    {
+        return Ok(());
+    }
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let expired = tx
+        .prepare("DELETE FROM agent_panes WHERE deadline<=? RETURNING agent")?
+        .query_map([time], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut killed = vec![];
+    for id in expired {
+        if tx.prepare_cached("SELECT 1 FROM agents WHERE id=? AND parent IS NULL AND state NOT IN ('killing','killed')")?.exists([&id])? {
+            killed.extend(agents::kill(&tx, &id)?);
+        }
+    }
+    tx.commit()?;
+    agents::finish_kill(c, &killed)
+}

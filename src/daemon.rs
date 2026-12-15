@@ -201,6 +201,10 @@ fn start_pending(c: &mut Connection) -> Result<()> {
         }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(seq)=tx.query_row("SELECT seq FROM inbox WHERE agent=? AND state='pending' ORDER BY (mode='interrupt') DESC,(mode='steer') DESC,seq LIMIT 1",[&agent],|r|r.get::<_,i64>(0)).optional()? else{continue};
+        if !lifetime::ready(&tx, &agent)? {
+            tx.commit()?;
+            continue;
+        }
         if tx.execute("UPDATE agents SET state='running',resolved_effort=NULL,updated=? WHERE id=? AND state NOT IN ('running','killed','killing')",(now(),&agent))?==0{continue}
         tx.execute("UPDATE inbox SET state='running' WHERE seq=?", [seq])?;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -295,9 +299,7 @@ fn recover(c: &mut Connection) -> Result<()> {
         .prepare("SELECT id FROM agents WHERE state='killing'")?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in killing {
-        agents::finish_kill(c, &id)?;
-    }
+    agents::finish_kill(c, &killing)?;
     Ok(())
 }
 pub fn reply(result: Result<Value>) -> Value {
@@ -330,6 +332,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
             )?;
             Ok(value.into())
         }
+        Some("agent-panes") => lifetime::sync(c, &q["opened"]),
         Some("workspace") => {
             if let Some(state) = q.get("state") {
                 let text = state.as_str().ok_or("expected workspace snapshot")?;
@@ -510,10 +513,12 @@ pub fn serve() -> Result<()> {
         let due = now() >= next;
         let tick = std::time::Instant::now() >= check;
         if due || tick || pending != seen {
-            match schedule::fire(&mut c).and_then(|due| {
-                start_pending(&mut c)?;
-                Ok(due)
-            }) {
+            match lifetime::expire(&mut c)
+                .and_then(|_| schedule::fire(&mut c))
+                .and_then(|due| {
+                    start_pending(&mut c)?;
+                    Ok(due)
+                }) {
                 Ok(due) => next = due,
                 Err(e) => {
                     fail(format!("scheduling turns: {e}"));

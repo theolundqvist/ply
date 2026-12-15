@@ -312,6 +312,7 @@ impl Preview {
         .detach();
     }
     pub fn poll(&mut self) {
+        self.sync_agents();
         if !self.online || self.polling || !self.workspace.loaded {
             return;
         }
@@ -359,6 +360,7 @@ impl Preview {
         match u {
             Update::Connected(mut info) => {
                 self.online = true;
+                self.workspace.agents = None;
                 self.error = None;
                 if let Some(n) = info["preferred_context"].as_u64() {
                     self.preferred_context = n as u16;
@@ -404,6 +406,18 @@ impl Preview {
                 if id == CATALOG {
                     self.models.receive(reply);
                     self.filter_models(cx);
+                    return;
+                }
+                if id == workspace::AGENTS {
+                    if let Some(err) = reply["error"].as_str() {
+                        if err == "unknown operation: agent-panes" {
+                            self.error =
+                                Some("Update daemon to enable automatic agent cleanup".into());
+                        } else {
+                            self.workspace.agents = None;
+                            self.error = Some(err.to_owned().into());
+                        }
+                    }
                     return;
                 }
                 if id == workspace::SAVE || id == workspace::LOAD {
@@ -541,21 +555,19 @@ impl Preview {
                                 .map(|v| SharedString::from(s(v).to_owned()))
                                 .collect();
                         }
-                        p.parent =
-                            row["parent"].as_str().map(|parent| {
-                                let name =
-                                    row["parent_title"]
-                                        .as_str()
-                                        .or_else(|| {
-                                            rows(&self.sessions)
+                        p.parent = row["parent"].as_str().map(|parent| {
+                            let name = row["parent_title"]
+                                .as_str()
+                                .or_else(|| {
+                                    rows(&self.sessions)
                                                 .iter()
                                                 .find(|r| r["id"] == parent)?["title"]
                                                 .as_str()
-                                        })
-                                        .filter(|name| !name.is_empty())
-                                        .unwrap_or(parent);
-                                (parent.to_owned(), format!("Go to parent: {name}").into())
-                            });
+                                })
+                                .filter(|name| !name.is_empty())
+                                .unwrap_or(parent);
+                            (parent.to_owned(), format!("Go to parent: {name}").into())
+                        });
                         if p.agent_cwd.as_deref() != row["cwd"].as_str() {
                             p.agent_cwd = row["cwd"].as_str().map(str::to_owned);
                         }
@@ -595,6 +607,10 @@ impl Preview {
         if !p.is_chat() {
             return;
         }
+        if matches!(p.state.as_str(), "killing" | "killed") {
+            self.error = Some("Resume the stopped session before sending a message".into());
+            return;
+        }
         let draft = p.input.read(cx);
         let message = draft.value();
         if message.trim().is_empty() {
@@ -608,7 +624,7 @@ impl Preview {
             }
         };
         let q = if p.agent.is_empty() {
-            json!({"op":"spawn","key":key,"cwd":p.working_directory(&self.tabs[self.current]),"args":["-m",p.model,"-e",p.effort,"--",message]})
+            json!({"op":"spawn","desktop_pane":true,"key":key,"cwd":p.working_directory(&self.tabs[self.current]),"args":["-m",p.model,"-e",p.effort,"--",message]})
         } else {
             json!({"op":"send","key":key,"args":[p.agent,"--steer","--",message]})
         };

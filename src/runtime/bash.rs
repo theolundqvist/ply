@@ -307,6 +307,7 @@ impl Running {
                 Ok(())
             });
         }
+        crate::process_group::attach(&mut cmd, batch.agent);
         let mut process = Process(cmd.spawn()?);
         let streams = [
             Stream::open(process.0.stdout.take().unwrap(), limit)?,

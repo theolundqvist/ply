@@ -7,10 +7,12 @@ mod desktop;
 mod hub;
 mod import;
 mod jobs;
+mod lifetime;
 mod media;
 mod panes;
 #[cfg(feature = "plugins")]
 mod plugins;
+mod process_group;
 mod provider;
 mod quota;
 #[allow(dead_code)] // Some page variants are only constructed on the desktop.
