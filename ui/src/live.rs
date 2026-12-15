@@ -238,11 +238,11 @@ impl Preview {
                         tick = std::time::Instant::now();
                         v.save_workspace(cx);
                         v.poll_import();
-                        if v.online {
-                            for &(id, _) in &v.rects {
-                                if let Some(view) =
-                                    v.panes.get_mut(&id).and_then(|p| p.view.as_mut())
-                                {
+                        for (&id, p) in &mut v.panes {
+                            if let Some(view) = &mut p.view {
+                                if !v.rects.iter().any(|&(visible, _)| visible == id) {
+                                    view.unload();
+                                } else if v.online {
                                     view.refresh(id, &v.tx, cx);
                                 }
                             }

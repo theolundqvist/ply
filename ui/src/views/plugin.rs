@@ -15,7 +15,6 @@ pub(super) struct Source {
     pub state: Value,
 }
 
-#[derive(Deserialize)]
 struct Rendered {
     revision: String,
     view: View,
@@ -25,15 +24,25 @@ type Reply = Result<Option<Rendered>, String>;
 
 fn decode(mut response: Value) -> Reply {
     if let Some(error) = response["error"].as_str() {
-        return Err(error.into());
+        return Err(error.chars().take(512).collect());
     }
-    let rendered: Option<Rendered> =
-        serde_json::from_value(response["ok"].take()).map_err(|e| e.to_string())?;
-    if let Some(r) = &rendered {
-        r.view.validate()?;
+    let mut result = response
+        .get_mut("ok")
+        .ok_or("Missing plugin response")?
+        .take();
+    if result.is_null() {
+        return Ok(None);
     }
-    Ok(rendered)
+    let revision = result["revision"]
+        .as_str()
+        .filter(|s| s.len() <= 128)
+        .ok_or("Invalid plugin revision")?
+        .to_owned();
+    let view = View::decode(result.get_mut("view").ok_or("Missing plugin view")?.take())?;
+    Ok(Some(Rendered { revision, view }))
 }
+
+const MAX_FAILURES: u8 = 3;
 
 pub(crate) struct Plugin {
     pub(super) source: Source,
@@ -41,6 +50,9 @@ pub(crate) struct Plugin {
     revision: Option<String>,
     error: Option<String>,
     list: ListState,
+    resume: Option<ListOffset>,
+    workers: Option<async_channel::Sender<PluginCall>>,
+    failures: u8,
     last: Option<Instant>,
     loading: Option<Task<()>>,
     actions: VecDeque<String>,
@@ -70,9 +82,28 @@ impl Plugin {
             revision: None,
             error: None,
             list: ListState::new(0, ListAlignment::Top, px(100.)),
+            resume: None,
+            workers: None,
+            failures: 0,
             last: None,
             loading: None,
             actions: VecDeque::new(),
+        }
+    }
+
+    // Keep only pane state and scroll position while hidden. Complete any
+    // in-flight click before unloading; a completed action must not replay.
+    pub(super) fn unload(&mut self) {
+        if self.loading.is_some() {
+            return;
+        }
+        self.actions.clear();
+        self.workers = None;
+        if self.root.take().is_some() {
+            self.resume = Some(self.list.logical_scroll_top());
+            self.list.reset(0);
+            self.revision = None;
+            self.last = None;
         }
     }
 
@@ -85,6 +116,7 @@ impl Plugin {
     // from that refresh, not a stale copy. Closing the pane drops the task.
     pub fn refresh(&mut self, id: usize, cx: &mut Context<Preview>) {
         if self.loading.is_some()
+            || self.failures >= MAX_FAILURES
             || (self.actions.is_empty()
                 && self
                     .last
@@ -92,10 +124,26 @@ impl Plugin {
         {
             return;
         }
+        let workers = self.workers.get_or_insert_with(pool);
+        if workers.is_full() {
+            return; // Backpressure: don't allocate a request or pop a click yet.
+        }
+        let workers = workers.clone();
         self.last = Some(Instant::now());
-        let request = self.request();
+        // All producers run on this UI thread. Submit before yielding, so a
+        // burst of visible panes cannot queue an unbounded set of send tasks.
+        let (respond, reply) = async_channel::bounded(1);
+        if workers.try_send((self.request(), respond)).is_err() {
+            self.receive(Err("Plugin workers stopped".into()));
+            self.workers = None;
+            cx.notify();
+            return;
+        }
         self.loading = Some(cx.spawn(async move |view, cx| {
-            let reply = render_plugin(request).await;
+            let reply = reply
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("Plugin worker stopped".into()));
             let _ = view.update(cx, |v, cx| {
                 let Some(pane) = v.panes.get_mut(&id) else {
                     return;
@@ -104,6 +152,7 @@ impl Plugin {
                     return;
                 };
                 plugin.loading = None;
+                let changed = !matches!(reply, Ok(None)) || plugin.error.is_some();
                 let title = plugin.receive(reply);
                 if !plugin.actions.is_empty() && v.online {
                     plugin.refresh(id, cx);
@@ -111,25 +160,38 @@ impl Plugin {
                 if let Some(title) = title {
                     pane.title = title.into();
                 }
-                cx.notify();
+                if changed {
+                    cx.notify();
+                }
             });
         }));
     }
 
     fn receive(&mut self, reply: Reply) -> Option<String> {
         self.error = None;
+        if reply.is_ok() {
+            self.failures = 0;
+        }
         let rendered = match reply {
             Ok(Some(rendered)) => rendered,
             Ok(None) => return None,
             Err(error) => {
                 self.error = Some(error);
+                self.failures = self.failures.saturating_add(1);
+                self.actions.clear();
+                if self.failures >= MAX_FAILURES {
+                    self.unload();
+                }
                 return None;
             }
         };
         let View {
             title, root, state, ..
         } = rendered.view;
-        let mut top = self.list.logical_scroll_top();
+        let mut top = self
+            .resume
+            .take()
+            .unwrap_or_else(|| self.list.logical_scroll_top());
         let items = entries(&root);
         // If rows were inserted above the viewport, keep the same item and
         // pixel offset in view. At the top, show newly inserted rows instead.
@@ -176,6 +238,28 @@ impl Plugin {
                     .child(format!("{state} · {error}")),
             );
         }
+        if self.failures >= MAX_FAILURES {
+            return body.when(online, |d| {
+                d.child(
+                    div()
+                        .id(("retry-plugin", id))
+                        .p(unit(8.))
+                        .cursor_pointer()
+                        .text_color(rgb(Theme::current(cx).accent()))
+                        .child("Plugin paused · Retry")
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if view.online
+                                && let Some(p) = view.panes.get_mut(&id).and_then(Pane::plugin_mut)
+                            {
+                                p.failures = 0;
+                                p.last = None;
+                                p.refresh(id, cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+            });
+        }
         let Some(root) = &self.root else {
             return body.when(error.is_none(), |d| {
                 d.child(
@@ -191,6 +275,9 @@ impl Plugin {
             self.list.clone(),
             cx.processor(move |_, index: usize, _, cx| {
                 let items = entries(&tree);
+                let Some(item) = items.get(index) else {
+                    return div().into_any_element();
+                };
                 let gap = if index + 1 == items.len() {
                     0.
                 } else {
@@ -198,7 +285,8 @@ impl Plugin {
                 };
                 div()
                     .pb(unit(gap))
-                    .child(draw_node(&items[index], index, id, cx))
+                    .min_h(unit(1.))
+                    .child(draw_node(item, index, id, cx))
                     .into_any_element()
             }),
         )
@@ -282,6 +370,7 @@ fn styled(node: &Node, index: usize, id: usize, cx: &mut Context<Preview>) -> St
                     return;
                 }
                 if let Some(plugin) = view.panes.get_mut(&id).and_then(Pane::plugin_mut)
+                    && plugin.failures < MAX_FAILURES
                     && plugin.actions.len() < 8
                 {
                     plugin.actions.push_back(action.clone());
@@ -314,44 +403,51 @@ fn draw_node(node: &Node, index: usize, id: usize, cx: &mut Context<Preview>) ->
 // broken connection fails that request: never replay an action on reconnect.
 type PluginCall = (Value, async_channel::Sender<Reply>);
 
-async fn render_plugin(request: Value) -> Reply {
-    static POOL: std::sync::LazyLock<async_channel::Sender<PluginCall>> =
-        std::sync::LazyLock::new(|| {
-            let (send, recv) = async_channel::bounded::<PluginCall>(4);
-            for _ in 0..2 {
-                let calls = recv.clone();
-                let _ = std::thread::Builder::new()
-                    .name("plugin-render".into())
-                    .spawn(move || {
-                        let mut bridge = None;
-                        while let Ok((request, respond)) = calls.recv_blocking() {
-                            if respond.is_closed() {
-                                continue;
-                            }
-                            let result = (|| {
-                                if bridge.is_none() {
-                                    bridge = Some(remote::Bridge::connect()?);
-                                }
-                                bridge.as_mut().unwrap().call(&request)
-                            })();
-                            let reply = match result {
-                                Ok(reply) => decode(reply),
-                                Err(e) => {
-                                    bridge = None;
-                                    Err(e.to_string())
-                                }
-                            };
-                            let _ = respond.send_blocking(reply);
+// A weak handle lets the last hidden/closed pane release both SSH bridges,
+// their buffers and the worker threads. A later open starts a fresh pool.
+fn pool() -> async_channel::Sender<PluginCall> {
+    thread_local! {
+        static POOL: std::cell::RefCell<Option<async_channel::WeakSender<PluginCall>>> = const { std::cell::RefCell::new(None) };
+    }
+    POOL.with_borrow_mut(|pool| {
+        if let Some(send) = pool.as_ref().and_then(|p| p.upgrade()) {
+            return send;
+        }
+        let (send, recv) = async_channel::bounded::<PluginCall>(4);
+        for _ in 0..2 {
+            let calls = recv.clone();
+            let _ = std::thread::Builder::new()
+                .name("plugin-render".into())
+                .spawn(move || {
+                    let mut bridge = None;
+                    while let Ok((request, respond)) = calls.recv_blocking() {
+                        if respond.is_closed() {
+                            continue;
                         }
-                    });
-            }
-            send
-        });
-    let (respond, reply) = async_channel::bounded(1);
-    POOL.send((request, respond))
-        .await
-        .map_err(|_| "Plugin workers stopped")?;
-    reply.recv().await.map_err(|_| "Plugin worker stopped")?
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if bridge.is_none() {
+                                bridge =
+                                    Some(remote::Bridge::connect().map_err(|e| e.to_string())?);
+                            }
+                            // Allow space for the envelope around a 1 MiB view.
+                            bridge
+                                .as_mut()
+                                .unwrap()
+                                .call_bounded(&request, 2 * 1024 * 1024)
+                                .map_err(|e| e.to_string())
+                                .and_then(decode)
+                        }));
+                        let reply = result.unwrap_or_else(|_| Err("Plugin worker failed".into()));
+                        if reply.is_err() {
+                            bridge = None;
+                        }
+                        let _ = respond.send_blocking(reply);
+                    }
+                });
+        }
+        *pool = Some(send.downgrade());
+        send
+    })
 }
 
 #[cfg(test)]
@@ -424,6 +520,44 @@ mod tests {
             entries(&row().child(text("First")).child(text("Second"))).len(),
             1
         );
+    }
+
+    #[test]
+    fn hidden_or_repeatedly_failing_panes_release_render_resources() {
+        let mut pane = demo();
+        let view = View::new("Test", text("One")).state(json!(42));
+        pane.receive(decode(json!({"ok":{"revision":"r1","view":view}})));
+        pane.workers = Some(super::pool());
+        let pool = pane.workers.as_ref().unwrap().downgrade();
+        pane.unload();
+        assert!(pool.upgrade().is_none());
+        assert!(pane.root.is_none() && pane.revision.is_none());
+        assert_eq!(pane.request()["state"], 42);
+        pane.receive(decode(json!({"ok":{"revision":"r2","view":view}})));
+        for _ in 0..super::MAX_FAILURES {
+            pane.actions.push_back("never replay".into());
+            pane.receive(Err("crashed".into()));
+        }
+        assert!(pane.actions.is_empty() && pane.root.is_none());
+        assert_eq!(pane.failures, super::MAX_FAILURES);
+        assert_eq!(pane.source.state, 42);
+    }
+
+    #[test]
+    fn reject_heavy_rows_and_deep_views_before_drawing() {
+        let check = |view| decode(json!({"ok":{"revision":"r","view":view}})).is_ok();
+        assert!(check(View::new(
+            "List",
+            column().children((0..400).map(|_| text("x")))
+        )));
+        assert!(!check(View::new(
+            "Wide",
+            row().children((0..400).map(|_| text("x")))
+        )));
+        assert!(!check(View::new("Long", text("x".repeat(8193)))));
+        let deep = (0..35).fold(text("x"), |n, _| column().child(n));
+        assert!(!check(View::new("Nested", deep)));
+        assert!(decode(json!({"ok":false})).is_err());
     }
 
     #[test]

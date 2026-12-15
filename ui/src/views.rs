@@ -71,6 +71,13 @@ impl View {
         }
     }
 
+    pub fn unload(&mut self) {
+        #[cfg(feature = "plugins")]
+        if let Self::Plugin(p) = self {
+            p.unload();
+        }
+    }
+
     pub fn refresh(
         &mut self,
         id: usize,

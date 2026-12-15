@@ -4,7 +4,7 @@ use plywake_plugin::{Request, VERSION, Value, View, json, validate_input};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::Shutdown,
     os::{
         fd::OwnedFd,
@@ -112,26 +112,69 @@ impl Drop for Slot {
 }
 
 struct Process(Option<Child>);
+impl Process {
+    // Observe without reaping: until wait(), the group ID cannot be reused.
+    // Even a successful render can leave helpers running with stdout closed.
+    fn exited(&self) -> io::Result<bool> {
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                self.0.as_ref().unwrap().id(),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.si_pid() != 0)
+        }
+    }
+
+    fn finish(&mut self) -> io::Result<std::process::ExitStatus> {
+        let mut child = self.0.take().unwrap();
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        child.wait()
+    }
+}
 impl Drop for Process {
     fn drop(&mut self) {
-        // On timeout even an exited leader can have a shell holding the output pipe.
-        // The group is ours until we reap the leader.
-        if let Some(child) = self.0.as_mut() {
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            let _ = child.wait();
+        if self.0.is_some() {
+            let _ = self.finish();
         }
     }
 }
 
+// Runs between fork and exec. Only async-signal-safe calls, and never raise
+// either inherited limit. The daemon and normal agent jobs are unaffected.
+fn limit_child() -> io::Result<()> {
+    for (resource, cap) in [
+        (libc::RLIMIT_AS, 256 * 1024 * 1024),
+        (libc::RLIMIT_CPU, 3),
+        (libc::RLIMIT_NOFILE, 128),
+        (libc::RLIMIT_CORE, 0),
+    ] {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        unsafe {
+            if libc::getrlimit(resource, &mut limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            limit.rlim_max = limit.rlim_max.min(cap);
+            limit.rlim_cur = limit.rlim_cur.min(limit.rlim_max);
+            if libc::setrlimit(resource, &limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn invoke(path: &Path, input: Request) -> Result<Vec<u8>> {
-    ACTIVE
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < 8).then_some(n + 1)
-        })
-        .map_err(|_| "plugin workers are busy")?;
-    let _slot = Slot;
     let deadline = Instant::now() + DEADLINE;
     // A relative file write belongs to this plugin, never beside sessions.db.
     let root = home().join("plugin-data");
@@ -151,9 +194,12 @@ fn invoke(path: &Path, input: Request) -> Result<Vec<u8>> {
         }
     }
     let (mut host, guest) = UnixStream::pair()?;
+    let mut cmd = Command::new(path);
+    unsafe {
+        cmd.pre_exec(limit_child);
+    }
     let mut process = Process(Some(
-        Command::new(path)
-            .current_dir(&cwd)
+        cmd.current_dir(&cwd)
             .env("PWD", &cwd)
             .env_remove("PLYWAKE_AGENT")
             .env_remove("PLYWAKE_JOB")
@@ -164,6 +210,7 @@ fn invoke(path: &Path, input: Request) -> Result<Vec<u8>> {
             .stderr(Stdio::null())
             .spawn()?,
     ));
+    drop(cmd); // Release the parent copies of the guest socket so EOF can arrive.
     host.set_write_timeout(Some(DEADLINE))?;
     host.write_all(&serde_json::to_vec(&input)?)?;
     host.shutdown(Shutdown::Write)?;
@@ -190,8 +237,8 @@ fn invoke(path: &Path, input: Request) -> Result<Vec<u8>> {
         out.extend_from_slice(&buf[..n]);
     }
     loop {
-        if let Some(status) = process.0.as_mut().unwrap().try_wait()? {
-            process.0 = None;
+        if process.exited()? {
+            let status = process.finish()?;
             if !status.success() {
                 return Err(format!("plugin exited with {status}").into());
             }
@@ -205,6 +252,13 @@ fn invoke(path: &Path, input: Request) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn render(mut q: Value) -> Result<Value> {
+    // Include decoding and validation in the concurrency budget too.
+    ACTIVE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < 8).then_some(n + 1)
+        })
+        .map_err(|_| "plugin workers are busy")?;
+    let _slot = Slot;
     let path = resolve(q["plugin"].as_str().ok_or("missing plugin name")?)?;
     let input = Request {
         version: VERSION,
@@ -221,7 +275,6 @@ pub(crate) fn render(mut q: Value) -> Result<Value> {
     if q["revision"] == revision {
         return Ok(Value::Null);
     }
-    let view: View = serde_json::from_value(view)?;
-    view.validate()?;
+    let view = View::decode(view)?;
     Ok(json!({"revision":revision,"view":view}))
 }

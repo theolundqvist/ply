@@ -1925,3 +1925,43 @@ echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse",
         assert!(!PathBuf::from(format!("/proc/{}", pid.trim())).exists());
     }
 }
+
+#[cfg(all(feature = "plugins", target_os = "linux"))]
+#[test]
+fn plugin_crash_memory_limit_and_bad_output_leave_host_alive() {
+    let host = Host::new("plugin-failure");
+    let dir = host.dir.join("plugins");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("broken");
+    let render = |body: &str| {
+        fs::write(&path, format!("#!/bin/sh\ncat >/dev/null\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        host.request(&json!({"op":"plugin-render","plugin":"broken"}))
+    };
+    let agent = host.root();
+    for (body, expected) in [
+        ("kill -ABRT $$", "plugin exited"),
+        (
+            r#"python3 -c 'import mmap; mmap.mmap(-1, 512*1024*1024)'"#,
+            "plugin exited",
+        ),
+        (
+            r#"python3 -c 'import json; print(json.dumps(dict(version=1,title="x",root=dict(kind="row",children=[dict(kind="text")]*300))))'"#,
+            "256 elements",
+        ),
+        (
+            r#"python3 -c 'print("["*100 + "0" + "]"*100)'"#,
+            "complexity",
+        ),
+    ] {
+        let reply = render(body);
+        assert!(
+            reply["error"].as_str().unwrap().contains(expected),
+            "{reply}"
+        );
+        assert_eq!(host.call(&["show", &agent], None)["state"], "idle");
+    }
+    let ok = render(r#"echo '{"version":1,"title":"OK","root":{"kind":"text"}}'"#);
+    assert_eq!(ok["ok"]["view"]["title"], "OK");
+}

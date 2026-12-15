@@ -17,9 +17,27 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+// Bound the shape *before* converting JSON into recursive Rust types. Small
+// wire payloads can otherwise expand to deep stacks or huge vectors of Nodes.
+fn within_budget(value: &Value, levels: usize, remaining: &mut usize) -> bool {
+    if levels == 0 || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let next = |child: &Value| within_budget(child, levels - 1, remaining);
+    match value {
+        Value::Array(a) => a.iter().all(next),
+        Value::Object(o) => o.values().all(next),
+        _ => true,
+    }
+}
+
 pub fn validate_input(state: &Value, action: Option<&str>) -> Result<(), String> {
     if action.is_some_and(|s| s.is_empty() || s.len() > 1024) {
         return Err("plugin action must be 1–1024 bytes".into());
+    }
+    if !within_budget(state, 16, &mut 4096) {
+        return Err("plugin state exceeds 16 levels or 4,096 values".into());
     }
     if state.to_string().len() > 64 * 1024 {
         return Err("plugin state exceeds 64 KiB".into());
@@ -54,17 +72,49 @@ impl View {
         }
     }
 
+    /// Both the host and the desktop check the wire data independently.
+    pub fn decode(value: Value) -> Result<Self, String> {
+        if !within_budget(&value, 24, &mut 65_536) {
+            return Err("plugin response exceeds JSON complexity limit".into());
+        }
+        let view: Self = serde_json::from_value(value).map_err(|_| "invalid plugin view")?;
+        view.validate()?;
+        Ok(view)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != VERSION || self.title.trim().is_empty() || self.title.len() > 512 {
+        if self.version != VERSION
+            || self.title.trim().is_empty()
+            || self.title.len() > 512
+            || self.title.chars().any(char::is_control)
+        {
             return Err("expected a version 1 plugin view with a short title".into());
         }
         validate_input(&self.state, None)?;
-        let mut stack = vec![(&self.root, 1)];
+        // Only direct children of the root column are virtualized. A single
+        // unbounded row defeats virtualization even if the whole view is small.
         let mut count = 0;
+        let mut entry = 0;
+        let mut text_bytes = 0;
+        let mut stack = vec![(&self.root, 1)];
         while let Some((node, depth)) = stack.pop() {
+            if depth == 2 && self.root.kind == Kind::Column {
+                entry = 0;
+            }
             count += 1;
-            if count > 10_000 || depth > 24 {
-                return Err("plugin view exceeds 10,000 elements or 24 levels".into());
+            entry += 1;
+            text_bytes += node.text.len();
+            if count > 10_000 || depth > 10 || entry > 256 {
+                return Err(
+                    "plugin view exceeds 10,000 elements, 10 levels or 256 elements per list entry"
+                        .into(),
+                );
+            }
+            if node.text.len() > 8192 || text_bytes > 256 * 1024 || node.text.contains('\0') {
+                return Err("invalid plugin text (8 KiB per label, 256 KiB total)".into());
+            }
+            if node.link.as_ref().is_some_and(|url| url.len() > 4096) {
+                return Err("plugin link exceeds 4 KiB".into());
             }
             if node.kind == Kind::Text && !node.children.is_empty() {
                 return Err("text nodes cannot have children".into());

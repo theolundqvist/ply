@@ -119,18 +119,31 @@ impl Bridge {
             buf: Vec::new(),
         })
     }
-    pub(super) fn call(&mut self, q: &Value) -> io::Result<Value> {
+    fn call(&mut self, q: &Value) -> io::Result<Value> {
+        self.call_bounded(q, u64::MAX)
+    }
+
+    pub(super) fn call_bounded(&mut self, q: &Value, limit: u64) -> io::Result<Value> {
         let input = self.child.stdin.as_mut().unwrap();
         self.buf.clear();
         serde_json::to_writer(&mut self.buf, q)?;
         self.buf.push(b'\n');
         input.write_all(&self.buf)?;
         self.buf.clear();
-        if self.out.read_until(b'\n', &mut self.buf)? == 0 {
+        if self
+            .out
+            .by_ref()
+            .take(limit)
+            .read_until(b'\n', &mut self.buf)?
+            == 0
+        {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "Bridge disconnected",
             ));
+        }
+        if self.buf.last() != Some(&b'\n') {
+            return Err(io::Error::other("Bridge response truncated or too large"));
         }
         Ok(serde_json::from_slice(&self.buf)?)
     }
