@@ -49,6 +49,7 @@ impl TextInput {
             .id("files")
             .flex()
             .items_start()
+            .px(unit(14.))
             .gap(unit(8.))
             .overflow_x_scroll()
             .pb(unit(6.))
@@ -199,15 +200,9 @@ impl Pane {
             .flex_none()
             .text_size(unit(16.))
             .line_height(unit(22.))
-            .mx(unit(10.))
-            .mb(unit(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(self.input.clone()),
-            );
+            .w_full()
+            .overflow_hidden()
+            .child(self.input.clone());
         at(r)
             .id(("pane", id))
             .flex()

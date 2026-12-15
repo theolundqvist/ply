@@ -1156,11 +1156,10 @@ impl Render for TextInput {
             .min_w_0()
             .w_full()
             .when(self.multiline, |d| {
-                d.px(unit(9.))
-                    .py(unit(5.))
-                    .rounded(unit(7.))
+                d.px(unit(14.))
+                    .py(unit(8.))
                     .bg(rgb(0x252525))
-                    .border_1()
+                    .border_t_1()
                     .border_color(rgb(if self.focus_handle.is_focused(window) {
                         0x616161
                     } else {
