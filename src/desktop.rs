@@ -47,7 +47,7 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         } else {
             sql.push_str("WHERE instr(lower(e.body),lower(?1))>0");
         }
-        sql.push_str(" AND (e.kind='user' OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*')) GROUP BY e.agent");
+        sql.push_str(" AND ((e.kind='user' AND json_extract(e.data,'$.sender') IS NULL) OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*')) GROUP BY e.agent");
     }
     sql.push_str("), matches AS (SELECT id,max(seq) seq FROM hits GROUP BY id)
         SELECT a.id,a.title,a.state,a.updated,
@@ -78,6 +78,11 @@ fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> 
         &format!(
             "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' ELSE kind END kind,body,
                 CASE WHEN kind='user' THEN json_extract(data,'$.attachments') WHEN kind='media' THEN data END data,
+                CASE WHEN kind='user' AND json_extract(data,'$.sender') IS NOT NULL THEN
+                    CASE WHEN json_extract(data,'$.sender') LIKE 'job:%' THEN 'Job'
+                         WHEN json_extract(data,'$.sender') LIKE 'schedule:%' THEN 'Schedule'
+                         ELSE coalesce((SELECT title FROM agents WHERE id=json_extract(events.data,'$.sender')), 'Agent')
+                    END END sender,
                 CASE WHEN kind='assistant' THEN json_array_length(data,'$.calls') END calls,
                 CASE WHEN kind IN ('shell','tool_call') AND key IS NULL THEN time END tool_started,
                 CASE WHEN kind='shell_end' THEN json_extract(data,'$.elapsed_ms')

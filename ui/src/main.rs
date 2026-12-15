@@ -202,7 +202,16 @@ impl Pane {
             .line_height(unit(22.))
             .w_full()
             .overflow_hidden()
-            .child(self.input.clone());
+            .child(self.input.clone())
+            .when(active, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_1()
+                        .border_color(rgb(Theme::current(cx).accent())),
+                )
+            });
         at(r)
             .id(("pane", id))
             .flex()
@@ -852,12 +861,15 @@ impl Render for Preview {
                     cx,
                 ));
             }
+            if id == tab.focus {
+                root = root.child(at(r).border_1().border_color(rgb(colours.accent())));
+            }
         }
         for &h in &self.handles {
             let mut hit = h.line;
             hit.min[h.axis] -= 3.;
             hit.max[h.axis] += 3.;
-            root = root.child(at(h.line).bg(rgb(RULE))).child(
+            root = root.child(at(h.line).bg(rgb(0x606060))).child(
                 at(hit)
                     .cursor(if h.axis == 0 {
                         CursorStyle::ResizeLeftRight

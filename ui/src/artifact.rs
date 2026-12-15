@@ -155,7 +155,7 @@ impl Artifact {
         .detach();
     }
 
-    pub fn draw(&self, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
+    pub fn draw(&self, sent: bool, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
         let id = Rc::as_ptr(&self.state) as usize;
         let mut card = div()
             .id(("artifact", id))
@@ -183,6 +183,10 @@ impl Artifact {
         let Some(media) = &self.media else {
             return card.child(header.child("Preview unavailable"));
         };
+        let thumbnail = sent && matches!(media.kind, Kind::Image(_));
+        if thumbnail {
+            card = card.max_w(gpui::px(258.));
+        }
         match &*self.state.borrow() {
             state @ (State::Idle | State::Loading) => {
                 if matches!(state, State::Idle) {
@@ -270,7 +274,11 @@ impl Artifact {
                         let width = i32::from(dimensions.width) as f32;
                         let height = i32::from(dimensions.height) as f32;
                         let ratio = width / height;
-                        let preview_width = width.min(PREVIEW_HEIGHT * ratio);
+                        let preview_width = if thumbnail {
+                            width.min(256.).min(144. * ratio)
+                        } else {
+                            width.min(PREVIEW_HEIGHT * ratio)
+                        };
                         card.max_w(gpui::px(preview_width.max(160.) + 2.)).child(
                             div()
                                 .relative()

@@ -313,7 +313,10 @@ impl Scan {
                     let raw = filename.contains(".jsonl.");
                     let mut bundle = api.open(file, raw)?;
                     while let Some(path) = bundle.next()? {
-                        if raw || path.extension().is_some_and(|s| s == "jsonl") {
+                        if raw
+                            || (path.extension().is_some_and(|s| s == "jsonl")
+                                && omp::supported(&path))
+                        {
                             let (v, _) = omp::header(
                                 &mut BufReader::new(&mut bundle),
                                 &mut Vec::new(),

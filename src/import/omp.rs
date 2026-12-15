@@ -5,7 +5,7 @@ use std::{
     path::Component,
 };
 
-fn supported(p: &Path) -> bool {
+pub(super) fn supported(p: &Path) -> bool {
     if p.file_name().is_some_and(|x| x == "changes.jsonl") {
         return false;
     }
@@ -21,17 +21,26 @@ fn supported(p: &Path) -> bool {
     ]
     .iter()
     .any(|x| name.ends_with(x))
+        && !p.ancestors().skip(1).any(|dir| {
+            matches!(
+                dir.file_name().and_then(|n| n.to_str()),
+                Some(
+                    "local" | "btw-history" | "annotation-drafts" | "blobs" | "mcp" | "url-search"
+                )
+            )
+        })
 }
 fn collect(path: &Path, report: &mut Report, files: &mut BTreeSet<PathBuf>) {
     if path.is_file() {
-        if supported(path) {
+        if supported(Path::new(path.file_name().unwrap())) {
             files.insert(path.to_owned());
         }
         return;
     }
     if path.exists() {
         walk(path, report, &mut |p, _| {
-            if supported(p) {
+            if supported(p.strip_prefix(path).unwrap()) && !p.metadata().is_ok_and(|m| m.len() == 0)
+            {
                 files.insert(p.to_owned());
             }
         });
@@ -124,7 +133,7 @@ pub(super) fn files(
         defaults(home, paseo, &mut store.report, &mut files)?;
         for handle in store.meta.keys().filter_map(|x| x.strip_prefix("omp:/")) {
             let p = Path::new("/").join(handle);
-            if p.is_file() && supported(&p) {
+            if p.is_file() && supported(Path::new(p.file_name().unwrap())) {
                 files.insert(p);
             }
         }

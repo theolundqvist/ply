@@ -629,6 +629,7 @@ impl Table {
 enum ToolKind {
     Shell,
     Call,
+    Notice,
 }
 struct Tool {
     kind: ToolKind,
@@ -685,6 +686,7 @@ impl Tool {
         let label = match self.kind {
             ToolKind::Shell => "Shell",
             ToolKind::Call => "Tool",
+            ToolKind::Notice => "From",
         };
         let open = self.detail.is_some();
         let running = self
@@ -716,8 +718,10 @@ impl Tool {
                 p.page = (!open).then_some(index);
                 if open {
                     p.blocks[index].collapse();
-                } else {
+                } else if p.blocks[index].work {
                     p.inspect(index);
+                } else {
+                    p.blocks[index].expand();
                 }
                 cx.notify();
             }))
@@ -796,7 +800,7 @@ enum Body {
         summary: OnceCell<String>,
     },
     Tool(Tool),
-    Media(super::artifact::Artifact, String),
+    Media(super::artifact::Artifact, String, bool),
 }
 pub struct Block {
     pub user: bool,
@@ -830,7 +834,7 @@ impl Block {
         }
     }
 
-    pub fn media(data: &serde_json::Value) -> Self {
+    pub fn media(data: &serde_json::Value, sent: bool) -> Self {
         let name = data["name"]
             .as_str()
             .or_else(|| data["path"].as_str())
@@ -838,20 +842,22 @@ impl Block {
         Self {
             user: false,
             work: false,
-            body: Body::Media(super::artifact::Artifact::new(data), name.to_owned()),
+            body: Body::Media(super::artifact::Artifact::new(data), name.to_owned(), sent),
             prs: OnceCell::new(),
         }
     }
 
     pub fn tool(event: &serde_json::Value, body: &str) -> Self {
-        let kind = if event["kind"] == "shell" {
+        let kind = if event["sender"].is_string() {
+            ToolKind::Notice
+        } else if event["kind"] == "shell" {
             ToolKind::Shell
         } else {
             ToolKind::Call
         };
         Self {
             user: false,
-            work: true,
+            work: kind != ToolKind::Notice,
             body: Body::Tool(Tool {
                 kind,
                 started: event["tool_started"].as_u64(),
@@ -860,7 +866,10 @@ impl Block {
                 index: event["tool_index"].as_u64(),
                 body: body.to_owned(),
                 command_len: body.len(),
-                preview: Tool::preview(kind, body),
+                preview: match event["sender"].as_str() {
+                    Some(sender) => format!("{sender}  ·  {}", Tool::preview(kind, body)).into(),
+                    None => Tool::preview(kind, body),
+                },
                 breaks: body.matches('\n').count(),
                 detail: None,
             }),
@@ -872,7 +881,7 @@ impl Block {
         matches!(&self.body,Body::Tool(t) if t.started.zip(turn_start).is_some_and(|(start,turn)|start>=turn))
     }
     pub fn is_tool(&self) -> bool {
-        matches!(self.body, Body::Tool(_))
+        self.work && matches!(self.body, Body::Tool(_))
     }
 
     pub fn is_media(&self) -> bool {
@@ -883,8 +892,9 @@ impl Block {
         let Body::Tool(tool) = &mut self.body else {
             return false;
         };
-        if (event["kind"] == "output" || event["kind"] == "shell_end")
-            != (tool.kind == ToolKind::Shell)
+        if tool.kind == ToolKind::Notice
+            || (event["kind"] == "output" || event["kind"] == "shell_end")
+                != (tool.kind == ToolKind::Shell)
             || tool.id.as_deref() != event["tool_id"].as_str()
             || tool.index != event["tool_index"].as_u64()
         {
@@ -925,7 +935,7 @@ impl Block {
     pub fn summary(&self) -> &str {
         match &self.body {
             Body::Tool(tool) => &tool.body,
-            Body::Media(_, name) => name,
+            Body::Media(_, name, _) => name,
             Body::Message { sections, summary } => {
                 if let [Section::Text(text)] = sections.as_slice() {
                     return &text.text;
@@ -1014,7 +1024,9 @@ impl Block {
                     .py(unit(6.))
             });
         let bubble = match &self.body {
-            Body::Media(artifact, _) => bubble.child(artifact.draw(cx)),
+            Body::Media(artifact, _, sent) => bubble
+                .when(*sent, |d| d.flex().justify_end())
+                .child(artifact.draw(*sent, cx)),
             Body::Tool(tool) => bubble.child(tool.draw(index, pane, turn_start, cx)),
             Body::Message { sections, .. } => bubble
                 .flex()

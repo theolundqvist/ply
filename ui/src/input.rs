@@ -1115,7 +1115,7 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = div()
             .flex()
             .key_context(if self.multiline {
@@ -1160,11 +1160,7 @@ impl Render for TextInput {
                     .py(unit(8.))
                     .bg(rgb(0x252525))
                     .border_t_1()
-                    .border_color(rgb(if self.focus_handle.is_focused(window) {
-                        0x616161
-                    } else {
-                        super::RULE
-                    }))
+                    .border_color(rgb(super::RULE))
             })
             .child(field);
         self.with_previews(field, cx)

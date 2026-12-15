@@ -167,7 +167,7 @@ impl Pane {
             match kind {
                 "delta" => self.stream.push_str(body),
                 "end" => self.stream.clear(),
-                "media" => self.blocks.push(Block::media(&e["data"])),
+                "media" => self.blocks.push(Block::media(&e["data"], false)),
                 "shell" | "tool_call" => {
                     self.stream.working = true;
                     self.blocks.push(Block::tool(e, body));
@@ -184,10 +184,14 @@ impl Pane {
                 }
                 "user" => {
                     let files = rows(&e["data"]);
-                    if !body.trim().is_empty() || !files.is_empty() {
+                    let sent = e["sender"].is_null();
+                    if !sent {
+                        self.blocks.push(Block::tool(e, body));
+                    } else if !body.trim().is_empty() {
                         self.blocks.push(Block::new(kind, body));
-                        self.blocks.extend(files.iter().map(Block::media));
                     }
+                    self.blocks
+                        .extend(files.iter().map(|file| Block::media(file, sent)));
                 }
                 "assistant" | "error" => {
                     self.stream.clear();
