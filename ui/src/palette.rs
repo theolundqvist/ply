@@ -3,6 +3,7 @@ use commands::{COMMANDS, Page::*};
 use live::{rows, s, usage};
 
 pub(super) mod models;
+mod typography;
 
 pub struct Palette {
     parent: Option<Box<Palette>>,
@@ -13,6 +14,7 @@ pub struct Palette {
     models: Option<models::List>,
     _watch: Subscription,
     search: Option<Task<()>>,
+    slider: Option<typography::Slider>,
 }
 #[derive(Clone)]
 enum Pick {
@@ -68,6 +70,8 @@ impl Preview {
         let p = &self.panes[&self.tabs[self.current].focus];
         let initial = match page {
             Folder => self.settings.folder.clone().into(),
+            Font => self.settings.font.to_string().into(),
+            LineSpacing => format!("{:.2}", self.settings.spacing as f32 / 100.).into(),
             Title => p.title.clone(),
             _ => SharedString::default(),
         };
@@ -105,6 +109,7 @@ impl Preview {
             models: matches!(page, Model | DefaultModel).then(models::List::default),
             _watch: watch,
             search: None,
+            slider: typography::Slider::new(page),
         });
         if matches!(page, Model | DefaultModel) {
             self.models.request(&self.tx);
@@ -162,7 +167,12 @@ impl Preview {
                         DefaultEffort,
                     ),
                     ("Working directory", pref.folder.clone(), Folder),
-                    ("Chat text size", format!("{} px", pref.font), Font),
+                    (Font.title(), format!("{} px", pref.font), Font),
+                    (
+                        LineSpacing.title(),
+                        format!("{:.2}×", pref.spacing as f32 / 100.),
+                        LineSpacing,
+                    ),
                     ("MCP servers", "View services".into(), Mcp),
                 ] {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
@@ -179,33 +189,24 @@ impl Preview {
                     out.push(Entry::new(s(&item["name"]), s(&item["source"]), Pick::Info));
                 }
             }
-            Grid | Model | DefaultModel => {}
-            Effort | DefaultEffort | Font => {
-                let current = match page {
-                    DefaultEffort => pref.effort.clone(),
-                    Effort => p.effort.clone(),
-                    _ => pref.font.to_string(),
+            Grid | Model | DefaultModel | Font | LineSpacing => {}
+            Effort | DefaultEffort => {
+                let current = if page == DefaultEffort {
+                    &pref.effort
+                } else {
+                    &p.effort
                 };
-                let mut add = |value: String, title: String| {
-                    let hint = if value == current { "Selected" } else { "" };
-                    out.push(Entry::new(title, hint, Pick::Choose(value)));
-                };
-                match page {
-                    Font => {
-                        for n in 12..=26 {
-                            add(n.to_string(), format!("{n} px"));
-                        }
-                    }
-                    _ => {
-                        for (id, name) in [
-                            ("low", "Low"),
-                            ("medium", "Medium"),
-                            ("high", "High"),
-                            ("xhigh", "Extra high"),
-                        ] {
-                            add(id.into(), name.into());
-                        }
-                    }
+                for (id, name) in [
+                    ("low", "Low"),
+                    ("medium", "Medium"),
+                    ("high", "High"),
+                    ("xhigh", "Extra high"),
+                ] {
+                    out.push(Entry::new(
+                        name,
+                        if id == current { "Selected" } else { "" },
+                        Pick::Choose(id.into()),
+                    ));
                 }
             }
             Folder | Title => {
@@ -444,7 +445,10 @@ impl Preview {
         if !q.is_empty() && !page.editing() && !matches!(page, Find | Tools | Sessions) {
             out.retain(|e| {
                 let hay = format!("{} {} {}", e.title, e.detail, e.hint).to_lowercase();
-                q.split_whitespace().all(|word| hay.contains(word))
+                q.split_whitespace().all(|word| {
+                    hay.contains(word)
+                        || (word.contains('-') && hay.contains(&word.replace('-', " ")))
+                })
             });
             out.sort_by_key(|e| {
                 if e.detail.strip_prefix('/') == Some(q.as_str()) || e.title.to_lowercase() == q {
@@ -459,7 +463,7 @@ impl Preview {
         out
     }
     fn entries_for_settings(&self) -> Vec<Entry> {
-        [DefaultModel, DefaultEffort, Folder, Font]
+        [DefaultModel, DefaultEffort, Folder, Font, LineSpacing]
             .into_iter()
             .map(|p| Entry::new(p.title(), "Settings", Pick::Run(Action::Show(p))))
             .chain([
@@ -541,7 +545,6 @@ impl Preview {
                             DefaultModel => self.settings.model = value,
                             DefaultEffort => self.settings.effort = value,
                             Folder => self.settings.folder = value,
-                            Font => self.settings.font = value.parse().unwrap(),
                             _ => unreachable!(),
                         }
                         save = true;
@@ -576,6 +579,15 @@ impl Preview {
         {
             if let Some(id) = list.ids.get(menu.index) {
                 self.favorite(id.clone(), w, cx);
+            }
+            return true;
+        }
+        if menu.slider.is_some() && key != "escape" {
+            match key {
+                "left" | "down" | "h" => menu.nudge(false, &self.settings, cx),
+                "right" | "up" | "l" => menu.nudge(true, &self.settings, cx),
+                "enter" => self.save_type(w, cx),
+                _ => return false,
             }
             return true;
         }
@@ -639,9 +651,12 @@ impl Preview {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let page = menu.page;
+        if let Some(slider) = &menu.slider {
+            return self.slider_panel(menu, slider, cx);
+        }
         let rows = self.entries(menu, cx);
         let active = menu.index.min(rows.len().saturating_sub(1));
-        let small = matches!(page, Effort | DefaultEffort | Font);
+        let small = matches!(page, Effort | DefaultEffort);
         let height = f32::from(w.viewport_size().height);
         let max_h = (height * 0.8 - 64. * self.settings.scale()).max(96.);
         let mut list = div()

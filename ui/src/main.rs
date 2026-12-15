@@ -708,6 +708,7 @@ impl Render for Preview {
         } else {
             tab.tree.arrange(area, &mut self.rects, &mut self.handles);
         }
+        let (font_size, line_height) = self.chat_type(cx);
         let mut root = div()
             .relative()
             .size_full()
@@ -715,8 +716,8 @@ impl Render for Preview {
             .bg(rgb(BG))
             .text_color(rgb(FG))
             .font_family(UI)
-            .text_size(unit(self.settings.font as f32))
-            .line_height(unit(self.settings.font as f32 * 1.65))
+            .text_size(unit(font_size))
+            .line_height(unit(line_height))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if let Some(drag) = &this.table_drag {
                     if e.pressed_button == Some(MouseButton::Left) {

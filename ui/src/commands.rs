@@ -15,6 +15,7 @@ pub enum Page {
     DefaultEffort,
     Folder,
     Font,
+    LineSpacing,
     Tabs,
     Panes,
     Resize,
@@ -49,7 +50,8 @@ impl Page {
             DefaultModel => "Default model",
             DefaultEffort => "Default effort",
             Folder => "Working directory",
-            Font => "Chat text size",
+            Font => "Font size",
+            LineSpacing => "Line spacing",
             Tabs => "Switch tab",
             Panes => "Focus pane",
             Resize => "Resize panes",
@@ -182,10 +184,15 @@ pub struct Preferences {
     pub effort: String,
     pub folder: String,
     pub font: u16,
+    #[serde(default = "default_spacing")]
+    pub spacing: u16,
     #[serde(default)]
     zoom_steps: i8,
     pub reopen: bool,
     pub metrics: bool,
+}
+fn default_spacing() -> u16 {
+    165
 }
 fn default_favorites() -> Vec<SharedString> {
     ["neon", "astra", "fable", "opus", "sol"]
@@ -215,6 +222,7 @@ impl Preferences {
                 effort: "high".into(),
                 folder: "/root/dev".into(),
                 font: 18,
+                spacing: default_spacing(),
                 zoom_steps: 0,
                 reopen: true,
                 metrics: true,
