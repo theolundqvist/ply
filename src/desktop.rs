@@ -1,4 +1,33 @@
 use crate::{Connection, Result, Value, agents::rows, json};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{io::Read, path::Path};
+
+fn inline_small_media(item: &mut Value, budget: &mut usize) {
+    if *budget == 0 || item["mime"] != "image/svg+xml" || item["data"].is_string() {
+        return;
+    }
+    let Some(path) = item["path"].as_str().map(Path::new) else {
+        return;
+    };
+    if path.parent() != Some(crate::home().join("media").as_path()) {
+        return;
+    }
+    let Ok(meta) = path.symlink_metadata() else {
+        return;
+    };
+    let size = meta.len() as usize;
+    if !meta.is_file() || size == 0 || size > (*budget).min(16 * 1024) {
+        return;
+    }
+    let mut bytes = vec![0; size];
+    if std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok()
+    {
+        item["data"] = STANDARD.encode(bytes).into();
+        *budget -= size;
+    }
+}
 
 pub fn snapshot(db: &Connection, req: &Value) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
@@ -68,5 +97,20 @@ pub fn snapshot(db: &Connection, req: &Value) -> Result<Value> {
         ) SELECT agent,max(seq) last,tokens,CASE WHEN count(cost)=count(*) THEN sum(cost) END usd,CASE WHEN sender LIKE 'schedule:%' THEN substr(sender,10) END cron FROM calls GROUP BY agent,cron",(&ids,directory))?;
     }
     tx.commit()?;
+    // Avoid a second SSH handshake for small SVGs without front-loading large previews.
+    let mut budget = 64 * 1024;
+    for batch in reply["events"].as_object_mut().unwrap().values_mut() {
+        for e in batch.as_array_mut().unwrap() {
+            if e["kind"] == "media" {
+                inline_small_media(&mut e["data"], &mut budget);
+            } else if e["kind"] == "user"
+                && let Some(files) = e["data"].as_array_mut()
+            {
+                for item in files {
+                    inline_small_media(item, &mut budget);
+                }
+            }
+        }
+    }
     Ok(reply)
 }

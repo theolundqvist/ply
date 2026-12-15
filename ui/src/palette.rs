@@ -518,7 +518,14 @@ impl Preview {
         }
         match key {
             "escape" => {
-                self.panel = self.panel.take().and_then(|menu| menu.parent.map(|p| *p));
+                self.panel = self
+                    .panel
+                    .take()
+                    .and_then(|menu| menu.parent)
+                    .filter(|parent| {
+                        parent.page != Commands || parent.input.read(cx).value().trim().is_empty()
+                    })
+                    .map(|parent| *parent);
             }
             "up" | "down" | "tab" | "enter" => {
                 let list = self.entries(menu, cx);

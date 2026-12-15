@@ -112,10 +112,10 @@ impl Artifact {
             .and_then(|path| Path::new(path).file_name()?.to_str());
         let mime = data["mime"].as_str().unwrap_or_default();
         let media = Kind::identify(mime, name.unwrap_or_default()).and_then(|kind| {
-            let source = if let Some(path) = path {
-                Source::Remote(path.to_owned())
+            let source = if let Some(encoded) = data["data"].as_str() {
+                Source::Inline(encoded.to_owned())
             } else {
-                Source::Inline(data["data"].as_str()?.to_owned())
+                Source::Remote(path?.to_owned())
             };
             Some(Arc::new(Media { kind, source }))
         });
