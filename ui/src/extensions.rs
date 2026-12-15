@@ -23,7 +23,82 @@ pub(super) struct Layout {
     after_title: Vec<Item>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Field {
+    State,
+    Subagents,
+    Model,
+    Effort,
+    Context,
+    Spend,
+    Pulls,
+}
+
+impl Field {
+    pub const ALL: [(Self, &'static str); 7] = [
+        (Self::State, "State"),
+        (Self::Subagents, "Subagents"),
+        (Self::Model, "Model"),
+        (Self::Effort, "Effort"),
+        (Self::Context, "Context"),
+        (Self::Spend, "Spend"),
+        (Self::Pulls, "Pull requests"),
+    ];
+}
+
+impl Preview {
+    pub(super) fn shown(&self, field: Field) -> bool {
+        self.extensions.status_bar.visible(&self.settings, field)
+    }
+}
+
+impl Item {
+    fn is_state(&self) -> bool {
+        match self {
+            Item::StateDot | Item::StateHint => true,
+            Item::Text(t) => {
+                t.state.is_some()
+                    || t.unread.is_some()
+                    || t.color.as_deref() == Some("state")
+                    || t.text.contains("{label}")
+                    || t.text.contains("{state}")
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Layout {
+    fn visible(&self, settings: &Preferences, field: Field) -> bool {
+        settings
+            .status_bar
+            .get(&field)
+            .copied()
+            .unwrap_or_else(|| match field {
+                Field::State => self.has_state(),
+                Field::Subagents => self.has_subagents(),
+                Field::Context | Field::Spend => settings.metrics,
+                _ => true,
+            })
+    }
+
+    pub fn toggle(&self, settings: &mut Preferences, field: Field) {
+        // Toggling back releases the override so later layout edits still apply.
+        let next = !self.visible(settings, field);
+        settings.status_bar.remove(&field);
+        if next != self.visible(settings, field) {
+            settings.status_bar.insert(field, next);
+        }
+    }
+
+    fn has_state(&self) -> bool {
+        self.before_title
+            .iter()
+            .chain(&self.after_title)
+            .any(Item::is_state)
+    }
+
     pub fn has_subagents(&self) -> bool {
         self.before_title
             .iter()
@@ -194,7 +269,14 @@ impl Preview {
             (&self.extensions.status_bar, "pane-state", "pane-subagents")
         };
         let indicator = self.extensions.styled(indicator);
+        // Visibility overrides never rewrite the custom layout or affect Sessions.
+        let pane = row.is_none();
+        let state = !pane || self.shown(Field::State);
+        let subagents = !pane || self.shown(Field::Subagents);
         let mut render = |item: &Item| -> Option<AnyElement> {
+            if (!state && item.is_state()) || (!subagents && matches!(item, Item::Subagents)) {
+                return None;
+            }
             let mut ink = if row.is_some() { 0xbebebe } else { DIM };
             let text = match item {
                 Item::StateDot => return Some(indicator.dot((dot, index)).into_any_element()),
@@ -244,10 +326,17 @@ impl Preview {
                     .into_any_element()
             })
         };
+        let before = (pane && state && !layout.has_state()).then_some(&Item::StateDot);
+        let after = (pane && subagents && !layout.has_subagents()).then_some(&Item::Subagents);
         container
-            .children(layout.before_title.iter().filter_map(&mut render))
+            .children(
+                before
+                    .into_iter()
+                    .chain(&layout.before_title)
+                    .filter_map(&mut render),
+            )
             .child(title)
-            .children(layout.after_title.iter().filter_map(render))
+            .children(layout.after_title.iter().chain(after).filter_map(render))
     }
 }
 
@@ -294,6 +383,33 @@ mod tests {
         assert_eq!(t.expand("a", done), None);
         assert_eq!(custom.styled(done).color, 0x112233);
         assert_ne!(defaults.styled(done).color, 0x112233);
+    }
+
+    #[test]
+    fn toggles_follow_layout_and_legacy_metrics_until_overridden() {
+        use super::{Field, Preferences};
+        let layout = Extensions::parse(
+            br#"{"status_bar":{"before_title":[{"text":"{label}"}],"after_title":[]}}"#,
+        )
+        .unwrap()
+        .status_bar;
+        let mut settings:Preferences = serde_json::from_str(r#"{"model":"astra","effort":"high","folder":"/","font":18,"reopen":true,"metrics":false}"#).unwrap();
+        let snapshot =
+            |prefs: &Preferences| Field::ALL.map(|(field, _)| layout.visible(prefs, field));
+        assert_eq!(
+            snapshot(&settings),
+            [true, false, true, true, false, false, true]
+        );
+        for field in [Field::State, Field::Subagents, Field::Spend, Field::Model] {
+            layout.toggle(&mut settings, field);
+        }
+        let mut loaded = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(
+            snapshot(&loaded),
+            [false, true, false, true, false, true, true]
+        );
+        layout.toggle(&mut loaded, Field::State);
+        assert!(!loaded.status_bar.contains_key(&Field::State));
     }
 
     #[test]

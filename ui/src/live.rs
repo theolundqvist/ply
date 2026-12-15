@@ -1,4 +1,5 @@
 use super::*;
+use extensions::Field;
 use remote::Update;
 use std::time::Duration;
 pub const COMMAND_RESULT: usize = usize::MAX - 13;
@@ -116,6 +117,15 @@ pub fn breakdown(data: &Value, id: &str) -> Vec<(&'static str, String)> {
 }
 
 pub fn usage(data: &Value, id: &str, cron: bool) -> String {
+    let (context, spend) = usage_parts(data, id, cron);
+    if cron {
+        spend
+    } else {
+        format!("{context} · {spend}")
+    }
+}
+
+fn usage_parts(data: &Value, id: &str, cron: bool) -> (String, String) {
     let mut cost = Price::default();
     let mut last = 0;
     let mut tokens = None;
@@ -136,14 +146,20 @@ pub fn usage(data: &Value, id: &str, cron: bool) -> String {
     } else {
         format!("{} API", cost.label())
     };
-    if cron {
-        return price;
-    }
     let used = tokens
         .map(tokens_short)
         .unwrap_or_else(|| if last == 0 { "0" } else { "—" }.into());
     let limit = capacity.map(tokens_short).unwrap_or_else(|| "—".into());
-    format!("{used}/{limit} · {price}")
+    (format!("{used}/{limit}"), price)
+}
+
+fn pair(left: &str, right: &str, show_left: bool, show_right: bool) -> Option<String> {
+    match (show_left, show_right) {
+        (true, true) => Some(format!("{left} · {right}")),
+        (true, false) => Some(left.into()),
+        (false, true) => Some(right.into()),
+        _ => None,
+    }
 }
 impl Pane {
     pub(super) fn new(settings: &Preferences, cx: &mut App) -> Self {
@@ -322,7 +338,7 @@ impl Preview {
         };
         let mut indicators: Vec<_> = visible.iter().map(|r| &r["id"]).collect();
         let mut children = Vec::new();
-        if self.extensions.status_bar.has_subagents() {
+        if self.shown(Field::Subagents) {
             children.extend(opened.as_object().unwrap().keys().map(String::as_str));
         }
         if self.extensions.session_list.has_subagents() {
@@ -669,44 +685,59 @@ impl Preview {
                     })),
             );
         }
-        let label = if p.model.contains('/') {
+        let label = if remaining < 400. || p.model.contains('/') {
             p.model.as_str()
         } else {
             self.models.name(&p.model)
         };
+        let effort = match (&*p.effort, &p.resolved_effort) {
+            ("auto", Some(level)) => format!("{level} (auto)"),
+            _ => p.effort.clone(),
+        };
+        let model = self.shown(Field::Model);
+        let show_effort =
+            self.shown(Field::Effort) && (!model || remaining >= 400. || p.effort == "auto");
+        let context = self.shown(Field::Context);
+        let spend = self.shown(Field::Spend);
+        let metrics =
+            if (context || spend) && remaining >= if context && spend { 470. } else { 350. } {
+                let (used, price) = usage_parts(&self.usage, &p.agent, false);
+                pair(&used, &price, context, spend)
+            } else {
+                None
+            };
         details
-            .child(
-                div()
-                    .id(("model", id))
-                    .min_w_0()
-                    .truncate()
-                    .cursor_pointer()
-                    .hover(|d| d.text_color(rgb(ACCENT)))
-                    .child(if p.effort == "auto" {
-                        let name = if remaining < 400. { &p.model } else { label };
-                        match &p.resolved_effort {
-                            Some(level) => format!("{name} · {level} (auto)"),
-                            None => format!("{name} · auto"),
-                        }
-                    } else if remaining < 400. {
-                        p.model.clone()
-                    } else {
-                        format!("{label} · {}", p.effort)
-                    })
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.tabs[v.current].focus = id;
-                        v.show(if running { Page::Effort } else { Page::Model }, cx);
-                        v.refocus_needed = true;
-                        cx.notify();
-                    })),
-            )
-            .when(self.settings.metrics && remaining >= 470., |d| {
+            .when_some(pair(label, &effort, model, show_effort), |d, text| {
+                d.child(
+                    div()
+                        .id(("model", id))
+                        .min_w_0()
+                        .truncate()
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(rgb(ACCENT)))
+                        .child(text)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.tabs[v.current].focus = id;
+                            v.show(
+                                if running || !model {
+                                    Page::Effort
+                                } else {
+                                    Page::Model
+                                },
+                                cx,
+                            );
+                            v.refocus_needed = true;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when_some(metrics, |d, text| {
                 d.child(
                     div()
                         .id(("usage", id))
                         .cursor_pointer()
                         .hover(|d| d.text_color(rgb(ACCENT)))
-                        .child(usage(&self.usage, &p.agent, false))
+                        .child(text)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.tabs[v.current].focus = id;
                             v.show(Page::SessionUsage, cx);
@@ -715,7 +746,9 @@ impl Preview {
                 )
             })
             .when(
-                remaining >= 520. && p.blocks.iter().any(|b| !b.pr_links().is_empty()),
+                self.shown(Field::Pulls)
+                    && remaining >= 520.
+                    && p.blocks.iter().any(|b| !b.pr_links().is_empty()),
                 |d| {
                     d.child(
                         div()

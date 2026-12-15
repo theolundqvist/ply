@@ -24,6 +24,7 @@ impl Page {
             Crons => "Crons",
             Model => "Session model",
             Effort => "Reasoning effort",
+            StatusBar => "Status bar",
             Settings => "Settings",
             DefaultModel => "Default model",
             DefaultEffort => "Default effort",
@@ -88,6 +89,8 @@ pub struct Preferences {
     zoom_steps: i8,
     pub reopen: bool,
     pub metrics: bool,
+    #[serde(default)]
+    pub status_bar: BTreeMap<extensions::Field, bool>,
 }
 fn default_spacing() -> u16 {
     165
@@ -127,6 +130,7 @@ impl Preferences {
                 zoom_steps: 0,
                 reopen: true,
                 metrics: true,
+                status_bar: BTreeMap::new(),
             }),
             Err(e) => Err(e),
         }
@@ -186,12 +190,14 @@ impl Preview {
             }
             Quit => self.quit(cx),
             ToggleReopen | ToggleMetrics => {
-                let setting = if a == ToggleReopen {
-                    &mut self.settings.reopen
+                if a == ToggleReopen {
+                    self.settings.reopen = !self.settings.reopen;
                 } else {
-                    &mut self.settings.metrics
-                };
-                *setting = !*setting;
+                    use extensions::Field::{Context, Spend};
+                    self.settings.metrics = !(self.shown(Context) && self.shown(Spend));
+                    self.settings.status_bar.remove(&Context);
+                    self.settings.status_bar.remove(&Spend);
+                }
                 if let Err(e) = self.settings.save() {
                     self.error = Some(e.to_string().into());
                 }

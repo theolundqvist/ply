@@ -53,6 +53,7 @@ enum Pick {
     Host(&'static registry::HostCommand, Vec<String>),
     Run(Action),
     Visibility(ToolView),
+    ToggleField(extensions::Field),
     Project(projects::ProjectAction),
     Session(String),
     Tab(usize),
@@ -400,6 +401,7 @@ impl Preview {
                         PreferredContext,
                     ),
                     (Font.title(), format!("{} px", pref.font), Font),
+                    (StatusBar.title(), "Customise".into(), StatusBar),
                     (Colours.title(), "Customise".into(), Colours),
                     (
                         LineSpacing.title(),
@@ -411,19 +413,19 @@ impl Preview {
                 ] {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
                 }
-                for (label, on, pick) in [
-                    (
-                        "Reopen workspace",
-                        pref.reopen,
-                        Pick::Run(Action::ToggleReopen),
-                    ),
-                    (
-                        "Show context and cost",
-                        pref.metrics,
-                        Pick::Run(Action::ToggleMetrics),
-                    ),
-                ] {
-                    out.push(Entry::new(label, if on { "On" } else { "Off" }, pick));
+                out.push(Entry::new(
+                    "Reopen workspace",
+                    if pref.reopen { "On" } else { "Off" },
+                    Pick::Run(Action::ToggleReopen),
+                ));
+            }
+            StatusBar => {
+                for (field, name) in extensions::Field::ALL {
+                    out.push(Entry::new(
+                        name,
+                        if self.shown(field) { "On" } else { "Off" },
+                        Pick::ToggleField(field),
+                    ));
                 }
             }
             Mcp | McpTools | McpTool => {
@@ -760,6 +762,11 @@ impl Preview {
         let mut save = false;
         match pick {
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
+            Pick::ToggleField(field) => {
+                self.extensions.status_bar.toggle(&mut self.settings, field);
+                self.panel = Some(menu);
+                save = true;
+            }
             Pick::Visibility(level) => {
                 let p = self.panes.get_mut(&id).unwrap();
                 p.tool_view = level;
