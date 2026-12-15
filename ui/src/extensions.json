@@ -1,4 +1,4 @@
 {
-  "status_bar": {"before_title": ["state_dot"], "after_title": ["subagents"]},
-  "session_list": {"before_title": ["state_dot"], "after_title": ["model_effort", "state_hint", "steps", "age"]}
+  "status_bar": {"before_title": [], "after_title": ["subagents"]},
+  "session_list": {"before_title": [], "after_title": ["model_effort", "state_hint", "steps", "age"]}
 }

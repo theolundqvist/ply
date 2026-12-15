@@ -56,7 +56,7 @@ impl Preview {
 impl Item {
     fn is_state(&self) -> bool {
         match self {
-            Item::StateDot | Item::StateHint => true,
+            Item::StateHint => true,
             Item::Text(t) => {
                 t.state.is_some()
                     || t.unread.is_some()
@@ -107,26 +107,15 @@ impl Layout {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Subagents {
-    pub show_working: bool,
     pub label: Option<String>,
-}
-
-impl Default for Subagents {
-    fn default() -> Self {
-        Self {
-            show_working: true,
-            label: None,
-        }
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Item {
-    StateDot,
     StateHint,
     ModelEffort,
     Subagents,
@@ -188,11 +177,10 @@ impl Extensions {
         for layout in [&result.status_bar, &result.session_list] {
             let mut ids = std::collections::HashSet::new();
             for item in layout.before_title.iter().chain(&layout.after_title) {
-                if matches!(item, Item::StateDot | Item::Subagents)
-                    && !ids.insert(std::mem::discriminant(item))
+                if matches!(item, Item::Subagents) && !ids.insert(std::mem::discriminant(item))
                 {
                     return Err(serde::de::Error::custom(
-                        "state_dot and subagents may appear only once per surface",
+                        "subagents may appear only once per surface",
                     ));
                 }
             }
@@ -259,14 +247,10 @@ impl Preview {
         if agent.is_empty() {
             return container.child(title);
         }
-        let (layout, dot, children) = if row.is_some() {
-            (
-                &self.extensions.session_list,
-                "session-state",
-                "session-subagents",
-            )
+        let (layout, children) = if row.is_some() {
+            (&self.extensions.session_list, "session-subagents")
         } else {
-            (&self.extensions.status_bar, "pane-state", "pane-subagents")
+            (&self.extensions.status_bar, "pane-subagents")
         };
         let indicator = self.extensions.styled(indicator);
         // Visibility overrides never rewrite the custom layout or affect Sessions.
@@ -284,7 +268,6 @@ impl Preview {
             }
             let mut ink = if row.is_some() { 0xbebebe } else { DIM };
             let text = match item {
-                Item::StateDot => return Some(indicator.dot((dot, index)).into_any_element()),
                 Item::Subagents => return self.subagents(agent, (children, index), cx),
                 Item::StateHint => indicator.hint().to_owned(),
                 Item::ModelEffort => {
@@ -331,15 +314,9 @@ impl Preview {
                     .into_any_element()
             })
         };
-        let before = (pane && state && !layout.has_state()).then_some(&Item::StateDot);
         let after = (pane && subagents && !layout.has_subagents()).then_some(&Item::Subagents);
         container
-            .children(
-                before
-                    .into_iter()
-                    .chain(&layout.before_title)
-                    .filter_map(&mut render),
-            )
+            .children(layout.before_title.iter().filter_map(&mut render))
             .children(parent)
             .child(title)
             .children(layout.after_title.iter().chain(after).filter_map(render))
@@ -355,10 +332,7 @@ mod tests {
         let defaults = Extensions::parse(b"{}").unwrap();
         assert!(defaults.status_bar.has_subagents());
         assert!(!defaults.session_list.has_subagents());
-        assert!(matches!(
-            defaults.session_list.before_title[..],
-            [Item::StateDot]
-        ));
+        assert!(defaults.session_list.before_title.is_empty());
         assert!(matches!(
             defaults.session_list.after_title[..],
             [Item::ModelEffort, Item::StateHint, Item::Steps, Item::Age]
@@ -366,16 +340,13 @@ mod tests {
         let custom = Extensions::parse(br##"{
             "status_bar":{"before_title":[],"after_title":[]},
             "session_list":{"after_title":["subagents",{"text":"Ask {id}","state":"waiting_user","unread":true}]},
-            "colors":{"done_unread":"#112233"}, "subagents":{"show_working":false}
+            "colors":{"done_unread":"#112233"}, "subagents":{"label":"{count}"}
         }"##).unwrap();
         assert!(!custom.status_bar.has_subagents());
         assert!(custom.status_bar.before_title.is_empty());
         assert!(custom.session_list.has_subagents());
-        assert!(!custom.subagents.show_working);
-        assert!(matches!(
-            custom.session_list.before_title[..],
-            [Item::StateDot]
-        ));
+        assert!(custom.subagents.label.is_some());
+        assert!(custom.session_list.before_title.is_empty());
         let Item::Text(t) = &custom.session_list.after_title[1] else {
             panic!()
         };
@@ -420,7 +391,8 @@ mod tests {
 
     #[test]
     fn reject_unknown_items_and_duplicate_element_ids() {
-        assert!(Extensions::parse(br#"{"status_bar":{"after_title":["state_dot"]}}"#).is_err());
+        assert!(Extensions::parse(br#"{"status_bar":{"after_title":["subagents","subagents"]}}"#).is_err());
+        assert!(Extensions::parse(br#"{"status_bar":{"before_title":["state_dot"]}}"#).is_err());
         assert!(Extensions::parse(br#"{"session_list":{"before_title":["unknown"]}}"#).is_err());
     }
 }

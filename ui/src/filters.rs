@@ -99,9 +99,9 @@ impl Preview {
 
     pub(super) fn reveal_tab(&self, i: usize) {
         if self.filter.is_none() {
-            self.strip.scroll_to_item(i);
+            self.sidebar.scroll_to_item(i);
         } else if let Some(pos) = self.visible_tabs().iter().position(|&id| id == i) {
-            self.strip.scroll_to_item(pos);
+            self.sidebar.scroll_to_item(pos);
         }
     }
 

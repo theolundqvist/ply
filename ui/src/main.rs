@@ -45,6 +45,7 @@ const DIM: u32 = 0xa3a3a3;
 const RULE: u32 = 0x404040;
 const ACCENT: u32 = 0x95dc99;
 const ROW: f32 = 21.;
+const SIDEBAR: f32 = 200.;
 const BASE_REM: f32 = 16.;
 fn unit(n: f32) -> Rems {
     rems(n / BASE_REM)
@@ -400,7 +401,7 @@ struct Preview {
     rects: Vec<(usize, Rect)>,
     handles: Vec<Handle>,
     drag: Option<Handle>,
-    strip: ScrollHandle,
+    sidebar: ScrollHandle,
     tx: std::sync::mpsc::Sender<remote::Request>,
     online: bool,
     preferred_context: u16,
@@ -481,7 +482,7 @@ impl Preview {
             rects: vec![],
             handles: vec![],
             drag: None,
-            strip: ScrollHandle::new(),
+            sidebar: ScrollHandle::new(),
         };
         let weak = cx.weak_entity();
         let handle = window.window_handle();
@@ -551,13 +552,13 @@ impl Preview {
         self.reveal_tab(i);
         self.drag = None;
     }
-    fn strip_height(&self) -> f32 {
-        ((ROW + 5.) * self.settings.scale()).max(if cfg!(target_os = "macos") { 26. } else { 0. })
+    fn sidebar_width(&self) -> f32 {
+        SIDEBAR * self.settings.scale()
     }
     fn area(&self, w: &Window) -> Rect {
         let size = w.viewport_size();
         Rect {
-            min: [0., self.strip_height()],
+            min: [self.sidebar_width(), 0.],
             max: [size.width.into(), size.height.into()],
         }
     }
@@ -735,23 +736,18 @@ impl Preview {
         }
         true
     }
-    fn strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let height = px(self.strip_height());
+    fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let accent = Theme::current(cx).accent();
-        let mut bar = div()
+        let row = unit(ROW + 9.);
+        let mut list = div()
             .id("tabs")
-            .absolute()
-            .left_0()
-            .top_0()
-            .w_full()
-            .h(height)
-            .line_height(height)
+            .flex_1()
+            .min_h_0()
             .flex()
-            .overflow_x_scroll()
-            .track_scroll(&self.strip)
-            .bg(rgb(0x222222))
-            .text_size(unit(13.))
-            .text_color(rgb(DIM));
+            .flex_col()
+            .px(unit(6.))
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar);
         let current = self.tabs[self.current].project_path();
         let mut visible = self.visible_tabs();
         // Keep the text editor mounted even if a live status change hides its tab.
@@ -767,11 +763,13 @@ impl Preview {
             let t = &self.tabs[i];
             let active = i == self.current;
             if active && let Some(input) = &self.rename {
-                bar = bar.child(
+                list = list.child(
                     div()
                         .flex_none()
-                        .w(unit(180.))
-                        .px(unit(6.))
+                        .h(row)
+                        .flex()
+                        .items_center()
+                        .px(unit(8.))
                         .text_color(rgb(FG))
                         .child(input.clone()),
                 );
@@ -782,48 +780,50 @@ impl Preview {
             } else {
                 t.title.clone()
             };
-            bar = bar.child(
+            list = list.child(
                 div()
                     .id(("tab", i))
                     .flex_none()
-                    .h_full()
-                    .whitespace_nowrap()
-                    .px(unit(8.))
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.text_color(rgb(accent))
-                            .border_b_1()
-                            .border_color(rgb(accent))
-                    })
-                    .when(!active, |d| {
-                        d.when(self.moving.is_some(), |d| {
-                            d.hover(|d| d.bg(rgb(RULE)).text_color(rgb(accent)))
-                        })
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, w, cx| {
-                                if this.moving.is_some() {
-                                    this.move_to_tab(i, cx);
-                                    this.refocus(w, cx);
-                                    cx.stop_propagation();
-                                }
-                            }),
-                        )
-                    })
+                    .h(row)
                     .flex()
                     .items_center()
-                    .gap(unit(if mixed { 5. } else { 10. }))
-                    .child(shortcuts::tab_label(position))
-                    .when(self.shown(extensions::Field::State), |d| {
-                        d.child(self.tab_indicator(t).dot(("tab-dot", i)))
+                    .gap(unit(8.))
+                    .px(unit(8.))
+                    .rounded(unit(6.))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(rgb(0x2e2e2e)).text_color(rgb(FG)))
+                    .when(!active, |d| {
+                        d.hover(|d| d.text_color(rgb(FG)))
+                            .when(self.moving.is_some(), |d| {
+                                d.hover(|d| d.bg(rgb(RULE)).text_color(rgb(accent)))
+                            })
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, w, cx| {
+                                    if this.moving.is_some() {
+                                        this.move_to_tab(i, cx);
+                                        this.refocus(w, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }),
+                            )
                     })
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w(unit(16.))
+                            .text_size(unit(11.))
+                            .text_color(rgb(0x6e6e6e))
+                            .child(shortcuts::tab_label(position)),
+                    )
                     .when(mixed && t.project, |d| {
                         d.child(self.settings.project_tile(&t.cwd, 16.))
                     })
+                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
                     .on_drag(
                         drag::TabDrag {
                             pane: t.focus,
-                            title: title.clone(),
+                            title,
                         },
                         |drag, _, _, cx| cx.new(|_| drag.clone()),
                     )
@@ -833,7 +833,6 @@ impl Preview {
                     .on_drop(cx.listener(move |this, drag: &drag::TabDrag, _, cx| {
                         this.drop_tab(drag, i, cx);
                     }))
-                    .child(title)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.apply_name(cx);
                         if this.current == i {
@@ -847,7 +846,7 @@ impl Preview {
         }
         // Only blank titlebar space should hand a press back to AppKit.
         let window_grip = || {
-            div().h_full().when(cfg!(target_os = "macos"), |d| {
+            div().when(cfg!(target_os = "macos"), |d| {
                 d.on_mouse_down(MouseButton::Left, |event, window, _| {
                     if event.click_count == 2 {
                         window.titlebar_double_click();
@@ -858,11 +857,12 @@ impl Preview {
             })
         };
         // The empty space after the last tab is also a drop target.
-        bar = bar.child(
-            window_grip()
+        list = list.child(
+            div()
                 .flex_1()
+                .min_h(row)
                 .drag_over::<drag::TabDrag>(move |d, _, _, _| {
-                    d.border_l_2().border_color(rgb(accent))
+                    d.border_t_2().border_color(rgb(accent))
                 })
                 .on_drop(cx.listener(|this, drag: &drag::TabDrag, _, cx| {
                     if let Some(&target) = this.visible_tabs().last() {
@@ -872,10 +872,12 @@ impl Preview {
         );
         let mut tools = div()
             .flex()
+            .flex_col()
             .flex_none()
-            .px(unit(9.))
-            .gap(unit(14.))
-            .text_size(unit(13.))
+            .px(unit(14.))
+            .py(unit(8.))
+            .gap(unit(4.))
+            .text_size(unit(12.))
             .text_color(rgb(DIM))
             .when_some(self.leader.as_ref(), |d, k| {
                 d.child(k.display(shortcuts::OS).to_string())
@@ -883,36 +885,41 @@ impl Preview {
         if let Some(filter) = &self.filter {
             let label = filter.name.as_deref().unwrap_or(&filter.source);
             let outside = !visible.contains(&self.current);
-            tools = tools
-                .child(
-                    div()
-                        .id("active-filter")
-                        .cursor_pointer()
-                        .text_color(rgb(accent))
-                        .max_w(unit(215.))
-                        .truncate()
-                        .child(format!(
-                            "{} · {}{}",
-                            label,
-                            visible.len(),
-                            if outside { " · current outside" } else { "" }
-                        ))
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            v.show(Page::FilterTabs, cx);
-                            v.refocus(w, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .id("clear-filter")
-                        .cursor_pointer()
-                        .child("×")
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            v.filter = None;
-                            v.reveal_tab(v.current);
-                            v.refocus(w, cx);
-                        })),
-                );
+            tools = tools.child(
+                div()
+                    .flex()
+                    .gap(unit(8.))
+                    .child(
+                        div()
+                            .id("active-filter")
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .text_color(rgb(accent))
+                            .truncate()
+                            .child(format!(
+                                "{} · {}{}",
+                                label,
+                                visible.len(),
+                                if outside { " · current outside" } else { "" }
+                            ))
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.show(Page::FilterTabs, cx);
+                                v.refocus(w, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("clear-filter")
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.filter = None;
+                                v.reveal_tab(v.current);
+                                v.refocus(w, cx);
+                            })),
+                    ),
+            );
         }
         if let Some(status) = &self.daemon_status {
             tools = tools.child(status.clone());
@@ -946,58 +953,26 @@ impl Preview {
                     .on_click(cx.listener(|v, _, _, cx| v.restart(cx))),
             );
         }
-        for page in [
-            Page::Projects,
-            Page::Sessions,
-            Page::Subagents,
-            Page::Crons,
-            Page::Commands,
-        ] {
-            let name = if page == Page::Sessions && self.background_search.is_some() {
-                if self.session_results["partial"] == true {
-                    "Searching…".into()
-                } else if self.session_results["error"].is_string() {
-                    "Search failed".into()
-                } else {
-                    "Search ready".into()
-                }
-            } else if page == Page::Commands {
-                shortcuts::command(Action::Show(page)).hint(&self.settings)
-            } else {
-                page.title().to_string()
-            };
-            tools = tools.child(
-                div()
-                    .id(page.title())
-                    .cursor_pointer()
-                    .when(
-                        self.panel.as_ref().is_some_and(|menu| menu.page == page),
-                        |d| d.text_color(rgb(accent)),
-                    )
-                    .hover(|d| d.text_color(rgb(FG)))
-                    .child(name)
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        v.show(page, cx);
-                        v.refocus(w, cx);
-                    })),
-            );
-        }
+        let top = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            34.
+        } else {
+            8.
+        };
         div()
             .absolute()
+            .left_0()
             .top_0()
+            .h_full()
+            .w(px(self.sidebar_width()))
             .flex()
-            .w_full()
-            .h(height)
-            .line_height(height)
-            .bg(rgb(0x222222))
-            .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |d| {
-                d.pl(px(76.))
-            })
-            .child(bar.relative().flex_1().min_w_0())
-            // Keep a grip accessible even when tabs overflow the scroll area.
-            .when(cfg!(target_os = "macos"), |d| {
-                d.child(window_grip().flex_none().w(unit(20.)))
-            })
+            .flex_col()
+            .bg(rgb(0x181818))
+            .border_r_1()
+            .border_color(rgb(0x2a2a2a))
+            .text_size(unit(13.))
+            .text_color(rgb(DIM))
+            .child(window_grip().flex_none().h(px(top)))
+            .child(list)
             .child(tools)
     }
 }
@@ -1134,7 +1109,7 @@ impl Render for Preview {
                     ),
             );
         }
-        root.child(self.strip(window, cx))
+        root.child(self.sidebar(window, cx))
             .when_some(self.drop_preview(), |d, r| {
                 d.child(
                     at(r)

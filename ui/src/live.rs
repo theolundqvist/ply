@@ -351,11 +351,6 @@ impl Preview {
         if self.extensions.session_list.has_subagents() {
             children.extend(visible.iter().map(|r| s(&r["id"])));
         }
-        if self.extensions.subagents.show_working {
-            for parent in &children {
-                indicators.extend(rows(&self.children.groups[*parent]["running"]));
-            }
-        }
         let directory = self.initial
             || (!children.is_empty() && self.children.refresh_due())
             || self.panel.as_ref().is_some_and(|p| p.page.directory());

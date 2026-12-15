@@ -76,19 +76,8 @@ impl Preview {
         let group = &self.children.groups[agent];
         let count = group["count"].as_u64().filter(|n| *n > 0)?;
         let options = &self.extensions.subagents;
-        let working = if options.show_working {
-            Indicator::working_child(group, &self.indicators)
-                .map(|state| self.extensions.styled(state))
-        } else {
-            None
-        };
         let parent = agent.to_owned();
         let pane = key.0 == "pane-subagents";
-        let dot = if pane {
-            "pane-child-working"
-        } else {
-            "session-child-working"
-        };
         Some(
             div()
                 .id(key)
@@ -99,7 +88,6 @@ impl Preview {
                 .text_color(rgb(DIM))
                 .cursor_pointer()
                 .hover(|d| d.text_color(rgb(ACCENT)))
-                .when_some(working, |d, state| d.child(state.dot((dot, key.1))))
                 .child(if let Some(label) = &options.label {
                     label.replace("{count}", &count.to_string())
                 } else if count == 1 {

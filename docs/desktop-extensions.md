@@ -4,7 +4,7 @@ Open **⌘K → Status bar** (also under Settings) to toggle State, Subagents, M
 
 For custom layouts, create `~/Library/Application Support/Plywake/extensions.json` on macOS or `~/.config/plywake/extensions.json` on Linux, next to the desktop settings. Restart the desktop app to load changes. No daemon update is needed to change the layout.
 
-Each surface has two ordered lists around the title. Omitted lists keep their [defaults](../ui/src/extensions.json); `[]` clears a list. For example, replace the pane dot with a colored label, and show a star for unread sessions instead of a dot:
+Each surface has two ordered lists around the title. Omitted lists keep their [defaults](../ui/src/extensions.json); `[]` clears a list. For example, show a colored state label in the pane and a star for unread sessions:
 
 ```json
 {
@@ -16,12 +16,12 @@ Each surface has two ordered lists around the title. Omitted lists keep their [d
     "after_title": ["state_hint", "subagents", "age"]
   },
   "colors": {"waiting_user": "#FFAA44", "done_unread": "#62DFAC"},
-  "subagents": {"label": "↳ {count}", "show_working": true}
+  "subagents": {"label": "↳ {count}"}
 }
 ```
 
-- `state_dot` includes the hover label and unread ring. `state_hint` shows a short label, blank for read, completed sessions.
-- `subagents` shows a clickable child count when the session has children. Click to search just those children. By default the count appears after the pane title, with a working dot when any child is working. Set `show_working` to `false` to hide that dot. Include `state_dot` and `subagents` at most once each per surface.
+- `state_hint` shows a short label, blank for read, completed sessions.
+- `subagents` shows a clickable child count when the session has children. Click to search just those children. By default the count appears after the pane title. Include `subagents` at most once per surface.
 - `model_effort`, `steps` and `age` are available in the Sessions list, including Current subagents. `model_effort` shows the model and reasoning effort, including the resolved level for automatic effort when available.
 - A text item can contain `{label}`, `{state}` and `{id}`. Use `state` and/or `unread` to restrict when it appears, e.g. `{"text":"Needs you", "state":"waiting_user"}`. `color` accepts `#RRGGBB` or `state`.
 - State names are `working`, `waiting_user`, `waiting_other`, `erroring`, `stopped` and `done`. The `colors` map also accepts `done_unread`; to match that combination in a text item use `"state":"done", "unread":true`.

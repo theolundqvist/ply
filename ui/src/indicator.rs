@@ -39,45 +39,12 @@ impl Indicator {
         Self::new(runtime, inferred)
     }
 
-    pub fn working_child(group: &Value, indicators: &Value) -> Option<Self> {
-        live::rows(&group["running"])
-            .iter()
-            .map(|id| Self::session("running", &Value::Null, &indicators[live::s(id)]))
-            .find(|state| state.state == "working")
-    }
-
     pub fn unread(mut self, unread: bool) -> Self {
         self.unread = unread;
         if unread && self.state == "done" {
             self.color = 0x64dc91;
         }
         self
-    }
-
-    pub fn dot(self, key: (&'static str, usize)) -> impl IntoElement + use<> {
-        let tooltip: SharedString = if self.unread {
-            format!("{} · Unread", self.label).into()
-        } else {
-            self.label.into()
-        };
-        div()
-            .id(key)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(unit(10.))
-            .h(unit(18.))
-            .child(
-                div()
-                    .size(unit(8.))
-                    .rounded_full()
-                    .bg(rgb(self.color))
-                    .when(self.unread && self.state != "done", |d| {
-                        d.size(unit(10.)).border_1().border_color(rgb(0xfafafa))
-                    }),
-            )
-            .tooltip(move |_, cx| cx.new(|_| quota::Tip(tooltip.clone())).into())
     }
 
     pub fn hint(self) -> &'static str {
@@ -136,23 +103,6 @@ mod tests {
         for state in ["waiting_user", "waiting_other", "erroring", "working"] {
             let i = Indicator::new("idle", state);
             assert_eq!(i.unread(true).color, i.color);
-        }
-    }
-
-    #[test]
-    fn child_dot_skips_waits_and_ignores_stale_idle_labels() {
-        use serde_json::json;
-        let labels = json!({"a":{"runtime":"running","state":"waiting_other"},
-                            "b":{"runtime":"idle","state":"waiting_user"}});
-        assert_eq!(
-            Indicator::working_child(&json!({"running":["a"]}), &labels),
-            None
-        );
-        for id in ["b", "unknown"] {
-            assert_eq!(
-                Indicator::working_child(&json!({"running":["a",id]}), &labels),
-                Some(Indicator::new("running", "working"))
-            );
         }
     }
 
