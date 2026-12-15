@@ -302,6 +302,7 @@ impl Preview {
                     &p.effort
                 };
                 for (id, name) in [
+                    ("auto", "Auto (Jev)"),
                     ("low", "Low"),
                     ("medium", "Medium"),
                     ("high", "High"),

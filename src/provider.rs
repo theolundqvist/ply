@@ -8,6 +8,8 @@ use std::{
 };
 
 mod agy;
+mod auto;
+pub use auto::auto_effort;
 mod gateway;
 mod pipe;
 

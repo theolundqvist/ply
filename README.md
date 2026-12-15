@@ -21,6 +21,8 @@ agent tree
 
 The parent keeps working and gets notified when the review is done. You can also steer an agent mid-command without waiting for the command to finish.
 
+Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `agent spawn` or `agent model`. Auto keeps your model and asks `typesafe/jev-latest` through the OMP gateway to choose low, medium, high or extra high once per turn. Only the first 16,000 characters of the incoming prompt go to Jev, not attachments, tools or earlier messages. Tool calls and steering keep that turn’s choice. If Jev is unavailable or takes more than two seconds, Plywake requests high, adjusted to the model’s supported levels. `agent logs ID` shows the requested level and its source in usage events. The default remains high.
+
 `context meter` shows how much room is left and how much input came from cache. Agents can `context drop` and `context restore` messages without deleting the original conversation.
 
 ## Desktop
