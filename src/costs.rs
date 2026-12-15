@@ -97,6 +97,38 @@ fn window(db: &Connection, since: i64) -> Result<Value> {
     Ok(json!({"jev_priced_usd":api,"jev_unpriced_calls":missing,"groups":groups}))
 }
 
+// Use finer intervals on a new installation rather than squeezing all recorded
+// activity into the last pixel. Once history fills the window, keep its full span.
+fn series(db: &Connection, now: i64, span: i64) -> Result<Value> {
+    const MIN: i64 = 60_000;
+    let first: Option<i64> = db.query_row(
+        "SELECT min(time) FROM calls WHERE billing='jev_api'",
+        [],
+        |r| r.get(0),
+    )?;
+    let age = first.map_or(span, |t| (now - t).clamp(0, span));
+    let (interval, count) = [(1, 30), (5, 36), (15, 48), (30, 48), (120, 36), (240, 42)]
+        .into_iter()
+        .map(|(minutes, n)| (minutes * MIN, n))
+        .find(|(step, n)| step * n >= age)
+        .unwrap();
+    let start = now - interval * count;
+    let mut bins = vec![json!({"calls":0,"missing":0,"usd":{}}); count as usize];
+    let mut stmt = db.prepare(
+        "SELECT min((time-?1)/?2,?3-1),purpose,count(*),count(*)-count(usd),total(usd)
+        FROM calls WHERE billing='jev_api' AND time BETWEEN ?1 AND ?4 GROUP BY 1,2",
+    )?;
+    let mut rows = stmt.query((start, interval, count, now))?;
+    while let Some(row) = rows.next()? {
+        let bin = &mut bins[row.get::<_, usize>(0)?];
+        for (key, col) in [("calls", 2), ("missing", 3)] {
+            bin[key] = (bin[key].as_u64().unwrap() + row.get::<_, u64>(col)?).into();
+        }
+        bin["usd"][row.get::<_, String>(1)?] = row.get::<_, f64>(4)?.into();
+    }
+    Ok(json!({"start":start,"interval":interval,"bins":bins}))
+}
+
 pub fn report(time: i64, lifetime: bool) -> Result<Value> {
     let mut db = open()?;
     let tx = db.transaction()?;
@@ -104,6 +136,9 @@ pub fn report(time: i64, lifetime: bool) -> Result<Value> {
         "24h":window(&tx,time-DAY)?,"7d":window(&tx,time-7*DAY)?});
     if lifetime {
         result["all"] = window(&tx, 0)?;
+    } else {
+        result["24h"]["series"] = series(&tx, time, DAY)?;
+        result["7d"]["series"] = series(&tx, time, 7 * DAY)?;
     }
     Ok(result)
 }
@@ -123,4 +158,25 @@ fn compaction_and_old_requests_do_not_inflate_jev_spend() {
     assert_eq!(recent["jev_unpriced_calls"], 1);
     assert_eq!(recent["groups"][0]["failed"], 1);
     assert_eq!(window(&db, 0).unwrap()["jev_priced_usd"], 0.000021);
+}
+
+#[test]
+fn jev_series_keeps_boundaries_and_partial_calls() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE calls(time INTEGER,billing,purpose,usd);
+        INSERT INTO calls VALUES (0,'jev_api','status',1.0),
+        (1,'jev_api','auto_effort',0.5),(2,'jev_api','status',NULL),
+        (60000,'session_equivalent','compaction',3.0),(1800000,'jev_api','status',0.1);",
+    )
+    .unwrap();
+    let data = series(&db, 1800000, DAY).unwrap();
+    let bins = &data["bins"];
+    assert_eq!(
+        bins[0],
+        json!({"calls":3,"missing":1,"usd":{"status":1.0,"auto_effort":0.5}})
+    );
+    assert_eq!(bins[1]["calls"], 0);
+    assert_eq!(bins[29]["usd"]["status"], 0.1);
+    assert_eq!(series(&db, 8 * DAY, 7 * DAY).unwrap()["start"], DAY);
 }

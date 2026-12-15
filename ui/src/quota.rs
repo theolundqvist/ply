@@ -3,6 +3,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use live::{rows, s};
 
 mod chart;
+mod jev;
 
 const DAY: i64 = 86_400_000;
 const WINDOWS: [(&str, &str); 3] = [("weekly", "Weekly"), ("5h", "5h"), ("fable", "Fable")];
@@ -122,12 +123,10 @@ fn auxiliary(usage: &Usage, width: f32, cx: &Context<Preview>) -> Div {
         ));
     }
     panel = panel.child(summary);
-    let color = |group: &Value| match s(&group["purpose"]) {
-        "status" => 0x97bdf4,
-        "auto_effort" => 0xc3a3ec,
-        _ => SOFT,
-    };
-    if total > 0. {
+    if let Some(chart) = jev::chart(&data["series"]) {
+        panel = panel.child(chart);
+    } else if total > 0. {
+        // Older daemons only report the aggregate split.
         let mut bar = row()
             .mt(unit(10.))
             .mb(unit(10.))
@@ -141,7 +140,7 @@ fn auxiliary(usage: &Usage, width: f32, cx: &Context<Preview>) -> Div {
                         .flex_none()
                         .h_full()
                         .w(relative((amount(group) / total) as f32))
-                        .bg(rgb(color(group))),
+                        .bg(rgb(jev::color(s(&group["purpose"])))),
                 );
             }
         }
@@ -167,7 +166,12 @@ fn auxiliary(usage: &Usage, width: f32, cx: &Context<Preview>) -> Div {
                 .h(unit(29.))
                 .gap(unit(9.))
                 .id(format!("{name}-{}", s(&group["model"])))
-                .child(div().size(unit(8.)).rounded_full().bg(rgb(color(group))))
+                .child(
+                    div()
+                        .size(unit(8.))
+                        .rounded_full()
+                        .bg(rgb(jev::color(s(&group["purpose"])))),
+                )
                 .child(label(name.to_owned(), FG).text_size(unit(14.)))
                 .child(space())
                 .when(width >= 320., |r| {
