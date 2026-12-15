@@ -26,7 +26,9 @@ impl Args {
             };
             let v = match flag {
                 "steer" | "interrupt" | "queue" | "detach" | "attention" | "all" | "auto"
-                | "right" | "down" | "pane" | "notify" | "mine" | "unread" => String::new(),
+                | "left" | "up" | "right" | "down" | "pane" | "notify" | "mine" | "unread" => {
+                    String::new()
+                }
                 "key" | "title" | "by" | "agent" | "cron" | "every" | "at" | "kind" | "model"
                 | "effort" | "cwd" | "after" | "before" | "limit" | "offset" | "image"
                 | "enable" | "default" | "cursor" | "from" | "layout" => iter
@@ -432,7 +434,7 @@ fn place(
     tab: Option<&str>,
     ids: &[String],
     direction: Option<&str>,
-    layout: Value,
+    layout: Option<&str>,
 ) -> Result<Value> {
     if tab.is_some_and(|t| t.trim().is_empty() || t.chars().any(char::is_control)) {
         return Err("invalid tab title".into());
@@ -451,12 +453,13 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     if layout.is_some() && op != "tab" {
         return Err("--layout requires agent tab".into());
     }
-    let direction = match (a.has("right"), a.has("down")) {
-        (true, true) => return Err("choose --right or --down".into()),
-        (true, false) => Some("right"),
-        (false, true) => Some("down"),
-        _ => None,
-    };
+    let mut directions = ["right", "down", "left", "up"]
+        .into_iter()
+        .filter(|d| a.has(d));
+    let direction = directions.next();
+    if directions.next().is_some() {
+        return Err("choose one split direction".into());
+    }
     if (direction.is_some() || a.has("from") || a.has("pane")) && !matches!(op, "spawn" | "pane") {
         return Err("pane placement requires agent spawn or agent pane".into());
     }
@@ -562,34 +565,30 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         "tab" | "pane" => {
             let tab = (op == "tab").then(|| a.get("title").unwrap_or("New tab"));
             if a.flags.keys().any(|k| {
-                !matches!(k.as_str(), "key" | "right" | "down" | "from")
-                    && !(op == "tab" && matches!(k.as_str(), "title" | "layout"))
+                !matches!(
+                    k.as_str(),
+                    "key" | "right" | "down" | "left" | "up" | "from"
+                ) && !(op == "tab" && matches!(k.as_str(), "title" | "layout"))
             }) {
                 return Err(
                     "expected agent pane ID... or agent tab [--title TITLE] [ID...]".into(),
                 );
             }
-            let (ids, layout) = match layout {
-                Some(expr) if !matches!(expr, "grid" | "stack" | "row") => {
-                    if !a.words.is_empty() {
-                        return Err("put all agent IDs inside the layout expression".into());
-                    }
-                    pane_layout::parse(expr, session)?
+            let mut ids = Vec::new();
+            for name in &a.words {
+                let id = session(name)?;
+                if !ids.contains(&id) {
+                    ids.push(id);
                 }
-                _ => {
-                    let mut ids = Vec::new();
-                    for name in &a.words {
-                        let id = session(name)?;
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
-                    }
-                    if layout.is_some() && ids.is_empty() {
-                        return Err("a layout preset needs agent IDs".into());
-                    }
-                    (ids, json!(layout))
-                }
-            };
+            }
+            if let Some(style) = layout
+                && (ids.is_empty() || !matches!(style, "grid" | "stack" | "row"))
+            {
+                return Err(
+                    "expected --layout grid|stack|row ID...; use join-pane for individual splits"
+                        .into(),
+                );
+            }
             if tab.is_none() && direction.is_none() && ids.is_empty() {
                 return Err("expected agent pane ID...".into());
             }
@@ -617,7 +616,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                     None,
                     std::slice::from_ref(&id),
                     direction,
-                    Value::Null,
+                    None,
                 )?;
             }
             if a.has("notify") {

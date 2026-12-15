@@ -54,19 +54,26 @@ impl Layout {
         }
     }
     pub fn split(&mut self, focus: usize, next: usize, right: bool) -> bool {
-        self.split_group(focus, &[next], right)
+        self.split_group(focus, &[next], right, false)
     }
-    pub fn split_group(&mut self, focus: usize, next: &[usize], right: bool) -> bool {
+    pub fn split_group(
+        &mut self,
+        focus: usize,
+        next: &[usize],
+        horizontal: bool,
+        before: bool,
+    ) -> bool {
         match self {
             Self::Pane(id) if *id == focus => {
-                let mut cells = vec![focus];
-                cells.extend_from_slice(next);
-                *self = Self::grid(&cells, if right { cells.len() } else { 1 });
+                let mut cells = next.to_vec();
+                cells.insert(if before { cells.len() } else { 0 }, focus);
+                *self = Self::grid(&cells, if horizontal { cells.len() } else { 1 });
                 true
             }
             Self::Pane(_) => false,
             Self::Split { first, second, .. } => {
-                first.split_group(focus, next, right) || second.split_group(focus, next, right)
+                first.split_group(focus, next, horizontal, before)
+                    || second.split_group(focus, next, horizontal, before)
             }
         }
     }

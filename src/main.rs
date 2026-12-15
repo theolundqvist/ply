@@ -6,7 +6,7 @@ mod hub;
 mod import;
 mod jobs;
 mod media;
-mod pane_layout;
+mod panes;
 mod provider;
 mod quota;
 mod runtime;
@@ -343,11 +343,11 @@ ply models [--enable astra,opus,... --default astra]
 ply catalog  List available provider/model IDs
 ply quota | refresh-usage  Read quota history or request a fresh account sample
 agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]
-agent tab [--title TITLE] [ID...]  New tab with only the listed agents; self means the caller
-agent tab --layout 'A | (B / C)'  Side by side with |, stack with /, group with parentheses
-agent split right|down [ID...] [--from ID]  Split the caller or specified agent; omit IDs for a blank pane
-agent pane ID...  Tile in the caller’s tab
-agent tab --layout grid|stack|row MAIN_ID [ID...]  First agent on the left, others on the right
+Desktop (tmux-style, use agent IDs as pane targets; self = caller):
+agent break-pane [-n NAME] [-s ID]  Move one agent into a new tab
+agent join-pane [-h|-v] [-b] [-s ID] [-t ID]  Move source beside target (-h right, -v below, -b before)
+agent new-window [-n NAME] [ID] | agent split-window [-h|-v] [-b] [-t ID] [ID]  Omit ID for blank
+agent tab [--title TITLE] [ID...] | agent pane ID...  Tile selected agents in a new or current tab
 agent dashboard /absolute/path.json  Open a live read-only pane beside the caller
 agent cwd [DIR]  Print or change the current agent’s directory for future commands
 agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
@@ -374,6 +374,7 @@ fn run() -> Result<Value> {
     if args.first().is_some_and(|s| s == "agent") {
         args.remove(0);
     }
+    panes::normalize(&mut args)?;
     if args.first().is_some_and(|s| s == "split") {
         let direction = match args.get(1).map(String::as_str) {
             Some("right") => "--right",
