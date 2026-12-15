@@ -29,7 +29,23 @@ pub struct Palette {
     account: String,
     pr_filter: usize,
     breakdown: bool,
-    capture: Option<(&'static commands::Command, Option<String>)>,
+    capture: Option<Capture>,
+}
+struct Capture {
+    command: &'static commands::Command,
+    chord: bool,
+    prefix: Option<Keystroke>,
+    error: Option<String>,
+}
+impl Capture {
+    fn new(action: Action) -> Self {
+        Self {
+            command: shortcuts::command(action),
+            chord: false,
+            prefix: None,
+            error: None,
+        }
+    }
 }
 #[derive(Clone)]
 enum Pick {
@@ -95,7 +111,7 @@ pub(super) fn age(ms: i64) -> String {
 impl Preview {
     pub fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         self.apply_name(cx);
-        self.leader = false;
+        self.leader = None;
         self.drag = None;
         let p = &self.panes[&self.tabs[self.current].focus];
         let initial = match page {
@@ -258,11 +274,17 @@ impl Preview {
         };
         let pref = &self.settings;
         if page == Commands
-            && let Some(stroke) = shortcuts::query(input)
+            && let Some((prefix, stroke)) = shortcuts::query(input)
         {
-            let Some(action) = pref.binding(&stroke) else {
+            let Some(action) = pref.binding(prefix.as_ref(), &stroke) else {
                 return vec![Entry::new(
-                    shortcuts::shortcut_info(&stroke),
+                    if prefix.is_some() {
+                        "No command assigned".into()
+                    } else if pref.is_prefix(&stroke) {
+                        "Chord prefix".into()
+                    } else {
+                        shortcuts::shortcut_info(&stroke)
+                    },
                     input,
                     Pick::Info,
                 )];
@@ -835,8 +857,8 @@ impl Preview {
             return false;
         };
         let key = stroke.key.as_str();
-        if let Some((command, _)) = menu.capture {
-            if matches!(key, "cmd" | "shift" | "ctrl" | "alt" | "fn" | "super") {
+        if menu.capture.is_some() {
+            if shortcuts::modifier(stroke) {
                 return true;
             }
             let menu = self.panel.as_mut().unwrap();
@@ -844,15 +866,37 @@ impl Preview {
                 menu.capture = None;
                 return true;
             }
+            let capture = menu.capture.as_mut().unwrap();
+            if capture.prefix.is_none() {
+                if key == "tab" && !stroke.modifiers.modified() {
+                    capture.chord = !capture.chord;
+                    capture.error = None;
+                    return true;
+                }
+                if self.settings.is_prefix(stroke)
+                    || capture.chord && !(key == "backspace" && !stroke.modifiers.modified())
+                {
+                    match self.settings.validate_first(capture.command, stroke, true) {
+                        Ok(()) => {
+                            capture.prefix = Some(stroke.clone());
+                            capture.error = None;
+                        }
+                        Err(error) => capture.error = Some(error),
+                    }
+                    return true;
+                }
+            }
             let previous = self.settings.shortcuts.clone();
             let result = self
                 .settings
-                .rebind(command, stroke)
+                .rebind(capture.command, capture.prefix.as_ref(), stroke)
                 .and_then(|_| self.settings.save().map_err(|e| e.to_string()));
-            menu.capture = result.err().map(|error| {
+            if let Err(error) = result {
                 self.settings.shortcuts = previous;
-                (command, Some(error))
-            });
+                capture.error = Some(error);
+            } else {
+                menu.capture = None;
+            }
             return true;
         }
         if menu.page == Commands
@@ -868,7 +912,7 @@ impl Preview {
                 ..
             }) = rows.get(menu.index.min(rows.len().saturating_sub(1)))
             {
-                self.panel.as_mut().unwrap().capture = Some((shortcuts::command(*action), None));
+                self.panel.as_mut().unwrap().capture = Some(Capture::new(*action));
             }
             return true;
         }
@@ -1165,7 +1209,7 @@ impl Preview {
                         .on_click(cx.listener(move |v, _, _, cx| {
                             cx.stop_propagation();
                             if let Some(menu) = &mut v.panel {
-                                menu.capture = Some((shortcuts::command(action), None));
+                                menu.capture = Some(Capture::new(action));
                                 cx.notify();
                             }
                         })),
@@ -1243,7 +1287,8 @@ impl Preview {
                         v.refocus(w, cx);
                     })),
             );
-        let card_body = if let Some((command, error)) = &menu.capture {
+        let card_body = if let Some(capture) = &menu.capture {
+            let command = capture.command;
             let current = if self.settings.overridden(command.action) {
                 command.hint(&self.settings)
             } else {
@@ -1260,18 +1305,31 @@ impl Preview {
                     command.default_keys()
                 ))
                 .child(
-                    div().text_color(rgb(ACCENT)).child(
-                        error
-                            .clone()
-                            .unwrap_or_else(|| "Press a new shortcut…".into()),
-                    ),
-                )
-                .child(
                     div()
-                        .text_size(unit(13.))
-                        .text_color(rgb(DIM))
-                        .child("Backspace  Restore default      Esc  Cancel"),
+                        .text_color(rgb(ACCENT))
+                        .child(
+                            capture
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| match &capture.prefix {
+                                    Some(first) => format!(
+                                        "{}   Press the second key…",
+                                        first.display(shortcuts::OS)
+                                    ),
+                                    None if capture.chord => "Press the first shortcut…".into(),
+                                    None => "Press a new shortcut…".into(),
+                                }),
+                        ),
                 )
+                .child(div().text_size(unit(13.)).text_color(rgb(DIM)).child(
+                    if capture.prefix.is_some() {
+                        "Esc  Cancel"
+                    } else if capture.chord {
+                        "Tab  Single shortcut      Esc  Cancel"
+                    } else {
+                        "Tab  Record chord      Backspace  Restore default      Esc  Cancel"
+                    },
+                ))
                 .into_any_element()
         } else if page == Sessions {
             div()

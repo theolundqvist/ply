@@ -360,7 +360,7 @@ struct Preview {
     next: usize,
     tabs: Vec<Tab>,
     current: usize,
-    leader: bool,
+    leader: Option<Keystroke>,
     rename: Option<Entity<TextInput>>,
     rects: Vec<(usize, Rect)>,
     handles: Vec<Handle>,
@@ -434,7 +434,7 @@ impl Preview {
             tabs: vec![Tab::new("Workspace", 0, settings.folder.clone())],
             settings,
             current: 0,
-            leader: false,
+            leader: None,
             rename: None,
             rects: vec![],
             handles: vec![],
@@ -526,7 +526,21 @@ impl Preview {
         if self.capture_shortcut(stroke, cx) {
             return true;
         }
-        let binding = self.settings.binding(stroke);
+        let id = self.tabs[self.current].focus;
+        if self.leader.is_some() && shortcuts::modifier(stroke) {
+            return true;
+        }
+        if let Some(first) = self.leader.take() {
+            if key != "escape"
+                && let Some(action) = self.settings.binding(Some(&first), stroke)
+                && self.available(action, cx)
+                && !(action == Action::Send && self.panes[&id].input.read(cx).composing())
+            {
+                self.run_action(action, w, cx);
+            }
+            return true;
+        }
+        let binding = self.settings.binding(None, stroke);
         if cmd && key == "c" && !m.alt && !m.shift && Selection::copy(cx) {
             return true;
         }
@@ -534,7 +548,6 @@ impl Preview {
             Selection::clear(cx);
         }
         use Action::*;
-        let id = self.tabs[self.current].focus;
         let terminal = self.panes[&id].term.is_some();
         self.moving = None;
         self.drag = None;
@@ -576,9 +589,12 @@ impl Preview {
             }
             return true;
         }
+        if self.panel.is_none() && self.rename.is_none() && self.settings.is_prefix(stroke) {
+            self.leader = Some(stroke.clone());
+            return true;
+        }
         if self.panel.is_none()
             && self.rename.is_none()
-            && !self.leader
             && let Some(action) = binding
             && self.settings.overridden(action)
         {
@@ -624,18 +640,7 @@ impl Preview {
             }
             return true;
         }
-        let leader = std::mem::take(&mut self.leader);
-        let action = if leader {
-            match key {
-                "z" => Zoom,
-                "," => Rename,
-                "c" => New,
-                "space" | " " => Columns,
-                "{" | "[" | "k" => Swap(true),
-                "}" | "]" | "j" => Swap(false),
-                _ => return true,
-            }
-        } else if cmd
+        let action = if cmd
             && !m.shift
             && let [digit @ b'1'..=b'9'] = key.as_bytes()
         {
@@ -643,9 +648,6 @@ impl Preview {
             if n < self.tabs.len() {
                 self.select(n);
             }
-            return true;
-        } else if m.control && !m.shift && key == "b" {
-            self.leader = true;
             return true;
         } else if let Some(action) = binding.filter(|a| match a {
             Stop => {
@@ -677,9 +679,7 @@ impl Preview {
         } else {
             return false;
         };
-        if !leader || !self.settings.overridden(action) {
-            self.run_action(action, w, cx);
-        }
+        self.run_action(action, w, cx);
         true
     }
     fn strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -809,7 +809,9 @@ impl Preview {
             .gap(unit(14.))
             .text_size(unit(13.))
             .text_color(rgb(DIM))
-            .when(self.leader, |d| d.child("^B"));
+            .when_some(self.leader.as_ref(), |d, k| {
+                d.child(k.display(shortcuts::OS).to_string())
+            });
         if let Some(status) = &self.daemon_status {
             tools = tools.child(status.clone());
         } else if let Some(error) = &self.error {
@@ -923,10 +925,11 @@ impl Render for Preview {
             .font_family(UI)
             .text_size(unit(font_size))
             .line_height(unit(line_height))
-            .capture_any_mouse_down(|_, w, cx| {
+            .capture_any_mouse_down(cx.listener(|this, _, w, cx| {
+                this.leader = None;
                 Selection::clear(cx);
                 w.refresh();
-            })
+            }))
             .capture_any_mouse_up(|_, _, cx| Selection::finish(cx))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if let Some(drag) = &this.table_drag {

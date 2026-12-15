@@ -2,7 +2,7 @@ use super::*;
 use Action::*;
 use commands::{COMMANDS, Command};
 
-const OS: OperatingSystem = if cfg!(target_os = "macos") {
+pub const OS: OperatingSystem = if cfg!(target_os = "macos") {
     OperatingSystem::Mac
 } else {
     OperatingSystem::Linux
@@ -27,8 +27,15 @@ impl Command {
         prefs
             .shortcuts
             .get(self.id)
-            .and_then(|s| Keystroke::parse_with_os(s, OS).ok())
-            .map(|s| s.display(OS).to_string())
+            .and_then(|s| {
+                s.split_whitespace()
+                    .map(|part| {
+                        Keystroke::parse_with_os(part, OS).map(|k| k.display(OS).to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()
+            })
+            .map(|parts| parts.join(" "))
             .unwrap_or_else(|| {
                 if self.default_keys() == "None" {
                     self.keys.into()
@@ -39,19 +46,42 @@ impl Command {
     }
 }
 
+pub fn modifier(s: &Keystroke) -> bool {
+    matches!(
+        s.key.as_str(),
+        "cmd" | "shift" | "ctrl" | "alt" | "fn" | "super"
+    )
+}
+
 pub fn primary(m: Modifiers) -> bool {
     m.platform || (!cfg!(target_os = "macos") && m.control)
 }
 
 // Parse only explicit shortcut notation; leave ordinary command searches alone.
-pub fn query(text: &str) -> Option<Keystroke> {
+pub fn query(text: &str) -> Option<(Option<Keystroke>, Keystroke)> {
     let normalized = text
         .to_lowercase()
         .replace('⌘', "cmd+")
         .replace('⌃', "ctrl+")
         .replace('⌥', "alt+")
         .replace('⇧', "shift+");
-    let mut rest = normalized.trim();
+    let (first, rest) = parse_stroke(normalized.trim())?;
+    if !first.modifiers.modified() && !function_key(&first.key) {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some((None, first));
+    }
+    let (second, tail) = parse_stroke(rest)?;
+    tail.is_empty().then_some((Some(first), second))
+}
+
+fn function_key(key: &str) -> bool {
+    key.strip_prefix('f')
+        .is_some_and(|n| n.parse::<u8>().is_ok())
+}
+
+fn parse_stroke(mut rest: &str) -> Option<(Keystroke, &str)> {
     let mut modifiers = Modifiers::default();
     while let Some((name, tail)) = rest.split_once(['+', '-']) {
         match name.trim() {
@@ -64,7 +94,8 @@ pub fn query(text: &str) -> Option<Keystroke> {
         }
         rest = tail.trim();
     }
-    if !modifiers.modified() || rest.is_empty() || rest.contains(char::is_whitespace) {
+    let (rest, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    if rest.is_empty() {
         return None;
     }
     let key = match rest {
@@ -74,18 +105,20 @@ pub fn query(text: &str) -> Option<Keystroke> {
         "comma" => ",",
         key => key,
     };
-    Some(Keystroke {
-        modifiers,
-        key: key.into(),
-        key_char: None,
-    })
+    Some((
+        Keystroke {
+            modifiers,
+            key: key.into(),
+            key_char: None,
+        },
+        tail.trim(),
+    ))
 }
 
 pub fn shortcut_info(s: &Keystroke) -> String {
     let m = s.modifiers;
     let plain = primary(m) && !m.shift && !m.alt;
     match s.key.as_str() {
-        "b" if m.control && !m.shift && !m.alt => "Pane shortcut prefix".into(),
         "b" if plain => "Bind shortcut in Commands".into(),
         "a" if plain => "Select all".into(),
         "x" if plain => "Cut".into(),
@@ -96,7 +129,25 @@ pub fn shortcut_info(s: &Keystroke) -> String {
 }
 
 // Keep the default lookup independent of focus so capture can also check for conflicts.
-fn default_action(s: &Keystroke) -> Option<Action> {
+fn pane_prefix(s: &Keystroke) -> bool {
+    s.key == "b" && s.modifiers == Modifiers::control()
+}
+
+fn default_action(prefix: Option<&Keystroke>, s: &Keystroke) -> Option<Action> {
+    if let Some(first) = prefix {
+        if !pane_prefix(first) {
+            return None;
+        }
+        return Some(match s.key.as_str() {
+            "z" => Zoom,
+            "," => Rename,
+            "c" => New,
+            "space" | " " => Columns,
+            "{" | "[" | "k" => Swap(true),
+            "}" | "]" | "j" => Swap(false),
+            _ => return None,
+        });
+    }
     let m = s.modifiers;
     let key = s.key.as_str();
     if m.alt || (m.platform && m.control) {
@@ -141,9 +192,21 @@ impl Preferences {
     pub fn overridden(&self, action: Action) -> bool {
         !self.shortcuts.is_empty() && self.shortcuts.contains_key(command(action).id)
     }
-    pub fn binding(&self, s: &Keystroke) -> Option<Action> {
+    pub fn is_prefix(&self, s: &Keystroke) -> bool {
+        if pane_prefix(s) {
+            return true;
+        }
+        if self.shortcuts.is_empty() {
+            return false;
+        }
+        let key = s.unparse(OS);
+        self.shortcuts
+            .values()
+            .any(|v| v.split_once(' ').is_some_and(|(first, _)| first == key))
+    }
+    pub fn binding(&self, prefix: Option<&Keystroke>, s: &Keystroke) -> Option<Action> {
         if !self.shortcuts.is_empty() {
-            let key = s.unparse(OS);
+            let key = sequence(prefix, s);
             if let Some(c) = COMMANDS
                 .iter()
                 .find(|c| self.shortcuts.get(c.id) == Some(&key))
@@ -151,42 +214,34 @@ impl Preferences {
                 return Some(c.action);
             }
         }
-        default_action(s).filter(|a| !self.overridden(*a))
+        default_action(prefix, s).filter(|a| !self.overridden(*a))
     }
-    pub fn rebind(&mut self, c: &Command, s: &Keystroke) -> Result<(), String> {
+    pub fn validate_first(&self, c: &Command, s: &Keystroke, chord: bool) -> Result<(), String> {
         let m = s.modifiers;
         let key = s.key.as_str();
-        if !m.modified() && key == "backspace" {
-            for other_command in COMMANDS {
-                if other_command.id != c.id
-                    && let Some(value) = self.shortcuts.get(other_command.id)
-                    && let Ok(other) = Keystroke::parse_with_os(value, OS)
-                    && default_action(&other) == Some(c.action)
-                {
-                    return Err(format!("Default now used by {}", other_command.label));
-                }
-            }
-            self.shortcuts.remove(c.id);
-            return Ok(());
-        }
-        if !(m.platform
-            || m.control
-            || m.alt
-            || key
-                .strip_prefix('f')
-                .is_some_and(|n| n.parse::<u8>().is_ok()))
-        {
+        if !(m.platform || m.control || m.alt || function_key(key)) {
             return Err("Include Command, Control or Alt, or use a function key".into());
+        }
+        if chord && pane_prefix(s) {
+            return Ok(());
         }
         if primary(m)
             && !m.shift
             && !m.alt
             && (matches!(key, "a" | "x" | "c" | "b") || matches!(key.as_bytes(), [b'1'..=b'9']))
-            || m.control && !m.shift && !m.alt && key == "b"
+            || !chord && self.is_prefix(s)
         {
             return Err("Reserved shortcut · try another".into());
         }
-        if let Some(a) = self.binding(s)
+        self.check_conflict(c, None, s)
+    }
+    fn check_conflict(
+        &self,
+        c: &Command,
+        prefix: Option<&Keystroke>,
+        s: &Keystroke,
+    ) -> Result<(), String> {
+        if let Some(a) = self.binding(prefix, s)
             && a != c.action
         {
             return Err(format!(
@@ -194,8 +249,52 @@ impl Preferences {
                 command(a).label
             ));
         }
-        self.shortcuts.insert(c.id.into(), s.unparse(OS));
         Ok(())
+    }
+    pub fn rebind(
+        &mut self,
+        c: &Command,
+        prefix: Option<&Keystroke>,
+        s: &Keystroke,
+    ) -> Result<(), String> {
+        if prefix.is_none() && !s.modifiers.modified() && s.key == "backspace" {
+            for other in COMMANDS {
+                if other.id == c.id {
+                    continue;
+                }
+                let Some(value) = self.shortcuts.get(other.id) else {
+                    continue;
+                };
+                let mut keys = value
+                    .split_whitespace()
+                    .filter_map(|k| Keystroke::parse_with_os(k, OS).ok());
+                let Some(first) = keys.next() else {
+                    continue;
+                };
+                if default_action(None, &first) == Some(c.action)
+                    || keys.next().is_some_and(|second| {
+                        default_action(Some(&first), &second) == Some(c.action)
+                    })
+                {
+                    return Err(format!("Default now used by {}", other.label));
+                }
+            }
+            self.shortcuts.remove(c.id);
+            return Ok(());
+        }
+        self.validate_first(c, prefix.unwrap_or(s), prefix.is_some())?;
+        if prefix.is_some() {
+            self.check_conflict(c, prefix, s)?;
+        }
+        self.shortcuts.insert(c.id.into(), sequence(prefix, s));
+        Ok(())
+    }
+}
+
+fn sequence(prefix: Option<&Keystroke>, s: &Keystroke) -> String {
+    match prefix {
+        Some(first) => format!("{} {}", first.unparse(OS), s.unparse(OS)),
+        None => s.unparse(OS),
     }
 }
 
@@ -213,7 +312,10 @@ mod tests {
     #[test]
     fn shortcut_queries_resolve_current_bindings_not_stale_hints() {
         let mut p = prefs();
-        let lookup = |p: &Preferences, q| p.binding(&super::query(q).unwrap());
+        let lookup = |p: &Preferences, q| {
+            let (prefix, key) = super::query(q).unwrap();
+            p.binding(prefix.as_ref(), &key)
+        };
         assert!(lookup(&p, "cmd+u").is_none());
         assert!(lookup(&p, "ctrl+u") == Some(Jump(false)));
         assert!(lookup(&p, "Shift + Command + T") == Some(Terminal));
@@ -222,7 +324,7 @@ mod tests {
         assert!(lookup(&p, "cmd+-") == Some(ZoomOut));
         assert!(super::query("move-tab").is_none());
         assert!(super::query("cmd+").is_none());
-        p.rebind(command(New), &key("cmd-u")).unwrap();
+        p.rebind(command(New), None, &key("cmd-u")).unwrap();
         assert!(lookup(&p, "CMD+U") == Some(New));
         assert!(lookup(&p, "cmd+t").is_none());
     }
@@ -232,28 +334,70 @@ mod tests {
         let mut p = prefs();
         let old = key("cmd-t");
         let new = key("alt-cmd-t");
-        assert!(p.binding(&old) == Some(New));
-        p.rebind(command(New), &new).unwrap();
+        assert!(p.binding(None, &old) == Some(New));
+        p.rebind(command(New), None, &new).unwrap();
         let mut p: Preferences = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
-        assert!(p.binding(&old).is_none());
-        assert!(p.binding(&new) == Some(New));
-        assert!(p.binding(&key("cmd-shift-t")) == Some(Terminal));
+        assert!(p.binding(None, &old).is_none());
+        assert!(p.binding(None, &new) == Some(New));
+        assert!(p.binding(None, &key("cmd-shift-t")) == Some(Terminal));
         assert_ne!(command(New).hint(&p), command(New).default_keys());
-        p.rebind(command(New), &key("backspace")).unwrap();
-        assert!(p.binding(&old) == Some(New));
-        assert!(p.binding(&new).is_none());
+        p.rebind(command(New), None, &key("backspace")).unwrap();
+        assert!(p.binding(None, &old) == Some(New));
+        assert!(p.binding(None, &new).is_none());
     }
     #[test]
     fn conflicts_and_plain_text_do_not_replace_shortcuts() {
         let mut p = prefs();
         let fork = command(Fork);
-        assert!(p.rebind(fork, &key("f")).is_err());
-        assert!(p.rebind(fork, &key("cmd-t")).is_err());
-        p.rebind(command(New), &key("f8")).unwrap();
-        p.rebind(fork, &key("cmd-t")).unwrap();
-        assert!(p.rebind(command(New), &key("backspace")).is_err());
-        assert!(p.rebind(fork, &key("f8")).is_err());
-        assert!(p.binding(&key("cmd-t")) == Some(Fork));
-        assert!(p.binding(&key("f8")) == Some(New));
+        assert!(p.rebind(fork, None, &key("f")).is_err());
+        assert!(p.rebind(fork, None, &key("cmd-t")).is_err());
+        p.rebind(command(New), None, &key("f8")).unwrap();
+        p.rebind(fork, None, &key("cmd-t")).unwrap();
+        assert!(p.rebind(command(New), None, &key("backspace")).is_err());
+        assert!(p.rebind(fork, None, &key("f8")).is_err());
+        assert!(p.binding(None, &key("cmd-t")) == Some(Fork));
+        assert!(p.binding(None, &key("f8")) == Some(New));
+    }
+    #[test]
+    fn pane_chords_round_trip_and_share_the_prefix_with_defaults() {
+        let mut p = prefs();
+        let first = key("ctrl-b");
+        assert!(p.is_prefix(&first));
+        assert!(p.rebind(command(Fork), None, &first).is_err());
+        assert!(p.rebind(command(Fork), Some(&first), &key("z")).is_err());
+        p.rebind(command(New), Some(&first), &key("b")).unwrap();
+        let mut p: Preferences = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+        let (prefix, second) = super::query("ctrl+b b").unwrap();
+        assert!(p.binding(prefix.as_ref(), &second) == Some(New));
+        assert!(p.binding(None, &second).is_none());
+        assert!(p.binding(Some(&first), &key("z")) == Some(Zoom));
+        assert!(p.binding(Some(&first), &key("c")).is_none());
+        assert!(p.binding(None, &key("cmd-t")).is_none());
+        assert!(command(New).hint(&p).contains(' '));
+        assert!(p.rebind(command(Fork), Some(&first), &second).is_err());
+        p.rebind(command(Fork), Some(&first), &key("c")).unwrap();
+        assert!(p.rebind(command(New), None, &key("backspace")).is_err());
+        p.rebind(command(Fork), None, &key("backspace")).unwrap();
+        p.rebind(command(New), None, &key("backspace")).unwrap();
+        assert!(p.binding(Some(&first), &key("c")) == Some(New));
+        assert!(p.binding(Some(&first), &second).is_none());
+    }
+
+    #[test]
+    fn custom_prefixes_cannot_shadow_single_shortcuts_or_plain_text() {
+        let mut p = prefs();
+        let fork = command(Fork);
+        let second = key("ctrl-t");
+        for first in [key("t"), key("cmd-t"), key("cmd-a")] {
+            assert!(p.rebind(fork, Some(&first), &second).is_err());
+        }
+        let first = key("alt-g");
+        p.rebind(fork, Some(&first), &second).unwrap();
+        assert!(p.is_prefix(&first));
+        assert!(p.rebind(command(New), None, &first).is_err());
+        let (prefix, stroke) = super::query("alt+g ctrl+t").unwrap();
+        assert!(p.binding(prefix.as_ref(), &stroke) == Some(Fork));
+        p.rebind(fork, None, &key("backspace")).unwrap();
+        assert!(!p.is_prefix(&first));
     }
 }

@@ -79,6 +79,8 @@ To look up a shortcut, press **⌘K** and type `cmd+u` or `cmd+shift+t`. Ply sho
 
 To change a shortcut, press **⌘K**, search for the command and press **⌘B** on the highlighted result. The prompt shows the current shortcut and the default. Press the new combination to save it, **Backspace** to restore the default or **Esc** to cancel. On Linux, use **Ctrl+Shift+P** then **Ctrl+B**.
 
+For a chord like `ctrl+b b`, press **Ctrl+B**, release it, then press **B**. Bind waits for a second key after any existing prefix. To start a new prefix, press **Tab** in Bind before recording both keys. You can also search Commands for `ctrl+b b` to see what it runs.
+
 Projects are optional desktop shortcuts for host directories. **Projects → Create project** starts with the focused pane’s directory. Choose a name and paste a logo, type a symbol or press Enter for the initial. Custom directories and imported worktrees never create projects.
 
 **⌘T** inherits the active tab’s project and default directory. Use **⌘K → Change project** or search by name to set a different one. **Rename project** changes its display name. **⌘N** opens another agent. Before its first message, **Working directory** can give that pane a different path. Panes from different checkouts can share a tab.
