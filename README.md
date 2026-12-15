@@ -1,6 +1,10 @@
 # Plywake
 
-**One tool: Bash.** A minimal coding agent harness inspired by [Microsoft’s FreeHand](https://microsoft.github.io/FreeHand/), with a native, GPU-accelerated desktop. The harness and UI are written entirely in Rust.
+I got tired of bloated coding harnesses with a hundred features neither my agents nor I ever used. So I built Plywake.
+
+I borrowed the core idea from [Microsoft’s FreeHand](https://microsoft.github.io/FreeHand/): give the agent **one tool, Bash**, and let it decide how to work. Even starting a subagent is just a shell command.
+
+I wanted a fast, native desktop where I could watch several agents work side by side. I wrote both the harness and the GPU-accelerated UI entirely in Rust.
 
 ![Two agent panes comparing an offline map design with a regression test](docs/images/workspace.png)
 
