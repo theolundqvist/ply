@@ -16,14 +16,14 @@ pub(super) struct Source {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Rendered {
+struct Rendered {
     revision: String,
     view: View,
 }
 
-pub(super) type Reply = Result<Option<Rendered>, String>;
+type Reply = Result<Option<Rendered>, String>;
 
-pub(super) fn decode(mut response: Value) -> Reply {
+fn decode(mut response: Value) -> Reply {
     if let Some(error) = response["error"].as_str() {
         return Err(error.into());
     }
@@ -35,8 +35,8 @@ pub(super) fn decode(mut response: Value) -> Reply {
     Ok(rendered)
 }
 
-pub(super) struct Plugin {
-    pub source: Source,
+pub(crate) struct Plugin {
+    pub(super) source: Source,
     root: Option<Rc<Node>>,
     revision: Option<String>,
     error: Option<String>,
@@ -47,14 +47,23 @@ pub(super) struct Plugin {
 }
 
 impl Pane {
-    pub fn open_plugin(&mut self, source: Source) {
-        self.title = "Plugin".into();
-        self.plugin = Some(Plugin::new(source));
+    fn plugin_mut(&mut self) -> Option<&mut Plugin> {
+        match self.view.as_mut()? {
+            super::View::Plugin(p) => Some(p),
+            _ => None,
+        }
     }
 }
 
 impl Plugin {
-    fn new(source: Source) -> Self {
+    pub(super) fn restore(raw: &str) -> Option<Self> {
+        let source: Source = serde_json::from_str(raw).ok()?;
+        plywake_plugin::validate_name(&source.name).ok()?;
+        plywake_plugin::validate_input(&source.state, None).ok()?;
+        Some(Self::new(source))
+    }
+
+    pub(super) fn new(source: Source) -> Self {
         Self {
             source,
             root: None,
@@ -86,20 +95,21 @@ impl Plugin {
         self.last = Some(Instant::now());
         let request = self.request();
         self.loading = Some(cx.spawn(async move |view, cx| {
-            let reply = remote::render_plugin(request).await;
+            let reply = render_plugin(request).await;
             let _ = view.update(cx, |v, cx| {
                 let Some(pane) = v.panes.get_mut(&id) else {
                     return;
                 };
-                let Some(plugin) = &mut pane.plugin else {
+                let Some(plugin) = pane.plugin_mut() else {
                     return;
                 };
                 plugin.loading = None;
-                if let Some(title) = plugin.receive(reply) {
-                    pane.title = title.into();
-                }
+                let title = plugin.receive(reply);
                 if !plugin.actions.is_empty() && v.online {
                     plugin.refresh(id, cx);
+                }
+                if let Some(title) = title {
+                    pane.title = title.into();
                 }
                 cx.notify();
             });
@@ -271,7 +281,7 @@ fn styled(node: &Node, index: usize, id: usize, cx: &mut Context<Preview>) -> St
                 if !view.online {
                     return;
                 }
-                if let Some(plugin) = view.panes.get_mut(&id).and_then(|p| p.plugin.as_mut())
+                if let Some(plugin) = view.panes.get_mut(&id).and_then(Pane::plugin_mut)
                     && plugin.actions.len() < 8
                 {
                     plugin.actions.push_back(action.clone());
@@ -298,6 +308,50 @@ fn draw_node(node: &Node, index: usize, id: usize, cx: &mut Context<Preview>) ->
                 draw_node(child, i, id, cx).when(child.grow && row, |d| d.flex_1())
             }),
         )
+}
+
+// Keep slow renders off the desktop RPC queue and reuse SSH connections. A
+// broken connection fails that request: never replay an action on reconnect.
+type PluginCall = (Value, async_channel::Sender<Reply>);
+
+async fn render_plugin(request: Value) -> Reply {
+    static POOL: std::sync::LazyLock<async_channel::Sender<PluginCall>> =
+        std::sync::LazyLock::new(|| {
+            let (send, recv) = async_channel::bounded::<PluginCall>(4);
+            for _ in 0..2 {
+                let calls = recv.clone();
+                let _ = std::thread::Builder::new()
+                    .name("plugin-render".into())
+                    .spawn(move || {
+                        let mut bridge = None;
+                        while let Ok((request, respond)) = calls.recv_blocking() {
+                            if respond.is_closed() {
+                                continue;
+                            }
+                            let result = (|| {
+                                if bridge.is_none() {
+                                    bridge = Some(remote::Bridge::connect()?);
+                                }
+                                bridge.as_mut().unwrap().call(&request)
+                            })();
+                            let reply = match result {
+                                Ok(reply) => decode(reply),
+                                Err(e) => {
+                                    bridge = None;
+                                    Err(e.to_string())
+                                }
+                            };
+                            let _ = respond.send_blocking(reply);
+                        }
+                    });
+            }
+            send
+        });
+    let (respond, reply) = async_channel::bounded(1);
+    POOL.send((request, respond))
+        .await
+        .map_err(|_| "Plugin workers stopped")?;
+    reply.recv().await.map_err(|_| "Plugin worker stopped")?
 }
 
 #[cfg(test)]

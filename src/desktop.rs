@@ -7,7 +7,7 @@ pub(crate) mod dashboard;
 mod transcript;
 pub(crate) use transcript::transcript;
 mod usage;
-pub use usage::Usage;
+
 pub(crate) use usage::estimate_call;
 
 fn inline_small_media(item: &mut Value, budget: &mut usize) {
@@ -179,25 +179,18 @@ pub(crate) fn preview(db: &Connection, id: &str, req: &Value) -> Result<Value> {
     Ok(json!({"events":page,"more":more}))
 }
 
-pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value> {
+#[derive(Default)]
+pub(crate) struct Client {
+    usage: usage::Usage,
+    pub panes: crate::panes::Capabilities,
+}
+
+pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     let mut reply = json!({"sessions":[],"events":{}});
     if let Some(after) = req["placement_after"].as_i64() {
-        reply["placements"] = rows(
-            &tx,
-            "SELECT seq,data FROM placements WHERE seq>? ORDER BY seq LIMIT 64",
-            [after],
-        )?;
-        // Acknowledgements are cumulative. Stop at the first unsupported pane
-        // so older desktops cannot turn it into a blank chat and discard it.
-        if let Some(items) = reply["placements"].as_array_mut()
-            && let Some(i) = items.iter().position(|p| {
-                (req["dashboard_version"] != 1 && p["data"]["dashboard"].is_string())
-                    || (req["plugin_version"] != 1 && p["data"]["plugin"].is_string())
-            })
-        {
-            items.truncate(i);
-        }
+        client.panes = crate::panes::Capabilities::from_request(req);
+        reply["placements"] = client.panes.pending(&tx, after)?;
     }
     if req["read_baseline"] == true {
         reply["read_baseline"] = tx
@@ -304,7 +297,11 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
             reply["events"][id] = events;
         }
     }
-    if let Some(rows) = usage.rows(&tx, reply["sessions"].as_array().unwrap(), refresh_usage)? {
+    if let Some(rows) =
+        client
+            .usage
+            .rows(&tx, reply["sessions"].as_array().unwrap(), refresh_usage)?
+    {
         reply["usage"] = rows;
     }
     tx.commit()?;

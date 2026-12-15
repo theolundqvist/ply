@@ -8,8 +8,8 @@ mod commands;
 mod dashboard;
 mod drag;
 mod palette;
-mod plugin;
 mod terminal;
+mod views;
 use commands::{Action, Page, Preferences};
 mod artifact;
 mod chat;
@@ -152,8 +152,7 @@ struct Pane {
     last_reply: Option<String>,
     parent: bool,
     term: Option<terminal::Terminal>,
-    dashboard: Option<dashboard::Dashboard>,
-    plugin: Option<plugin::Plugin>,
+    view: Option<views::View>,
     started: Option<u64>,
     interrupt_scroll: bool,
 }
@@ -162,7 +161,7 @@ impl Pane {
         self.term.is_none() && !self.is_view()
     }
     fn is_view(&self) -> bool {
-        self.dashboard.is_some() || self.plugin.is_some()
+        self.view.is_some()
     }
     fn pending(&self) -> bool {
         self.continuing || !self.outbox.is_empty()
@@ -239,11 +238,8 @@ impl Pane {
                 }),
             )
             .child(title);
-        if let Some(plugin) = &self.plugin {
-            return pane.child(plugin.draw(id, view.online, cx));
-        }
-        if let Some(dashboard) = &self.dashboard {
-            return pane.child(dashboard.draw(id, cx));
+        if let Some(content) = &self.view {
+            return pane.child(content.draw(id, view.online, cx));
         }
         let output = div()
             .id(("output", id))

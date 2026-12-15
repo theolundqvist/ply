@@ -63,7 +63,9 @@ If Codex is temporarily at capacity before a reply starts, Ply shows a countdown
 
 ## Plugin panes
 
-`agent plugin pr-triage --right` opens an installed plugin beside the calling agent. `agent split-window -v -t ID --plugin pr-triage` puts it below another agent. Both the daemon and the desktop must support plugin panes. Older desktops leave these requests queued.
+`agent plugin pr-triage --right` opens an installed plugin beside the calling agent. `agent split-window -v -t ID --plugin pr-triage` puts it below another agent. Both the daemon and the desktop must support plugin panes. Older desktops leave these requests queued without blocking ordinary tabs or splits.
+
+The `plugins` Cargo feature is on by default. To build without plugin execution, the desktop renderer or the SDK dependency, pass `--no-default-features` to Cargo for both the root package and `ui/Cargo.toml`. A desktop without plugins preserves saved plugin panes as inactive placeholders. Invalid plugin state also stays local to that pane.
 
 A plugin is a **trusted executable on the host**. Its Rust code reads files, calls the same CLI as an agent, handles clicks and builds the view. GPUI draws that view on the desktop. No host code is loaded or executed on the Mac. Unlike a [dashboard](#live-dashboards), there is no prescribed data source, table layout or set of controls. Unlike an in-process extension, it cannot access the desktop's GPUI window or register new native widgets.
 

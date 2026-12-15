@@ -4,11 +4,15 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["plugins"]
+plugins = ["dep:plywake-plugin"]
+
 [dependencies]
 base64 = "0.22"
 jsonc-parser = { version = "0.34", features = ["serde"] }
 libc = "0.2"
-plywake-plugin = { path = "plugin-sdk" }
+plywake-plugin = { path = "plugin-sdk", optional = true }
 rusqlite = { version = "0.37", default-features = false, features = ["modern_sqlite", "hooks"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -21,3 +25,7 @@ debug = 0
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+[[example]]
+name = "sessions-plugin"
+required-features = ["plugins"]

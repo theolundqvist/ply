@@ -165,8 +165,7 @@ impl Pane {
     pub(super) fn new(settings: &Preferences, cx: &mut App) -> Self {
         Self {
             term: None,
-            dashboard: None,
-            plugin: None,
+            view: None,
             parent: false,
             last_reply: None,
             started: None,
@@ -241,14 +240,10 @@ impl Preview {
                         v.poll_import();
                         if v.online {
                             for &(id, _) in &v.rects {
-                                let Some(p) = v.panes.get_mut(&id) else {
-                                    continue;
-                                };
-                                if let Some(dashboard) = &mut p.dashboard {
-                                    dashboard.request(id, &v.tx);
-                                }
-                                if let Some(plugin) = &mut p.plugin {
-                                    plugin.refresh(id, cx);
+                                if let Some(view) =
+                                    v.panes.get_mut(&id).and_then(|p| p.view.as_mut())
+                                {
+                                    view.refresh(id, &v.tx, cx);
                                 }
                             }
                         }
@@ -356,7 +351,7 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                json!({"op":"desktop","commands":true,"plugin_version":plywake_plugin::VERSION,"dashboard_version":1,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
+                views::capabilities(json!({"op":"desktop","commands":true,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory})),
             ))
             .is_ok();
     }
@@ -379,7 +374,7 @@ impl Preview {
             }
             Update::Offline(e) => {
                 self.online = false;
-                for dashboard in self.panes.values_mut().filter_map(|p| p.dashboard.as_mut()) {
+                for dashboard in self.panes.values_mut().filter_map(Pane::dashboard_mut) {
                     dashboard.offline();
                 }
                 self.error = Some(e.into());
@@ -397,7 +392,7 @@ impl Preview {
             }
             Update::Reply(id, mut reply) => {
                 if let Some(p) = self.panes.get_mut(&id)
-                    && let Some(dashboard) = &mut p.dashboard
+                    && let Some(dashboard) = p.dashboard_mut()
                 {
                     p.title = dashboard.receive(reply);
                     return;
@@ -583,6 +578,9 @@ impl Preview {
     pub(super) fn submit(&mut self, cx: &mut Context<Self>) {
         let id = self.tabs[self.current].focus;
         let p = self.panes.get_mut(&id).unwrap();
+        if !p.is_chat() {
+            return;
+        }
         let draft = p.input.read(cx);
         let message = draft.value();
         if message.trim().is_empty() {
@@ -618,6 +616,9 @@ impl Preview {
             return;
         }
         let p = self.panes.get_mut(&id).unwrap();
+        if !p.is_chat() {
+            return;
+        }
         match attachments::paste(cx) {
             Ok(files) if files.is_empty() => {
                 p.input.update(cx, |field, cx| field.paste_text(w, cx))
@@ -633,15 +634,8 @@ impl Preview {
     }
     pub(super) fn details(&self, id: usize, width: f32, cx: &mut Context<Self>) -> Div {
         let p = &self.panes[&id];
-        if let Some(plugin) = &p.plugin {
-            return div()
-                .min_w_0()
-                .truncate()
-                .text_color(rgb(DIM))
-                .child(plugin.source.name.clone());
-        }
-        if let Some(dashboard) = &p.dashboard {
-            return dashboard.details();
+        if let Some(view) = &p.view {
+            return view.details();
         }
         let running = p.state == "running";
         let compact = width < 320.;

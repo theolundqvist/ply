@@ -1,5 +1,5 @@
 //! A plugin is a trusted host executable. Only its view and pane-local state cross the bridge.
-use crate::{Result, home};
+use crate::{Connection, Result, agents, home};
 use plywake_plugin::{Request, VERSION, Value, View, json, validate_input};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,7 +8,11 @@ use std::{
     net::Shutdown,
     os::{
         fd::OwnedFd,
-        unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
+        unix::{
+            fs::{DirBuilderExt, MetadataExt},
+            net::UnixStream,
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -19,15 +23,8 @@ use std::{
 const MAX_OUTPUT: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
-pub(crate) fn resolve(name: &str) -> Result<PathBuf> {
-    if name.is_empty()
-        || name.len() > 64
-        || !name.bytes().enumerate().all(|(i, b)| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && matches!(b, b'-' | b'_'))
-        })
-    {
-        return Err("expected a plugin name, not a path or command".into());
-    }
+fn resolve(name: &str) -> Result<PathBuf> {
+    plywake_plugin::validate_name(name)?;
     let dir = home().join("plugins");
     let path = dir.join(name);
     let uid = unsafe { libc::geteuid() };
@@ -48,6 +45,62 @@ pub(crate) fn resolve(name: &str) -> Result<PathBuf> {
         }
     }
     Ok(path)
+}
+
+// Opening a view never submits agent work. Check installation outside the
+// sessions writer lock; recheck the receipt inside it for concurrent retries.
+pub(crate) fn place(db: &mut Connection, req: &Value, raw: &[String]) -> Result<Value> {
+    let args = agents::Args::parse(raw)?;
+    if args.words.len() != 1
+        || args.flags.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "key" | "from" | "left" | "right" | "up" | "down"
+            )
+        })
+    {
+        return Err("expected agent plugin NAME [--right|--down] [--from ID]".into());
+    }
+    let mut directions = ["left", "right", "up", "down"]
+        .into_iter()
+        .filter(|d| args.has(d));
+    let direction = directions.next().unwrap_or("right");
+    if directions.next().is_some() {
+        return Err("choose one split direction".into());
+    }
+    let caller = req["caller"].as_str();
+    let cwd = req["cwd"].as_str().unwrap_or(".");
+    let key = args
+        .get("key")
+        .or(req["key"].as_str())
+        .ok_or("mutation requires a stable key")?;
+    let signature = json!(["plugin", caller, raw, cwd, req["attachments"]]).to_string();
+    if let Some(reply) = agents::receipt(db, key, &signature)? {
+        return Ok(reply);
+    }
+    let name = args.first()?;
+    resolve(name)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(reply) = agents::receipt(&tx, key, &signature)? {
+        return Ok(reply);
+    }
+    if let Some(owner) = caller {
+        agents::alive(&tx, owner)?;
+    }
+    let target = match args.get("from") {
+        None => caller.map(str::to_owned),
+        Some("self") => Some(caller.ok_or("self requires a calling agent")?.to_owned()),
+        Some(id) => Some(agents::resolve(&tx, id)?),
+    };
+    let data = json!({"caller":target,"cwd":cwd,"plugin":name,"direction":direction});
+    let queued = agents::enqueue_placement(&tx, data)?;
+    let reply = json!({"queued":queued,"plugin":name,"direction":direction});
+    tx.execute(
+        "INSERT INTO receipts VALUES(?,?,?)",
+        (key, signature, reply.to_string()),
+    )?;
+    tx.commit()?;
+    Ok(reply)
 }
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -80,11 +133,31 @@ fn invoke(path: &Path, input: Request) -> Result<Vec<u8>> {
         .map_err(|_| "plugin workers are busy")?;
     let _slot = Slot;
     let deadline = Instant::now() + DEADLINE;
+    // A relative file write belongs to this plugin, never beside sessions.db.
+    let root = home().join("plugin-data");
+    let cwd = root.join(path.file_name().unwrap());
+    for dir in [&root, &cwd] {
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o7777 != 0o700
+        {
+            return Err("expected a private plugin data directory".into());
+        }
+    }
     let (mut host, guest) = UnixStream::pair()?;
     let mut process = Process(Some(
         Command::new(path)
-            .current_dir(home())
+            .current_dir(&cwd)
+            .env("PWD", &cwd)
             .env_remove("PLYWAKE_AGENT")
+            .env_remove("PLYWAKE_JOB")
+            .env_remove("PLYWAKE_DISPLAY_FILE")
             .process_group(0)
             .stdin(OwnedFd::from(guest.try_clone()?))
             .stdout(OwnedFd::from(guest))

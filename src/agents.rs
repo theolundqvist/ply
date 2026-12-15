@@ -305,7 +305,7 @@ pub fn create(
     c.execute("INSERT INTO agents(id,title,title_source,cwd,model,effort,parent,creator,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",params![key,if title.is_none(){label.to_uppercase()}else{label.into()},if title.is_none(){"auto"}else{"manual"},cwd,model,effort,creator.filter(|_|!detached),creator,t,t])?;
     Ok(key)
 }
-fn alive(c: &Connection, agent: &str) -> Result<()> {
+pub(crate) fn alive(c: &Connection, agent: &str) -> Result<()> {
     if !c.query_row(
         "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND state NOT IN ('killing','killed'))",
         [agent],
@@ -423,7 +423,7 @@ pub fn finish_kill(c: &Connection, target: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn enqueue_placement(c: &Connection, data: Value) -> Result<i64> {
+pub(crate) fn enqueue_placement(c: &Connection, data: Value) -> Result<i64> {
     c.execute("INSERT INTO placements(data) VALUES(?)", [data.to_string()])?;
     Ok(c.last_insert_rowid())
 }
@@ -444,6 +444,23 @@ fn place(
     Ok(json!({"queued":queued,"agents":ids,"tab":tab,"direction":direction,"layout":layout}))
 }
 
+pub(crate) fn receipt(c: &Connection, key: &str, signature: &str) -> Result<Option<Value>> {
+    if let Some((matches, response)) = c
+        .query_row(
+            "SELECT request=?, response FROM receipts WHERE key=?",
+            (signature, key),
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        if !matches {
+            return Err("request key conflict".into());
+        }
+        return Ok(Some(serde_json::from_str(&response)?));
+    }
+    Ok(None)
+}
+
 pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Result<Value> {
     let c = &*connection;
     let op = req["op"].as_str().ok_or("missing operation")?;
@@ -460,12 +477,10 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     if directions.next().is_some() {
         return Err("choose one split direction".into());
     }
-    if (direction.is_some() || a.has("from") || a.has("pane"))
-        && !matches!(op, "spawn" | "pane" | "plugin")
-    {
-        return Err("pane placement requires agent spawn, agent pane or agent plugin".into());
+    if (direction.is_some() || a.has("from") || a.has("pane")) && !matches!(op, "spawn" | "pane") {
+        return Err("pane placement requires agent spawn or agent pane".into());
     }
-    if op != "plugin" && a.has("from") && direction.is_none() {
+    if a.has("from") && direction.is_none() {
         return Err("--from requires --right or --down".into());
     }
     let cwd = a.get("cwd").or(req["cwd"].as_str()).unwrap_or(".");
@@ -518,32 +533,14 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let key = a.get("key").or(req["key"].as_str());
     let stored = matches!(
         op,
-        "send"
-            | "spawn"
-            | "pane"
-            | "tab"
-            | "dashboard"
-            | "plugin"
-            | "fork"
-            | "schedule"
-            | "compact"
+        "send" | "spawn" | "pane" | "tab" | "dashboard" | "fork" | "schedule" | "compact"
     );
     let mut signature = String::new();
     if stored {
         let key = key.ok_or("mutation requires a stable key")?;
         signature = json!([op, caller, raw, cwd, req["attachments"]]).to_string();
-        if let Some((matches, response)) = c
-            .query_row(
-                "SELECT request=?, response FROM receipts WHERE key=?",
-                (&signature, key),
-                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?
-        {
-            if !matches {
-                return Err("request key conflict".into());
-            }
-            return Ok(serde_json::from_str(&response)?);
+        if let Some(response) = receipt(c, key, &signature)? {
+            return Ok(response);
         }
     }
     if let Some(owner) = caller {
@@ -563,24 +560,6 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let mut interrupt = None;
     let result = match op {
         "models" => models(c, &a)?,
-        "plugin" => {
-            if a.words.len() != 1
-                || a.flags.keys().any(|k| {
-                    !matches!(
-                        k.as_str(),
-                        "key" | "from" | "left" | "right" | "up" | "down"
-                    )
-                })
-            {
-                return Err("expected agent plugin NAME [--right|--down] [--from ID]".into());
-            }
-            let name = a.first()?;
-            crate::plugins::resolve(name)?;
-            let direction = direction.unwrap_or("right");
-            let data = json!({"caller":anchor,"cwd":cwd,"plugin":name,"direction":direction});
-            let queued = enqueue_placement(c, data)?;
-            json!({"queued":queued,"plugin":name,"direction":direction})
-        }
         "dashboard" => {
             if a.words.len() != 1 || a.flags.keys().any(|k| k != "key") {
                 return Err("expected agent dashboard /absolute/path.json".into());

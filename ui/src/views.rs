@@ -1,0 +1,137 @@
+//! Non-chat views. The workspace owns placement and focus; each view owns
+//! its rendering, updates, and persistence format.
+use super::*;
+use serde_json::value::RawValue;
+
+#[cfg(feature = "plugins")]
+mod plugin;
+
+pub(super) enum View {
+    Dashboard(dashboard::Dashboard),
+    #[cfg(feature = "plugins")]
+    Plugin(plugin::Plugin),
+    // Never let an unavailable extension turn into a chat, prevent restore,
+    // or lose its data when the rest of the workspace is saved.
+    Unavailable(Box<RawValue>),
+}
+
+pub(super) fn capabilities(mut req: Value) -> Value {
+    req["dashboard_version"] = 1.into();
+    #[cfg(feature = "plugins")]
+    {
+        req["plugin_version"] = plywake_plugin::VERSION.into();
+    }
+    req
+}
+
+impl View {
+    pub fn from_saved(raw: Box<RawValue>) -> Self {
+        #[cfg(feature = "plugins")]
+        if let Some(plugin) = plugin::Plugin::restore(raw.get()) {
+            return Self::Plugin(plugin);
+        }
+        Self::Unavailable(raw)
+    }
+
+    pub fn saved(&self) -> Option<Box<RawValue>> {
+        match self {
+            Self::Dashboard(_) => None,
+            #[cfg(feature = "plugins")]
+            Self::Plugin(plugin) => Some(serde_json::value::to_raw_value(&plugin.source).unwrap()),
+            Self::Unavailable(raw) => Some(raw.clone()),
+        }
+    }
+
+    pub fn dashboard_path(&self) -> Option<&str> {
+        match self {
+            Self::Dashboard(d) => Some(&d.path),
+            _ => None,
+        }
+    }
+
+    pub fn details(&self) -> Div {
+        let label: String = match self {
+            Self::Dashboard(d) => return d.details(),
+            #[cfg(feature = "plugins")]
+            Self::Plugin(p) => p.source.name.clone(),
+            Self::Unavailable(_) => "Unavailable".into(),
+        };
+        div().min_w_0().truncate().text_color(rgb(DIM)).child(label)
+    }
+
+    pub fn draw(&self, id: usize, _online: bool, cx: &mut Context<Preview>) -> Div {
+        match self {
+            Self::Dashboard(d) => d.draw(id, cx),
+            #[cfg(feature = "plugins")]
+            Self::Plugin(p) => p.draw(id, _online, cx),
+            Self::Unavailable(_) => div()
+                .p(unit(10.))
+                .text_color(rgb(DIM))
+                .child("Plugin disabled or saved state invalid"),
+        }
+    }
+
+    pub fn refresh(
+        &mut self,
+        id: usize,
+        tx: &std::sync::mpsc::Sender<remote::Request>,
+        _cx: &mut Context<Preview>,
+    ) {
+        match self {
+            Self::Dashboard(d) => d.request(id, tx),
+            #[cfg(feature = "plugins")]
+            Self::Plugin(p) => p.refresh(id, _cx),
+            Self::Unavailable(_) => {}
+        }
+    }
+}
+
+impl Pane {
+    pub(super) fn open_view(&mut self, view: View) {
+        self.title = match view {
+            View::Dashboard(_) => "Dashboard",
+            _ => "Plugin",
+        }
+        .into();
+        self.view = Some(view);
+    }
+
+    pub(super) fn dashboard_path(&self) -> Option<&str> {
+        self.view.as_ref()?.dashboard_path()
+    }
+
+    pub(super) fn dashboard_mut(&mut self) -> Option<&mut dashboard::Dashboard> {
+        match self.view.as_mut()? {
+            View::Dashboard(d) => Some(d),
+            _ => None,
+        }
+    }
+}
+
+impl Preview {
+    pub(super) fn place_view(&mut self, data: &Value, cx: &mut App) -> Option<usize> {
+        let view = if let Some(path) = data["dashboard"].as_str() {
+            if let Some((&id, _)) = self
+                .panes
+                .iter()
+                .find(|(_, p)| p.dashboard_path() == Some(path))
+            {
+                return Some(id);
+            }
+            View::Dashboard(dashboard::Dashboard::new(path.into()))
+        } else {
+            #[cfg(feature = "plugins")]
+            {
+                View::Plugin(plugin::Plugin::new(plugin::Source {
+                    name: data["plugin"].as_str()?.into(),
+                    state: Value::Null,
+                }))
+            }
+            #[cfg(not(feature = "plugins"))]
+            return None;
+        };
+        let id = self.new_pane(cx);
+        self.panes.get_mut(&id).unwrap().open_view(view);
+        Some(id)
+    }
+}

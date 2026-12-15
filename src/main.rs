@@ -9,6 +9,7 @@ mod import;
 mod jobs;
 mod media;
 mod panes;
+#[cfg(feature = "plugins")]
 mod plugins;
 mod provider;
 mod quota;
@@ -371,7 +372,7 @@ fn run() -> Result<Value> {
             Some(
                 "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
                 | "split-window" | "new-window" | "join-pane" | "break-pane",
-            ) => Ok(panes::HELP.into()),
+            ) => Ok(panes::help().into()),
             _ => Ok(commands::help()),
         },
         "commands" => Ok(commands::list(rest)),
@@ -421,6 +422,8 @@ fn run() -> Result<Value> {
         "rpc" => rpc(&serde_json::from_str(
             rest.first().ok_or("expected JSON request")?,
         )?),
+        #[cfg(not(feature = "plugins"))]
+        "plugin" | "plugin-render" => Err("plugin support is disabled".into()),
         "states" => states::run(rest),
         "job" => jobs::cli(rest),
         "context" => runtime::context(rest),

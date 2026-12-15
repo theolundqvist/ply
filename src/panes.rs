@@ -1,11 +1,10 @@
 //! Translate tmux's window/pane commands into the same queued requests as tab and pane.
-use crate::Result;
+use crate::{Connection, OptionalExtension, Result, Value, agents};
 
-pub const HELP: &str = r#"Desktop (tmux-style, use agent IDs as pane targets; self = caller):
+const HELP: &str = r#"Desktop (tmux-style, use agent IDs as pane targets; self = caller):
 agent break-pane [-n NAME] [-s ID]  Move one agent into a new tab
 agent join-pane [-h|-v] [-b] [-s ID] [-t ID]  Move source beside target (-h right, -v below, -b before)
 agent new-window [-n NAME] [ID] | agent split-window [-h|-v] [-b] [-t ID] [ID]  Omit ID for blank
-agent plugin NAME [--right|--down] [--from ID] | agent split-window [-h|-v] [-b] [-t ID] --plugin NAME
 agent tab [--title TITLE] [ID...] | agent pane ID...  Tile selected agents in a new or current tab
 agent spawn -m MODEL -e EFFORT [--pane | --right | --down] [--from ID] PROMPT
 
@@ -18,6 +17,15 @@ Examples (replace A, B and C with agent IDs):
   agent join-pane -bh -s B -t A    Move B to the left of A
   agent join-pane -v -s C -t B     Move C below B
   agent tab self A B               Tile your chat with A and B in a new tab"#;
+
+pub fn help() -> String {
+    #[cfg(feature = "plugins")]
+    return format!(
+        "{HELP}\nagent plugin NAME [--right|--down] [--from ID] | agent split-window [-h|-v] [-b] [-t ID] --plugin NAME"
+    );
+    #[cfg(not(feature = "plugins"))]
+    HELP.into()
+}
 
 pub fn normalize(args: &mut Vec<String>) -> Result<()> {
     let Some((command, rest)) = args.split_first() else {
@@ -41,6 +49,7 @@ pub fn normalize(args: &mut Vec<String>) -> Result<()> {
                 .next()
                 .ok_or_else(|| format!("missing value for {arg}"))?;
             let flag = match arg.as_str() {
+                #[cfg(feature = "plugins")]
                 "--plugin" if !window && !existing && source.is_none() => {
                     out[0] = "plugin".into();
                     source = Some(value);
@@ -88,4 +97,74 @@ pub fn normalize(args: &mut Vec<String>) -> Result<()> {
     }
     *args = out;
     Ok(())
+}
+
+// A v1 desktop advertises its capabilities on polls. Newer clients also
+// include them on saves, which may use a fresh bridge after reconnecting.
+#[derive(Default)]
+pub(crate) struct Capabilities {
+    dashboards: bool,
+    plugins: bool,
+}
+
+impl Capabilities {
+    pub fn from_request(req: &Value) -> Self {
+        Self {
+            dashboards: req["dashboard_version"] == 1,
+            plugins: cfg!(feature = "plugins") && req["plugin_version"] == 1,
+        }
+    }
+
+    pub fn pending(&self, db: &Connection, after: i64) -> Result<Value> {
+        // Filter before LIMIT: even a full page of unsupported plugins must
+        // not block a normal split, tab, or dashboard.
+        let mut pending = agents::rows(
+            db,
+            "SELECT seq,data FROM placements WHERE seq>? AND (? OR json_type(data,'$.plugin') IS NULL) ORDER BY seq LIMIT 64",
+            (after, self.plugins),
+        )?;
+        if !self.dashboards
+            && let Some(items) = pending.as_array_mut()
+            && let Some(i) = items
+                .iter()
+                .position(|p| p["data"]["dashboard"].is_string())
+        {
+            items.truncate(i);
+        }
+        Ok(pending)
+    }
+
+    pub fn acknowledge(&self, tx: &rusqlite::Transaction<'_>, req: &Value, seq: i64) -> Result<()> {
+        let plugins = if req.get("plugin_version").is_some() {
+            Self::from_request(req).plugins
+        } else {
+            self.plugins
+        };
+        if !plugins {
+            // Legacy acknowledgements are cumulative. If one crosses a skipped
+            // open, move all pending plugins past the saved cursor atomically,
+            // keeping their order even across interleaved tabs or page breaks.
+            let last: Option<i64> = tx
+                .query_row(
+                    "SELECT max(seq) FROM placements WHERE json_type(data,'$.plugin')='text'
+                 HAVING min(seq)<=?",
+                    [seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(last) = last {
+                tx.execute(
+                    "INSERT INTO placements(data) SELECT data FROM placements
+                    WHERE json_type(data,'$.plugin')='text' ORDER BY seq",
+                    [],
+                )?;
+                tx.execute(
+                    "DELETE FROM placements WHERE seq<=? AND json_type(data,'$.plugin')='text'",
+                    [last],
+                )?;
+            }
+        }
+        tx.execute("DELETE FROM placements WHERE seq<=?", [seq])?;
+        Ok(())
+    }
 }

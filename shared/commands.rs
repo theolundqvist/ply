@@ -253,8 +253,8 @@ pub struct HostCommand {
     pub usage: &'static str,
 }
 macro_rules! host {
-    ($($name:literal => $usage:literal),* $(,)?) => {
-        pub static HOST: &[HostCommand] = &[$(HostCommand { name: $name, usage: $usage }),*];
+    ($($(#[$attr:meta])* $name:literal => $usage:literal),* $(,)?) => {
+        pub static HOST: &[HostCommand] = &[$($(#[$attr])* HostCommand { name: $name, usage: $usage }),*];
     };
 }
 // Executed by the same CLI binary whether launched from a terminal or the palette.
@@ -263,9 +263,13 @@ host! {
     "agent commands" => "[QUERY]  Search all desktop and CLI commands",
     "agent command" => "[--agent ID] NAME  Run a desktop command on a connected desktop",
     "agent spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]",
+    #[cfg(feature = "plugins")]
     "agent plugin" => "NAME [--right|--down] [--from ID]",
     "agent dashboard" => "/absolute/path.json",
     "agent new-window" => "[-n NAME] [ID]",
+    #[cfg(not(feature = "plugins"))]
+    "agent split-window" => "[-h|-v] [-b] [-t ID] [ID]",
+    #[cfg(feature = "plugins")]
     "agent split-window" => "[-h|-v] [-b] [-t ID] [ID|--plugin NAME]",
     "agent join-pane" => "[-h|-v] [-b] [-s ID] [-t ID]",
     "agent break-pane" => "[-n NAME] [-s ID]",

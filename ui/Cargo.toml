@@ -6,12 +6,16 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["plugins"]
+plugins = ["dep:plywake-plugin"]
+
 [dependencies]
-plywake-plugin = { path = "../plugin-sdk" }
+plywake-plugin = { path = "../plugin-sdk", optional = true }
 gpui = { version = "0.3", default-features = false }
 gpui_platform = { version = "0.3", default-features = false, features = ["x11", "runtime_shaders", "font-kit"] }
 async-channel = "2"
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 shlex = "2"
 url = "2"
 serde = { version = "1", features = ["derive"] }

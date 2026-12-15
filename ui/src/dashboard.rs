@@ -209,7 +209,9 @@ impl Dashboard {
             list(
                 self.list.clone(),
                 cx.processor(move |view, index: usize, _, cx| {
-                    let dashboard = view.panes[&id].dashboard.as_ref().unwrap();
+                    let Some(views::View::Dashboard(dashboard)) = &view.panes[&id].view else {
+                        return div().into_any_element();
+                    };
                     let (i, row) = dashboard.entries[index];
                     let group = &dashboard.document.as_ref().unwrap().groups[i];
                     if let Some(j) = row {
@@ -253,8 +255,10 @@ impl Dashboard {
                         item = item.child(summary(&group.summary).ml(unit(17.)));
                     }
                     item.on_click(cx.listener(move |view, _, _, cx| {
-                        let dashboard =
-                            view.panes.get_mut(&id).unwrap().dashboard.as_mut().unwrap();
+                        let Some(dashboard) = view.panes.get_mut(&id).and_then(Pane::dashboard_mut)
+                        else {
+                            return;
+                        };
                         dashboard.collapsed.insert(name.clone(), !collapsed);
                         dashboard.layout();
                         cx.notify();

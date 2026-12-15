@@ -1541,6 +1541,7 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     }
 }
 
+#[cfg(feature = "plugins")]
 #[test]
 fn plugin_placements_require_installation_and_a_capable_desktop() {
     let host = Host::new("plugin-placement");
@@ -1568,11 +1569,13 @@ fn plugin_placements_require_installation_and_a_capable_desktop() {
         &["split-window", "-bv", "-t", &target, "--plugin", "demo"],
         Some(&parent),
     );
-    host.call(&["tab"], Some(&parent));
+    let tab = host.call(&["tab"], Some(&parent));
     let poll = |version| {
         host.request(&json!({"op":"desktop","opened":{},"placement_after":0,"dashboard_version":1,"plugin_version":version}))["ok"]["placements"].take()
     };
-    assert_eq!(poll(0), json!([]));
+    let legacy = poll(0);
+    assert_eq!(legacy.as_array().unwrap().len(), 1);
+    assert_eq!(legacy[0]["seq"], tab["queued"]);
     let items = poll(1);
     assert_eq!(items.as_array().unwrap().len(), 3);
     assert_eq!(items[0]["data"]["plugin"], "demo");
@@ -1580,8 +1583,31 @@ fn plugin_placements_require_installation_and_a_capable_desktop() {
     assert_eq!(items[0]["data"]["caller"], parent);
     assert_eq!(items[1]["data"]["caller"], target);
     assert_eq!(items[1]["data"]["direction"], "up");
+    // Legacy workspace saves must not discard the skipped opens. After an
+    // upgrade, a new bridge can acknowledge just the re-delivered plugins.
+    host.call(&["plugin", "demo", "--down"], Some(&parent));
+    let cursor = &tab["queued"];
+    host.request(&json!({"op":"workspace","state":"{}","placement_ack":cursor}));
+    assert_eq!(poll(0), json!([]));
+    let next = host
+        .request(&json!({"op":"desktop","opened":{},"placement_after":cursor,"plugin_version":1}))
+        ["ok"]["placements"]
+        .take();
+    assert_eq!(next.as_array().unwrap().len(), 3);
+    assert_eq!(next[2]["data"]["direction"], "down");
+    for i in 0..2 {
+        assert_eq!(next[i]["data"], items[i]["data"]);
+    }
+    host.request(
+        &json!({"op":"workspace","state":"{}","placement_ack":next[2]["seq"],"plugin_version":1}),
+    );
+    assert_eq!(poll(1), json!([]));
+    fs::remove_file(path).unwrap();
+    assert_eq!(host.call(&args, Some(&parent)), receipt);
+    assert_eq!(poll(1), json!([]));
 }
 
+#[cfg(feature = "plugins")]
 #[test]
 fn plugin_renders_with_cli_and_round_trips_only_explicit_state() {
     let host = Host::new("plugin-render");
@@ -1611,8 +1637,10 @@ printf '{"version":1,"title":"Count","root":{"kind":"text","text":"%s","action":
     let agent = host.root();
     let first = host.request(&query);
     assert_eq!(first["ok"]["view"]["state"], 0, "{first}");
+    assert!(host.dir.join("plugin-data/counter/request").exists());
+    assert!(!host.dir.join("request").exists());
     assert!(
-        fs::read_to_string(host.dir.join("sessions"))
+        fs::read_to_string(host.dir.join("plugin-data/counter/sessions"))
             .unwrap()
             .contains(&agent)
     );
@@ -1647,4 +1675,81 @@ printf '{"version":1,"title":"Count","root":{"kind":"text","text":"%s","action":
         );
     }
     assert_eq!(host.call(&["show", &agent], None)["state"], "idle");
+}
+
+#[test]
+fn a_full_page_of_unsupported_plugins_does_not_hide_ordinary_placements() {
+    let host = Host::new("plugin-backlog");
+    let db = host.db();
+    db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<64) INSERT INTO placements(data) SELECT json_object('plugin','demo') FROM n", []).unwrap();
+    let pane = host.call(&["split-window"], None);
+    let poll = host.request(&json!({"op":"desktop","opened":{},"placement_after":0}));
+    let placements = &poll["ok"]["placements"];
+    assert_eq!(placements.as_array().unwrap().len(), 1);
+    assert_eq!(placements[0]["seq"], pane["queued"]);
+}
+
+#[cfg(not(feature = "plugins"))]
+#[test]
+fn core_build_cannot_open_or_run_installed_plugins() {
+    let host = Host::new("plugins-off");
+    let dir = host.dir.join("plugins");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("demo");
+    fs::write(&path, "#!/bin/sh\ntouch \"$PLYWAKE_HOME/ran\"\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        !host
+            .call(&["help"], None)
+            .as_str()
+            .unwrap()
+            .contains("plugin")
+    );
+    for args in [
+        &["plugin", "demo"][..],
+        &["split-window", "--plugin", "demo"],
+    ] {
+        assert!(!host.cmd().args(args).output().unwrap().status.success());
+    }
+    let reply = host.request(&json!({"op":"plugin-render","plugin":"demo"}));
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown operation")
+    );
+    assert!(!host.dir.join("ran").exists());
+    assert!(!host.dir.join("plugin-data").exists());
+}
+
+#[cfg(feature = "plugins")]
+#[test]
+fn blocked_plugin_does_not_hold_up_chat_or_workspace_writes() {
+    let host = Host::new("plugin-blocked");
+    let dir = host.dir.join("plugins");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("slow");
+    fs::write(
+        &path,
+        r#"#!/bin/sh
+cat >/dev/null
+touch ready
+while ! test -f release; do sleep .02; done
+echo '{"error":"local failure"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    std::thread::scope(|scope| {
+        let render = scope.spawn(|| host.request(&json!({"op":"plugin-render","plugin":"slow"})));
+        host.wait_for_file("plugin-data/slow/ready");
+        let agent = host.root();
+        assert_eq!(host.call(&["show", &agent], None)["state"], "idle");
+        let save = host.request(&json!({"op":"workspace", "state":"{}"}));
+        assert_eq!(save["ok"], true);
+        fs::write(host.dir.join("plugin-data/slow/release"), "").unwrap();
+        assert_eq!(render.join().unwrap()["error"], "local failure");
+    });
 }

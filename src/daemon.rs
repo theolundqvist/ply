@@ -308,7 +308,7 @@ pub fn reply(result: Result<Value>) -> Value {
     };
     Value::Object(map)
 }
-fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Result<Value> {
+fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Result<Value> {
     let args: Vec<String> = if q["args"].is_null() {
         vec![]
     } else {
@@ -337,7 +337,7 @@ fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Resu
                 tx.execute("INSERT INTO workspace VALUES(1,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state",[text])?;
                 // A crash before saving must replay the requests on the next desktop.
                 if let Some(seq) = q["placement_ack"].as_i64() {
-                    tx.execute("DELETE FROM placements WHERE seq<=?", [seq])?;
+                    client.panes.acknowledge(&tx, &q, seq)?;
                 }
                 tx.commit()?;
                 return Ok(Value::Bool(true));
@@ -350,12 +350,15 @@ fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Resu
                 .into(),
             )
         }
+        #[cfg(feature = "plugins")]
+        Some("plugin") => crate::plugins::place(c, &q, &args),
+        #[cfg(feature = "plugins")]
         Some("plugin-render") => crate::plugins::render(q),
         Some("dashboard-read") => desktop::dashboard::read(&q),
         Some("command") => crate::commands::run(c, q["caller"].as_str(), &args),
         Some("command-result") => crate::commands::finish(&q),
         Some("desktop") => {
-            let mut snapshot = desktop::snapshot(c, &q, usage)?;
+            let mut snapshot = desktop::snapshot(c, &q, client)?;
             if q["commands"] == true
                 && let Some(request) = crate::commands::claim()
             {
@@ -441,14 +444,14 @@ fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Resu
 }
 fn connection(s: UnixStream) -> Result<()> {
     let mut c = db()?;
-    let mut usage = desktop::Usage::default();
+    let mut client = desktop::Client::default();
     let mut r = BufReader::new(&s);
     let mut line = String::new();
     let mut out = io::BufWriter::new(&s);
     while r.read_line(&mut line)? != 0 {
         let result = serde_json::from_str(&line)
             .map_err(Into::into)
-            .and_then(|q| request(&mut c, &mut usage, q));
+            .and_then(|q| request(&mut c, &mut client, q));
         serde_json::to_writer(&mut out, &reply(result))?;
         out.write_all(b"\n")?;
         out.flush()?;

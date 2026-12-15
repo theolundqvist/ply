@@ -5,6 +5,18 @@ use std::io;
 
 pub const VERSION: u8 = 1;
 
+pub fn validate_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().enumerate().all(|(i, b)| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && matches!(b, b'-' | b'_'))
+        })
+    {
+        return Err("expected a plugin name, not a path or command".into());
+    }
+    Ok(())
+}
+
 pub fn validate_input(state: &Value, action: Option<&str>) -> Result<(), String> {
     if action.is_some_and(|s| s.is_empty() || s.len() > 1024) {
         return Err("plugin action must be 1–1024 bytes".into());

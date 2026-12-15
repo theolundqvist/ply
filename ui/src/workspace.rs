@@ -113,7 +113,8 @@ struct View {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dashboard: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    plugin: Option<plugin::Source>,
+    // Decode separately: a bad or newer extension must not break the workspace.
+    plugin: Option<Box<serde_json::value::RawValue>>,
     job: Option<String>,
     #[serde(default)]
     owned: bool,
@@ -142,8 +143,8 @@ impl View {
             cwd: tab.cwd.clone(),
             project: tab.project,
             pane_cwd: p.agent_cwd.clone(),
-            dashboard: p.dashboard.as_ref().map(|d| d.path.clone()),
-            plugin: p.plugin.as_ref().map(|p| p.source.clone()),
+            dashboard: p.dashboard_path().map(str::to_owned),
+            plugin: p.view.as_ref().and_then(views::View::saved),
             job: p.term.as_ref().map(|t| t.job.clone()),
             owned: p.term.as_ref().is_some_and(|t| t.owned),
             draft: input.value().into(),
@@ -178,16 +179,18 @@ impl View {
         p.tool_view = self.tool_view;
         p.expanded = self.expanded;
         p.page = self.page;
-        if let Some(source) = self.plugin {
-            p.open_plugin(source);
-        } else if let Some(path) = self.dashboard {
-            p.title = "Dashboard".into();
-            p.dashboard = Some(dashboard::Dashboard::new(path));
+        if let Some(path) = self.dashboard {
+            p.open_view(views::View::Dashboard(dashboard::Dashboard::new(path)));
         } else if let Some(job) = self.job {
             let mut term = terminal::Terminal::new(Some(job));
             term.owned = self.owned;
             p.term = Some(term);
             p.title = "Terminal".into();
+        } else if p.agent.is_empty()
+            && self.draft.is_empty()
+            && let Some(raw) = self.plugin
+        {
+            p.open_view(views::View::from_saved(raw));
         }
         let (selection, reversed) = self.selection;
         if self.draft.get(selection.clone()).is_none() {
@@ -292,9 +295,8 @@ impl Preview {
         let id = tab.focus;
         if let Some((&other, _)) = self.panes.iter().find(|(_, p)| {
             (!pane.agent.is_empty() && p.agent == pane.agent)
-                || p.dashboard
-                    .as_ref()
-                    .is_some_and(|d| Some(&d.path) == pane.dashboard.as_ref())
+                || p.dashboard_path()
+                    .is_some_and(|path| Some(path) == pane.dashboard.as_deref())
                 || p.term
                     .as_ref()
                     .is_some_and(|t| Some(&t.job) == pane.job.as_ref())
@@ -431,30 +433,7 @@ impl Preview {
                     ids.push(id);
                 }
             }
-            if let Some(name) = data["plugin"].as_str() {
-                let id = self.new_pane(cx);
-                self.panes
-                    .get_mut(&id)
-                    .unwrap()
-                    .open_plugin(plugin::Source {
-                        name: name.into(),
-                        state: Value::Null,
-                    });
-                ids.push(id);
-            } else if let Some(path) = data["dashboard"].as_str() {
-                let existing = self.panes.iter().find_map(|(&id, p)| {
-                    p.dashboard
-                        .as_ref()
-                        .is_some_and(|d| d.path == path)
-                        .then_some(id)
-                });
-                let id = existing.unwrap_or_else(|| {
-                    let id = self.new_pane(cx);
-                    let pane = self.panes.get_mut(&id).unwrap();
-                    pane.title = "Dashboard".into();
-                    pane.dashboard = Some(dashboard::Dashboard::new(path.into()));
-                    id
-                });
+            if let Some(id) = self.place_view(data, cx) {
                 ids.push(id);
             } else if live::rows(&data["agents"]).is_empty() {
                 ids.push(self.new_pane(cx));
@@ -570,7 +549,9 @@ impl Preview {
         cx.background_executor()
             .spawn(async move {
                 let q = match files.iter().try_for_each(Attachment::persist) {
-                    Ok(()) => json!({"op":"workspace","state":state,"placement_ack":placement}),
+                    Ok(()) => views::capabilities(
+                        json!({"op":"workspace","state":state,"placement_ack":placement}),
+                    ),
                     Err(e) => json!({"error":e.to_string()}),
                 };
                 let _ = tx.send((SAVE, q));
@@ -908,5 +889,62 @@ mod placement_tests {
         assert!(tabs[1].tree == Layout::grid(&[1, 2, 3, 4], 2));
         tile_agents(&mut tabs, 1, &[1, 2, 3, 4], None, &Value::Null);
         assert!(tabs[1].tree == Layout::grid(&[1, 2, 3, 4], 2));
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::{Layout, Workspace, json, views};
+
+    #[test]
+    fn invalid_plugin_is_local_to_its_pane_and_round_trips_without_decoding() {
+        let chat = json!({
+            "agent":"session", "draft":"keep this", "selection":[{"start":0,"end":0},false],
+            "cwd":"/", "model":"sol", "effort":"high", "files":[], "expanded":[]
+        });
+        let mut pane = chat.clone();
+        pane["agent"] = "".into();
+        pane["draft"] = "".into();
+        pane["plugin"] = "REPLACE".into();
+        let workspace =
+            json!({"tabs":[["Chat",Layout::Pane(1),1,false],["View",Layout::Pane(2),2,false]],
+            "current":0,"panes":{"1":chat,"2":pane}})
+            .to_string();
+        let deep = format!(
+            r#"{{"name":"demo","state":{}0{}}}"#,
+            "[".repeat(150),
+            "]".repeat(150)
+        );
+        for invalid in [r#"{"name":42}"#, r#"{"name":"../bad","state":null}"#, &deep] {
+            let state = workspace.replace("\"REPLACE\"", invalid);
+            let mut snap: Workspace = serde_json::from_str(&state).unwrap();
+            let raw = snap.panes.get_mut(&2).unwrap().plugin.take().unwrap();
+            let view = views::View::from_saved(raw);
+            assert!(matches!(view, views::View::Unavailable(_)));
+            snap.panes.get_mut(&2).unwrap().plugin = view.saved();
+            let saved = serde_json::to_string(&snap).unwrap();
+            let round_trip: Workspace = serde_json::from_str(&saved).unwrap();
+            assert_eq!(round_trip.panes[&1].draft, "keep this");
+            assert_eq!(round_trip.panes[&1].agent, "session");
+            assert!(round_trip.panes[&1].plugin.is_none());
+            assert_eq!(round_trip.panes[&2].plugin.as_ref().unwrap().get(), invalid);
+        }
+    }
+
+    #[test]
+    fn plugin_capability_matches_the_build_and_disabled_panes_keep_their_state() {
+        let raw = r#"{"name":"demo","state":{"item":3}}"#;
+        let view = views::View::from_saved(serde_json::from_str(raw).unwrap());
+        let capabilities = views::capabilities(json!({}));
+        assert_eq!(capabilities["dashboard_version"], 1);
+        assert_eq!(
+            capabilities["plugin_version"] == 1,
+            cfg!(feature = "plugins")
+        );
+        assert_eq!(
+            matches!(view, views::View::Unavailable(_)),
+            !cfg!(feature = "plugins")
+        );
+        assert_eq!(view.saved().unwrap().get(), raw);
     }
 }

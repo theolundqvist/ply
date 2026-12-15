@@ -164,7 +164,7 @@ impl Preview {
             Stop => p.state == "running",
             Resume => matches!(p.state.as_str(), "killed" | "error" | "interrupted"),
             Copy => p.last_reply.is_some(),
-            Send => !p.input.read(cx).value().trim().is_empty(),
+            Send => p.is_chat() && !p.input.read(cx).value().trim().is_empty(),
             Balance | Stack | Columns | Swap(_) | Zoom | Show(Panes) => split,
             Show(MoveTab) => split || self.tabs.len() > 1,
             Show(Resize) => split && !t.zoom,
