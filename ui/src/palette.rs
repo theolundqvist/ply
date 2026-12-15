@@ -161,8 +161,10 @@ impl Preview {
         };
         let input = cx.new(|cx| TextInput::new(initial, cx));
         let mut last_session_query = String::new();
-        let watch = cx.observe(&input, move |v, _, cx| {
-            if let Some(menu) = &mut v.panel {
+        let watch = cx.observe(&input, move |v, field, cx| {
+            if let Some(menu) = &mut v.panel
+                && menu.input == field
+            {
                 // Selection changes also notify observers. Don't discard pages or
                 // repeat a search just because the caret moved.
                 if menu.page == Sessions {
@@ -241,10 +243,13 @@ impl Preview {
             let _ = self.tx.send((live::QUOTA, json!({"op":"quota"})));
         }
         if page == Sessions {
-            let _ = self.tx.send((
-                live::SESSIONS,
-                session_request("", Value::Null, session_parent.as_deref()),
-            ));
+            let request = session_request("", Value::Null, session_parent.as_deref());
+            self.session_results = if self.recent_sessions["parent"] == request["parent"] {
+                self.recent_sessions.clone()
+            } else {
+                Value::Null
+            };
+            let _ = self.tx.send((live::SESSIONS, request));
         }
         if matches!(page, Find | Tools) {
             self.find_page(None, cx);
@@ -1361,7 +1366,7 @@ impl Preview {
                     .text_size(unit(12.))
                     .child(
                         if page == Sessions && self.session_results["partial"] == true {
-                            "Searching…   Background  Esc"
+                            "Run in background  Esc"
                         } else if nested_mcp {
                             "Back  Esc"
                         } else {

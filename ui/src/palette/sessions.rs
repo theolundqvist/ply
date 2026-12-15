@@ -1,7 +1,7 @@
 use super::*;
 
 // Trigram search cannot index shorter strings. Don't queue a scan of every
-// message on the shared bridge while the user is still typing.
+// message while the user is still typing.
 fn query(input: &str) -> String {
     let input = input.trim();
     if !input.is_empty() && input.chars().nth(2).is_none() {
@@ -76,12 +76,17 @@ impl Preview {
         {
             return;
         }
-        if data["after"].is_null() {
-            if data["error"].is_string() {
-                self.session_results["partial"] = false.into();
-                self.session_results["error"] = data["error"].take();
-                return;
+        if data["error"].is_string() {
+            if self.session_results["query"] != q
+                || self.session_results["parent"] != data["parent"]
+            {
+                self.session_results = json!({"query":q,"parent":data["parent"],"rows":[]});
             }
+            self.session_results["partial"] = false.into();
+            self.session_results["error"] = data["error"].take();
+            return;
+        }
+        if data["after"].is_null() {
             // Don't move Enter to a different session as snippets arrive.
             if self.session_results["partial"] == true
                 && let Some(selected) = rows(&self.session_results["rows"]).get(menu.index)
