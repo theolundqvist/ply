@@ -39,35 +39,57 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     let query = req["query"].as_str().unwrap_or("").trim();
     let title = query.strip_prefix("title:").map(str::trim);
     let term = title.unwrap_or(query);
-    let indexed = title.is_none() && term.chars().nth(2).is_some() && !term.contains('\0');
-    let mut sql = String::from(
-        "WITH hits AS (SELECT id, NULL seq FROM agents WHERE (parent IS NULL OR source IS NOT NULL) AND instr(lower(title),lower(?1))>0",
-    );
-    if title.is_none() && !term.is_empty() {
-        sql.push_str(" UNION ALL SELECT e.agent, max(e.seq) FROM events e ");
-        if indexed {
-            sql.push_str("JOIN search ON search.rowid=e.seq WHERE search MATCH ?2");
-        } else {
-            sql.push_str("WHERE instr(lower(e.body),lower(?1))>0");
-        }
-        sql.push_str(" AND ((e.kind='user' AND json_extract(e.data,'$.sender') IS NULL) OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*')) GROUP BY e.agent");
+    // Older clients expect the whole list. New pickers seek by the last visible
+    // sort key so activity above the cursor doesn't shift the next page.
+    let limit = req["limit"].as_i64().map(|n| n.clamp(1, 500));
+    let after = &req["after"];
+    let updated = after["updated"].as_i64().unwrap_or(i64::MAX);
+    let id = after["id"].as_str().unwrap_or("");
+    let fetch = limit.map_or(-1, |n| n + 1);
+    let mut args = rusqlite::named_params! {
+        ":term": term, ":updated": updated, ":id": id, ":limit": fetch,
     }
-    sql.push_str("), matches AS (SELECT id,max(seq) seq FROM hits GROUP BY id)
+    .to_vec();
+    let phrase = format!("\"{}\"", term.replace('"', "\"\""));
+    let mut sql = String::new();
+    if term.is_empty() || title.is_some() {
+        // In particular, opening the picker uses by_parent in activity order,
+        // without grouping the entire directory or reading message bodies.
+        sql.push_str("WITH page AS (SELECT a.*, NULL seq FROM agents a WHERE ");
+        if term.is_empty() {
+            sql.push_str("a.parent IS NULL");
+        } else {
+            sql.push_str("(a.parent IS NULL OR a.source IS NOT NULL) AND instr(lower(a.title),lower(:term))>0");
+        }
+    } else {
+        sql.push_str("WITH hits AS (SELECT id, NULL seq FROM agents WHERE (parent IS NULL OR source IS NOT NULL) AND instr(lower(title),lower(:term))>0
+            UNION ALL SELECT e.agent, max(e.seq) FROM events e ");
+        if term.chars().nth(2).is_some() && !term.contains('\0') {
+            sql.push_str("JOIN search ON search.rowid=e.seq WHERE search MATCH :phrase");
+            args.push((":phrase", &phrase));
+        } else {
+            sql.push_str("WHERE instr(lower(e.body),lower(:term))>0");
+        }
+        sql.push_str(" AND ((e.kind='user' AND json_extract(e.data,'$.sender') IS NULL) OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*')) GROUP BY e.agent),
+            matches AS (SELECT id,max(seq) seq FROM hits GROUP BY id),
+            page AS (SELECT a.*,m.seq FROM matches m JOIN agents a ON a.id=m.id
+            WHERE (a.parent IS NULL OR a.source IS NOT NULL)");
+    }
+    sql.push_str(" AND a.updated<=:updated AND (a.updated<:updated OR a.id>:id)
+        ORDER BY a.updated DESC,a.id LIMIT :limit)
         SELECT a.id,a.title,a.cwd,a.state,a.updated,
             (SELECT count(*) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error')) steps,
-            substr(e.body,max(1,instr(lower(e.body),lower(?1))-44),140) snippet
-        FROM matches m JOIN agents a ON a.id=m.id LEFT JOIN events e ON e.seq=m.seq
-        WHERE a.parent IS NULL OR (a.source IS NOT NULL AND ?1<>'') ORDER BY a.updated DESC,a.id");
-    let result = if indexed {
-        rows(
-            db,
-            &sql,
-            [term, &format!("\"{}\"", term.replace('"', "\"\""))],
-        )?
-    } else {
-        rows(db, &sql, [term])?
-    };
-    Ok(json!({"query":query,"rows":result,"now":crate::now()}))
+            substr(e.body,max(1,instr(lower(e.body),lower(:term))-44),140) snippet
+        FROM page a LEFT JOIN events e ON e.seq=a.seq ORDER BY a.updated DESC,a.id");
+    let mut result = rows(db, &sql, args.as_slice())?;
+    let items = result.as_array_mut().unwrap();
+    let mut next = Value::Null;
+    if limit.is_some_and(|n| items.len() > n as usize) {
+        items.pop();
+        let last = items.last().unwrap();
+        next = json!({"updated":last["updated"],"id":last["id"]});
+    }
+    Ok(json!({"query":query,"rows":result,"now":crate::now(),"after":after,"next":next}))
 }
 
 const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' ELSE kind END kind,body,

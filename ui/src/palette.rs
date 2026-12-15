@@ -6,7 +6,9 @@ mod accounts;
 mod mcp;
 pub(super) mod models;
 pub(super) mod projects;
+mod sessions;
 mod typography;
+pub(crate) use sessions::session_request;
 
 const PR_FILTERS: [&str; 6] = ["All", "Open", "Ready", "Merging", "Merged", "Closed"];
 pub struct Palette {
@@ -15,6 +17,7 @@ pub struct Palette {
     pub input: Entity<TextInput>,
     index: usize,
     scroll: ScrollHandle,
+    session_scroll: UniformListScrollHandle,
     models: Option<models::List>,
     mcp: mcp::Browser,
     pub(super) reading: Option<Box<import::Reading>>,
@@ -108,8 +111,18 @@ impl Preview {
             _ => SharedString::default(),
         };
         let input = cx.new(|cx| TextInput::new(initial, cx));
-        let watch = cx.observe(&input, |v, _, cx| {
+        let mut last_session_query = String::new();
+        let watch = cx.observe(&input, move |v, _, cx| {
             if let Some(menu) = &mut v.panel {
+                // Selection changes also notify observers. Don't discard pages or
+                // repeat a search just because the caret moved.
+                if menu.page == Sessions {
+                    let query = menu.input.read(cx).value().trim();
+                    if query == last_session_query {
+                        return;
+                    }
+                    last_session_query = query.to_owned();
+                }
                 menu.index = 0;
                 if let Some(list) = &mut menu.models {
                     list.ids.clear();
@@ -121,15 +134,15 @@ impl Preview {
                 } else {
                     menu.scroll.scroll_to_item(0);
                     if menu.page == Sessions {
-                        let query = menu.input.read(cx).value().trim().to_owned();
+                        menu.session_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        let request = session_request(menu.input.read(cx).value(), Value::Null);
                         let tx = v.tx.clone();
                         let wait = cx
                             .background_executor()
                             .timer(std::time::Duration::from_millis(100));
                         menu.search = Some(cx.background_executor().spawn(async move {
                             wait.await;
-                            let _ =
-                                tx.send((live::SESSIONS, json!({"op":"sessions","query":query})));
+                            let _ = tx.send((live::SESSIONS, request));
                         }));
                     }
                 }
@@ -142,6 +155,7 @@ impl Preview {
             input,
             index: 0,
             scroll: ScrollHandle::new(),
+            session_scroll: Default::default(),
             models: matches!(page, Model | DefaultModel).then(models::List::default),
             mcp: Default::default(),
             reading: None,
@@ -163,7 +177,9 @@ impl Preview {
             let _ = self.tx.send((live::QUOTA, json!({"op":"quota"})));
         }
         if page == Sessions {
-            let _ = self.tx.send((live::SESSIONS, json!({"op":"sessions"})));
+            let _ = self
+                .tx
+                .send((live::SESSIONS, session_request("", Value::Null)));
         }
         if matches!(page, Find | Tools) {
             self.find_page(None, cx);
@@ -400,37 +416,7 @@ impl Preview {
                     ));
                 }
             }
-            Sessions => {
-                if self.session_results["query"] != input {
-                    return vec![Entry::new("Searching…", "", Pick::Info)];
-                }
-                let now = self.session_results["now"].as_i64().unwrap_or_default();
-                for r in rows(&self.session_results["rows"]) {
-                    let id = s(&r["id"]);
-                    let steps = r["steps"].as_i64().unwrap_or_default();
-                    let elapsed = age(now - r["updated"].as_i64().unwrap_or(now));
-                    let state = match s(&r["state"]) {
-                        "idle" => "",
-                        other => other,
-                    };
-                    let title = s(&r["title"]);
-                    let title = if id == p.agent {
-                        format!("Current  ·  {title}")
-                    } else {
-                        title.to_owned()
-                    };
-                    let unit = if steps == 1 { "step" } else { "steps" };
-                    let hint = format!("{state}  {steps:>5} {unit:<5}  {elapsed:>7}");
-                    out.push(
-                        Entry::new(title, hint, Pick::Session(id.into())).detail(
-                            s(&r["snippet"])
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        ),
-                    );
-                }
-            }
+            Sessions => {}
             Subagents => {
                 for r in rows(&self.sessions) {
                     if r["parent"].is_null() {
@@ -993,7 +979,11 @@ impl Preview {
             "escape" => self.palette_back(cx),
             "up" | "down" | "tab" | "enter" => {
                 let list = self.entries(menu, cx);
-                let len = menu.models.as_ref().map_or(list.len(), |m| m.ids.len());
+                let len = if menu.page == Sessions {
+                    self.session_rows(menu, cx).len()
+                } else {
+                    menu.models.as_ref().map_or(list.len(), |m| m.ids.len())
+                };
                 if len == 0 {
                     return true;
                 }
@@ -1002,6 +992,9 @@ impl Preview {
                     let selected = menu.index.min(len - 1);
                     let pick = match &menu.models {
                         Some(m) => Pick::Choose(m.ids[selected].to_string()),
+                        None if menu.page == Sessions => {
+                            Pick::Session(s(&self.session_results["rows"][selected]["id"]).into())
+                        }
                         None => list.into_iter().nth(selected).unwrap().pick,
                     };
                     self.pick(pick, w, cx);
@@ -1009,6 +1002,9 @@ impl Preview {
                     menu.index = (menu.index + if key == "up" { len - 1 } else { 1 }) % len;
                     if let Some(m) = &menu.models {
                         m.scroll.scroll_to_item(menu.index, ScrollStrategy::Top);
+                    } else if menu.page == Sessions {
+                        menu.session_scroll
+                            .scroll_to_item(menu.index, ScrollStrategy::Top);
                     } else {
                         menu.scroll.scroll_to_item(menu.index);
                     }
@@ -1075,32 +1071,6 @@ impl Preview {
                     }),
             );
         }
-        let needle = (page == Sessions)
-            .then(|| {
-                let q = menu.input.read(cx).value().trim();
-                q.strip_prefix("title:")
-                    .unwrap_or(q)
-                    .trim()
-                    .to_ascii_lowercase()
-            })
-            .filter(|q| !q.is_empty());
-        let text = |value: String| {
-            let Some(query) = &needle else {
-                return StyledText::new(value);
-            };
-            let source = value.to_ascii_lowercase();
-            StyledText::new(value).with_highlights(source.match_indices(query).map(
-                |(i, matched)| {
-                    (
-                        i..i + matched.len(),
-                        HighlightStyle {
-                            color: Some(rgb(ACCENT).into()),
-                            ..Default::default()
-                        },
-                    )
-                },
-            ))
-        };
         for (i, e) in rows.into_iter().enumerate() {
             if tool_detail {
                 list = list.child(mcp::argument(e));
@@ -1117,13 +1087,7 @@ impl Preview {
                 .items_center()
                 .gap(unit(12.))
                 .px(unit(12.))
-                .py(unit(if page == Sessions {
-                    4.
-                } else if shortcut {
-                    6.
-                } else {
-                    9.
-                }))
+                .py(unit(if shortcut { 6. } else { 9. }))
                 .rounded(unit(7.))
                 .when(selected, |d| d.bg(rgb(0x393939)))
                 .when(!matches!(e.pick, Pick::Info), |d| {
@@ -1137,7 +1101,7 @@ impl Preview {
             let mut label = div()
                 .flex_1()
                 .min_w_0()
-                .child(div().truncate().child(text(e.title)));
+                .child(div().truncate().child(e.title));
             if shortcut || !e.detail.is_empty() {
                 if shortcut {
                     let slash = div()
@@ -1151,7 +1115,7 @@ impl Preview {
                             .text_size(unit(13.))
                             .text_color(rgb(0xb4b4b4))
                             .truncate()
-                            .child(text(e.detail)),
+                            .child(e.detail),
                     );
                 }
             }
@@ -1169,9 +1133,6 @@ impl Preview {
                 );
             }
             let hint = div()
-                .when(page == Sessions, |d| {
-                    d.font_family(chat::MONO).whitespace_nowrap()
-                })
                 .text_size(unit(13.))
                 .text_color(rgb(
                     if e.hint == "Selected" || e.hint == "On" || e.hint == "running" {
@@ -1255,7 +1216,7 @@ impl Preview {
                                 } else if page == ProjectIcon {
                                     "Paste an image or type a symbol…"
                                 } else if page == Sessions {
-                                    "Search titles and messages, or title:…"
+                                    "Search titles and messages (3+ chars), or title:…"
                                 } else if menu.models.is_some() {
                                     "Search provider/model/version…"
                                 } else {
@@ -1311,6 +1272,11 @@ impl Preview {
                         .text_color(rgb(DIM))
                         .child("Backspace  Restore default      Esc  Cancel"),
                 )
+                .into_any_element()
+        } else if page == Sessions {
+            div()
+                .child(header)
+                .child(self.session_list(menu, max_h, cx))
                 .into_any_element()
         } else if let Some(models) = &menu.models {
             div()

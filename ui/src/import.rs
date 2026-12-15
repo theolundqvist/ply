@@ -311,7 +311,7 @@ impl Preview {
                 let query = p.input.read(cx).value().trim();
                 let _ = self
                     .tx
-                    .send((live::SESSIONS, json!({"op":"sessions","query":query})));
+                    .send((live::SESSIONS, palette::session_request(query, Value::Null)));
             }
         }
         self.refresh_filter(cx);

@@ -372,11 +372,7 @@ impl Preview {
                     return;
                 }
                 if id == SESSIONS {
-                    if self.panel.as_ref().is_some_and(|p| {
-                        p.page == Page::Sessions && data["query"] == p.input.read(cx).value().trim()
-                    }) {
-                        self.session_results = data.take();
-                    }
+                    self.session_reply(data, cx);
                     return;
                 }
                 if id == JOBS {

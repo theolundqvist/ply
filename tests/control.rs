@@ -1019,3 +1019,36 @@ fi
     );
     assert_eq!(later.lines().count(), 1);
 }
+
+#[test]
+fn sessions_page_by_activity_then_id() {
+    let host = Host::new("session-pages");
+    let db = host.db();
+    db.execute_batch(
+        "INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES
+        ('a','needle','/','','',0,10),('b','needle','/','','',0,10),('c','other','/','','',0,9);
+        INSERT INTO events(agent,kind,body,time) VALUES ('c','user','a needle',0);",
+    )
+    .unwrap();
+    let page = |query: &str, after: Value| {
+        host.request(&json!({"op":"sessions","query":query,"limit":1,"after":after}))["ok"].take()
+    };
+    for query in ["", "title:needle", "needle"] {
+        let first = page(query, Value::Null);
+        assert_eq!(first["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(first["rows"][0]["id"], "a");
+        let second = page(query, first["next"].clone());
+        assert_eq!(second["rows"][0]["id"], "b");
+        if query.starts_with("title:") {
+            assert!(second["next"].is_null());
+        } else {
+            let third = page(query, second["next"].clone());
+            assert_eq!(third["rows"][0]["id"], "c");
+            assert_eq!(third["rows"][0]["steps"], 1);
+            assert!(third["next"].is_null());
+            if !query.is_empty() {
+                assert_eq!(third["rows"][0]["snippet"], "a needle");
+            }
+        }
+    }
+}

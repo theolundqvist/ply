@@ -1,0 +1,193 @@
+use super::*;
+
+// Trigram search cannot index shorter strings. Don't queue a scan of every
+// message on the shared bridge while the user is still typing.
+fn query(input: &str) -> String {
+    let input = input.trim();
+    if !input.is_empty() && input.chars().nth(2).is_none() {
+        format!("title:{input}")
+    } else {
+        input.into()
+    }
+}
+
+pub(crate) fn session_request(input: &str, after: Value) -> Value {
+    json!({"op":"sessions", "query":query(input), "limit":100, "after":after})
+}
+
+impl Preview {
+    pub(crate) fn session_reply(&mut self, data: &mut Value, cx: &App) {
+        let Some(menu) = self.panel.as_ref().filter(|m| m.page == Sessions) else {
+            return;
+        };
+        if data["query"] != query(menu.input.read(cx).value()) {
+            return;
+        }
+        if data["after"].is_null() {
+            self.session_results = data.take();
+        } else if self.session_results["query"] == data["query"]
+            && rows(&self.session_results["rows"])
+                .last()
+                .is_some_and(|last| {
+                    last["id"] == data["after"]["id"] && last["updated"] == data["after"]["updated"]
+                })
+        {
+            self.session_results["rows"]
+                .as_array_mut()
+                .unwrap()
+                .append(data["rows"].as_array_mut().unwrap());
+            self.session_results["next"] = data["next"].take();
+        }
+    }
+
+    pub(super) fn session_rows(&self, menu: &Palette, cx: &App) -> &[Value] {
+        if self.session_results["query"] == query(menu.input.read(cx).value()) {
+            rows(&self.session_results["rows"])
+        } else {
+            &[]
+        }
+    }
+
+    pub(super) fn session_list(&self, menu: &Palette, max_h: f32, cx: &mut Context<Self>) -> Div {
+        let q = query(menu.input.read(cx).value());
+        let count = self.session_rows(menu, cx).len();
+        let body = div().p(unit(6.));
+        if count == 0 {
+            return body.child(div().py(unit(12.)).px(unit(12.)).child(
+                if self.session_results["query"] != q {
+                    "Searching…"
+                } else if q.is_empty() {
+                    "No sessions"
+                } else {
+                    "No matches"
+                },
+            ));
+        }
+        let height = if q.is_empty() || q.starts_with("title:") {
+            30.
+        } else {
+            50.
+        };
+        let needle = q
+            .strip_prefix("title:")
+            .unwrap_or(&q)
+            .trim()
+            .to_ascii_lowercase();
+        let active = menu.index.min(count - 1);
+        body.child(
+            uniform_list(
+                "session-results",
+                count,
+                cx.processor(move |v, range: std::ops::Range<usize>, _, cx| {
+                    // Take the cursor once, even if layout asks for this range repeatedly.
+                    if range.end + 30 >= count && v.session_results["next"].is_object() {
+                        let after = v.session_results["next"].take();
+                        let _ = v.tx.send((live::SESSIONS, session_request(&q, after)));
+                    }
+                    let current = &v.panes[&v.tabs[v.current].focus].agent;
+                    let now = v.session_results["now"].as_i64().unwrap_or_default();
+                    range
+                        .map(|i| {
+                            let r = &v.session_results["rows"][i];
+                            let id = s(&r["id"]).to_owned();
+                            let title = s(&r["title"]);
+                            let title = if &id == current {
+                                format!("Current  ·  {title}")
+                            } else {
+                                title.to_owned()
+                            };
+                            let steps = r["steps"].as_i64().unwrap_or_default();
+                            let elapsed = age(now - r["updated"].as_i64().unwrap_or(now));
+                            let state = match s(&r["state"]) {
+                                "idle" => "",
+                                other => other,
+                            };
+                            let unit_name = if steps == 1 { "step" } else { "steps" };
+                            let hint = format!("{state}  {steps:>5} {unit_name:<5}  {elapsed:>7}");
+                            let mut label = div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().child(highlight(title, &needle)));
+                            if let Some(snippet) = r["snippet"].as_str() {
+                                let detail =
+                                    snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+                                label = label.child(
+                                    div()
+                                        .text_size(unit(13.))
+                                        .text_color(rgb(0xb4b4b4))
+                                        .truncate()
+                                        .child(highlight(detail, &needle)),
+                                );
+                            }
+                            div()
+                                .id(("option", i))
+                                .w_full()
+                                .h(unit(height))
+                                .flex()
+                                .items_center()
+                                .gap(unit(12.))
+                                .px(unit(12.))
+                                .rounded(unit(7.))
+                                .when(i == active, |d| d.bg(rgb(0x393939)))
+                                .hover(|h| h.bg(rgb(0x303030)))
+                                .cursor_pointer()
+                                .child(label)
+                                .child(
+                                    div()
+                                        .font_family(chat::MONO)
+                                        .whitespace_nowrap()
+                                        .text_size(unit(13.))
+                                        .text_color(rgb(0xbebebe))
+                                        .max_w(relative(0.55))
+                                        .truncate()
+                                        .child(hint),
+                                )
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.pick(Pick::Session(id.clone()), w, cx)
+                                }))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&menu.session_scroll)
+            .h(unit(
+                (max_h / self.settings.scale() - 12.).min(height * count as f32),
+            ))
+            .w_full(),
+        )
+    }
+}
+
+fn highlight(value: String, needle: &str) -> StyledText {
+    if needle.is_empty() {
+        return StyledText::new(value);
+    }
+    let source = value.to_ascii_lowercase();
+    StyledText::new(value).with_highlights(source.match_indices(needle).map(|(i, matched)| {
+        (
+            i..i + matched.len(),
+            HighlightStyle {
+                color: Some(rgb(ACCENT).into()),
+                ..Default::default()
+            },
+        )
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{json, query, session_request};
+
+    #[test]
+    fn short_queries_use_titles_and_paging_preserves_the_search() {
+        assert_eq!(query("  "), "");
+        assert_eq!(query(" CI "), "title:CI");
+        assert_eq!(query("åä"), "title:åä");
+        assert_eq!(query("åäö"), "åäö");
+        let cursor = json!({"updated":123,"id":"a"});
+        let page = session_request(&query("CI"), cursor.clone());
+        assert_eq!(page["query"], "title:CI");
+        assert_eq!(page["after"], cursor);
+        assert_eq!(page["limit"], 100);
+    }
+}
