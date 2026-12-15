@@ -5,9 +5,12 @@ mod drag;
 mod palette;
 mod terminal;
 use commands::{Action, Page, Preferences};
+mod artifact;
 mod chat;
 mod live;
 mod remote;
+mod transcript;
+mod workspace;
 use chat::{Block, UI};
 use serde_json::{Value, json};
 mod input;
@@ -17,12 +20,81 @@ use input::TextInput;
 use layout::{Handle, Layout, Rect, neighbor};
 use std::{borrow::Cow, collections::BTreeMap};
 
-const BG: u32 = 0x101215;
+const BG: u32 = 0x1c1c1c;
 const FG: u32 = 0xd9dde1;
 const DIM: u32 = 0x8e99a7;
 const RULE: u32 = 0x394047;
 const CYAN: u32 = 0x75cfdc;
 const ROW: f32 = 21.;
+const BASE_REM: f32 = 16.;
+fn unit(n: f32) -> Rems {
+    rems(n / BASE_REM)
+}
+
+impl TextInput {
+    fn remove_file(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let range = self.files[index].span.clone();
+        self.remove(range, w, cx);
+    }
+    fn with_previews(&self, field: impl IntoElement, cx: &mut Context<Self>) -> Div {
+        let d = div().w_full().min_w_0();
+        if self.files.is_empty() {
+            return d.child(field);
+        }
+        let previews = div()
+            .id("files")
+            .flex()
+            .items_start()
+            .gap(unit(8.))
+            .overflow_x_scroll()
+            .pb(unit(6.))
+            .children(self.files.iter().enumerate().map(|(i, f)| {
+                div()
+                    .id(("preview", i))
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .items_center()
+                    .w(unit(108.))
+                    .p(unit(4.))
+                    .gap(unit(3.))
+                    .rounded(unit(6.))
+                    .bg(rgb(0x252c34))
+                    .child(f.thumbnail())
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_center()
+                            .text_color(rgb(FG))
+                            .text_size(unit(12.))
+                            .line_height(unit(16.))
+                            .child(f.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("remove")
+                            .absolute()
+                            .top(unit(2.))
+                            .right(unit(2.))
+                            .size(unit(17.))
+                            .rounded_full()
+                            .text_center()
+                            .text_size(unit(14.))
+                            .line_height(unit(16.))
+                            .text_color(rgb(FG))
+                            .bg(rgba(0x11161cdd))
+                            .hover(|d| d.bg(rgb(0x485461)))
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(
+                                cx.listener(move |input, _, w, cx| input.remove_file(i, w, cx)),
+                            ),
+                    )
+            }));
+        d.child(previews).child(field)
+    }
+}
 
 struct Pane {
     agent: String,
@@ -30,14 +102,18 @@ struct Pane {
     model: String,
     effort: String,
     state: String,
+    activity: String,
+    smooth: Option<std::time::Instant>,
+    following: bool,
+    expanded: std::collections::BTreeSet<usize>,
+    restore_offset: Option<f32>,
     cursor: i64,
     blocks: Vec<Block>,
-    stream: String,
+    stream: transcript::Stream,
     pending: Option<String>,
     page: Option<usize>,
     input: Entity<TextInput>,
     scroll: ScrollHandle,
-    attachments: Vec<attachments::Attachment>,
     last_reply: Option<String>,
     parent: bool,
     cwd: String,
@@ -57,12 +133,12 @@ impl Pane {
         let ink = if active { CYAN } else { DIM };
         let title = div()
             .flex()
-            .gap(px(12.))
-            .h(px(ROW))
+            .gap(unit(12.))
+            .h(unit(ROW))
             .flex_none()
-            .px(px(9.))
-            .text_size(px(14.))
-            .line_height(px(ROW))
+            .px(unit(9.))
+            .text_size(unit(14.))
+            .line_height(unit(ROW))
             .border_b_1()
             .border_color(rgb(RULE))
             .text_color(rgb(ink))
@@ -75,7 +151,10 @@ impl Pane {
             )
             .child(
                 div()
-                    .flex_none()
+                    .when(self.state != "running" && self.pending.is_none(), |label| {
+                        label.flex_none()
+                    })
+                    .min_w_0()
                     .max_w(relative(0.52))
                     .truncate()
                     .child(self.title.clone()),
@@ -85,35 +164,38 @@ impl Pane {
             .id(("output", id))
             .flex_1()
             .min_h_0()
-            .px(px(14.))
-            .py(px(6.))
+            .px(unit(14.))
+            .py(unit(6.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .on_scroll(cx.listener(move |v, _: &ScrollEvent, _, _| {
+            .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
                 let p = v.panes.get_mut(&id).unwrap();
                 p.interrupt_scroll = false;
+                p.smooth = None;
                 p.page = None;
+                p.following = false;
+                if event.delta.pixel_delta(w.line_height()).y < px(0.) {
+                    cx.on_next_frame(w, move |v, _, _| {
+                        if let Some(p) = v.panes.get_mut(&id) {
+                            p.following = p.scroll.max_offset().y + p.scroll.offset().y <= px(2.);
+                        }
+                    });
+                }
             }))
-            .children(self.blocks.iter().enumerate().map(|(i, block)| {
-                block
-                    .draw(i, id, cx)
-                    .when(self.page == Some(i), |d| d.bg(rgb(0x18232c)))
-            }))
-            .when(!self.stream.is_empty(), |d| {
-                d.child(Block::new("assistant", &self.stream).draw(self.blocks.len(), id, cx))
-            })
+            .children(self.transcript(id, cx))
             .when(self.pending.is_some(), |d| {
                 d.child(div().text_color(rgb(DIM)).child("Sending…"))
             });
         let input = div()
             .flex()
             .flex_none()
-            .px(px(9.))
-            .gap(px(9.))
-            .mx(px(10.))
-            .mb(px(8.))
-            .py(px(6.))
-            .rounded(px(7.))
+            .text_size(unit(16.))
+            .line_height(unit(22.))
+            .px(unit(9.))
+            .mx(unit(10.))
+            .mb(unit(8.))
+            .py(unit(5.))
+            .rounded(unit(7.))
             .bg(rgb(0x1d2127))
             .border_1()
             .border_color(rgb(if active { 0x406474 } else { RULE }))
@@ -160,28 +242,6 @@ impl Pane {
                     .inset_0(),
                 )
             })
-            .when(!self.attachments.is_empty(), |d| {
-                d.child(div().flex().flex_wrap().px(px(10.)).gap(px(5.)).children(
-                    self.attachments.iter().enumerate().map(|(i, f)| {
-                        div()
-                            .id(("attachment", i))
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .bg(rgb(0x24333f))
-                            .text_size(px(13.))
-                            .px(px(8.))
-                            .mb(px(5.))
-                            .child(format!("{}  ×", f.name))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                let p = v.panes.get_mut(&id).unwrap();
-                                if p.pending.is_none() {
-                                    p.attachments.remove(i);
-                                    cx.notify();
-                                }
-                            }))
-                    }),
-                ))
-            })
             .child(input)
     }
 }
@@ -193,6 +253,7 @@ fn at(r: Rect) -> Div {
         .w(px(r.size()[0].max(0.)))
         .h(px(r.size()[1].max(0.)))
 }
+#[derive(Clone, PartialEq)]
 struct Tab {
     title: SharedString,
     tree: Layout,
@@ -211,6 +272,10 @@ impl Tab {
 }
 struct Preview {
     panes: BTreeMap<usize, Pane>,
+    workspace: workspace::Sync,
+    closed: Vec<workspace::Closed>,
+    update_status: Option<SharedString>,
+    running_revision: Option<String>,
     next: usize,
     tabs: Vec<Tab>,
     current: usize,
@@ -229,6 +294,7 @@ struct Preview {
     settings: Preferences,
     jobs: Value,
     pr_states: Value,
+    pr_refresh: Option<std::time::Instant>,
     mcp: Value,
     moving: Option<drag::Moving>,
     error: Option<SharedString>,
@@ -241,6 +307,7 @@ impl Preview {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = remote::start();
         Self::listen(rx, cx);
+        Self::track_quit(window, cx);
         let settings = Preferences::load().expect("Read Plywake settings");
         let primary = Pane::new(&settings, cx);
         let view = Self {
@@ -248,6 +315,10 @@ impl Preview {
             online: false,
             polling: false,
             initial: true,
+            workspace: Default::default(),
+            closed: Vec::new(),
+            update_status: None,
+            running_revision: workspace::installed_revision(),
             refocus_needed: false,
             panel: None,
             error: None,
@@ -259,6 +330,7 @@ impl Preview {
             settings,
             jobs: Value::Null,
             pr_states: Value::Null,
+            pr_refresh: None,
             mcp: Value::Null,
             moving: None,
             next: 1,
@@ -328,7 +400,7 @@ impl Preview {
     fn area(&self, w: &Window) -> Rect {
         let size = w.viewport_size();
         Rect {
-            min: [0., ROW + 5.],
+            min: [0., (ROW + 5.) * self.settings.scale()],
             max: [size.width.into(), size.height.into()],
         }
     }
@@ -341,8 +413,24 @@ impl Preview {
         let terminal = self.panes[&id].term.is_some();
         self.moving = None;
         self.drag = None;
+        if cmd && !m.alt {
+            let zoom = match key {
+                "+" | "=" | "plus" | "add" => Some(ZoomIn),
+                "-" | "_" | "minus" | "subtract" => Some(ZoomOut),
+                "0" => Some(ResetZoom),
+                _ if stroke.key_char.as_deref() == Some("+") => Some(ZoomIn),
+                _ => None,
+            };
+            if let Some(action) = zoom {
+                self.run_action(action, w, cx);
+                return true;
+            }
+        }
         if cmd && key == "q" {
-            cx.quit();
+            self.quit(cx);
+            return true;
+        }
+        if !self.workspace.loaded && self.settings.reopen {
             return true;
         }
         if (m.platform && key == "k" && !m.shift)
@@ -404,6 +492,8 @@ impl Preview {
             New
         } else if cmd && key == "w" {
             Close
+        } else if cmd && key == "z" && !m.shift && !self.closed.is_empty() {
+            UndoClose
         } else if cmd && key == "n" {
             Split(!m.shift)
         } else if (m.control || m.platform && m.shift) && matches!(key, "h" | "j" | "k" | "l") {
@@ -430,6 +520,12 @@ impl Preview {
         {
             Show(Page::Slash)
         } else if key == "enter" && !self.panes[&id].input.read(cx).composing() {
+            if m.shift {
+                self.panes[&id]
+                    .input
+                    .update(cx, |field, cx| field.insert("\n", w, cx));
+                return true;
+            }
             Send
         } else {
             return false;
@@ -444,13 +540,13 @@ impl Preview {
             .left_0()
             .top_0()
             .w_full()
-            .h(px(ROW + 5.))
-            .line_height(px(ROW + 5.))
+            .h(unit(ROW + 5.))
+            .line_height(unit(ROW + 5.))
             .flex()
             .overflow_x_scroll()
             .track_scroll(&self.strip)
             .bg(rgb(0x1d2126))
-            .text_size(px(13.))
+            .text_size(unit(13.))
             .text_color(rgb(DIM));
         for (i, t) in self.tabs.iter().enumerate() {
             let active = i == self.current;
@@ -458,8 +554,8 @@ impl Preview {
                 bar = bar.child(
                     div()
                         .flex_none()
-                        .w(px(180.))
-                        .px(px(6.))
+                        .w(unit(180.))
+                        .px(unit(6.))
                         .text_color(rgb(FG))
                         .child(input.clone()),
                 );
@@ -477,7 +573,7 @@ impl Preview {
                     .flex_none()
                     .h_full()
                     .whitespace_nowrap()
-                    .px(px(8.))
+                    .px(unit(8.))
                     .cursor_pointer()
                     .when(active, |d| {
                         d.text_color(rgb(CYAN)).border_b_1().border_color(rgb(CYAN))
@@ -497,15 +593,17 @@ impl Preview {
         let mut tools = div()
             .flex()
             .flex_none()
-            .px(px(9.))
-            .gap(px(14.))
-            .text_size(px(13.))
+            .px(unit(9.))
+            .gap(unit(14.))
+            .text_size(unit(13.))
             .text_color(rgb(DIM))
             .when(self.leader, |d| d.child("^B"));
         if let Some(error) = &self.error {
             tools = tools.child(div().text_color(rgb(0xff9285)).child(error.clone()));
         } else if !self.online {
             tools = tools.child("Connecting…");
+        } else if let Some(status) = &self.update_status {
+            tools = tools.child(status.clone());
         }
         for page in [Page::Sessions, Page::Subagents, Page::Crons, Page::Commands] {
             let name = if page == Page::Commands {
@@ -534,8 +632,8 @@ impl Preview {
             .top_0()
             .flex()
             .w_full()
-            .h(px(ROW + 5.))
-            .line_height(px(ROW + 5.))
+            .h(unit(ROW + 5.))
+            .line_height(unit(ROW + 5.))
             .bg(rgb(0x1d2126))
             .child(bar.relative().flex_1().min_w_0())
             .child(tools)
@@ -543,6 +641,8 @@ impl Preview {
 }
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(BASE_REM * self.settings.scale()));
+        self.follow_stream(window, cx);
         if std::mem::take(&mut self.refocus_needed) {
             self.refocus(window, cx);
         }
@@ -562,8 +662,8 @@ impl Render for Preview {
             .bg(rgb(BG))
             .text_color(rgb(FG))
             .font_family(UI)
-            .text_size(px(self.settings.font as f32))
-            .line_height(px(self.settings.font as f32 * 1.65))
+            .text_size(unit(self.settings.font as f32))
+            .line_height(unit(self.settings.font as f32 * 1.65))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if this.moving.is_some() {
                     this.move_drag(e, cx);
@@ -592,6 +692,28 @@ impl Render for Preview {
                 }),
             );
         for &(id, r) in &self.rects {
+            let pane = &self.panes[&id];
+            if pane.term.is_none()
+                && pane.smooth.is_none()
+                && pane.restore_offset.is_none()
+                && !pane.blocks.is_empty()
+            {
+                if pane.at_bottom() {
+                    pane.scroll.scroll_to_bottom();
+                } else if (f32::from(pane.scroll.bounds().size.width) - r.size()[0]).abs() > 1. {
+                    let scroll = pane.scroll.clone();
+                    let (i, offset) = scroll.logical_scroll_top();
+                    window.on_next_frame(move |w, _| {
+                        if let Some(bounds) = scroll.bounds_for_item(i) {
+                            scroll.set_offset(point(
+                                px(0.),
+                                scroll.bounds().top() + offset - bounds.top(),
+                            ));
+                            w.refresh();
+                        }
+                    });
+                }
+            }
             if let Some(term) = self.panes.get_mut(&id).unwrap().term.as_mut() {
                 root = root.child(term.render(id, r, id == tab.focus, &self.tx, window, cx));
             } else {
@@ -599,7 +721,7 @@ impl Render for Preview {
                     id,
                     r,
                     id == tab.focus,
-                    self.details(id, r.size()[0], cx),
+                    self.details(id, r.size()[0] / self.settings.scale(), cx),
                     cx,
                 ));
             }
@@ -631,7 +753,7 @@ impl Render for Preview {
                         .bg(rgba(0x64caff30))
                         .border_2()
                         .border_color(rgb(CYAN))
-                        .rounded(px(7.)),
+                        .rounded(unit(7.)),
                 )
             })
             .when_some(self.panel.as_ref(), |d, menu| {
@@ -640,6 +762,9 @@ impl Render for Preview {
     }
 }
 fn main() {
+    let Some(_lock) = workspace::instance().expect("Open workspace lock") else {
+        return;
+    };
     gpui_platform::application().run(move |cx| {
         cx.text_system()
             .add_fonts(vec![Cow::Borrowed(

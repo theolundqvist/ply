@@ -1,4 +1,4 @@
-use super::{CYAN, DIM, FG, Preview, RULE, cockpit::normalize};
+use super::{CYAN, DIM, FG, Preview, RULE, cockpit::normalize, unit};
 use gpui::{prelude::*, *};
 use markdown::{
     ParseOptions,
@@ -24,7 +24,7 @@ type Links = Vec<(Range<usize>, String)>;
 
 fn bare_prs(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
     text.match_indices("://").filter_map(move |(colon, _)| {
-        let scheme = ["prcockpit", "https", "http"]
+        let scheme = ["prcockpit", "https", "http", "pr"]
             .into_iter()
             .find(|s| text[..colon].ends_with(s))?;
         let start = colon - scheme.len();
@@ -197,7 +197,7 @@ impl<'a> Markdown<'a> {
             _ => None,
         };
         let target = url.filter(|url| {
-            ["https://", "http://", "prcockpit://"]
+            ["https://", "http://", "prcockpit://", "pr://"]
                 .iter()
                 .any(|prefix| url.starts_with(prefix))
         });
@@ -394,11 +394,11 @@ impl Table {
                         .flex()
                         .flex_shrink_0()
                         .min_w_0()
-                        .w(px(col.width))
+                        .w(unit(col.width))
                         .flex_grow(col.width)
-                        .gap(px(6.))
-                        .px(px(10.))
-                        .py(px(6.))
+                        .gap(unit(6.))
+                        .px(unit(10.))
+                        .py(unit(6.))
                         .when(i != 0, |d| d.border_l_1().border_color(rgb(0x2a333c)))
                         .when(col.align == TextAlign::Center, |d| d.justify_center())
                         .when(col.align == TextAlign::Right, |d| d.justify_end());
@@ -412,7 +412,7 @@ impl Table {
                     let direction = self.sort.filter(|&(c, _)| c == i).map(|(_, desc)| desc);
                     let arrow = div()
                         .flex_none()
-                        .text_size(px(14.))
+                        .text_size(unit(14.))
                         .text_color(rgb(if direction.is_some() { CYAN } else { DIM }))
                         .child(match direction {
                             Some(false) => "↑",
@@ -445,7 +445,7 @@ impl Table {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .rounded(px(7.))
+            .rounded(unit(7.))
             .border_1()
             .border_color(rgb(RULE))
             .on_scroll(|event, _, cx| {
@@ -463,10 +463,10 @@ impl Table {
                     .child(
                         div()
                             .w_full()
-                            .min_w(px(width))
+                            .min_w(unit(width))
                             .whitespace_normal()
-                            .text_size(px(16.))
-                            .line_height(px(23.))
+                            .text_size(unit(16.))
+                            .line_height(unit(23.))
                             .children(rows),
                     ),
             )
@@ -477,21 +477,19 @@ impl Table {
 enum ToolKind {
     Shell,
     Call,
-    Output,
-    Result,
 }
 struct Tool {
     kind: ToolKind,
+    id: Option<String>,
+    index: Option<u64>,
     body: String,
+    command_len: usize,
     preview: SharedString,
     breaks: usize,
     detail: Option<OnceCell<Rich>>,
 }
 impl Tool {
     fn preview(kind: ToolKind, body: &str) -> SharedString {
-        if matches!(kind, ToolKind::Output | ToolKind::Result) {
-            return SharedString::default();
-        }
         fn first_line(text: &str) -> &str {
             let line = text.trim_start();
             let limit = line.char_indices().nth(120).map_or(line.len(), |(i, _)| i);
@@ -527,40 +525,42 @@ impl Tool {
         let label = match self.kind {
             ToolKind::Shell => "Shell",
             ToolKind::Call => "Tool",
-            ToolKind::Output => "Output",
-            ToolKind::Result => "Result",
         };
+        let open = self.detail.is_some();
         let header = div()
             .id("disclosure")
             .flex()
             .w_full()
             .items_center()
-            .gap(px(8.))
-            .px(px(6.))
-            .py(px(2.))
-            .rounded(px(5.))
+            .gap(unit(8.))
+            .px(unit(6.))
+            .py(unit(2.))
+            .rounded(unit(5.))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(0x202931)))
             .on_click(cx.listener(move |v, _, _, cx| {
-                v.panes.get_mut(&pane).unwrap().blocks[index].toggle();
+                let p = v.panes.get_mut(&pane).unwrap();
+                p.smooth = None;
+                p.page = (!open).then_some(index);
+                if open {
+                    p.blocks[index].collapse();
+                } else {
+                    p.inspect(index);
+                }
                 cx.notify();
             }))
             .child(
                 div()
                     .flex_none()
-                    .w(px(10.))
+                    .w(unit(10.))
                     .text_color(rgb(DIM))
-                    .child(if self.detail.is_some() { "▾" } else { "▸" }),
+                    .child(if open { "▾" } else { "▸" }),
             )
             .child(
                 div()
                     .flex_none()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if self.detail.is_some() {
-                        CYAN
-                    } else {
-                        0xa2b4c5
-                    }))
+                    .text_color(rgb(if open { CYAN } else { 0xa2b4c5 }))
                     .child(label),
             )
             .child(
@@ -576,7 +576,7 @@ impl Tool {
                 d.child(
                     div()
                         .flex_none()
-                        .text_size(px(13.))
+                        .text_size(unit(13.))
                         .text_color(rgb(DIM))
                         .child(format!("{lines} lines")),
                 )
@@ -584,28 +584,23 @@ impl Tool {
         div()
             .w_full()
             .min_w_0()
-            .text_size(px(16.))
-            .line_height(px(23.))
+            .text_size(unit(16.))
+            .line_height(unit(23.))
             .child(header)
             .when_some(self.detail.as_ref(), |d, detail| {
                 let body = detail.get_or_init(|| {
                     let mut draft = Draft::default();
-                    let color = if matches!(self.kind, ToolKind::Output | ToolKind::Result) {
-                        0xb5bfca
-                    } else {
-                        FG
-                    };
-                    draft.literal(
-                        self.body.trim_end_matches(['\n', '\r']),
-                        &style(MONO, color),
-                    );
+                    let text = self.body.trim_end_matches(['\n', '\r']);
+                    let (command, output) = text.split_at(self.command_len.min(text.len()));
+                    draft.literal(command, &style(MONO, FG));
+                    draft.literal(output, &style(MONO, 0xb5bfca));
                     draft.finish()
                 });
                 d.child(
                     div()
-                        .ml(px(10.))
-                        .pl(px(12.))
-                        .py(px(5.))
+                        .ml(unit(10.))
+                        .pl(unit(12.))
+                        .py(unit(5.))
                         .border_l_2()
                         .border_color(rgb(RULE))
                         .child(body.draw(0)),
@@ -620,51 +615,72 @@ enum Body {
         summary: OnceCell<String>,
     },
     Tool(Tool),
+    Media(super::artifact::Artifact, String),
 }
 pub struct Block {
     pub user: bool,
+    pub work: bool,
     body: Body,
     prs: OnceCell<Vec<String>>,
 }
 impl Block {
     pub fn new(kind: &str, body: &str) -> Self {
-        let tool = match kind {
-            "shell" => Some(ToolKind::Shell),
-            "output" => Some(ToolKind::Output),
-            "tool_call" => Some(ToolKind::Call),
-            "tool_result" | "tool" => Some(ToolKind::Result),
-            _ => None,
-        };
-        let body = if let Some(kind) = tool {
-            Body::Tool(Tool {
-                kind,
-                body: body.to_owned(),
-                preview: Tool::preview(kind, body),
-                breaks: body.matches('\n').count(),
-                detail: None,
-            })
+        let sections = if kind != "error"
+            && let Ok(root) = to_mdast(body, &ParseOptions::gfm())
+        {
+            Markdown::parse(&root)
         } else {
-            let sections = if kind != "error"
-                && let Ok(root) = to_mdast(body, &ParseOptions::gfm())
-            {
-                Markdown::parse(&root)
+            let mut draft = Draft::default();
+            if kind == "error" {
+                draft.literal(body.trim_end(), &style(MONO, 0xff9285));
             } else {
-                let mut draft = Draft::default();
-                if kind == "error" {
-                    draft.literal(body.trim_end(), &style(MONO, 0xff9285));
-                } else {
-                    draft.literal(body, &style(UI, FG));
-                }
-                vec![Section::Text(draft.finish())]
-            };
-            Body::Message {
-                sections,
-                summary: OnceCell::new(),
+                draft.literal(body, &style(UI, FG));
             }
+            vec![Section::Text(draft.finish())]
         };
         Self {
             user: kind == "user",
-            body,
+            work: false,
+            body: Body::Message {
+                sections,
+                summary: OnceCell::new(),
+            },
+            prs: OnceCell::new(),
+        }
+    }
+
+    pub fn media(data: &serde_json::Value) -> Self {
+        let name = data["name"]
+            .as_str()
+            .or_else(|| data["path"].as_str())
+            .unwrap_or("Attachment");
+        Self {
+            user: false,
+            work: false,
+            body: Body::Media(super::artifact::Artifact::new(data), name.to_owned()),
+            prs: OnceCell::new(),
+        }
+    }
+
+    pub fn tool(event: &serde_json::Value, body: &str) -> Self {
+        let kind = if event["kind"] == "shell" {
+            ToolKind::Shell
+        } else {
+            ToolKind::Call
+        };
+        Self {
+            user: false,
+            work: true,
+            body: Body::Tool(Tool {
+                kind,
+                id: event["tool_id"].as_str().map(str::to_owned),
+                index: event["tool_index"].as_u64(),
+                body: body.to_owned(),
+                command_len: body.len(),
+                preview: Tool::preview(kind, body),
+                breaks: body.matches('\n').count(),
+                detail: None,
+            }),
             prs: OnceCell::new(),
         }
     }
@@ -673,34 +689,39 @@ impl Block {
         matches!(self.body, Body::Tool(_))
     }
 
-    pub fn is_output(&self) -> bool {
-        matches!(
-            self.body,
-            Body::Tool(Tool {
-                kind: ToolKind::Output,
-                ..
-            })
-        )
+    pub fn is_media(&self) -> bool {
+        matches!(self.body, Body::Media(..))
     }
 
-    pub fn append_output(&mut self, body: &str) {
-        if let Body::Tool(tool) = &mut self.body {
-            let update_preview = tool.breaks == 0 || tool.preview.is_empty();
-            tool.body.push_str(body);
-            tool.breaks += body.matches('\n').count();
-            if update_preview {
-                tool.preview = Tool::preview(tool.kind, &tool.body);
-            }
-            if let Some(detail) = &mut tool.detail {
-                detail.take();
-            }
-            self.prs.take();
+    pub fn append_result(&mut self, event: &serde_json::Value, text: &str) -> bool {
+        let Body::Tool(tool) = &mut self.body else {
+            return false;
+        };
+        if (event["kind"] == "output") != (tool.kind == ToolKind::Shell)
+            || tool.id.as_deref() != event["tool_id"].as_str()
+            || tool.index != event["tool_index"].as_u64()
+        {
+            return false;
         }
+        if text.is_empty() || (tool.kind == ToolKind::Call && text == tool.body) {
+            return true;
+        }
+        if tool.body.len() == tool.command_len && !tool.body.ends_with('\n') {
+            tool.body.push('\n');
+            tool.breaks += 1;
+        }
+        tool.body.push_str(text);
+        tool.breaks += text.matches('\n').count();
+        if let Some(detail) = &mut tool.detail {
+            detail.take();
+        }
+        self.prs.take();
+        true
     }
 
-    pub fn toggle(&mut self) {
+    pub fn expand(&mut self) {
         if let Body::Tool(tool) = &mut self.body {
-            tool.detail = tool.detail.is_none().then(OnceCell::new);
+            tool.detail.get_or_insert_with(OnceCell::new);
         }
     }
 
@@ -713,6 +734,7 @@ impl Block {
     pub fn summary(&self) -> &str {
         match &self.body {
             Body::Tool(tool) => &tool.body,
+            Body::Media(_, name) => name,
             Body::Message { sections, summary } => {
                 if let [Section::Text(text)] = sections.as_slice() {
                     return &text.text;
@@ -750,6 +772,7 @@ impl Block {
         self.prs.get_or_init(|| {
             let mut prs = Vec::new();
             match &self.body {
+                Body::Media(..) => (),
                 Body::Tool(tool) => {
                     for (_, url) in bare_prs(&tool.body) {
                         if !prs.contains(&url) {
@@ -789,16 +812,17 @@ impl Block {
             .when(self.user, |d| {
                 d.max_w(relative(0.84))
                     .bg(rgb(0x24333f))
-                    .rounded(px(9.))
-                    .px(px(11.))
-                    .py(px(6.))
+                    .rounded(unit(9.))
+                    .px(unit(11.))
+                    .py(unit(6.))
             });
         let bubble = match &self.body {
+            Body::Media(artifact, _) => bubble.child(artifact.draw(cx)),
             Body::Tool(tool) => bubble.child(tool.draw(index, pane, cx)),
             Body::Message { sections, .. } => bubble
                 .flex()
                 .flex_col()
-                .gap(px(10.))
+                .gap(unit(10.))
                 .when(
                     self.user && sections.iter().any(|s| matches!(s, Section::Table(_))),
                     |d| d.w_full(),
@@ -813,14 +837,15 @@ impl Block {
                                 table.draw(part, index, pane, cx).into_any_element()
                             }
                         }),
-                ),
+                )
+                .children(super::cockpit::badges(self.pr_links(), cx)),
         };
         div()
             .flex()
             .w_full()
             .min_w_0()
             .when(self.user, |d| d.justify_end())
-            .py(px(if self.is_tool() { 1. } else { 6. }))
+            .py(unit(if self.is_tool() { 1. } else { 6. }))
             .child(bubble)
     }
 }

@@ -74,10 +74,15 @@ pub enum Action {
     New,
     Split(bool),
     Zoom,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
     Columns,
     Swap(bool),
     Direction(&'static str, bool),
     Close,
+    UndoClose,
+    CheckUpdates,
     Switch(bool),
     Rename,
     Jump(bool),
@@ -139,6 +144,9 @@ commands![
     (Split(false), "Split down", "down", "⌘⇧N"),
     (Show(Panes), "Focus pane", "panes", ""),
     (Zoom, "Toggle pane zoom", "zoom", "Ctrl B  Z"),
+    (ZoomIn, "Zoom in", "", "⌘+"),
+    (ZoomOut, "Zoom out", "", "⌘−"),
+    (ResetZoom, "Reset interface zoom", "", "⌘0"),
     (Show(Resize), "Resize panes", "resize", ""),
     (
         Columns,
@@ -160,6 +168,8 @@ commands![
     (Jump(true), "Next user message", "next", "Ctrl D"),
     (Bottom, "Jump to latest message", "bottom", ""),
     (Close, "Close pane or tab", "close", "⌘W"),
+    (UndoClose, "Reopen closed pane", "reopen", "⌘Z"),
+    (CheckUpdates, "Check for updates", "", ""),
     (Send, "Send draft", "", "Enter"),
     (Show(Commands), "Browse all commands", "help", "⌘K"),
     (Quit, "Quit Plywake", "", "⌘Q")
@@ -171,11 +181,16 @@ pub struct Preferences {
     pub effort: String,
     pub folder: String,
     pub font: u16,
+    #[serde(default)]
+    zoom_steps: i8,
     pub reopen: bool,
     pub metrics: bool,
 }
 impl Preferences {
-    fn path() -> PathBuf {
+    pub fn scale(&self) -> f32 {
+        1. + f32::from(self.zoom_steps.clamp(-4, 10)) / 10.
+    }
+    pub(super) fn path() -> PathBuf {
         PathBuf::from(std::env::var_os("HOME").expect("HOME"))
             .join(if cfg!(target_os = "macos") {
                 "Library/Application Support/Plywake"
@@ -192,6 +207,7 @@ impl Preferences {
                 effort: "high".into(),
                 folder: "/root/dev".into(),
                 font: 18,
+                zoom_steps: 0,
                 reopen: true,
                 metrics: true,
             }),
@@ -212,9 +228,8 @@ impl Preview {
         let p = &self.panes[&t.focus];
         let split = matches!(t.tree, Layout::Split { .. });
         match a {
-            Show(Files) => !p.attachments.is_empty() && p.pending.is_none(),
+            Show(Files) => !p.input.read(cx).files.is_empty(),
             Show(Tools) | Collapse => p.blocks.iter().any(Block::is_tool),
-            Send if !p.attachments.is_empty() => p.pending.is_none(),
             Show(Model | Effort | Usage) if p.term.is_some() => false,
             Show(Title) | Fork => !p.agent.is_empty(),
             Show(Model | Effort) => p.state != "running" && p.pending.is_none(),
@@ -227,6 +242,8 @@ impl Preview {
             Show(Resize) => split && !t.zoom,
             Direction(key, _) => neighbor(&self.rects, t.focus, key).is_some(),
             Close => split || self.tabs.len() > 1,
+            UndoClose => !self.closed.is_empty(),
+            CheckUpdates => cfg!(target_os = "macos"),
             Switch(_) => self.tabs.len() > 1,
             Jump(_) | Bottom | Show(Find) => !p.blocks.is_empty(),
             _ => true,
@@ -236,7 +253,10 @@ impl Preview {
         let focus = self.tabs[self.current].focus;
         match a {
             Show(page) => self.show(page, cx),
-            Quit => cx.quit(),
+            Quit => self.quit(cx),
+            CheckUpdates => self.check_updates(cx),
+            UndoClose => self.undo_close(cx),
+            Close => self.close_pane(cx),
             Send => self.submit(cx),
             Terminal => self.terminal(None, cx),
             Balance => {
@@ -250,7 +270,14 @@ impl Preview {
                 self.arrange_grid(1, ids.len(), cx);
             }
             Collapse => {
-                for b in &mut self.panes.get_mut(&focus).unwrap().blocks {
+                let p = self.panes.get_mut(&focus).unwrap();
+                p.expanded.clear();
+                if p.page
+                    .is_some_and(|i| p.blocks.get(i).is_some_and(|b| b.work))
+                {
+                    p.page = None;
+                }
+                for b in &mut p.blocks {
                     b.collapse();
                 }
             }
@@ -274,6 +301,26 @@ impl Preview {
                 t.zoom = false;
                 t.focus = id;
             }
+            ZoomIn | ZoomOut | ResetZoom => {
+                let steps = match a {
+                    ZoomIn => self.settings.zoom_steps.saturating_add(1),
+                    ZoomOut => self.settings.zoom_steps.saturating_sub(1),
+                    _ => 0,
+                }
+                .clamp(-4, 10);
+                if steps != self.settings.zoom_steps {
+                    self.settings.zoom_steps = steps;
+                    if let Err(e) = self.settings.save() {
+                        self.error = Some(e.to_string().into());
+                    }
+                    for p in self.panes.values_mut() {
+                        if p.at_bottom() {
+                            p.scroll.scroll_to_bottom();
+                        }
+                    }
+                    w.refresh();
+                }
+            }
             Zoom => {
                 let t = &mut self.tabs[self.current];
                 t.zoom = !t.zoom;
@@ -282,6 +329,8 @@ impl Preview {
             Bottom => {
                 let p = self.panes.get_mut(&focus).unwrap();
                 p.page = None;
+                p.following = true;
+                p.smooth = None;
                 p.scroll.scroll_to_bottom();
             }
             Copy => {
@@ -310,7 +359,7 @@ impl Preview {
                     .tx
                     .send((if a == Fork { live::FORK } else { focus }, q));
             }
-            Columns | Swap(_) | Direction(_, _) | Close => {
+            Columns | Swap(_) | Direction(_, _) => {
                 let area = self.area(w);
                 let t = &mut self.tabs[self.current];
                 self.rects.clear();
@@ -334,18 +383,6 @@ impl Preview {
                             } else {
                                 t.focus = other;
                             }
-                        }
-                    }
-                    Close => {
-                        if count > 1 {
-                            self.panes.remove(&focus);
-                            t.tree.close(focus);
-                            t.focus = self.rects[if pos == 0 { 1 } else { pos - 1 }].0;
-                            t.zoom = false;
-                        } else if self.tabs.len() > 1 {
-                            self.tabs.remove(self.current);
-                            self.panes.remove(&focus);
-                            self.select(self.current.min(self.tabs.len() - 1));
                         }
                     }
                     _ => unreachable!(),

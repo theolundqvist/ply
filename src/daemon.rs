@@ -180,6 +180,20 @@ fn request(c: &mut Connection, mut q: Value) -> Result<Value> {
         Some("hello") => Ok(
             json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
         ),
+        Some("workspace") => {
+            if let Some(state) = q.get("state") {
+                let text = state.as_str().ok_or("expected workspace snapshot")?;
+                c.execute("INSERT INTO workspace VALUES(1,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state",[text])?;
+                return Ok(Value::Bool(true));
+            }
+            Ok(
+                c.query_row("SELECT state FROM workspace WHERE id=1", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+                .into(),
+            )
+        }
         Some("desktop") => desktop::snapshot(c, &q),
         Some("services") => hub::services(),
         Some("upload" | "media") => media::transfer(&q),

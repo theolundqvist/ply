@@ -1,0 +1,407 @@
+use super::*;
+use attachments::Attachment;
+use serde::{Deserialize, Serialize};
+use std::{fs, io, ops::Range};
+
+pub const LOAD: usize = usize::MAX - 4;
+pub const SAVE: usize = usize::MAX - 5;
+pub fn installed_revision() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    fs::read_to_string(exe.parent()?.parent()?.join("Resources/revision")).ok()
+}
+
+pub fn instance() -> io::Result<Option<fs::File>> {
+    let path = Preferences::path().with_file_name("instance.lock");
+    fs::create_dir_all(path.parent().unwrap())?;
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+#[derive(Default)]
+pub struct Sync {
+    pub loaded: bool,
+    saving: bool,
+    quitting: bool,
+    last: String,
+    cached: std::collections::BTreeSet<String>,
+}
+#[derive(Serialize, Deserialize)]
+struct Workspace {
+    tabs: Vec<(String, Layout, usize, bool)>,
+    current: usize,
+    panes: BTreeMap<usize, View>,
+}
+#[derive(Serialize, Deserialize)]
+struct View {
+    agent: String,
+    model: String,
+    effort: String,
+    cwd: String,
+    job: Option<String>,
+    draft: String,
+    selection: (Range<usize>, bool),
+    files: Vec<(String, Range<usize>, String)>,
+    offset: Option<f32>,
+    expanded: std::collections::BTreeSet<usize>,
+    page: Option<usize>,
+}
+pub struct Closed {
+    tab: Tab,
+    index: usize,
+    pane: View,
+}
+impl View {
+    fn capture(p: &Pane, cx: &App) -> Self {
+        let input = p.input.read(cx);
+        Self {
+            agent: p.agent.clone(),
+            model: p.model.clone(),
+            effort: p.effort.clone(),
+            cwd: p.cwd.clone(),
+            job: p.term.as_ref().map(|t| t.job.clone()),
+            draft: input.value().into(),
+            selection: input.selection(),
+            files: input
+                .files
+                .iter()
+                .map(|a| (a.token.clone(), a.span.clone(), a.name.clone()))
+                .collect(),
+            offset: p.restore_offset.or_else(|| {
+                (!p.at_bottom() && p.smooth.is_none()).then(|| p.scroll.offset().y.into())
+            }),
+            expanded: p.expanded.clone(),
+            page: p.page,
+        }
+    }
+    fn open(self, pref: &Preferences, cx: &mut App) -> io::Result<Pane> {
+        let mut p = Pane::new(pref, cx);
+        p.agent = self.agent;
+        p.model = self.model;
+        p.effort = self.effort;
+        p.cwd = self.cwd;
+        p.restore_offset = self.offset;
+        p.following = self.offset.is_none();
+        p.expanded = self.expanded;
+        p.page = self.page;
+        if let Some(job) = self.job {
+            p.term = Some(terminal::Terminal::new(Some(job)));
+            p.title = "Terminal".into();
+        }
+        let (selection, reversed) = self.selection;
+        if self.draft.get(selection.clone()).is_none() {
+            return Err(io::Error::other("Invalid draft selection"));
+        }
+        let files = self
+            .files
+            .into_iter()
+            .map(|(key, span, name)| {
+                if self.draft.get(span.clone()) != Some(format!("[{name}]").as_str()) {
+                    return Err(io::Error::other("Invalid file tag"));
+                }
+                Attachment::recover(key, span, name)
+            })
+            .collect::<io::Result<_>>()?;
+        p.input.update(cx, |field, cx| {
+            field.restore(self.draft, selection, reversed, files, cx)
+        });
+        Ok(p)
+    }
+}
+impl Preview {
+    pub fn close_pane(&mut self, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.current];
+        let id = tab.focus;
+        let mut ids = vec![];
+        tab.tree.order(&mut ids);
+        if ids.len() == 1 && self.tabs.len() == 1 {
+            return;
+        }
+        let p = &self.panes[&id];
+        if p.pending.is_some() || p.term.as_ref().is_some_and(|t| t.job.is_empty()) {
+            self.error = Some("Waiting for server receipt".into());
+            return;
+        }
+        for f in &p.input.read(cx).files {
+            if let Err(e) = f.persist() {
+                self.error = Some(e.to_string().into());
+                return;
+            }
+        }
+        self.closed.push(Closed {
+            tab: tab.clone(),
+            index: self.current,
+            pane: View::capture(p, cx),
+        });
+        self.panes.remove(&id);
+        if ids.len() == 1 {
+            self.tabs.remove(self.current);
+            self.select(self.current.min(self.tabs.len() - 1));
+        } else {
+            let t = &mut self.tabs[self.current];
+            let pos = ids.iter().position(|&i| i == id).unwrap();
+            t.tree.close(id);
+            t.focus = ids[if pos == 0 { 1 } else { pos - 1 }];
+            t.zoom = false;
+        }
+    }
+    pub fn undo_close(&mut self, cx: &mut Context<Self>) {
+        let Some(Closed { tab, index, pane }) = self.closed.pop() else {
+            return;
+        };
+        let id = tab.focus;
+        if let Some((&other, _)) = self.panes.iter().find(|(_, p)| {
+            (!pane.agent.is_empty() && p.agent == pane.agent)
+                || p.term
+                    .as_ref()
+                    .is_some_and(|t| Some(&t.job) == pane.job.as_ref())
+        }) {
+            self.focus_existing(other);
+            return;
+        }
+        let p = match pane.open(&self.settings, cx) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(e.to_string().into());
+                return;
+            }
+        };
+        self.panes.insert(id, p);
+        let mut remaining = tab.tree.clone();
+        if !remaining.close(id) {
+            let i = index.min(self.tabs.len());
+            self.tabs.insert(i, tab);
+            self.select(i);
+        } else if let Some(i) = self.tabs.iter().position(|t| t.tree == remaining) {
+            self.tabs[i].tree = tab.tree;
+            self.tabs[i].zoom = tab.zoom;
+            self.tabs[i].focus = id;
+            self.select(i);
+        } else {
+            let t = &mut self.tabs[self.current];
+            t.tree.split(t.focus, id, true);
+            t.focus = id;
+            t.zoom = false;
+        }
+        self.poll();
+    }
+    fn restore(&mut self, state: &str, cx: &mut App) -> io::Result<()> {
+        let snap: Workspace = serde_json::from_str(state)?;
+        let mut tabs = Vec::new();
+        let mut ordered = Vec::new();
+        for (title, tree, focus, zoom) in snap.tabs {
+            let start = ordered.len();
+            tree.order(&mut ordered);
+            if !ordered[start..].contains(&focus) {
+                return Err(io::Error::other("Invalid tab focus"));
+            }
+            tabs.push(Tab {
+                title: title.into(),
+                tree,
+                focus,
+                zoom,
+            });
+        }
+        ordered.sort_unstable();
+        if snap.current >= tabs.len()
+            || ordered.iter().copied().ne(snap.panes.keys().copied())
+            || ordered.last().is_some_and(|&n| n >= SAVE - 1)
+        {
+            return Err(io::Error::other("Invalid workspace layout"));
+        }
+        let mut panes = BTreeMap::new();
+        for (id, view) in snap.panes {
+            panes.insert(id, view.open(&self.settings, cx)?);
+        }
+        self.next = ordered.last().unwrap() + 1;
+        self.panes = panes;
+        self.tabs = tabs;
+        self.select(snap.current);
+        self.initial = false;
+        self.refocus_needed = true;
+        Ok(())
+    }
+    pub fn save_workspace(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace.loaded
+            || self.workspace.saving
+            || !self.online
+            || self.initial
+            || self.drag.is_some()
+        {
+            return;
+        }
+        if self
+            .panes
+            .values()
+            .any(|p| p.pending.is_some() || p.term.as_ref().is_some_and(|t| t.job.is_empty()))
+        {
+            return;
+        }
+        let state = serde_json::to_string(&Workspace {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|t| (t.title.to_string(), t.tree.clone(), t.focus, t.zoom))
+                .collect(),
+            current: self.current,
+            panes: self
+                .panes
+                .iter()
+                .map(|(&id, p)| (id, View::capture(p, cx)))
+                .collect(),
+        })
+        .unwrap();
+        if state == self.workspace.last {
+            if self.workspace.quitting {
+                cx.quit();
+            }
+            return;
+        }
+        self.workspace.saving = true;
+        let files = self
+            .panes
+            .values()
+            .flat_map(|p| p.input.read(cx).files.iter())
+            .filter(|a| !self.workspace.cached.contains(&a.token))
+            .cloned()
+            .collect::<Vec<_>>();
+        self.workspace
+            .cached
+            .extend(files.iter().map(|f| f.token.clone()));
+        let tx = self.tx.clone();
+        self.workspace.last = state.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let q = match files.iter().try_for_each(Attachment::persist) {
+                    Ok(()) => json!({"op":"workspace","state":state}),
+                    Err(e) => json!({"error":e.to_string()}),
+                };
+                let _ = tx.send((SAVE, q));
+            })
+            .detach();
+    }
+    pub fn workspace_reply(&mut self, id: usize, reply: Value, cx: &mut Context<Self>) {
+        if id == SAVE {
+            self.workspace.saving = false;
+        }
+        if let Some(error) = reply["error"].as_str() {
+            self.error = Some(error.to_owned().into());
+            self.workspace.last.clear();
+            self.workspace.cached.clear();
+            self.workspace.quitting = false;
+            return;
+        }
+        if id == LOAD {
+            if self.settings.reopen
+                && let Some(s) = reply["ok"].as_str()
+            {
+                if let Err(e) = self.restore(s, cx) {
+                    self.error = Some(format!("Restore failed: {e}").into());
+                    return;
+                }
+                self.workspace.last = s.into();
+            }
+            self.workspace.loaded = true;
+            if self.settings.reopen {
+                let keep = self
+                    .panes
+                    .values()
+                    .flat_map(|p| p.input.read(cx).files.iter().map(|a| a.token.clone()))
+                    .collect::<std::collections::BTreeSet<_>>();
+                self.workspace.cached = keep;
+                if let Ok(files) = fs::read_dir(Attachment::cache_dir()) {
+                    for f in files.flatten() {
+                        let path = f.path();
+                        if let Some(id) = path.file_stem().and_then(|n| n.to_str())
+                            && id.len() == 32
+                            && id.bytes().all(|b| b.is_ascii_hexdigit())
+                            && !self.workspace.cached.contains(id)
+                        {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                }
+            }
+            self.poll();
+        } else if self.workspace.quitting {
+            self.save_workspace(cx);
+        }
+    }
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace.loaded || !self.online || self.initial {
+            cx.quit();
+            return;
+        }
+        self.apply_name(cx);
+        self.workspace.quitting = true;
+        self.save_workspace(cx);
+    }
+    pub fn track_quit(w: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        w.on_window_should_close(cx, move |_, cx| {
+            view.update(cx, |v, cx| {
+                v.quit(cx);
+                false
+            })
+            .unwrap_or(true)
+        });
+    }
+    pub fn check_updates(&mut self, cx: &mut Context<Self>) {
+        const CHECK: &str = "Checking for updates…";
+        if self.update_status.as_deref() == Some(CHECK) {
+            return;
+        }
+        self.update_status = Some(CHECK.into());
+        let running = self.running_revision.clone();
+        let work = cx.background_executor().spawn(async move {
+            let script = Preferences::path().with_file_name("update-mac.sh");
+            let log = std::env::var_os("HOME").and_then(|h| {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(std::path::PathBuf::from(h).join("Library/Logs/Plywake-update.log"))
+                    .ok()
+            });
+            let mut cmd = std::process::Command::new(script);
+            if let Some(file) = log {
+                cmd.stderr(file);
+            }
+            match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    if installed_revision() != running
+                        || String::from_utf8_lossy(&out.stdout).contains("Installed ")
+                    {
+                        "Update installed · reopen Plywake"
+                    } else {
+                        "Plywake is up to date"
+                    }
+                }
+                _ => "Update failed · check Plywake-update.log",
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |v, cx| {
+                v.update_status = Some(result.into());
+                cx.notify();
+            });
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(8))
+                .await;
+            let _ = view.update(cx, |v, cx| {
+                if v.update_status.as_deref() == Some(result) {
+                    v.update_status = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}

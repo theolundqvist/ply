@@ -5,7 +5,9 @@ use std::{
     time::Duration,
 };
 fn parts(url: &str) -> Option<(&str, &str, &str, &str)> {
-    let native = url.strip_prefix("prcockpit://pr/");
+    let native = url
+        .strip_prefix("prcockpit://pr/")
+        .or_else(|| url.strip_prefix("pr://"));
     let path = native
         .or_else(|| url.strip_prefix("https://github.com/"))
         .or_else(|| url.strip_prefix("http://github.com/"))?;
@@ -71,6 +73,46 @@ fn load(keys: Vec<String>) -> Value {
     }
     all
 }
+#[derive(Default)]
+pub struct States(Value);
+impl Global for States {}
+pub fn badges(urls: &[String], cx: &App) -> Vec<AnyElement> {
+    let mut keys = std::collections::BTreeSet::new();
+    urls.iter()
+        .filter_map(|url| {
+            let (o, r, n, _) = parts(url)?;
+            if !keys.insert((o, r, n)) {
+                return None;
+            }
+            let key = format!("{o}/{r}#{n}");
+            let record = cx.try_global::<States>().map(|s| &s.0[&key]);
+            let status = record.and_then(|s| s["state"].as_str()).unwrap_or("PR");
+            let text = match record.and_then(|s| s["ci"].as_str()) {
+                Some(ci) => format!("{status} · {key} · {ci}"),
+                None => format!("{status} · {key}"),
+            };
+            let url = url.clone();
+            let ink = match status {
+                "merged" => 0xc5a1ff,
+                "open" => 0x87dca2,
+                "closed" => 0xf69596,
+                _ => CYAN,
+            };
+            Some(
+                div()
+                    .id(SharedString::from(key))
+                    .text_size(unit(13.))
+                    .line_height(unit(21.))
+                    .text_color(rgb(ink))
+                    .cursor_pointer()
+                    .hover(|d| d.underline())
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .child(text)
+                    .into_any_element(),
+            )
+        })
+        .collect()
+}
 impl Preview {
     pub fn pr_links(&self) -> BTreeMap<String, String> {
         let mut links = BTreeMap::new();
@@ -84,7 +126,21 @@ impl Preview {
         links
     }
     pub fn refresh_prs(&mut self, cx: &mut Context<Self>) {
-        let keys = self.pr_links().into_keys().collect::<Vec<_>>();
+        self.pr_refresh = Some(std::time::Instant::now());
+        let keys = self
+            .panes
+            .values()
+            .flat_map(|p| &p.blocks)
+            .filter(|b| !b.is_tool())
+            .flat_map(|b| b.pr_links())
+            .filter_map(|url| {
+                let (o, r, n, _) = parts(url)?;
+                Some(format!("{o}/{r}#{n}"))
+            })
+            .chain(self.pr_links().into_keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
         if keys.is_empty() {
             return;
         }
@@ -92,8 +148,11 @@ impl Preview {
         cx.spawn(async move |view, cx| {
             let data = work.await;
             let _ = view.update(cx, |v, cx| {
-                v.pr_states = data;
-                cx.notify();
+                if v.pr_states != data {
+                    cx.set_global(States(data.clone()));
+                    v.pr_states = data;
+                    cx.notify();
+                }
             });
         })
         .detach();

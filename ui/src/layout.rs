@@ -22,7 +22,7 @@ pub struct Handle {
     pub line: Rect,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub enum Layout {
     Pane(usize),
     Split {

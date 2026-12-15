@@ -41,7 +41,6 @@ pub fn usage(data: &Value, id: &str, cron: bool) -> String {
 impl Pane {
     pub(super) fn new(settings: &Preferences, cx: &mut App) -> Self {
         Self {
-            attachments: vec![],
             term: None,
             parent: false,
             cwd: settings.folder.clone(),
@@ -54,17 +53,22 @@ impl Pane {
             effort: settings.effort.clone(),
             cursor: 0,
             blocks: vec![],
-            stream: String::new(),
+            stream: Default::default(),
             pending: None,
             scroll: ScrollHandle::new(),
-            input: cx.new(|cx| TextInput::new(SharedString::default(), cx)),
+            input: cx.new(TextInput::composer),
             state: "idle".into(),
+            activity: String::new(),
+            smooth: None,
+            following: true,
+            expanded: Default::default(),
+            restore_offset: None,
             page: None,
         }
     }
     fn append(&mut self, events: &Value) {
-        let follow =
-            self.page.is_none() && self.scroll.max_offset().y + self.scroll.offset().y <= px(2.);
+        let follow = self.at_bottom();
+        let previous = self.cursor;
         for e in rows(events) {
             let seq = e["seq"].as_i64().unwrap();
             if seq <= self.cursor {
@@ -76,52 +80,69 @@ impl Pane {
             match kind {
                 "delta" => self.stream.push_str(body),
                 "end" => self.stream.clear(),
-                _ => {
-                    if matches!(kind, "assistant" | "error") {
-                        self.stream.clear();
-                    }
-                    if !body.trim().is_empty() {
-                        if kind == "assistant" {
-                            self.last_reply = Some(body.to_owned());
-                        }
-                        if kind == "output"
-                            && let Some(last) = self.blocks.last_mut().filter(|b| b.is_output())
-                        {
-                            last.append_output(body);
-                        } else if kind == "user" && !rows(&e["data"]).is_empty() {
-                            let files = rows(&e["data"])
-                                .iter()
-                                .filter_map(|v| v["name"].as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            self.blocks
-                                .push(Block::new(kind, &format!("{body}\n\nAttachments: {files}")));
-                        } else {
-                            self.blocks.push(Block::new(kind, body));
+                "media" => self.blocks.push(Block::media(&e["data"])),
+                "shell" | "tool_call" => {
+                    self.stream.working = true;
+                    self.blocks.push(Block::tool(e, body));
+                }
+                "output" | "tool_result" | "tool" => {
+                    for block in self.blocks.iter_mut().rev() {
+                        if block.append_result(e, body) {
+                            break;
                         }
                     }
                 }
+                "user" => {
+                    let files = rows(&e["data"]);
+                    if !body.trim().is_empty() || !files.is_empty() {
+                        self.blocks.push(Block::new(kind, body));
+                        self.blocks.extend(files.iter().map(Block::media));
+                    }
+                }
+                "assistant" | "error" => {
+                    self.stream.clear();
+                    self.stream.working = e["calls"].as_u64().is_some_and(|n| n > 0);
+                    if !body.trim().is_empty() {
+                        if kind == "assistant" && !self.stream.working {
+                            self.last_reply = Some(body.to_owned());
+                        }
+                        let mut block = Block::new(kind, body);
+                        block.work = self.stream.working;
+                        self.blocks.push(block);
+                    }
+                }
+                _ => (),
             }
         }
-        if follow {
-            self.scroll.scroll_to_bottom();
+        if follow && self.cursor != previous {
+            if previous == 0
+                || self.scroll.bounds().size.height == px(0.)
+                || rows(events).len() == 200
+            {
+                self.smooth = None;
+                self.scroll.scroll_to_bottom();
+            } else {
+                self.smooth = Some(std::time::Instant::now());
+            }
         }
     }
+
     pub fn seek(&mut self, index: usize) {
         self.interrupt_scroll = cfg!(target_os = "macos");
+        self.smooth = None;
         self.page = Some(index);
+        self.following = false;
+        let row = self.reveal(index);
         self.scroll = ScrollHandle::new();
-        self.scroll.scroll_to_top_of_item(index);
+        self.scroll.scroll_to_top_of_item(row);
     }
+
     pub(super) fn jump(&mut self, next: bool) {
-        let top = self.scroll.top_item();
-        let from = self.page.unwrap_or(top);
+        let from = self.page.unwrap_or_else(|| self.top_block());
         let target = if next {
             (from + 1..self.blocks.len()).find(|&i| self.blocks[i].user)
         } else {
-            let end = if self.page.is_none()
-                && self.scroll.offset().y + self.scroll.max_offset().y <= px(1.)
-            {
+            let end = if self.at_bottom() {
                 self.blocks.len()
             } else {
                 from
@@ -132,7 +153,9 @@ impl Pane {
             self.seek(i);
         } else if next {
             self.interrupt_scroll = cfg!(target_os = "macos");
+            self.smooth = None;
             self.page = None;
+            self.following = true;
             self.scroll = ScrollHandle::new();
             self.scroll.scroll_to_bottom();
         }
@@ -157,8 +180,21 @@ impl Preview {
         .detach();
         cx.spawn(async move |view, cx| {
             let mut last = std::time::Instant::now();
+            let mut tick = last;
             loop {
-                let Ok(delay) = view.update(cx, |v, _| {
+                let Ok(delay) = view.update(cx, |v, cx| {
+                    if tick.elapsed() >= Duration::from_secs(1) {
+                        tick = std::time::Instant::now();
+                        v.save_workspace(cx);
+                        if v.pr_refresh
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(20))
+                        {
+                            v.refresh_prs(cx);
+                        }
+                        if v.panes.values().any(|p| p.state == "running") {
+                            cx.notify();
+                        }
+                    }
                     let mut terminal = false;
                     if v.online {
                         for (id, p) in &mut v.panes {
@@ -193,7 +229,7 @@ impl Preview {
         .detach();
     }
     pub fn poll(&mut self) {
-        if !self.online || self.polling {
+        if !self.online || self.polling || !self.workspace.loaded {
             return;
         }
         let mut opened = json!({});
@@ -215,13 +251,21 @@ impl Preview {
                 self.online = true;
                 self.error = None;
                 self.models = info["models"].clone();
-                self.poll();
+                if self.workspace.loaded {
+                    self.poll();
+                } else {
+                    let _ = self.tx.send((workspace::LOAD, json!({"op":"workspace"})));
+                }
             }
             Update::Offline(e) => {
                 self.online = false;
                 self.error = Some(e.into());
             }
             Update::Reply(id, mut reply) => {
+                if id == workspace::SAVE || id == workspace::LOAD {
+                    self.workspace_reply(id, reply, cx);
+                    return;
+                }
                 if id == SNAPSHOT {
                     self.polling = false;
                 }
@@ -265,12 +309,12 @@ impl Preview {
                         if data["accepted"] == true {
                             p.agent = s(&data["id"]).into();
                             p.state = "running".into();
-                            p.attachments.clear();
                             if p.pending.take().as_deref() == Some(p.input.read(cx).value()) {
-                                p.input = cx.new(|cx| TextInput::new(SharedString::default(), cx));
+                                p.input = cx.new(TextInput::composer);
                                 self.refocus_needed = true;
                             }
                             p.page = None;
+                            p.following = true;
                             p.scroll.scroll_to_bottom();
                         }
                         if let Some(m) = data["model"].as_str() {
@@ -305,12 +349,29 @@ impl Preview {
                         p.effort = s(&row["effort"]).into();
                         p.state = s(&row["state"]).into();
                         p.started = row["started"].as_u64();
+                        p.activity = s(&row["activity"]).into();
                         p.parent = row["parent"].is_string();
                         p.cwd = s(&row["cwd"]).into();
                     }
                     if let Some(events) = data["events"].get(&p.agent) {
                         p.append(events);
+                        if rows(events).len() < 200
+                            && let Some(y) = p.restore_offset.take()
+                        {
+                            p.smooth = None;
+                            p.scroll = ScrollHandle::new();
+                            p.scroll.set_offset(point(px(0.), px(y)));
+                        }
                     }
+                }
+                if data["events"].as_object().is_some_and(|events| {
+                    events.values().any(|batch| {
+                        rows(batch)
+                            .iter()
+                            .any(|e| e["kind"] == "assistant" || e["kind"] == "user")
+                    })
+                }) {
+                    self.refresh_prs(cx);
                 }
                 if data["usage"].is_array() {
                     self.usage = data["usage"].take();
@@ -335,22 +396,11 @@ impl Preview {
         if p.pending.is_some() {
             return;
         }
-        let text = p.input.read(cx).value();
-        if text.trim().is_empty() && p.attachments.is_empty() {
+        let draft = p.input.read(cx);
+        let message = draft.value();
+        if message.trim().is_empty() {
             return;
         }
-        let names;
-        let message = if text.trim().is_empty() {
-            names = p
-                .attachments
-                .iter()
-                .map(|f| f.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            &names
-        } else {
-            text
-        };
         let key = match remote::key() {
             Ok(k) => k,
             Err(e) => {
@@ -363,8 +413,8 @@ impl Preview {
         } else {
             json!({"op":"send","key":key,"args":[p.agent,"--",message]})
         };
-        match remote::send(&self.tx, id, q, &p.attachments) {
-            Ok(()) => p.pending = Some(text.to_owned()),
+        match remote::send(&self.tx, id, q, &draft.files) {
+            Ok(()) => p.pending = Some(message.to_owned()),
             Err(e) => self.error = Some(e.into()),
         }
     }
@@ -381,33 +431,99 @@ impl Preview {
             Ok(files) if files.is_empty() => {
                 p.input.update(cx, |field, cx| field.paste_text(w, cx))
             }
-            Ok(files) if p.pending.is_none() => p.attachments.extend(files),
+            Ok(mut files) if p.pending.is_none() => p.input.update(cx, |field, cx| {
+                for file in &mut files {
+                    file.prepare(cx);
+                }
+                field.attach(files, w, cx);
+            }),
             Ok(_) => self.error = Some("Wait for the current upload to finish".into()),
             Err(e) => self.error = Some(e.into()),
         }
     }
     pub(super) fn details(&self, id: usize, width: f32, cx: &mut Context<Self>) -> Div {
         let p = &self.panes[&id];
-        let name = s(&self.models["models"][&p.model]);
-        let label = if name.is_empty() {
-            p.model.clone()
+        let running = p.state == "running";
+        let sending = p.pending.is_some();
+        let live = running || sending || p.activity == "Queued";
+        let compact = width < 320.;
+        let reserve = if running {
+            if compact { 160. } else { 195. }
+        } else if live {
+            80.
         } else {
-            name.to_owned()
+            0.
         };
-        let show_usage = self.settings.metrics && width >= 470.;
-        div()
+        let remaining = width - reserve;
+        let mut details = div()
             .flex()
-            .min_w_0()
+            .min_w(unit(reserve))
             .overflow_hidden()
-            .gap(px(10.))
+            .gap(unit(if compact { 6. } else { 10. }))
             .items_center()
-            .text_color(rgb(DIM))
+            .text_color(rgb(DIM));
+        if live {
+            let activity = if running {
+                match p.activity.as_str() {
+                    "" | "Queued" => "Thinking",
+                    "Running tool" if compact => "Tool",
+                    activity => activity,
+                }
+            } else if sending {
+                "Sending…"
+            } else {
+                "Queued"
+            };
+            let status = if running && let Some(start) = p.started {
+                let now = std::time::UNIX_EPOCH
+                    .elapsed()
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let seconds = now.saturating_sub(start) / 1000;
+                format!("{activity} {}:{:02}", seconds / 60, seconds % 60)
+            } else {
+                activity.to_owned()
+            };
+            let badge = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(unit(5.))
+                .px(unit(5.))
+                .rounded(unit(4.))
+                .bg(rgb(0x19343c))
+                .text_color(rgb(CYAN))
+                .text_size(unit(if compact { 12. } else { 14. }))
+                .child(div().size(unit(6.)).rounded_full().bg(rgb(CYAN)))
+                .child(status);
+            details = details.child(badge).when(running, |d| {
+                d.child(
+                    div()
+                        .id(("cancel", id))
+                        .flex_none()
+                        .cursor_pointer()
+                        .text_color(rgb(FG))
+                        .hover(|d| d.text_color(rgb(0xff9285)))
+                        .child("Stop")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |v, _, _, _| {
+                            let _ =
+                                v.tx.send((id, json!({"op":"stop","args":[v.panes[&id].agent]})));
+                        })),
+                )
+            });
+        }
+        let name = s(&self.models["models"][&p.model]);
+        let label = if name.is_empty() { &p.model } else { name };
+        details
             .child(
                 div()
                     .id(("model", id))
+                    .min_w_0()
+                    .truncate()
                     .cursor_pointer()
                     .hover(|d| d.text_color(rgb(CYAN)))
-                    .child(if width < 400. {
+                    .child(if remaining < 400. {
                         p.model.clone()
                     } else {
                         format!("{label} · {}", p.effort)
@@ -419,9 +535,11 @@ impl Preview {
                         cx.notify();
                     })),
             )
-            .when(show_usage, |d| d.child(usage(&self.usage, &p.agent, false)))
+            .when(self.settings.metrics && remaining >= 470., |d| {
+                d.child(usage(&self.usage, &p.agent, false))
+            })
             .when(
-                width >= 520. && p.blocks.iter().any(|b| !b.pr_links().is_empty()),
+                remaining >= 520. && p.blocks.iter().any(|b| !b.pr_links().is_empty()),
                 |d| {
                     d.child(
                         div()
@@ -437,32 +555,6 @@ impl Preview {
                     )
                 },
             )
-            .when_some(p.started, |d, start| {
-                let elapsed = (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as u64)
-                    .saturating_sub(start)
-                    / 1000;
-                d.child(div().text_color(rgb(CYAN)).child(format!(
-                    "{}:{:02}",
-                    elapsed / 60,
-                    elapsed % 60
-                )))
-            })
-            .when(p.state == "running", |d| {
-                d.child(
-                    div()
-                        .id(("cancel", id))
-                        .cursor_pointer()
-                        .text_color(rgb(CYAN))
-                        .child("Stop")
-                        .on_click(cx.listener(move |v, _, _, _| {
-                            let _ =
-                                v.tx.send((id, json!({"op":"stop","args":[v.panes[&id].agent]})));
-                        })),
-                )
-            })
     }
     pub fn focus_existing(&mut self, id: usize) {
         for (i, t) in self.tabs.iter_mut().enumerate() {

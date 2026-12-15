@@ -103,6 +103,46 @@ impl Bridge {
     }
 }
 
+pub fn download(path: &str, dest: &mut impl Write, limit: u64) -> io::Result<()> {
+    let mut bridge = Bridge::connect()?;
+    let mut request = json!({"op":"media","path":path,"offset":0});
+    let mut offset = 0u64;
+    let mut total = None;
+    let mut bytes = Vec::new();
+    loop {
+        let reply = bridge.call(&request)?;
+        if let Some(error) = reply["error"].as_str() {
+            return Err(io::Error::other(error.to_owned()));
+        }
+        let chunk = &reply["ok"];
+        let size = chunk["size"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("Missing media size"))?;
+        if size > limit {
+            return Err(io::Error::other("File too large to preview"));
+        }
+        if *total.get_or_insert(size) != size {
+            return Err(io::Error::other("Media changed during download"));
+        }
+        let encoded = chunk["base64"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("Missing media data"))?;
+        bytes.clear();
+        STANDARD
+            .decode_vec(encoded, &mut bytes)
+            .map_err(io::Error::other)?;
+        offset += bytes.len() as u64;
+        if chunk["offset"] != offset || offset > size || (bytes.is_empty() && offset < size) {
+            return Err(io::Error::other("Invalid media cursor"));
+        }
+        dest.write_all(&bytes)?;
+        if offset == size {
+            return Ok(());
+        }
+        request["offset"] = offset.into();
+    }
+}
+
 fn upload(files: &[Attachment]) -> Result<Vec<Value>, String> {
     let mut bridge = Bridge::connect().map_err(|e| format!("Upload connection: {e}"))?;
     let mut chunk = vec![0; 384 * 1024];

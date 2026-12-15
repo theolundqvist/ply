@@ -25,7 +25,7 @@ impl vt100::Callbacks for Responses {
     }
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
         if params == [b"11".as_slice(), b"?"] {
-            self.0.push_str("\x1b]11;rgb:1010/1212/1515\x1b\\");
+            self.0.push_str("\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\");
         }
     }
 }
@@ -56,6 +56,16 @@ fn color(c: Color, default: u32) -> u32 {
     }
 }
 impl Terminal {
+    pub fn new(job: Option<String>) -> Self {
+        Self {
+            replay: job.is_some(),
+            job: job.unwrap_or_default(),
+            parser: vt100::Parser::new_with_callbacks(36, 120, 10000, Responses::default()),
+            cursor: 0,
+            reading: false,
+            done: false,
+        }
+    }
     pub fn request_read(&mut self, tx: &std::sync::mpsc::Sender<remote::Request>, id: usize) {
         if !self.done && !self.job.is_empty() && !self.reading {
             self.reading = tx
@@ -163,14 +173,16 @@ impl Terminal {
     ) -> Div {
         let ts = w.text_system();
         let face = font(chat::MONO);
+        let font_size = unit(16.).to_pixels(w.rem_size());
+        let row_height = f32::from(unit(ROW).to_pixels(w.rem_size()));
         let width = f32::from(
-            ts.advance(ts.resolve_font(&face), px(16.), 'M')
+            ts.advance(ts.resolve_font(&face), font_size, 'M')
                 .expect("terminal font")
                 .width,
         );
         let [x, y] = r.size();
-        let cols = ((x - 16.) / width).max(1.) as u16;
-        let rows = ((y - ROW) / ROW).max(1.) as u16;
+        let cols = ((x - f32::from(unit(16.).to_pixels(w.rem_size()))) / width).max(1.) as u16;
+        let rows = ((y - row_height) / row_height).max(1.) as u16;
         if !self.job.is_empty() && !self.done && (rows, cols) != self.parser.screen().size() {
             self.parser.screen_mut().set_size(rows, cols);
             let _ = tx.send((
@@ -192,19 +204,19 @@ impl Terminal {
             .on_scroll(cx.listener(move |v, e: &ScrollEvent, _, cx| {
                 let term = v.panes.get_mut(&id).unwrap().term.as_mut().unwrap();
                 let screen = term.parser.screen_mut();
-                let delta = f32::from(e.delta.pixel_delta(px(ROW)).y);
+                let delta = f32::from(e.delta.pixel_delta(px(row_height)).y);
                 screen.set_scrollback(
                     screen
                         .scrollback()
-                        .saturating_add_signed((delta / ROW).round() as isize),
+                        .saturating_add_signed((delta / row_height).round() as isize),
                 );
                 cx.notify();
             }))
             .child(
                 div()
-                    .px(px(8.))
-                    .text_size(px(14.))
-                    .line_height(px(ROW))
+                    .px(unit(8.))
+                    .text_size(unit(14.))
+                    .line_height(unit(ROW))
                     .cursor(CursorStyle::OpenHand)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -215,7 +227,7 @@ impl Terminal {
                     .border_b_1()
                     .border_color(rgb(RULE))
                     .text_color(rgb(if active { CYAN } else { DIM }))
-                    .h(px(ROW))
+                    .h(unit(ROW))
                     .child(if self.done {
                         "Terminal · exited"
                     } else if self.job.is_empty() {
@@ -270,10 +282,10 @@ impl Terminal {
             }
             root = root.child(
                 div()
-                    .pl(px(8.))
-                    .h(px(ROW))
-                    .text_size(px(16.))
-                    .line_height(px(ROW))
+                    .pl(unit(8.))
+                    .h(unit(ROW))
+                    .text_size(unit(16.))
+                    .line_height(unit(ROW))
                     .whitespace_nowrap()
                     .child(StyledText::new(text).with_runs(runs)),
             );
@@ -304,14 +316,7 @@ impl Preview {
         let p = self.panes.get_mut(&id).unwrap();
         p.title = "Terminal".into();
         p.cwd = cwd;
-        p.term = Some(Terminal {
-            replay: job.is_some(),
-            job: job.unwrap_or_default(),
-            parser: vt100::Parser::new_with_callbacks(36, 120, 10000, Responses::default()),
-            cursor: 0,
-            reading: false,
-            done: false,
-        });
+        p.term = Some(Terminal::new(job));
         p.term.as_mut().unwrap().request_read(&self.tx, id);
     }
     pub fn terminal_key(&mut self, id: usize, key: &Keystroke) {

@@ -113,13 +113,14 @@ impl Preview {
             return;
         };
         let mut tree = self.tabs[self.current].tree.clone();
-        if p[1] < r.min[1] + ROW {
+        let title_height = ROW * self.settings.scale();
+        if p[1] < r.min[1] + title_height {
             tree.swap(src, target);
             drag.preview = Some((tree, r));
             return;
         }
         let x = (p[0] - r.min[0]) / r.size()[0];
-        let y = (p[1] - r.min[1] - ROW) / (r.size()[1] - ROW);
+        let y = (p[1] - r.min[1] - title_height) / (r.size()[1] - title_height);
         let horizontal = (x - 0.5).abs() > (y - 0.5).abs();
         let before = if horizontal { x < 0.5 } else { y < 0.5 };
         tree.close(src);

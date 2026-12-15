@@ -5,6 +5,9 @@ cache="$HOME/Library/Caches/Plywake"
 app="$HOME/Applications/Plywake.app"
 branch=${PLYWAKE_BRANCH:-minimal-panes}
 mkdir -p "$cache" "$HOME/Applications"
+if [[ ${1:-} != --locked ]]; then
+    exec /usr/bin/lockf "$cache/update.lock" "$0" --locked
+fi
 if [[ ! -d "$cache/source/.git" ]]; then
     git clone --quiet --single-branch --depth=1 --branch "$branch" https://github.com/theolundqvist/plywake.git "$cache/source"
 fi
@@ -32,6 +35,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$(date +%s)</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>LSMultipleInstancesProhibited</key><true/>
 </dict></plist>
 PLIST
 plutil -lint "$bundle/Contents/Info.plist"

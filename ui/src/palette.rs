@@ -3,6 +3,7 @@ use commands::{COMMANDS, Page::*};
 use live::{rows, s, usage};
 
 pub struct Palette {
+    parent: Option<Box<Palette>>,
     pub page: Page,
     pub input: Entity<TextInput>,
     index: usize,
@@ -66,6 +67,7 @@ impl Preview {
             }
         });
         self.panel = Some(Palette {
+            parent: None,
             page,
             input,
             index: 0,
@@ -127,7 +129,7 @@ impl Preview {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
                 }
                 for (label, on, pick) in [
-                    ("Reopen last session", pref.reopen, Pick::Reopen),
+                    ("Reopen workspace", pref.reopen, Pick::Reopen),
                     ("Show context and cost", pref.metrics, Pick::Metrics),
                 ] {
                     out.push(Entry::new(label, if on { "On" } else { "Off" }, pick));
@@ -317,7 +319,7 @@ impl Preview {
                 }
             }
             Files => {
-                for (i, f) in p.attachments.iter().enumerate() {
+                for (i, f) in p.input.read(cx).files.iter().enumerate() {
                     out.push(Entry::new(&f.name, "Remove", Pick::Remove(i)));
                 }
             }
@@ -398,7 +400,7 @@ impl Preview {
             .into_iter()
             .map(|p| Entry::new(p.title(), "Settings", Pick::Run(Action::Show(p))))
             .chain([
-                Entry::new("Reopen last session", "Settings", Pick::Reopen),
+                Entry::new("Reopen workspace", "Settings", Pick::Reopen),
                 Entry::new("Show context and cost", "Settings", Pick::Metrics),
             ])
             .collect()
@@ -415,24 +417,25 @@ impl Preview {
         let id = self.tabs[self.current].focus;
         let mut save = false;
         match pick {
-            Pick::Run(action) => self.run_action(action, w, cx),
+            Pick::Run(action) => {
+                self.run_action(action, w, cx);
+                if let Some(child) = &mut self.panel {
+                    child.parent = Some(Box::new(menu));
+                }
+            }
             Pick::Session(agent) => self.open(&agent, w, cx),
             Pick::Pane(i) => self.tabs[self.current].focus = i,
             Pick::Tab(i) => self.select(i),
             Pick::Size(index, value) => {
                 self.tabs[self.current].tree.resize(index, value);
             }
-            Pick::Go(i) | Pick::Tool(i) => {
-                let p = self.panes.get_mut(&id).unwrap();
-                if matches!(pick, Pick::Tool(_)) {
-                    p.blocks[i].toggle();
-                }
-                p.seek(i);
-            }
+            Pick::Go(i) | Pick::Tool(i) => self.panes.get_mut(&id).unwrap().seek(i),
             Pick::Link(url) => cx.open_url(&url),
             Pick::Attach(job) => self.terminal(Some(job), cx),
             Pick::Remove(i) => {
-                self.panes.get_mut(&id).unwrap().attachments.remove(i);
+                self.panes[&id]
+                    .input
+                    .update(cx, |field, cx| field.remove_file(i, w, cx));
             }
             Pick::Info => self.panel = Some(menu),
             Pick::Reopen => {
@@ -479,7 +482,11 @@ impl Preview {
                             _ => unreachable!(),
                         }
                         save = true;
-                        self.show(Settings, cx);
+                        if let Some(parent) = menu.parent {
+                            self.panel = Some(*parent);
+                        } else {
+                            self.show(Settings, cx);
+                        }
                     }
                 }
             }
@@ -511,7 +518,7 @@ impl Preview {
         }
         match key {
             "escape" => {
-                self.panel = None;
+                self.panel = self.panel.take().and_then(|menu| menu.parent.map(|p| *p));
             }
             "up" | "down" | "tab" | "enter" => {
                 let list = self.entries(menu, cx);
@@ -543,23 +550,27 @@ impl Preview {
         let active = menu.index.min(rows.len().saturating_sub(1));
         let small = matches!(page, Model | Effort | DefaultModel | DefaultEffort | Font);
         let height = f32::from(w.viewport_size().height);
-        let max_h = (height * 0.68 - 80.).max(96.);
+        let max_h = (height * 0.8 - 64. * self.settings.scale()).max(96.);
         let mut list = div()
             .id("results")
             .max_h(px(max_h))
             .overflow_y_scroll()
             .track_scroll(&menu.scroll)
-            .p(px(6.));
+            .p(unit(6.));
         if rows.is_empty() {
-            list = list.child(div().py(px(20.)).px(px(12.)).text_color(rgb(DIM)).child(
-                if page == Folder {
-                    "Use an absolute path on scape-agent".to_owned()
-                } else if menu.input.read(cx).value().is_empty() {
-                    format!("No {}", page.title().to_lowercase())
-                } else {
-                    "No matches".into()
-                },
-            ));
+            list = list.child(
+                div()
+                    .py(unit(20.))
+                    .px(unit(12.))
+                    .text_color(rgb(DIM))
+                    .child(if page == Folder {
+                        "Use an absolute path on scape-agent".to_owned()
+                    } else if menu.input.read(cx).value().is_empty() {
+                        format!("No {}", page.title().to_lowercase())
+                    } else {
+                        "No matches".into()
+                    }),
+            );
         }
         for (i, e) in rows.into_iter().enumerate() {
             let shortcut = matches!(page, Commands | Slash);
@@ -568,10 +579,10 @@ impl Preview {
                 .id(("option", i))
                 .flex()
                 .items_center()
-                .gap(px(12.))
-                .px(px(12.))
-                .py(px(if shortcut { 6. } else { 9. }))
-                .rounded(px(7.))
+                .gap(unit(12.))
+                .px(unit(12.))
+                .py(unit(if shortcut { 6. } else { 9. }))
+                .rounded(unit(7.))
                 .when(selected, |d| d.bg(rgb(0x293d50)))
                 .when(!matches!(e.pick, Pick::Info), |d| {
                     d.hover(|h| h.bg(rgb(0x293542))).cursor_pointer()
@@ -584,13 +595,13 @@ impl Preview {
                 if shortcut {
                     let slash = div()
                         .text_color(rgb(0x88bfdf))
-                        .text_size(px(13.))
+                        .text_size(unit(13.))
                         .child(e.detail);
-                    line = line.child(slash.w(px(100.)));
+                    line = line.child(slash.w(unit(100.)));
                 } else {
                     label = label.child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(unit(13.))
                             .text_color(rgb(0xa2adba))
                             .truncate()
                             .child(e.detail),
@@ -598,7 +609,7 @@ impl Preview {
                 }
             }
             let hint = div()
-                .text_size(px(13.))
+                .text_size(unit(13.))
                 .text_color(rgb(
                     if e.hint == "Selected" || e.hint == "On" || e.hint == "running" {
                         CYAN
@@ -607,23 +618,26 @@ impl Preview {
                     },
                 ))
                 .when(shortcut && !e.hint.is_empty(), |d| {
-                    d.px(px(6.)).rounded(px(4.)).bg(rgba(0xffffff12))
+                    d.px(unit(6.)).rounded(unit(4.)).bg(rgba(0xffffff12))
                 })
                 .max_w(relative(0.55))
                 .truncate()
                 .child(e.hint);
-            list = list.child(
-                line.child(label)
-                    .child(hint)
-                    .on_click(cx.listener(move |v, _, w, cx| v.pick(e.pick.clone(), w, cx))),
-            );
+            list = list.child(line.child(label).child(hint).on_click(cx.listener(
+                move |v, _, w, cx| {
+                    if let Some(menu) = &mut v.panel {
+                        menu.index = i;
+                    }
+                    v.pick(e.pick.clone(), w, cx);
+                },
+            )));
         }
         let header = div()
             .flex()
             .items_center()
-            .px(px(18.))
-            .py(px(13.))
-            .gap(px(12.))
+            .px(unit(18.))
+            .py(unit(13.))
+            .gap(unit(12.))
             .border_b_1()
             .border_color(rgb(0x353c47))
             .child(
@@ -656,7 +670,7 @@ impl Preview {
                     .id("dismiss")
                     .cursor_pointer()
                     .text_color(rgb(DIM))
-                    .text_size(px(12.))
+                    .text_size(unit(12.))
                     .child("Esc")
                     .on_click(cx.listener(|v, _, w, cx| {
                         v.panel = None;
@@ -668,21 +682,21 @@ impl Preview {
             let mut ids = vec![];
             self.tabs[self.current].tree.order(&mut ids);
             let mut grid = div()
-                .p(px(18.))
+                .p(unit(18.))
                 .flex()
                 .flex_col()
-                .gap(px(7.))
+                .gap(unit(7.))
                 .child(format!("{} columns × {} rows", i % 6 + 1, i / 6 + 1));
             for y in 0..2 {
-                let mut line = div().flex().gap(px(7.));
+                let mut line = div().flex().gap(unit(7.));
                 for x in 0..6 {
                     let n = y * 6 + x;
                     line = line.child(
                         div()
                             .id(("cell", n))
                             .flex_1()
-                            .h(px(48.))
-                            .rounded(px(5.))
+                            .h(unit(48.))
+                            .rounded(unit(5.))
                             .cursor_pointer()
                             .border_1()
                             .border_color(rgb(RULE))
@@ -702,7 +716,7 @@ impl Preview {
                 grid = grid.child(line);
             }
             let capacity = (i % 6 + 1) * (i / 6 + 1);
-            grid.child(div().text_color(rgb(DIM)).text_size(px(13.)).child(
+            grid.child(div().text_color(rgb(DIM)).text_size(unit(13.)).child(
                 if capacity < ids.len() {
                     format!("{} extra panes move to a new tab", ids.len() - capacity)
                 } else if capacity > ids.len() {
@@ -718,17 +732,17 @@ impl Preview {
         let card = div()
             .id("palette")
             .occlude()
-            .w(px(if small { 440. } else { 620. }))
+            .w(unit(if small { 440. } else { 620. }))
             .max_w(relative(0.94))
             .bg(rgb(0x191e25))
-            .rounded(px(14.))
+            .rounded(unit(14.))
             .border_1()
             .border_color(rgb(0x424b58))
             .overflow_hidden()
             .shadow_xl()
             .text_color(rgb(0xe6ecf2))
-            .text_size(px(15.))
-            .line_height(px(22.))
+            .text_size(unit(15.))
+            .line_height(unit(22.))
             .child(card_body);
         div()
             .absolute()
