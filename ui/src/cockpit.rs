@@ -76,42 +76,21 @@ fn load(keys: Vec<String>) -> Value {
 #[derive(Default)]
 pub struct States(Value);
 impl Global for States {}
-pub fn badges(urls: &[String], cx: &App) -> Vec<AnyElement> {
-    let mut keys = std::collections::BTreeSet::new();
-    urls.iter()
-        .filter_map(|url| {
-            let (o, r, n, _) = parts(url)?;
-            if !keys.insert((o, r, n)) {
-                return None;
-            }
-            let key = format!("{o}/{r}#{n}");
-            let record = cx.try_global::<States>().map(|s| &s.0[&key]);
-            let status = record.and_then(|s| s["state"].as_str()).unwrap_or("PR");
-            let text = match record.and_then(|s| s["ci"].as_str()) {
-                Some(ci) => format!("{status} · {key} · {ci}"),
-                None => format!("{status} · {key}"),
-            };
-            let url = url.clone();
-            let ink = match status {
-                "merged" => 0xc5a1ff,
-                "open" => 0x87dca2,
-                "closed" => 0xf69596,
-                _ => CYAN,
-            };
-            Some(
-                div()
-                    .id(SharedString::from(key))
-                    .text_size(unit(13.))
-                    .line_height(unit(21.))
-                    .text_color(rgb(ink))
-                    .cursor_pointer()
-                    .hover(|d| d.underline())
-                    .on_click(move |_, _, cx| cx.open_url(&url))
-                    .child(text)
-                    .into_any_element(),
-            )
-        })
-        .collect()
+pub fn badge(url: &str, cx: &App) -> Option<(String, u32)> {
+    let (o, r, n, _) = parts(url)?;
+    let record = &cx.try_global::<States>()?.0[&format!("{o}/{r}#{n}")];
+    let status = record["state"].as_str()?;
+    let ink = match status {
+        "merged" => 0xc5a1ff,
+        "open" => 0x87dca2,
+        "closed" => 0xf69596,
+        _ => CYAN,
+    };
+    let text = match record["ci"].as_str() {
+        Some(ci) => format!("\u{a0}·\u{a0}{status} · {ci}"),
+        None => format!("\u{a0}·\u{a0}{status}"),
+    };
+    Some((text, ink))
 }
 impl Preview {
     pub fn pr_links(&self) -> BTreeMap<String, String> {

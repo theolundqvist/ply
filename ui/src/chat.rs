@@ -97,20 +97,36 @@ struct Rich {
     links: Option<Rc<Links>>,
 }
 impl Rich {
-    fn draw(&self, id: usize) -> AnyElement {
-        let text = StyledText::new(self.text.clone()).with_runs(self.runs.clone());
+    fn draw(&self, id: usize, cx: &App) -> AnyElement {
         let Some(links) = &self.links else {
-            return text.into_any_element();
+            return StyledText::new(self.text.clone())
+                .with_runs(self.runs.clone())
+                .into_any_element();
         };
         let links = links.clone();
+        let mut ranges = Vec::with_capacity(links.len());
+        let mut decorated = Draft::default();
+        let mut offset = 0;
+        for run in &self.runs {
+            let end = offset + run.len;
+            decorated.push(&self.text[offset..end], run);
+            offset = end;
+            if let Some((span, url)) = links.get(ranges.len())
+                && span.end == end
+            {
+                let start = decorated.text.len() - span.len();
+                if let Some((status, ink)) = super::cockpit::badge(url, cx) {
+                    decorated.push(&status, &style(UI, ink));
+                }
+                ranges.push(start..decorated.text.len());
+            }
+        }
+        let text = StyledText::new(decorated.text).with_runs(decorated.runs);
         InteractiveText::new(("link", id), text)
-            .on_click(
-                links.iter().map(|(range, _)| range.clone()).collect(),
-                move |i, _, cx| {
-                    cx.stop_propagation();
-                    cx.open_url(&links[i].1);
-                },
-            )
+            .on_click(ranges, move |i, _, cx| {
+                cx.stop_propagation();
+                cx.open_url(&links[i].1);
+            })
             .into_any_element()
     }
 }
@@ -214,7 +230,12 @@ impl<'a> Markdown<'a> {
                 run.color = rgb(CYAN).into();
                 run.font.weight = FontWeight::BOLD;
             }
-            Node::Strong(_) => run.font.weight = FontWeight::BOLD,
+            Node::Strong(_) => {
+                run.font.weight = FontWeight::EXTRA_BOLD;
+                if run.color == rgb(FG).into() {
+                    run.color = rgb(0xffffff).into();
+                }
+            }
             Node::Emphasis(_) => run.font.style = FontStyle::Italic,
             Node::Delete(_) => {
                 run.strikethrough = Some(StrikethroughStyle {
@@ -405,7 +426,7 @@ impl Table {
                     let label = div()
                         .min_w_0()
                         .when(rich.links.is_none(), |d| d.text_align(col.align))
-                        .child(rich.draw(i));
+                        .child(rich.draw(i, cx));
                     if r != 0 {
                         return cell.child(label).into_any_element();
                     }
@@ -603,7 +624,7 @@ impl Tool {
                         .py(unit(5.))
                         .border_l_2()
                         .border_color(rgb(RULE))
-                        .child(body.draw(0)),
+                        .child(body.draw(0, cx)),
                 )
             })
     }
@@ -832,13 +853,12 @@ impl Block {
                         .iter()
                         .enumerate()
                         .map(|(part, section)| match section {
-                            Section::Text(text) => text.draw(part),
+                            Section::Text(text) => text.draw(part, cx),
                             Section::Table(table) => {
                                 table.draw(part, index, pane, cx).into_any_element()
                             }
                         }),
-                )
-                .children(super::cockpit::badges(self.pr_links(), cx)),
+                ),
         };
         div()
             .flex()

@@ -17,7 +17,7 @@ use std::{
 };
 use tempfile::TempPath;
 
-const EDGE: u32 = 1200;
+const EDGE: u32 = 1600;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -162,7 +162,7 @@ impl Artifact {
             .flex()
             .flex_col()
             .w_full()
-            .max_w(unit(600.))
+            .max_w(gpui::px(EDGE as f32))
             .min_w_0()
             .overflow_hidden()
             .rounded(unit(7.))
@@ -224,7 +224,7 @@ impl Artifact {
             }
             State::Ready(loaded) => {
                 let kind = media.kind;
-                let file = loaded.file.clone();
+                let artifact = self.clone();
                 let action = match kind {
                     Kind::Video(_) => "Play video",
                     Kind::Audio(_) => "Play audio",
@@ -233,18 +233,53 @@ impl Artifact {
                 card = card
                     .cursor_pointer()
                     .hover(|d| d.border_color(rgb(CYAN)))
-                    .on_click(cx.listener(move |_, _, _, cx| open(file.clone(), kind, cx)));
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        let state = artifact.state.borrow();
+                        let State::Ready(loaded) = &*state else {
+                            return;
+                        };
+                        if matches!(kind, Kind::Pdf) {
+                            open_pdf(loaded.file.clone(), cx);
+                            return;
+                        }
+                        use super::viewer::Viewer;
+                        let name = artifact.name.clone();
+                        let viewer = match (&loaded.content, kind) {
+                            (_, Kind::Video(_) | Kind::Audio(_)) => Viewer::play(
+                                name,
+                                loaded.file.clone(),
+                                matches!(kind, Kind::Video(_)),
+                                w,
+                                cx,
+                            ),
+                            (Content::Image(image), _) => Ok(Viewer::Image(name, image.clone())),
+                            (Content::Csv(text), _) => Ok(Viewer::Text(name, text.clone())),
+                            _ => return,
+                        };
+                        match viewer {
+                            Ok(viewer) => v.viewer = Some(viewer),
+                            Err(e) => v.error = Some(e.to_string().into()),
+                        }
+                        cx.notify();
+                    }));
                 card = match &loaded.content {
                     Content::Image(image) => {
                         let dimensions = image.size(0);
                         let width = i32::from(dimensions.width) as f32;
                         let height = i32::from(dimensions.height) as f32;
-                        let height = (height * (600. / width).min(1.)).min(320.);
                         card.child(
-                            img(image.clone())
-                                .id(("media", id))
+                            div()
+                                .relative()
+                                .flex_none()
                                 .w_full()
-                                .h(unit(height)),
+                                .aspect_ratio(width / height)
+                                .child(
+                                    img(image.clone())
+                                        .id(("media", id))
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full(),
+                                ),
                         )
                     }
                     Content::Csv(text) => card.child(
@@ -374,7 +409,7 @@ fn poster(path: &Path, kind: Kind) -> Option<Arc<RenderImage>> {
     attachments::raster_preview(io::Cursor::new(output.stdout), EDGE)
 }
 
-fn open(file: Arc<TempPath>, kind: Kind, cx: &mut Context<Preview>) {
+fn open_pdf(file: Arc<TempPath>, cx: &mut Context<Preview>) {
     let work = cx.background_executor().spawn(async move {
         #[cfg(target_os = "macos")]
         let mut command = {
@@ -383,13 +418,7 @@ fn open(file: Arc<TempPath>, kind: Kind, cx: &mut Context<Preview>) {
             command
         };
         #[cfg(not(target_os = "macos"))]
-        let mut command = if matches!(kind, Kind::Video(_) | Kind::Audio(_)) {
-            let mut command = Command::new("/usr/bin/ffplay");
-            command.args(["-autoexit", "-protocol_whitelist", "file,pipe"]);
-            command
-        } else {
-            Command::new("/usr/bin/xdg-open")
-        };
+        let mut command = Command::new("/usr/bin/xdg-open");
         command
             .arg(&**file)
             .stdin(Stdio::null())
@@ -400,7 +429,7 @@ fn open(file: Arc<TempPath>, kind: Kind, cx: &mut Context<Preview>) {
     cx.spawn(async move |view, cx| {
         if !matches!(work.await, Ok(status) if status.success()) {
             let _ = view.update(cx, |v, cx| {
-                v.error = Some(format!("Could not open {} media", kind.extension()).into());
+                v.error = Some("Could not open PDF".into());
                 cx.notify();
             });
         }

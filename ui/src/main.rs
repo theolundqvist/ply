@@ -10,6 +10,7 @@ mod chat;
 mod live;
 mod remote;
 mod transcript;
+mod viewer;
 mod workspace;
 use chat::{Block, UI};
 use serde_json::{Value, json};
@@ -291,6 +292,7 @@ struct Preview {
     initial: bool,
     refocus_needed: bool,
     panel: Option<palette::Palette>,
+    viewer: Option<viewer::Viewer>,
     settings: Preferences,
     jobs: Value,
     pr_states: Value,
@@ -321,6 +323,7 @@ impl Preview {
             running_revision: workspace::installed_revision(),
             refocus_needed: false,
             panel: None,
+            viewer: None,
             error: None,
             models: Value::Null,
             sessions: Value::Null,
@@ -428,6 +431,13 @@ impl Preview {
         }
         if cmd && key == "q" {
             self.quit(cx);
+            return true;
+        }
+        if self.viewer.is_some() {
+            if key == "escape" || cmd && key == "w" {
+                self.viewer = None;
+                return true;
+            }
             return true;
         }
         if !self.workspace.loaded && self.settings.reopen {
@@ -773,6 +783,7 @@ impl Render for Preview {
             .when_some(self.panel.as_ref(), |d, menu| {
                 d.child(self.palette(menu, window, cx))
             })
+            .when_some(self.viewer.as_ref(), |d, viewer| d.child(viewer.draw(cx)))
     }
 }
 fn main() {
