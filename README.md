@@ -107,6 +107,10 @@ For completed turns, the observer asks Jev through the OMP gateway about the fin
 
 Press **⌘K** to find any command, setting or project, or type `/` in an empty composer.
 
+⌘K and `agent commands [QUERY]` share the [command registry](shared/commands.rs). In ⌘K, type a CLI command such as `agent tree` or `agent logs ID --limit 5` and press Enter. Selecting a CLI suggestion fills in the command so you can add arguments. Output opens in a terminal tab. The command uses the originating pane’s directory and agent identity. Quotes group arguments; the palette doesn't interpret shell pipelines or substitutions.
+
+From the CLI, `agent command balance` runs the same **Balance panes** action as ⌘K. You can also use its label: `agent command "Balance panes"`. Commands target the caller’s open pane, or the focused pane outside an agent. Use `--agent ID` to target another open pane. Interactive actions open their regular picker; sensitive actions such as sending a draft, using the clipboard or quitting require desktop confirmation. Unlike queued placements, these actions require a connected desktop and never replay after reconnecting.
+
 To look up a shortcut, press **⌘K** and type `cmd+u` or `cmd+shift+t`. Ply shows the assigned command, including any custom binding.
 
 To change a shortcut, press **⌘K**, search for the command and press **⌘B** on the highlighted result. The prompt shows the current shortcut and the default. Press the new combination to save it, **Backspace** to restore the default or **Esc** to cancel. On Linux, use **Ctrl+Shift+P** then **Ctrl+B**.

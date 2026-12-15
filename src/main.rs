@@ -1,5 +1,6 @@
 mod agents;
 mod catalog;
+mod commands;
 mod daemon;
 mod desktop;
 mod hub;
@@ -9,6 +10,9 @@ mod media;
 mod panes;
 mod provider;
 mod quota;
+#[allow(dead_code)] // Some page variants are only constructed on the desktop.
+#[path = "../shared/commands.rs"]
+mod registry;
 mod runtime;
 mod schedule;
 mod states;
@@ -337,29 +341,6 @@ fn display(args: &[String]) -> Result<Value> {
     }
     Ok(Value::Array(items))
 }
-const HELP: &str = r#"ply serve | init | bridge | rpc JSON | import [all|omp|claude|codex|agy|agy2|paseo] [PATH]
-ply import paseo --agent ID  Copy one conversation without starting it
-ply models [--enable astra,opus,... --default astra]
-ply catalog  List available provider/model IDs
-ply quota | refresh-usage  Read quota history or request a fresh account sample
-agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]
-agent help layout  Desktop tabs, panes and tmux-style splits
-agent dashboard /absolute/path.json  Open a live read-only pane beside the caller
-agent cwd [DIR]  Print or change the current agent’s directory for future commands
-agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
-agent states [ID] [--limit N] [--local]  Infer session states outside the daemon
-agent search QUERY [--by ID] [--kind user|assistant|tool_call|title] [--limit N] [--offset N]
-agent logs ID [--after SEQ|--before SEQ] [--limit N] | wait ID | watch ID
-agent send ID TEXT [--steer|--interrupt|--queue] [--key KEY] [--image FILE]
-agent stop ID | kill ID | resume ID | detach ID | fork ID [--title TITLE]
-agent compact ID [manual|soft]
-agent title [--agent ID] TITLE | status [--agent ID] TEXT [--attention] | model ID -m MODEL -e EFFORT
-agent schedule (--cron 'M H D M W'|--every 15m|--at EPOCH_MS) (--agent ID|-m MODEL -e EFFORT) PROMPT
-agent automations [--all|--by ID] | pause ID | enable ID | unschedule ID
-job run|pty|list|read|input|resize|attach|logs|wait|stop|detach|status
-context list|read|drop|replace|restore|meter | display FILE ... | display --table JSON|- | mcp [SERVICE [TOOL [JSON|--help]]]
-Models: neon astra sol fable opus. Effort: auto low medium high xhigh. Use -- before literal arguments.
-Board: vb read CHANNEL | vb post CHANNEL TEXT | vb reply THREAD TEXT"#;
 fn run() -> Result<Value> {
     let mut a = env::args();
     let exe = a.next().unwrap();
@@ -381,7 +362,7 @@ fn run() -> Result<Value> {
         args[1] = direction.into();
     }
     let Some((op, rest)) = args.split_first() else {
-        return Ok(HELP.into());
+        return Ok(commands::help());
     };
     match op.as_str() {
         "help" | "--help" | "-h" => match rest.first().map(String::as_str) {
@@ -389,8 +370,9 @@ fn run() -> Result<Value> {
                 "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
                 | "split-window" | "new-window" | "join-pane" | "break-pane",
             ) => Ok(panes::HELP.into()),
-            _ => Ok(HELP.into()),
+            _ => Ok(commands::help()),
         },
+        "commands" => Ok(commands::list(rest)),
         "init" => {
             init()?;
             Ok(json!({"home":home(),"bin":home().join("bin")}))

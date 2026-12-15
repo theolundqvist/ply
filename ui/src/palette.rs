@@ -1,5 +1,5 @@
 use super::*;
-use commands::{COMMANDS, Page::*};
+use commands::Page::*;
 use live::{rows, s, usage};
 
 mod accounts;
@@ -50,6 +50,8 @@ impl Capture {
 }
 #[derive(Clone)]
 enum Pick {
+    Complete(&'static registry::HostCommand),
+    Host(&'static registry::HostCommand, Vec<String>),
     Run(Action),
     Visibility(ToolView),
     Project(projects::ProjectAction),
@@ -100,6 +102,22 @@ impl Entry {
         self
     }
 }
+fn host_entry(input: &str) -> Option<Entry> {
+    let cmd = registry::HOST.iter().find(|c| {
+        input
+            .strip_prefix(c.name)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+    })?;
+    let Some(argv) = shlex::split(input) else {
+        return Some(Entry::new(
+            "Finish quoting the arguments",
+            "CLI",
+            Pick::Info,
+        ));
+    };
+    Some(Entry::new(input, "Run on host", Pick::Host(cmd, argv)).detail(cmd.usage))
+}
+
 pub(super) fn age(ms: i64) -> String {
     let seconds = ms.max(0) / 1000;
     match seconds {
@@ -289,6 +307,17 @@ impl Preview {
         };
         let pref = &self.settings;
         if page == Commands
+            && let Some(entry) = host_entry(input)
+        {
+            if input == "mcp" {
+                return vec![
+                    Entry::command(shortcuts::command(Action::Show(Mcp)), pref),
+                    entry,
+                ];
+            }
+            return vec![entry];
+        }
+        if page == Commands
             && let Some((prefix, stroke)) = shortcuts::query(input)
         {
             let Some(action) = pref.binding(prefix.as_ref(), &stroke) else {
@@ -309,13 +338,22 @@ impl Preview {
         let model_name = |id: &str| self.models.name(id).to_owned();
         match page {
             Commands | Slash => {
-                for c in COMMANDS {
-                    if (page == Slash && c.slash.is_empty())
-                        || (!self.available(c.action, cx) && (page == Slash || q.is_empty()))
-                    {
-                        continue;
+                for entry in registry::all() {
+                    match entry {
+                        registry::Entry::Desktop(c) => {
+                            if (page == Slash && c.slash.is_empty())
+                                || (!self.available(c.action, cx)
+                                    && (page == Slash || q.is_empty()))
+                            {
+                                continue;
+                            }
+                            out.push(Entry::command(c, pref));
+                        }
+                        registry::Entry::Host(cmd) if page == Commands => out.push(
+                            Entry::new(cmd.name, "CLI", Pick::Complete(cmd)).detail(cmd.usage),
+                        ),
+                        _ => {}
                     }
-                    out.push(Entry::command(c, pref));
                 }
             }
             Projects | ProjectPath | ProjectName | ProjectRename | ProjectIcon => {
@@ -703,6 +741,18 @@ impl Preview {
         let id = self.tabs[self.current].focus;
         let mut save = false;
         match pick {
+            Pick::Complete(cmd) => {
+                let mut menu = menu;
+                let text = format!("{} ", cmd.name);
+                let end = text.len();
+                menu.input.update(cx, |field, cx| {
+                    field.restore(text, end..end, false, vec![], cx)
+                });
+                menu.index = 0;
+                menu.scroll.scroll_to_item(0);
+                self.panel = Some(menu);
+            }
+            Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
             Pick::Visibility(level) => {
                 let p = self.panes.get_mut(&id).unwrap();
                 p.tool_view = level;
@@ -1501,5 +1551,33 @@ impl Preview {
                     ),
             )
             .child(card)
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::{Pick, host_entry, registry};
+    #[test]
+    fn every_registered_cli_can_be_selected_and_quotes_stay_literal() {
+        for command in registry::HOST {
+            let Pick::Host(cmd, args) = host_entry(command.name).unwrap().pick else {
+                panic!()
+            };
+            assert_eq!(cmd.name, command.name);
+            assert_eq!(args.join(" "), command.name);
+        }
+        let Pick::Host(_, args) = host_entry("agent send abc 'one | two; $HOME'")
+            .unwrap()
+            .pick
+        else {
+            panic!()
+        };
+        assert_eq!(args, ["agent", "send", "abc", "one | two; $HOME"]);
+        assert!(host_entry("agent sender").is_none());
+        assert!(host_entry("bash -c anything").is_none());
+        assert!(matches!(
+            host_entry("agent send 'unfinished").unwrap().pick,
+            Pick::Info
+        ));
     }
 }

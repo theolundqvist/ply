@@ -1,51 +1,9 @@
 use super::*;
 use std::{fs, io, path::PathBuf};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Page {
-    Commands,
-    Slash,
-    Sessions,
-    Subagents,
-    Crons,
-    Model,
-    Effort,
-    Settings,
-    DefaultModel,
-    DefaultEffort,
-    Folder,
-    Projects,
-    ProjectPath,
-    ProjectName,
-    ProjectRename,
-    ProjectIcon,
-    Font,
-    LineSpacing,
-    PreferredContext,
-    Colours,
-    Colour(usize),
-    Tabs,
-    MoveTab,
-    Panes,
-    Resize,
-    Title,
-    Find,
-    Usage,
-    Import,
-    SessionUsage,
-    Accounts,
-    AddAccount,
-    EditAccount,
-    Tools,
-    Collapse,
-    Terminals,
-    Pulls,
-    Files,
-    Grid,
-    Mcp,
-    McpTools,
-    McpTool,
-}
+pub use crate::registry::{Action, COMMANDS, Command, Page};
+use Action::*;
+use Page::*;
 impl Page {
     pub fn title(self) -> &'static str {
         use Page::*;
@@ -110,160 +68,6 @@ impl Page {
         )
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    Show(Page),
-    New,
-    Split(bool),
-    Zoom,
-    ZoomIn,
-    ZoomOut,
-    ResetZoom,
-    ToggleReopen,
-    ToggleMetrics,
-    Columns,
-    Swap(bool),
-    Direction(&'static str, bool),
-    Close,
-    UndoClose,
-    DetachTerminal,
-    CheckUpdates,
-    UpdateDaemon,
-    Restart,
-    Switch(bool),
-    Rename,
-    Jump(bool),
-    Bottom,
-    Stop,
-    Resume,
-    Fork,
-    Compact(&'static str),
-    Detach,
-    Copy,
-    Send,
-    Quit,
-    Terminal,
-    Paste,
-    Balance,
-    Stack,
-}
-use Action::*;
-use Page::*;
-pub struct Command {
-    pub id: &'static str,
-    pub action: Action,
-    pub label: &'static str,
-    pub slash: &'static str,
-    pub keys: &'static str,
-}
-macro_rules! commands {
-    ($(($action:expr,$label:literal,$slash:literal,$keys:literal)),*$(,)?) => {
-        pub const COMMANDS: &[Command] = &[$(Command {
-            id: stringify!($action), action: $action, label: $label, slash: $slash, keys: $keys,
-        }),*];
-    };
-}
-commands![
-    (New, "New session in a tab", "new", "⌘T"),
-    (Show(Projects), "Change project", "project", ""),
-    (Show(Sessions), "Open session", "sessions", ""),
-    (Terminal, "Open terminal", "terminal", "⌘⇧T"),
-    (DetachTerminal, "Detach terminal", "detach-terminal", ""),
-    (Show(Terminals), "Reattach terminal", "terminals", ""),
-    (Show(Pulls), "Open PR Cockpit link", "prs", ""),
-    (Show(Tools), "Inspect tool output", "tools", ""),
-    (Show(Collapse), "Choose tool visibility", "collapse", ""),
-    (Paste, "Paste from clipboard", "paste", "⌘V"),
-    (Show(Files), "Remove attachment", "files", ""),
-    (Show(Model), "Change model", "model", ""),
-    (Show(Effort), "Change reasoning effort", "effort", ""),
-    (Show(Find), "Find in conversation", "find", "⌘F"),
-    (Show(Subagents), "Open subagents", "subagents", ""),
-    (Show(Crons), "View scheduled runs", "crons", ""),
-    (Show(Usage), "Account usage", "usage", ""),
-    (Show(Import), "Import", "import", ""),
-    (
-        Show(SessionUsage),
-        "Session context and cost",
-        "session-usage",
-        ""
-    ),
-    (Show(Accounts), "Manage accounts", "accounts", ""),
-    (Show(AddAccount), "Add account", "", ""),
-    (Show(Settings), "Settings", "settings", "⌘,"),
-    (Show(Mcp), "MCP servers", "mcp", ""),
-    (Show(Grid), "Arrange pane grid", "grid", ""),
-    (Balance, "Balance panes", "balance", ""),
-    (Stack, "Stack panes vertically", "stack", ""),
-    (Show(Title), "Rename session", "title", ""),
-    (Fork, "Fork session in a new tab", "fork", ""),
-    (Compact("manual"), "Compact context manually", "compact", ""),
-    (Compact("soft"), "Summarize older turns", "compact soft", ""),
-    (Copy, "Copy last reply", "copy", ""),
-    (Stop, "Stop current turn", "stop", "Ctrl C"),
-    (Resume, "Resume stopped session", "resume", ""),
-    (Detach, "Detach from parent", "detach", ""),
-    (Show(Tabs), "Switch tab", "tabs", "⌘1–9"),
-    (Show(MoveTab), "Move pane to tab", "move-tab", ""),
-    (Rename, "Rename tab", "rename", "Ctrl B  ,"),
-    (Switch(true), "Previous tab", "", "Ctrl ⇧ H"),
-    (Switch(false), "Next tab", "", "Ctrl ⇧ L"),
-    (Split(true), "Split right", "split", "⌘N"),
-    (Split(false), "Split down", "down", "⌘⇧N"),
-    (Show(Panes), "Focus pane", "panes", ""),
-    (Zoom, "Toggle pane zoom", "zoom", "Ctrl B  Z"),
-    (ZoomIn, "Zoom in", "", "⌘+"),
-    (ZoomOut, "Zoom out", "", "⌘−"),
-    (ResetZoom, "Reset interface zoom", "", "⌘0"),
-    (Show(Resize), "Resize panes", "resize", ""),
-    (
-        Columns,
-        "Arrange horizontally in columns",
-        "columns",
-        "Ctrl B  Space"
-    ),
-    (Swap(true), "Move pane backward", "", "Ctrl B  {"),
-    (Swap(false), "Move pane forward", "", "Ctrl B  }"),
-    (Direction("h", false), "Focus left", "", "Ctrl H"),
-    (Direction("j", false), "Focus below", "", "Ctrl J"),
-    (Direction("k", false), "Focus above", "", "Ctrl K"),
-    (Direction("l", false), "Focus right", "", "Ctrl L"),
-    (Direction("h", true), "Move pane left", "", "⌘⇧H"),
-    (Direction("j", true), "Move pane down", "", "⌘⇧J"),
-    (Direction("k", true), "Move pane up", "", "⌘⇧K"),
-    (Direction("l", true), "Move pane right", "", "⌘⇧L"),
-    (Jump(false), "Previous user message", "prev", "Ctrl U"),
-    (Jump(true), "Next user message", "next", "Ctrl D"),
-    (Bottom, "Jump to latest message", "bottom", ""),
-    (Close, "Close pane or tab", "close", "⌘W"),
-    (UndoClose, "Reopen closed pane", "reopen", "⌘Z"),
-    (CheckUpdates, "Check for updates", "", "Update now"),
-    (
-        UpdateDaemon,
-        "Update daemon",
-        "",
-        "Restart and resume agents"
-    ),
-    (Restart, "Restart Ply", "", ""),
-    (Send, "Send draft", "", "Enter"),
-    (Show(Commands), "Browse all commands", "help", "⌘K"),
-    (Quit, "Quit Ply", "", "⌘Q"),
-    (Show(DefaultModel), "Default model", "", "Settings"),
-    (Show(DefaultEffort), "Default effort", "", "Settings"),
-    (
-        Show(PreferredContext),
-        "Preferred max context",
-        "",
-        "Settings"
-    ),
-    (Show(Folder), "Working directory", "", "Settings"),
-    (Show(Font), "Font size", "", "Settings"),
-    (Show(LineSpacing), "Line spacing", "", "Settings"),
-    (Show(Colours), "Colours", "", "Settings"),
-    (ToggleReopen, "Reopen workspace", "", "Settings"),
-    (ToggleMetrics, "Show context and cost", "", "Settings"),
-];
-
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Preferences {
     #[serde(default)]
@@ -521,5 +325,95 @@ impl Preview {
                 }
             }
         }
+    }
+}
+
+impl Preview {
+    pub(super) fn remote_action(&mut self, request: Value, w: &mut Window, cx: &mut Context<Self>) {
+        let result = self.dispatch_remote(&request, w, cx);
+        let mut reply = json!({"op":"command-result", "id":request["id"]});
+        match result {
+            Ok(status) => reply["status"] = status.into(),
+            Err(error) => reply["error"] = error.into(),
+        }
+        let _ = self.tx.send((live::COMMAND_RESULT, reply));
+    }
+
+    fn dispatch_remote(
+        &mut self,
+        request: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<&'static str, &'static str> {
+        let command = Command::find(live::s(&request["command"]))
+            .ok_or("update the desktop to use this command")?;
+        if self.panel.is_some()
+            || self.rename.is_some()
+            || self.viewer.is_some()
+            || self.moving.is_some()
+            || self.drag.is_some()
+            || self.confirming
+        {
+            return Err("desktop is busy; finish the current interaction first");
+        }
+        let previous = self.tabs[self.current].focus;
+        let target = if let Some(agent) = request["target"].as_str() {
+            self.panes
+                .iter()
+                .find_map(|(&id, p)| (p.agent == agent).then_some(id))
+                .ok_or("agent has no open pane; open it with agent tab ID first")?
+        } else {
+            previous
+        };
+        self.focus_existing(target);
+        // Directional actions use the target tab's geometry, not the last rendered tab.
+        self.rects.clear();
+        self.handles.clear();
+        self.tabs[self.current]
+            .tree
+            .arrange(self.area(w), &mut self.rects, &mut self.handles);
+        if !self.available(command.action, cx) {
+            self.focus_existing(previous);
+            return Err("command unavailable in this pane");
+        }
+        self.refocus(w, cx);
+        if command.confirm_remote() {
+            self.confirming = true;
+            let pane = &self.panes[&target];
+            let agent = pane.agent.clone();
+            let prompt = w.prompt(
+                PromptLevel::Warning,
+                &format!("Allow a CLI request to run “{}”?", command.label),
+                Some(&format!("Target: {}", pane.title)),
+                &["Cancel", "Allow"],
+                cx,
+            );
+            cx.spawn_in(w, async move |view, cx| {
+                let approved = prompt.await == Ok(1);
+                let _ = view.update_in(cx, |v, w, cx| {
+                    v.confirming = false;
+                    if approved
+                        && v.tabs[v.current].focus == target
+                        && v.panes[&target].agent == agent
+                        && v.panel.is_none()
+                        && v.rename.is_none()
+                        && v.available(command.action, cx)
+                    {
+                        v.run_action(command.action, w, cx);
+                        v.refocus(w, cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return Ok("awaiting desktop confirmation");
+        }
+        self.run_action(command.action, w, cx);
+        self.refocus(w, cx);
+        Ok(if self.panel.is_some() || self.rename.is_some() {
+            "opened picker"
+        } else {
+            "dispatched"
+        })
     }
 }

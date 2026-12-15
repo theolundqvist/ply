@@ -1409,3 +1409,55 @@ fn dashboard_waits_for_a_capable_desktop_and_reads_only_changed_host_json() {
         );
     }
 }
+
+#[test]
+fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
+    let host = Host::new("commands");
+    let agent = host.root();
+    let rows = host.call(&["commands", "pane"], None);
+    let rows = rows.as_array().unwrap();
+    assert!(rows.iter().any(|r| r["command"] == "agent command balance"));
+    assert!(rows.iter().any(|r| r["command"] == "agent join-pane"));
+    let poll = || {
+        host.request(&json!({"op":"desktop","opened":{},"commands":true}))["ok"]["command"].take()
+    };
+    for (name, expected, success) in [
+        ("balance", "Balance", true),
+        ("Split down", "Split(false)", false),
+    ] {
+        let child = host
+            .cmd()
+            .env("PLYWAKE_AGENT", &agent)
+            .args(["command", name])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let request = loop {
+            let command = poll();
+            if command.is_object() {
+                break command;
+            }
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(request["command"], expected);
+        assert_eq!(request["target"], agent);
+        assert!(poll().is_null());
+        let mut response = json!({"op":"command-result","id":request["id"]});
+        if success {
+            response["status"] = "dispatched".into()
+        } else {
+            response["error"] = "not available".into()
+        }
+        host.request(&response);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), success);
+        if success {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("dispatched"));
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("not available"));
+        }
+    }
+}

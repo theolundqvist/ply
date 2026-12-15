@@ -351,7 +351,17 @@ fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Resu
             )
         }
         Some("dashboard-read") => desktop::dashboard::read(&q),
-        Some("desktop") => desktop::snapshot(c, &q, usage),
+        Some("command") => crate::commands::run(c, q["caller"].as_str(), &args),
+        Some("command-result") => crate::commands::finish(&q),
+        Some("desktop") => {
+            let mut snapshot = desktop::snapshot(c, &q, usage)?;
+            if q["commands"] == true
+                && let Some(request) = crate::commands::claim()
+            {
+                snapshot["command"] = request;
+            }
+            Ok(snapshot)
+        }
         Some("transcript") => desktop::transcript(c, &q),
         Some("import") => import::request(c, &q),
         Some("services") => hub::services(&args).map_err(|_| "MCP discovery failed".into()),

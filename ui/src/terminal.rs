@@ -427,3 +427,34 @@ impl Preview {
         }
     }
 }
+
+impl Preview {
+    // Pass an argument vector, never a shell string. The job supervisor sets the
+    // same PLYWAKE_AGENT and cwd as a command run by the originating agent.
+    pub(super) fn host_command(
+        &mut self,
+        command: &'static registry::HostCommand,
+        argv: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = &self.tabs[self.current];
+        let pane = &self.panes[&tab.focus];
+        let cwd = pane.working_directory(tab).to_owned();
+        let mut args = vec![
+            "pty".to_owned(),
+            "--detach".into(),
+            "--cwd".into(),
+            cwd.clone(),
+        ];
+        if !pane.agent.is_empty() {
+            args.extend(["--by".into(), pane.agent.clone()]);
+        }
+        args.extend(["--".into(), "env".into(), "TERM=xterm-256color".into()]);
+        args.extend(argv);
+        let id = self.new_tab(command.name, cwd, cx);
+        let p = self.panes.get_mut(&id).unwrap();
+        p.title = command.name.into();
+        p.term = Some(Terminal::new(None));
+        let _ = self.tx.send((id, json!({"op":"job", "args":args})));
+    }
+}

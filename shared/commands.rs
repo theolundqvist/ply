@@ -1,0 +1,361 @@
+//! Public commands shared by the desktop and host. No GPUI or daemon dependencies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Commands,
+    Slash,
+    Sessions,
+    Subagents,
+    Crons,
+    Model,
+    Effort,
+    Settings,
+    DefaultModel,
+    DefaultEffort,
+    Folder,
+    Projects,
+    ProjectPath,
+    ProjectName,
+    ProjectRename,
+    ProjectIcon,
+    Font,
+    LineSpacing,
+    PreferredContext,
+    Colours,
+    Colour(usize),
+    Tabs,
+    MoveTab,
+    Panes,
+    Resize,
+    Title,
+    Find,
+    Usage,
+    Import,
+    SessionUsage,
+    Accounts,
+    AddAccount,
+    EditAccount,
+    Tools,
+    Collapse,
+    Terminals,
+    Pulls,
+    Files,
+    Grid,
+    Mcp,
+    McpTools,
+    McpTool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Show(Page),
+    New,
+    Split(bool),
+    Zoom,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
+    ToggleReopen,
+    ToggleMetrics,
+    Columns,
+    Swap(bool),
+    Direction(&'static str, bool),
+    Close,
+    UndoClose,
+    DetachTerminal,
+    CheckUpdates,
+    UpdateDaemon,
+    Restart,
+    Switch(bool),
+    Rename,
+    Jump(bool),
+    Bottom,
+    Stop,
+    Resume,
+    Fork,
+    Compact(&'static str),
+    Detach,
+    Copy,
+    Send,
+    Quit,
+    Terminal,
+    Paste,
+    Balance,
+    Stack,
+}
+use Action::*;
+use Page::*;
+pub struct Command {
+    pub id: &'static str,
+    pub action: Action,
+    pub label: &'static str,
+    pub slash: &'static str,
+    pub keys: &'static str,
+}
+macro_rules! commands {
+    ($(($action:expr,$label:literal,$slash:literal,$keys:literal)),*$(,)?) => {
+        pub const COMMANDS: &[Command] = &[$(Command {
+            id: stringify!($action), action: $action, label: $label, slash: $slash, keys: $keys,
+        }),*];
+    };
+}
+commands![
+    (New, "New session in a tab", "new", "⌘T"),
+    (Show(Projects), "Change project", "project", ""),
+    (Show(Sessions), "Open session", "sessions", ""),
+    (Terminal, "Open terminal", "terminal", "⌘⇧T"),
+    (DetachTerminal, "Detach terminal", "detach-terminal", ""),
+    (Show(Terminals), "Reattach terminal", "terminals", ""),
+    (Show(Pulls), "Open PR Cockpit link", "prs", ""),
+    (Show(Tools), "Inspect tool output", "tools", ""),
+    (Show(Collapse), "Choose tool visibility", "collapse", ""),
+    (Paste, "Paste from clipboard", "paste", "⌘V"),
+    (Show(Files), "Remove attachment", "files", ""),
+    (Show(Model), "Change model", "model", ""),
+    (Show(Effort), "Change reasoning effort", "effort", ""),
+    (Show(Find), "Find in conversation", "find", "⌘F"),
+    (Show(Subagents), "Open subagents", "subagents", ""),
+    (Show(Crons), "View scheduled runs", "crons", ""),
+    (Show(Usage), "Account usage", "usage", ""),
+    (Show(Import), "Import", "import", ""),
+    (
+        Show(SessionUsage),
+        "Session context and cost",
+        "session-usage",
+        ""
+    ),
+    (Show(Accounts), "Manage accounts", "accounts", ""),
+    (Show(AddAccount), "Add account", "", ""),
+    (Show(Settings), "Settings", "settings", "⌘,"),
+    (Show(Mcp), "MCP servers", "mcp", ""),
+    (Show(Grid), "Arrange pane grid", "grid", ""),
+    (Balance, "Balance panes", "balance", ""),
+    (Stack, "Stack panes vertically", "stack", ""),
+    (Show(Title), "Rename session", "title", ""),
+    (Fork, "Fork session in a new tab", "fork", ""),
+    (Compact("manual"), "Compact context manually", "compact", ""),
+    (Compact("soft"), "Summarize older turns", "compact soft", ""),
+    (Copy, "Copy last reply", "copy", ""),
+    (Stop, "Stop current turn", "stop", "Ctrl C"),
+    (Resume, "Resume stopped session", "resume", ""),
+    (Detach, "Detach from parent", "detach", ""),
+    (Show(Tabs), "Switch tab", "tabs", "⌘1–9"),
+    (Show(MoveTab), "Move pane to tab", "move-tab", ""),
+    (Rename, "Rename tab", "rename", "Ctrl B  ,"),
+    (Switch(true), "Previous tab", "", "Ctrl ⇧ H"),
+    (Switch(false), "Next tab", "", "Ctrl ⇧ L"),
+    (Split(true), "Split right", "split", "⌘N"),
+    (Split(false), "Split down", "down", "⌘⇧N"),
+    (Show(Panes), "Focus pane", "panes", ""),
+    (Zoom, "Toggle pane zoom", "zoom", "Ctrl B  Z"),
+    (ZoomIn, "Zoom in", "", "⌘+"),
+    (ZoomOut, "Zoom out", "", "⌘−"),
+    (ResetZoom, "Reset interface zoom", "", "⌘0"),
+    (Show(Resize), "Resize panes", "resize", ""),
+    (
+        Columns,
+        "Arrange horizontally in columns",
+        "columns",
+        "Ctrl B  Space"
+    ),
+    (Swap(true), "Move pane backward", "", "Ctrl B  {"),
+    (Swap(false), "Move pane forward", "", "Ctrl B  }"),
+    (Direction("h", false), "Focus left", "", "Ctrl H"),
+    (Direction("j", false), "Focus below", "", "Ctrl J"),
+    (Direction("k", false), "Focus above", "", "Ctrl K"),
+    (Direction("l", false), "Focus right", "", "Ctrl L"),
+    (Direction("h", true), "Move pane left", "", "⌘⇧H"),
+    (Direction("j", true), "Move pane down", "", "⌘⇧J"),
+    (Direction("k", true), "Move pane up", "", "⌘⇧K"),
+    (Direction("l", true), "Move pane right", "", "⌘⇧L"),
+    (Jump(false), "Previous user message", "prev", "Ctrl U"),
+    (Jump(true), "Next user message", "next", "Ctrl D"),
+    (Bottom, "Jump to latest message", "bottom", ""),
+    (Close, "Close pane or tab", "close", "⌘W"),
+    (UndoClose, "Reopen closed pane", "reopen", "⌘Z"),
+    (CheckUpdates, "Check for updates", "", "Update now"),
+    (
+        UpdateDaemon,
+        "Update daemon",
+        "",
+        "Restart and resume agents"
+    ),
+    (Restart, "Restart Ply", "", ""),
+    (Send, "Send draft", "", "Enter"),
+    (Show(Commands), "Browse all commands", "help", "⌘K"),
+    (Quit, "Quit Ply", "", "⌘Q"),
+    (Show(DefaultModel), "Default model", "", "Settings"),
+    (Show(DefaultEffort), "Default effort", "", "Settings"),
+    (
+        Show(PreferredContext),
+        "Preferred max context",
+        "",
+        "Settings"
+    ),
+    (Show(Folder), "Working directory", "", "Settings"),
+    (Show(Font), "Font size", "", "Settings"),
+    (Show(LineSpacing), "Line spacing", "", "Settings"),
+    (Show(Colours), "Colours", "", "Settings"),
+    (ToggleReopen, "Reopen workspace", "", "Settings"),
+    (ToggleMetrics, "Show context and cost", "", "Settings"),
+];
+
+impl Command {
+    pub fn name(&self) -> String {
+        let text = if self.slash.is_empty() {
+            self.label
+        } else {
+            self.slash
+        };
+        text.to_ascii_lowercase().replace(' ', "-")
+    }
+
+    pub fn find(input: &str) -> Option<&'static Self> {
+        let input = input.trim().trim_start_matches('/');
+        COMMANDS.iter().find(|c| {
+            c.name().eq_ignore_ascii_case(input)
+                || c.label.eq_ignore_ascii_case(input)
+                || c.id == input
+                || (!c.slash.is_empty() && c.slash.eq_ignore_ascii_case(input))
+        })
+    }
+
+    // New actions require approval until classified. Never let a host silently
+    // operate on a local draft, clipboard, account, running session or app lifecycle.
+    pub fn confirm_remote(&self) -> bool {
+        !matches!(
+            self.action,
+            Show(_)
+                | New
+                | Split(_)
+                | Balance
+                | Columns
+                | Stack
+                | Swap(_)
+                | Direction(_, _)
+                | Zoom
+                | ZoomIn
+                | ZoomOut
+                | ResetZoom
+                | Switch(_)
+                | Jump(_)
+                | Bottom
+                | Rename
+        )
+    }
+}
+
+pub struct HostCommand {
+    pub name: &'static str,
+    pub usage: &'static str,
+}
+macro_rules! host {
+    ($($name:literal => $usage:literal),* $(,)?) => {
+        pub static HOST: &[HostCommand] = &[$(HostCommand { name: $name, usage: $usage }),*];
+    };
+}
+// Executed by the same CLI binary whether launched from a terminal or the palette.
+host! {
+    "agent help" => "[layout]  Desktop tabs, panes and tmux-style splits",
+    "agent commands" => "[QUERY]  Search all desktop and CLI commands",
+    "agent command" => "[--agent ID] NAME  Run a desktop command on a connected desktop",
+    "agent spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]",
+    "agent dashboard" => "/absolute/path.json",
+    "agent new-window" => "[-n NAME] [ID]",
+    "agent split-window" => "[-h|-v] [-b] [-t ID] [ID]",
+    "agent join-pane" => "[-h|-v] [-b] [-s ID] [-t ID]",
+    "agent break-pane" => "[-n NAME] [-s ID]",
+    "agent tab" => "[--title TITLE] [ID...]",
+    "agent pane" => "ID...",
+    "agent split" => "right|down [ID...] [--from ID]",
+    "agent cwd" => "[DIR]",
+    "agent list" => "[--all|--by ID] [--limit N] [--offset N]",
+    "agent tree" => "[ID]",
+    "agent show" => "ID",
+    "agent states" => "[ID] [--limit N] [--local]",
+    "agent search" => "QUERY [--by ID] [--kind user|assistant|tool_call|title] [--limit N] [--offset N]",
+    "agent logs" => "ID [--after SEQ|--before SEQ] [--limit N]",
+    "agent wait" => "ID",
+    "agent watch" => "ID",
+    "agent send" => "ID TEXT [--steer|--interrupt|--queue] [--key KEY] [--image FILE]",
+    "agent stop" => "ID",
+    "agent kill" => "ID",
+    "agent resume" => "ID",
+    "agent detach" => "ID",
+    "agent fork" => "ID [--title TITLE]",
+    "agent compact" => "ID [manual|soft]",
+    "agent title" => "[--agent ID] TITLE",
+    "agent status" => "[--agent ID] TEXT [--attention]",
+    "agent model" => "ID -m MODEL -e EFFORT",
+    "agent schedule" => "(--cron 'M H D M W'|--every 15m|--at EPOCH_MS) (--agent ID|-m MODEL -e EFFORT) PROMPT",
+    "agent automations" => "[--all|--by ID]",
+    "agent pause" => "ID",
+    "agent enable" => "ID",
+    "agent unschedule" => "ID",
+    "job run" => "COMMAND",
+    "job pty" => "[COMMAND]",
+    "job list" => "[--all|--by ID]",
+    "job read" => "ID [OFFSET]",
+    "job input" => "ID TEXT",
+    "job resize" => "ID COLS ROWS",
+    "job attach" => "ID",
+    "job logs" => "ID",
+    "job wait" => "ID",
+    "job stop" => "ID",
+    "job detach" => "ID",
+    "job status" => "ID",
+    "context list" => "[ID...]",
+    "context read" => "[ID...]",
+    "context drop" => "ID...",
+    "context replace" => "ID TEXT|-",
+    "context restore" => "ID...",
+    "context meter" => "",
+    "display" => "FILE... | --table JSON|-",
+    "mcp" => "[SERVICE [TOOL [JSON|--help]]]",
+    "ply import" => "[all|omp|claude|codex|agy|agy2|paseo] [PATH] | paseo --agent ID",
+    "ply models" => "[--enable astra,opus,... --default astra]",
+    "ply catalog" => "List available provider/model IDs",
+    "ply quota" => "Read quota history",
+    "ply refresh-usage" => "Request a fresh account sample",
+    "ply init" => "Initialize the host",
+    "ply serve" => "Start the daemon",
+    "ply bridge" => "Start a desktop bridge",
+    "ply rpc" => "JSON",
+    "ply shell" => "JSON|-",
+}
+
+pub enum Entry {
+    Desktop(&'static Command),
+    Host(&'static HostCommand),
+}
+
+/// The palette and `agent commands` must enumerate this same set. A desktop
+/// action is dispatched through Preview::run_action; a host command through Ply.
+pub fn all() -> impl Iterator<Item = Entry> {
+    COMMANDS
+        .iter()
+        .map(Entry::Desktop)
+        .chain(HOST.iter().map(Entry::Host))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, Entry, all};
+    #[test]
+    fn commands_have_unique_invocations_and_every_action_round_trips() {
+        let mut names = std::collections::BTreeSet::new();
+        for entry in all() {
+            let invocation = match entry {
+                Entry::Desktop(action) => {
+                    for key in [action.name().as_str(), action.id, action.label] {
+                        assert_eq!(Command::find(key).unwrap().id, action.id, "{key}");
+                    }
+                    format!("agent command {}", action.name())
+                }
+                Entry::Host(cmd) => cmd.name.into(),
+            };
+            assert!(names.insert(invocation.clone()), "{invocation}");
+        }
+        for name in ["paste", "copy", "send-draft", "quit-ply", "update-daemon"] {
+            assert!(Command::find(name).unwrap().confirm_remote());
+        }
+    }
+}

@@ -1,6 +1,7 @@
 use super::*;
 use remote::Update;
 use std::time::Duration;
+pub const COMMAND_RESULT: usize = usize::MAX - 13;
 const SNAPSHOT: usize = usize::MAX;
 pub const FORK: usize = usize::MAX - 1;
 pub const JOBS: usize = usize::MAX - 2;
@@ -181,9 +182,23 @@ impl Pane {
     }
 }
 impl Preview {
-    pub(super) fn listen(rx: async_channel::Receiver<Update>, cx: &mut Context<Self>) {
-        cx.spawn(async move |view, cx| {
-            while let Ok(update) = rx.recv().await {
+    pub(super) fn listen(
+        rx: async_channel::Receiver<Update>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |view, cx| {
+            while let Ok(mut update) = rx.recv().await {
+                if let Update::Reply(COMMAND_RESULT,_) = &update { continue; }
+                if let Update::Reply(SNAPSHOT,reply) = &mut update && reply["ok"]["command"].is_object() {
+                    let command = reply["ok"]["command"].take();
+                    if view.update_in(cx, |v,w,cx| {
+                        v.update_live(update,cx);
+                        v.remote_action(command,w,cx);
+                        cx.notify();
+                    }).is_err() { break; }
+                    continue;
+                }
                 if view
                     .update(cx, |v, cx| {
                         let empty_read=matches!(&update,Update::Reply(_,r) if r["ok"]["base64"]=="" && r["ok"]["eof"]==false);
@@ -318,7 +333,7 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                json!({"op":"desktop","dashboard_version":1,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
+                json!({"op":"desktop","commands":true,"dashboard_version":1,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory}),
             ))
             .is_ok();
     }

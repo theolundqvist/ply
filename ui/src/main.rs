@@ -1,6 +1,8 @@
 mod attachments;
 mod cockpit;
 mod colours;
+#[path = "../../shared/commands.rs"]
+mod registry;
 use colours::Colours as Theme;
 mod commands;
 mod dashboard;
@@ -393,6 +395,7 @@ struct Preview {
     preferred_context: u16,
     polling: bool,
     initial: bool,
+    confirming: bool,
     refocus_needed: bool,
     panel: Option<palette::Palette>,
     viewer: Option<viewer::Viewer>,
@@ -413,7 +416,7 @@ struct Preview {
 impl Preview {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = remote::start();
-        Self::listen(rx, cx);
+        Self::listen(rx, window, cx);
         Self::track_quit(window, cx);
         let running_revision = workspace::installed_revision();
         if running_revision.is_some() {
@@ -438,6 +441,7 @@ impl Preview {
             indicators: Value::Null,
             children: Value::Null,
             visible_sessions: 0..0,
+            confirming: false,
             refocus_needed: false,
             panel: None,
             viewer: None,
