@@ -208,26 +208,13 @@ impl Pane {
                 MouseButton::Left,
                 cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
             );
-        let title = view
-            .with_extensions(
-                title,
-                div()
-                    .when(self.state != "running" && !self.pending(), |label| {
-                        label.flex_none()
-                    })
-                    .min_w_0()
-                    .max_w(relative(0.52))
-                    .truncate()
-                    .child(self.title.clone()),
-                extensions::Session {
-                    agent: &self.agent,
-                    index: id,
-                    indicator: view.pane_indicator(self),
-                    row: None,
-                },
-                cx,
-            )
-            .child(view.details(id, r.size()[0] / view.settings.scale(), cx));
+        let session = extensions::Session {
+            agent: &self.agent,
+            index: id,
+            indicator: view.pane_indicator(self),
+            row: None,
+        };
+        let details = view.details(id, r.size()[0] / view.settings.scale(), cx);
         let pane = at(r)
             .id(("pane", id))
             .flex()
@@ -241,11 +228,54 @@ impl Pane {
                     this.tabs[this.current].focus = id;
                     this.refocus(w, cx);
                 }),
-            )
-            .child(title);
+            );
         if let Some(content) = &self.view {
-            return pane.child(content.draw(id, view.online, cx));
+            let title = view
+                .with_extensions(
+                    title,
+                    div()
+                        .flex_none()
+                        .min_w_0()
+                        .max_w(relative(0.52))
+                        .truncate()
+                        .child(self.title.clone()),
+                    session,
+                    cx,
+                )
+                .child(details);
+            return pane.child(title).child(content.draw(id, view.online, cx));
         }
+        let footer = view
+            .with_extensions(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(unit(12.))
+                    .h(unit(ROW + 4.))
+                    .flex_none()
+                    .px(unit(12.))
+                    .pb(unit(4.))
+                    .text_size(unit(13.))
+                    .text_color(rgb(DIM))
+                    .whitespace_nowrap()
+                    .overflow_hidden(),
+                div(),
+                session,
+                cx,
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .cursor(CursorStyle::OpenHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, e: &MouseDownEvent, _, _| {
+                            v.begin_drag(id, e.position)
+                        }),
+                    ),
+            )
+            .child(details);
         let output = div()
             .id(("output", id))
             .flex_1()
@@ -259,13 +289,21 @@ impl Pane {
             }));
         let output = self.transcript(output, id, cx);
         let input = div()
+            .relative()
             .flex()
+            .flex_col()
             .flex_none()
-            .text_size(unit(16.))
-            .line_height(unit(22.))
             .w_full()
             .overflow_hidden()
-            .child(self.input.clone())
+            .child(
+                div()
+                    .flex()
+                    .text_size(unit(16.))
+                    .line_height(unit(22.))
+                    .w_full()
+                    .child(self.input.clone()),
+            )
+            .child(footer)
             .when(active, |d| {
                 let size = window.viewport_size();
                 let rounded = cfg!(target_os = "macos")
@@ -954,9 +992,9 @@ impl Preview {
             );
         }
         let top = if cfg!(target_os = "macos") && !window.is_fullscreen() {
-            34.
+            50.
         } else {
-            8.
+            10.
         };
         div()
             .absolute()
@@ -1150,7 +1188,7 @@ fn main() {
             app_owns_titlebar_drag: cfg!(target_os = "macos"),
             titlebar: cfg!(target_os = "macos").then(|| TitlebarOptions {
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(10.), px(6.))),
+                traffic_light_position: Some(point(px(18.), px(18.))),
                 ..Default::default()
             }),
             ..Default::default()
