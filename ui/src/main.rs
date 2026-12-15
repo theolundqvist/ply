@@ -400,10 +400,13 @@ impl Preview {
         self.strip.scroll_to_item(i);
         self.drag = None;
     }
+    fn strip_height(&self) -> f32 {
+        ((ROW + 5.) * self.settings.scale()).max(if cfg!(target_os = "macos") { 26. } else { 0. })
+    }
     fn area(&self, w: &Window) -> Rect {
         let size = w.viewport_size();
         Rect {
-            min: [0., (ROW + 5.) * self.settings.scale()],
+            min: [0., self.strip_height()],
             max: [size.width.into(), size.height.into()],
         }
     }
@@ -557,15 +560,16 @@ impl Preview {
         self.run_action(action, w, cx);
         true
     }
-    fn strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let height = px(self.strip_height());
         let mut bar = div()
             .id("tabs")
             .absolute()
             .left_0()
             .top_0()
             .w_full()
-            .h(unit(ROW + 5.))
-            .line_height(unit(ROW + 5.))
+            .h(height)
+            .line_height(height)
             .flex()
             .overflow_x_scroll()
             .track_scroll(&self.strip)
@@ -656,9 +660,12 @@ impl Preview {
             .top_0()
             .flex()
             .w_full()
-            .h(unit(ROW + 5.))
-            .line_height(unit(ROW + 5.))
+            .h(height)
+            .line_height(height)
             .bg(rgb(0x1d2126))
+            .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |d| {
+                d.pl(px(76.))
+            })
             .child(bar.relative().flex_1().min_w_0())
             .child(tools)
     }
@@ -770,7 +777,7 @@ impl Render for Preview {
                     ),
             );
         }
-        root.child(self.strip(cx))
+        root.child(self.strip(window, cx))
             .when_some(self.drop_preview(), |d, r| {
                 d.child(
                     at(r)
@@ -807,7 +814,11 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(580.), px(360.))),
-            titlebar: None,
+            titlebar: cfg!(target_os = "macos").then(|| TitlebarOptions {
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(10.), px(6.))),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let opening = cx.open_window(options, move |w, cx| {
