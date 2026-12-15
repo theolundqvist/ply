@@ -68,7 +68,10 @@ fn source(program: &str, out: &mut Value) -> Result<()> {
     if program == "omp" {
         cmd.args(["--no-extensions", "--json"]);
     }
-    let result = cmd.output()?;
+    let result = match cmd.output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
     if !result.status.success() {
         return Err(format!("model discovery failed ({})", result.status).into());
     }
