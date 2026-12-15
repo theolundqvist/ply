@@ -51,6 +51,14 @@ Press **⌘K** to find a command or setting, or type `/` in an empty composer.
 
 To keep a shell running, choose **Detach terminal** instead of closing it. Use `/terminals` to reconnect. Quitting or updating the desktop also preserves running shells.
 
+If you send a message while a native Bash call is running, Plywake lets the model respond immediately. The command keeps running and reports its result once. **Stop** cancels the turn, including backgrounded calls.
+
+## Bringing sessions over
+
+Open **Import** (`/import`) from the command palette. **History** copies selected sources in the background without stopping agents. It reads OMP, Claude Code, Codex and Antigravity journals, merges shared Antigravity history across accounts, and uses Paseo’s session titles and workspaces. Search with `/sessions` and use `/model` to continue with another model.
+
+**Live & recent** lists running sessions and the past day’s conversations. Click a step count to preview the transcript. Moving selected sessions pauses running Paseo agents, syncs their final history, opens an **Imported** tab and sends “Moved to Plywake, continue.” Running standalone sessions need to be paused in their own app first. Running processes don’t transfer.
+
 ## Usage and cost
 
 `/usage` shows remaining capacity across Claude, Codex and Antigravity accounts. Switch between weekly, five-hour and Fable limits, sort by account, remaining capacity or reset time, and toggle between local timestamps and countdowns.

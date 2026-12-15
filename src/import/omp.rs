@@ -6,6 +6,9 @@ use std::{
 };
 
 fn supported(p: &Path) -> bool {
+    if p.file_name().is_some_and(|x| x == "changes.jsonl") {
+        return false;
+    }
     let name = p.to_string_lossy();
     [
         ".jsonl",
@@ -92,7 +95,12 @@ fn defaults(
     Ok(())
 }
 
-pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Path>) -> Result<()> {
+pub(super) fn files(
+    store: &mut Store,
+    home: &Path,
+    paseo: &Path,
+    root: Option<&Path>,
+) -> Result<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
     if let Some(p) = root {
         let roots = [
@@ -106,7 +114,10 @@ pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Pa
             for child in roots {
                 collect(&child, &mut store.report, &mut files);
             }
-        } else if !p.join("conversations").is_dir() {
+        } else if !p.join("conversations").is_dir()
+            && !p.join(".claude").exists()
+            && !p.join(".codex").exists()
+        {
             collect(p, &mut store.report, &mut files);
         }
     } else {
@@ -118,6 +129,11 @@ pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Pa
             }
         }
     }
+    Ok(files)
+}
+
+pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Path>) -> Result<()> {
+    let files = files(store, home, paseo, root)?;
     if files.is_empty() {
         store
             .report
@@ -125,7 +141,9 @@ pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Pa
         return Ok(());
     }
     let mut api = None;
-    for file in files {
+    let total = files.len();
+    for (n, file) in files.into_iter().enumerate() {
+        store.progress("omp", n + 1, total)?;
         let key = file.to_string_lossy();
         let signature = match stamp(&file) {
             Ok(s) => s,
@@ -139,9 +157,11 @@ pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Pa
         }
         let before = store.report.errors.len();
         let result = if file.extension().is_some_and(|x| x == "jsonl") {
-            fs::File::open(&file)
-                .map_err(Into::into)
-                .and_then(|f| journal(store, &file, false, modified(&file), f))
+            fs::File::open(&file).map_err(Into::into).and_then(|f| {
+                store.parse(f.metadata()?.len() >= 4 << 20, |s| {
+                    journal(s, &file, false, modified(&file), f)
+                })
+            })
         } else {
             let api = api.get_or_insert_with(archive::Api::load);
             match api {
@@ -155,7 +175,13 @@ pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Pa
             }
             store.report.error(&key, e);
         } else if before == store.report.errors.len() {
-            remember(&store.db, &key, &signature)?;
+            if stamp(&file).ok().as_ref() == Some(&signature) {
+                remember(&store.db, &key, &signature)?;
+            } else {
+                store
+                    .report
+                    .error(&key, "Journal changed during import; rescan to sync");
+            }
         }
     }
     Ok(())
@@ -168,11 +194,12 @@ fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
     let mut archive = api.open(file, raw)?;
     let mut found = false;
     let mtime = modified(file);
+    let large = file.metadata()?.len() >= 1 << 20;
     while let Some(member) = archive.next()? {
         let path = if raw {
             file.with_extension("")
         } else {
-            if member.extension().is_none_or(|x| x != "jsonl") {
+            if member.extension().is_none_or(|x| x != "jsonl") || !supported(&member) {
                 continue;
             }
             if member
@@ -191,7 +218,7 @@ fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
         };
         found = true;
         let nested = !raw && path.parent() != file.parent();
-        if let Err(e) = journal(store, &path, nested, mtime, &mut archive) {
+        if let Err(e) = store.parse(large, |s| journal(s, &path, nested, mtime, &mut archive)) {
             if e.is::<rusqlite::Error>() {
                 return Err(e);
             }
@@ -205,7 +232,11 @@ fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn next(reader: &mut impl BufRead, buf: &mut Vec<u8>, n: &mut usize) -> Result<Option<Value>> {
+pub(super) fn next(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    n: &mut usize,
+) -> Result<Option<Value>> {
     loop {
         buf.clear();
         if reader.read_until(b'\n', buf)? == 0 {
@@ -221,7 +252,31 @@ fn next(reader: &mut impl BufRead, buf: &mut Vec<u8>, n: &mut usize) -> Result<O
     }
 }
 
-fn journal(
+pub(super) fn header(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    line: &mut usize,
+) -> Result<(Value, String)> {
+    let mut slot = String::new();
+    loop {
+        let v = next(reader, buf, line)?.ok_or("missing session header")?;
+        match text(&v, "type") {
+            "title" => slot = text(&v, "title").trim().into(),
+            "session" => {
+                if text(&v, "id").is_empty() {
+                    return Err("session header missing id".into());
+                }
+                if slot.is_empty() {
+                    slot = text(&v, "title").trim().into();
+                }
+                return Ok((v, slot));
+            }
+            _ => return Err(format!("line {line}: expected OMP session header").into()),
+        }
+    }
+}
+
+pub(super) fn journal(
     store: &mut Store,
     path: &Path,
     nested: bool,
@@ -231,32 +286,14 @@ fn journal(
     let mut reader = BufReader::with_capacity(64 * 1024, source);
     let mut buf = Vec::new();
     let mut line = 0;
-    let mut slot = String::new();
-    let header = loop {
-        let v = next(&mut reader, &mut buf, &mut line)?.ok_or("missing session header")?;
-        match text(&v, "type") {
-            "title" => slot = text(&v, "title").trim().into(),
-            "session" => break v,
-            _ => return Err(format!("line {line}: expected OMP session header").into()),
-        }
-    };
+    let (header, mut slot) = header(&mut reader, &mut buf, &mut line)?;
     let external = text(&header, "id");
-    if external.is_empty() {
-        return Err("session header missing id".into());
-    }
     let db = store
         .db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let created = timestamp(&db, &header["timestamp"])?.unwrap_or(mtime);
     let mut session = Session::start(&db, "omp", external, text(&header, "cwd"), created)?;
     let path_key = path.to_string_lossy();
-    let meta = store
-        .meta
-        .get(&format!("omp:{path_key}"))
-        .or_else(|| store.meta.get(&format!("omp:{external}")));
-    if slot.is_empty() {
-        slot = text(&header, "title").trim().into();
-    }
     if let Some(files) = header["previousSessionFiles"].as_array() {
         for f in files.iter().filter_map(Value::as_str) {
             session.reference(&db, &format!("omp:{f}"))?;
@@ -480,7 +517,7 @@ fn journal(
             .to_string_lossy()
             .into_owned();
     }
-    let count = session.finish(&db, &path_key, meta)?;
+    let count = session.finish(&db, &path_key)?;
     db.commit()?;
     store.report.events += count;
     store.report.sessions += 1;
@@ -495,9 +532,9 @@ fn blob(path: &Path, hash: &str) -> Option<PathBuf> {
         .find(|p| p.file_name().is_some_and(|x| x == "sessions"))?
         .parent()?;
     let file = root.join("blobs").join(hash);
-    file.is_file().then_some(file)
+    (file.is_file() && fs::File::open(&file).is_ok()).then_some(file)
 }
-fn append_content(out: &mut String, v: &Value) {
+pub(super) fn append_content(out: &mut String, v: &Value) {
     if let Some(body) = v.as_str() {
         out.push_str(body);
     }

@@ -5,13 +5,19 @@ use std::{fs, io, ops::Range};
 
 pub const LOAD: usize = usize::MAX - 4;
 pub const SAVE: usize = usize::MAX - 5;
+#[cfg(target_os = "macos")]
+fn installed_app() -> io::Result<std::path::PathBuf> {
+    Ok(std::path::PathBuf::from(
+        std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
+    )
+    .join("Applications/Plywake.app"))
+}
+
 fn installed_exe() -> io::Result<std::path::PathBuf> {
-    if cfg!(target_os = "macos") {
-        Ok(std::path::PathBuf::from(
-            std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
-        )
-        .join("Applications/Plywake.app/Contents/MacOS/Plywake"))
-    } else {
+    #[cfg(target_os = "macos")]
+    return Ok(installed_app()?.join("Contents/MacOS/Plywake"));
+    #[cfg(not(target_os = "macos"))]
+    {
         // After an atomic install Linux appends " (deleted)" to the running executable path.
         static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
         if let Some(path) = PATH.get() {
@@ -25,6 +31,25 @@ fn installed_exe() -> io::Result<std::path::PathBuf> {
 pub fn installed_revision() -> Option<String> {
     let exe = installed_exe().ok()?;
     fs::read_to_string(exe.parent()?.parent()?.join("Resources/revision")).ok()
+}
+
+fn relaunch(cx: &mut App) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let app = installed_app()?;
+        fs::metadata(app.join("Contents/MacOS/Plywake"))?;
+        cx.set_restart_path(app);
+        cx.set_restart_arguments(vec!["--relaunch".into()]);
+        cx.restart();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::Command::new(installed_exe()?)
+            .arg("--relaunch")
+            .spawn()?;
+        cx.quit();
+    }
+    Ok(())
 }
 
 fn relaunching() -> bool {
@@ -41,7 +66,7 @@ pub fn instance() -> io::Result<Option<fs::File>> {
         .truncate(false)
         .write(true)
         .open(path)?;
-    if relaunching() {
+    if !cfg!(target_os = "macos") && relaunching() {
         file.lock()?;
         return Ok(Some(file));
     }
@@ -357,18 +382,14 @@ impl Preview {
         })
         .unwrap();
         if state == self.workspace.last {
-            if self.workspace.quitting {
-                if self.workspace.restarting
-                    && let Err(err) = installed_exe()
-                        .and_then(|path| std::process::Command::new(path).arg("--relaunch").spawn())
-                {
-                    self.workspace.restarting = false;
-                    self.workspace.quitting = false;
+            self.acknowledge_moves();
+            if std::mem::take(&mut self.workspace.quitting) {
+                if !std::mem::take(&mut self.workspace.restarting) {
+                    cx.quit();
+                } else if let Err(err) = relaunch(cx) {
                     self.error = Some(format!("Restart failed: {err}").into());
                     cx.notify();
-                    return;
                 }
-                cx.quit();
             }
             return;
         }

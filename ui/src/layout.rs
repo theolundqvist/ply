@@ -7,6 +7,12 @@ impl Rect {
     pub fn size(self) -> [f32; 2] {
         [self.max[0] - self.min[0], self.max[1] - self.min[1]]
     }
+    fn snapped(self) -> Self {
+        Self {
+            min: self.min.map(f32::round),
+            max: self.max.map(f32::round),
+        }
+    }
     fn center(self) -> [f32; 2] {
         [
             (self.min[0] + self.max[0]) * 0.5,
@@ -125,7 +131,7 @@ impl Layout {
         } = self
         else {
             if let Self::Pane(i) = self {
-                out.push((*i, area))
+                out.push((*i, area.snapped()))
             }
             return;
         };
@@ -133,7 +139,8 @@ impl Layout {
         let span = area.size()[axis];
         let mut a = area;
         let mut b = area;
-        let edge = area.min[axis] + ((span - 1.) * *ratio).round();
+        // Divide pane-plus-gutter spans; rounding a parent first shifts nested siblings.
+        let edge = area.min[axis] + (span + 1.) * *ratio - 1.;
         a.max[axis] = edge;
         b.min[axis] = edge + 1.;
         let mut line = area;
@@ -143,7 +150,7 @@ impl Layout {
             index: handles.len(),
             axis,
             area,
-            line,
+            line: line.snapped(),
         });
         first.arrange(a, out, handles);
         second.arrange(b, out, handles);

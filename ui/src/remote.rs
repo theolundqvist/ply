@@ -182,6 +182,29 @@ pub fn send(
         .map_err(|e| e.to_string())
 }
 
+fn discover(request: &Value) -> io::Result<Value> {
+    Bridge::connect()?.call(request)
+}
+
+pub(super) async fn metadata(request: Value) -> Result<Value, String> {
+    let (send, recv) = async_channel::bounded(1);
+    std::thread::Builder::new()
+        .name("discovery".into())
+        .spawn(move || {
+            let _ = send.send_blocking(discover(&request));
+        })
+        .map_err(|e| e.to_string())?;
+    let mut reply = recv
+        .recv()
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    match reply["error"].as_str() {
+        Some(e) => Err(e.to_owned()),
+        None => Ok(reply["ok"].take()),
+    }
+}
+
 pub fn key() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -209,8 +232,7 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                                 // Discovery must not block sends, stop requests, or polling.
                                 let updates = send.clone();
                                 std::thread::spawn(move || {
-                                    let reply = Bridge::connect()
-                                        .and_then(|mut bridge| bridge.call(&request))
+                                    let reply = discover(&request)
                                         .unwrap_or_else(|e| json!({"error":e.to_string()}));
                                     let _ = updates.send_blocking(Update::Reply(id, reply));
                                 });

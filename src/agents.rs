@@ -326,7 +326,13 @@ fn send(
 ) -> Result<Value> {
     let mode = if a.has("interrupt") {
         "interrupt"
-    } else if a.has("steer") {
+    } else if a.has("steer")
+        && c.query_row(
+            "SELECT state='running' FROM agents WHERE id=?",
+            [target],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
         "steer"
     } else {
         "queue"

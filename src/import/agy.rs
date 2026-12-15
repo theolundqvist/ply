@@ -2,18 +2,25 @@ use super::*;
 use std::{
     collections::{BTreeMap, HashSet},
     io::{BufRead, BufReader, Write},
+    os::fd::AsRawFd,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
 #[derive(Default)]
-struct Conversation {
-    cwd: String,
-    title: String,
-    parent: String,
-    agent: String,
-    updated: i64,
-    steps: Option<i64>,
-    file: Option<PathBuf>,
+pub(super) struct Conversation {
+    pub cwd: String,
+    pub title: String,
+    pub parent: String,
+    pub agent: String,
+    pub updated: i64,
+    pub steps: Option<i64>,
+    pub file: Option<PathBuf>,
+    pub running: bool,
+}
+pub(super) struct Account {
+    pub root: PathBuf,
+    pub items: BTreeMap<String, Conversation>,
+    single: bool,
 }
 fn workspace(uri: &str) -> String {
     let Some(uri) = uri.strip_prefix("file://") else {
@@ -37,10 +44,27 @@ fn workspace(uri: &str) -> String {
     }
     String::from_utf8_lossy(&path).into_owned()
 }
-fn summaries(path: &Path, items: &mut BTreeMap<String, Conversation>) -> Result<()> {
+fn summaries(
+    path: &Path,
+    items: &mut BTreeMap<String, Conversation>,
+    id: Option<&str>,
+) -> Result<()> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut q=db.prepare("SELECT conversation_id,title,workspace_uris,parent_conversation_id,agent_name,step_count,CAST(round((julianday(last_modified_time)-2440587.5)*86400000) AS INTEGER) FROM conversation_summaries")?;
-    let mut rows = q.query([])?;
+    let live = if db
+        .prepare("SELECT status,not_fully_idle FROM conversation_summaries")
+        .is_ok()
+    {
+        "coalesce(not_fully_idle,0) OR coalesce(status,'') NOT IN ('','CASCADE_RUN_STATUS_IDLE','idle')"
+    } else {
+        "0"
+    };
+    let filter = if id.is_some() {
+        " WHERE conversation_id=?"
+    } else {
+        ""
+    };
+    let mut q=db.prepare(&format!("SELECT conversation_id,coalesce(title,''),coalesce(workspace_uris,'[]'),coalesce(parent_conversation_id,''),coalesce(agent_name,''),step_count,CAST(round((julianday(last_modified_time)-2440587.5)*86400000) AS INTEGER),{live} FROM conversation_summaries{filter}"))?;
+    let mut rows = q.query(rusqlite::params_from_iter(id))?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let item = items.entry(id).or_default();
@@ -51,6 +75,7 @@ fn summaries(path: &Path, items: &mut BTreeMap<String, Conversation>) -> Result<
         item.agent = row.get(4)?;
         item.steps = row.get(5)?;
         item.updated = row.get::<_, Option<i64>>(6)?.unwrap_or_default().max(0);
+        item.running = row.get(7)?;
     }
     Ok(())
 }
@@ -82,7 +107,7 @@ fn location(home: &Path, path: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
     }
     (root.to_owned(), None)
 }
-fn signature(c: &Conversation) -> Result<String> {
+pub(super) fn signature(c: &Conversation) -> Result<String> {
     let mut s = format!("{:?}:{}", c.steps, c.updated);
     if let Some(p) = &c.file {
         s.push(':');
@@ -96,13 +121,70 @@ fn signature(c: &Conversation) -> Result<String> {
     Ok(s)
 }
 
-pub(super) fn run(
+pub(super) fn accounts(
     store: &mut Store,
     home: &Path,
     path: Option<&Path>,
+    selected: &[&str],
+) -> Result<HashMap<&'static str, Account>> {
+    let mut out = HashMap::new();
+    let both = store.desktop && (selected.contains(&"agy") || selected.contains(&"agy2"));
+    if selected.contains(&"agy") || both {
+        let (root, single) = location(home, path);
+        if let Some(account) = collect(root, single, &mut store.report, selected.len() <= 2)? {
+            out.insert("agy", account);
+        }
+    }
+    if selected.contains(&"agy2") || both {
+        let base = path.unwrap_or(home);
+        let mut root = [".gemini/antigravity-cli-2", "antigravity-cli-2", "agy2"]
+            .map(|s| base.join(s))
+            .into_iter()
+            .find(|p| p.is_dir());
+        if root.is_none() && !selected.contains(&"agy") && path.is_some() {
+            root = Some(base.to_owned());
+        }
+        if let Some(root) = root
+            && let Some(mut other) = collect(root, None, &mut store.report, true)?
+        {
+            if let Some(first) = out.get_mut("agy") {
+                other.items.retain(|id, item| {
+                    let Some(original) = first.items.get(id) else {
+                        return true;
+                    };
+                    let secondary = store
+                        .meta
+                        .get(&format!("agy:{id}"))
+                        .is_some_and(|m| m.provider == "agy2");
+                    if (item.file.is_some(), item.updated, secondary)
+                        > (original.file.is_some(), original.updated, false)
+                    {
+                        first.items.remove(id);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            out.insert("agy2", other);
+        } else if !selected.contains(&"agy") {
+            store
+                .report
+                .error(base.display(), "AGY2 conversation store not found");
+        }
+    }
+    if store.desktop || out.len() > 1 {
+        out.retain(|_, account| !account.items.is_empty());
+    }
+    Ok(out)
+}
+
+fn collect(
+    root: PathBuf,
+    single: Option<PathBuf>,
+    report: &mut Report,
     explicit: bool,
-) -> Result<()> {
-    let (root, single) = location(home, path);
+) -> Result<Option<Account>> {
     let dir = root.join("conversations");
     let summary = root.join("conversation_summaries.db");
     if !dir.is_dir()
@@ -111,18 +193,23 @@ pub(super) fn run(
             .as_ref()
             .is_none_or(|p| p.extension().is_none_or(|x| x != "db"))
     {
-        if explicit || path.is_none() {
-            store
-                .report
-                .error(root.display(), "AGY conversation store not found");
+        if explicit {
+            report.error(root.display(), "AGY conversation store not found");
         }
-        return Ok(());
+        return Ok(None);
     }
     let mut items = BTreeMap::new();
     if summary.is_file()
-        && let Err(e) = summaries(&summary, &mut items)
+        && let Err(e) = summaries(
+            &summary,
+            &mut items,
+            single
+                .as_deref()
+                .and_then(Path::file_stem)
+                .and_then(|s| s.to_str()),
+        )
     {
-        store.report.error(summary.display(), e);
+        report.error(summary.display(), e);
     }
     if let Some(p) = &single {
         let id = p
@@ -132,7 +219,7 @@ pub(super) fn run(
         items.retain(|key, _| key == id);
         items.entry(id.into()).or_default().file = Some(p.clone());
     } else if dir.is_dir() {
-        walk(&dir, &mut store.report, &mut |p, r| {
+        walk(&dir, report, &mut |p, r| {
             if p.extension().is_some_and(|x| x == "db") {
                 if let Some(id) = p.file_stem().and_then(|x| x.to_str()) {
                     items.entry(id.into()).or_default().file = Some(p.to_owned());
@@ -142,6 +229,31 @@ pub(super) fn run(
             }
         });
     }
+    Ok(Some(Account {
+        root,
+        items,
+        single: single.is_some(),
+    }))
+}
+
+pub(super) fn one(root: &Path, id: &str) -> Result<Account> {
+    let mut report = Report::default();
+    let file = root.join("conversations").join(format!("{id}.db"));
+    let account = collect(root.into(), Some(file), &mut report, true)?
+        .ok_or("AGY conversation store missing")?;
+    if let Some(e) = report.errors.first() {
+        return Err(text(e, "reason").to_owned().into());
+    }
+    Ok(account)
+}
+
+pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account) -> Result<()> {
+    let Account {
+        root,
+        mut items,
+        single,
+    } = account;
+    let discover = items.is_empty();
     let mut acp = match Acp::start(home, &root) {
         Ok(a) => Some(a),
         Err(e) => {
@@ -149,23 +261,26 @@ pub(super) fn run(
             None
         }
     };
-    if let Some(client) = &mut acp
-        && let Err(e) = client.list(&store.db, &mut items, single.is_none())
+    if !single
+        && let Some(client) = &mut acp
+        && let Err(e) = client.list(&store.db, &mut items, discover)
     {
         store.report.error(root.display(), e);
     }
     if items.is_empty() {
         store
             .report
-            .error(root.display(), "no AGY conversations found");
+            .error(root.display(), "No AGY conversations found");
         return Ok(());
     }
     // ACP replays the whole transcript over stdio. Stage on disk so a slow load
     // doesn't hold the writer lock or buffer the entire conversation in RAM.
-    store
-        .db
-        .execute_batch("CREATE TEMP TABLE replay(kind TEXT,body TEXT,data TEXT,time INTEGER)")?;
-    for (id, mut item) in items {
+    store.db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS replay(kind TEXT,body TEXT,data TEXT,time INTEGER)",
+    )?;
+    let total = items.len();
+    for (n, (id, mut item)) in items.into_iter().enumerate() {
+        store.progress(source, n + 1, total)?;
         let key = format!("agy:{}:{id}", root.display());
         let stamp = match signature(&item) {
             Ok(s) => s,
@@ -190,7 +305,6 @@ pub(super) fn run(
                 .map_or_else(|| modified(&root), modified);
         }
         let mut replay = Replay::default();
-        let mut complete = true;
         if item.steps != Some(0) {
             let load = if let Some(client) = &mut acp {
                 let cwd = if Path::new(&item.cwd).is_dir() {
@@ -220,14 +334,14 @@ pub(super) fn run(
                         &key,
                         "ACP returned no transcript for a nonempty or unindexed session",
                     );
-                    complete = false;
+                    continue;
                 }
                 Err(e) => {
                     if e.is::<rusqlite::Error>() {
                         return Err(e);
                     }
                     store.report.error(&key, e);
-                    complete = false;
+                    continue;
                 }
             }
         }
@@ -235,7 +349,14 @@ pub(super) fn run(
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let created = replay.created.unwrap_or(item.updated);
-        let mut session = Session::start(&tx, "agy", &id, &item.cwd, created)?;
+        let mut session = match Session::start(&tx, "agy", &id, &item.cwd, created) {
+            Ok(session) => session,
+            Err(e) if !e.is::<rusqlite::Error>() => {
+                store.report.error(&key, e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         session.updated = item.updated;
         session.title = if !item.title.is_empty() {
             item.title
@@ -250,18 +371,59 @@ pub(super) fn run(
         if !replay.model.is_empty() {
             session.model = replay.model;
         }
-        if complete {
-            if item.steps != Some(0) {
-                session.events=tx.prepare_cached("INSERT INTO events(agent,kind,body,data,time,key) SELECT ?1,kind,body,data,coalesce(time,?2),'i:'||?1||':agy:'||rowid FROM replay WHERE true ORDER BY rowid ON CONFLICT(key) DO NOTHING")?.execute(params![session.id,item.updated])? as u64;
-            }
-            remember(&tx, &key, &stamp)?;
+        if item.steps != Some(0) {
+            session.events=tx.prepare_cached("INSERT INTO events(agent,kind,body,data,time,key) SELECT ?1,kind,body,data,coalesce(time,?2),'i:'||?1||':agy:'||rowid FROM replay WHERE true ORDER BY rowid ON CONFLICT(key) DO NOTHING")?.execute(params![session.id,item.updated])? as u64;
         }
-        let count = session.finish(&tx, "", meta)?;
+        remember(&tx, &key, &stamp)?;
+        let count = session.finish(&tx, "")?;
         tx.commit()?;
         store.report.events += count;
         store.report.sessions += 1;
     }
     Ok(())
+}
+
+pub(super) fn preview(root: &Path, id: &str, before: i64) -> Result<Value> {
+    // Loading an ACP session can take ownership; preview the provider's read-only message index.
+    let db = Connection::open_with_flags(
+        root.join("conversation_summaries.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut stmt = db.prepare(
+        "SELECT cast(user_step_byte_offsets AS TEXT),user_body,
+        cast(agent_step_byte_offsets AS TEXT),agent_body FROM conversations_fts
+        WHERE conversation_id=?1 AND chunk_first_step<?2 ORDER BY chunk_first_step DESC",
+    )?;
+    let mut chunks = stmt.query(params![id, before])?;
+    let mut events = BTreeMap::new();
+    while let Some(row) = chunks.next()? {
+        for (i, kind) in [(0, "user"), (2, "assistant")] {
+            let body = row.get_ref(i + 1)?.as_str()?;
+            if body.is_empty() {
+                continue;
+            }
+            let offsets: Vec<(i64, usize)> = serde_json::from_str(row.get_ref(i)?.as_str()?)?;
+            let mut end = body.len();
+            for (step, start) in offsets.into_iter().rev() {
+                let text = body
+                    .get(start..end)
+                    .ok_or("Invalid Antigravity message offsets")?
+                    .trim_end_matches('\n');
+                if step + 1 < before && !text.is_empty() {
+                    events.insert(step + 1, json!({"seq":step + 1,"kind":kind,"body":text}));
+                }
+                end = start;
+            }
+        }
+        if events.len() > 100 {
+            break;
+        }
+    }
+    if before == i64::MAX && events.is_empty() {
+        return Err("Antigravity has no indexed messages for this conversation".into());
+    }
+    let skip = events.len().saturating_sub(100);
+    Ok(json!({"more":skip>0,"events":events.into_values().skip(skip).collect::<Vec<_>>()}))
 }
 
 #[derive(Default)]
@@ -468,8 +630,32 @@ impl Acp {
         )?;
         loop {
             self.buffer.clear();
-            if self.output.read_until(b'\n', &mut self.buffer)? == 0 {
-                return Err(format!("agy acp ended during {method}").into());
+            loop {
+                if self.output.buffer().is_empty() {
+                    let mut pipe = libc::pollfd {
+                        fd: self.output.get_ref().as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    match unsafe { libc::poll(&mut pipe, 1, 60_000) } {
+                        0 => return Err(format!("agy ACP timed out during {method}").into()),
+                        -1 => return Err(std::io::Error::last_os_error().into()),
+                        _ => (),
+                    }
+                }
+                let bytes = self.output.fill_buf()?;
+                if bytes.is_empty() {
+                    return Err(format!("agy acp ended during {method}").into());
+                }
+                let n = bytes
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(bytes.len(), |i| i + 1);
+                self.buffer.extend_from_slice(&bytes[..n]);
+                self.output.consume(n);
+                if self.buffer.last() == Some(&b'\n') {
+                    break;
+                }
             }
             let mut v: Value = serde_json::from_slice(&self.buffer)?;
             if let Some(m) = v["method"].as_str() {

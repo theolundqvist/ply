@@ -1,60 +1,136 @@
 mod agy;
 mod archive;
+mod catalog;
+mod control;
+mod native;
 mod omp;
+mod paseo;
+
+pub(crate) use control::request;
 
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::UNIX_EPOCH,
 };
 
-pub fn run(args: &[String]) -> Result<Value> {
-    let (source, path) = match args {
-        [] => ("all", None),
-        [s] if matches!(s.as_str(), "omp" | "agy" | "all") => (s.as_str(), None),
-        [p] if Path::new(p).exists() => ("all", Some(p)),
-        [s, p] if matches!(s.as_str(), "omp" | "agy" | "all") => (s.as_str(), Some(p)),
-        _ => return Err("usage: plywake import [omp|agy|all] [PATH]".into()),
-    };
-    let path = path.map(fs::canonicalize).transpose()?;
+const SOURCES: &[&str] = &["omp", "claude", "codex", "agy", "agy2", "paseo"];
+
+fn roots(path: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME missing")?);
+    let root = path.unwrap_or(&home);
     let paseo = env::var_os("PASEO_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let root = path.as_deref().unwrap_or(&home);
             if root.join("paseo").is_dir() {
                 root.join("paseo")
             } else {
                 root.join(".paseo")
             }
         });
-    let db = crate::db()?;
-    db.execute_batch("PRAGMA temp_store=FILE;
-        CREATE TABLE IF NOT EXISTS import_files(path TEXT PRIMARY KEY,stamp TEXT NOT NULL) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS import_refs(ref TEXT PRIMARY KEY,agent TEXT NOT NULL) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS import_parents(agent TEXT PRIMARY KEY,ref TEXT NOT NULL) WITHOUT ROWID;")?;
-    let mut store = Store {
-        db,
-        meta: HashMap::new(),
-        report: Report::default(),
+    Ok((home, paseo))
+}
+
+pub fn run(args: &[String]) -> Result<Value> {
+    let known = |s: &str| s == "all" || SOURCES.contains(&s);
+    let (source, path) = match args {
+        [] => ("all", None),
+        [s] if known(s) => (s.as_str(), None),
+        [p] if Path::new(p).exists() => ("all", Some(p)),
+        [s, p] if known(s) => (s.as_str(), Some(p)),
+        _ => {
+            return Err(
+                "usage: plywake import [omp|claude|codex|agy|agy2|paseo|all] [PATH]".into(),
+            );
+        }
     };
+    let path = path.map(fs::canonicalize).transpose()?;
+    let selected = if source == "all" {
+        SOURCES
+    } else {
+        &[source, "paseo"]
+    };
+    history(selected, path.as_deref(), false)
+}
+
+fn history(selected: &[&str], path: Option<&Path>, desktop: bool) -> Result<Value> {
+    let (home, paseo) = roots(path)?;
+    let _lock = import_lock()?;
+    space()?;
+    let mut store = Store::open()?;
+    store.desktop = desktop;
     store.paseo(&paseo.join("agents"));
+    let metadata = selected.contains(&"paseo");
     let mut result = json!({"omissions":std::mem::take(&mut store.report.errors)});
-    if source != "agy" {
-        omp::run(&mut store, &home, &paseo, path.as_deref())?;
-        result["omp"] = std::mem::take(&mut store.report).value();
+    if desktop {
+        control::errors(&result["omissions"]);
     }
-    if source != "omp" {
-        agy::run(&mut store, &home, path.as_deref(), source == "agy")?;
-        result["agy"] = std::mem::take(&mut store.report).value();
+    let mut imported = 0;
+    let mut accounts = agy::accounts(&mut store, &home, path, selected)?;
+    for &source in ["omp", "claude", "codex", "agy", "agy2"]
+        .iter()
+        .filter(|s| selected.contains(s))
+    {
+        store.progress(source, 0, 0)?;
+        match source {
+            "omp" => omp::run(&mut store, &home, &paseo, path)?,
+            "claude" | "codex" => {
+                native::run(&mut store, source, &home, path, selected.len() <= 2)?
+            }
+            _ => {
+                if let Some(account) = accounts.remove(source) {
+                    agy::run(&mut store, &home, source, account)?;
+                }
+            }
+        }
+        if desktop {
+            control::report(&mut store.report);
+        }
+        let report = std::mem::take(&mut store.report);
+        imported += report.sessions;
+        result[source] = report.value();
+    }
+    if metadata {
+        store.apply_meta()?;
     }
     store.link()?;
     result["unresolved_parents"] = json!(store.report.errors);
+    if desktop {
+        control::errors(&result["unresolved_parents"]);
+        control::progress(format!("Imported {imported} sessions"));
+    }
     Ok(result)
+}
+
+fn import_lock() -> Result<fs::File> {
+    let file = fs::File::create(crate::home().join("import.lock"))?;
+    file.try_lock()
+        .map_err(|_| "Another import is in progress")?;
+    Ok(file)
+}
+
+fn space() -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let path = CString::new(crate::home().as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let stat = unsafe { stat.assume_init() };
+    let block = stat.f_frsize as u128;
+    let reserve = (stat.f_blocks as u128 * block / 20).max(2 * 1024 * 1024 * 1024);
+    if stat.f_bavail as u128 * block < reserve {
+        return Err(
+            "Import stopped to keep 5% of the disk (at least 2 GiB) free. Free space and retry."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -63,6 +139,7 @@ struct Report {
     events: u64,
     unchanged: u64,
     errors: Vec<Value>,
+    reported: usize,
 }
 impl Report {
     fn error(&mut self, location: impl std::fmt::Display, reason: impl std::fmt::Display) {
@@ -159,75 +236,89 @@ struct Meta {
     effort: String,
     cwd: String,
     created: Value,
+    provider: String,
+    key: String,
+    handle: String,
+    path: PathBuf,
+    status: String,
+    archived: bool,
+    updated: i64,
 }
 struct Store {
     db: Connection,
-    meta: HashMap<String, Meta>,
+    meta: HashMap<String, Arc<Meta>>,
+    duplicates: HashSet<String>,
     report: Report,
+    desktop: bool,
 }
 impl Store {
-    fn paseo(&mut self, root: &Path) {
-        if !root.exists() {
-            return;
-        }
-        walk(root, &mut self.report, &mut |p, r| {
-            if p.extension().is_none_or(|x| x != "json") {
-                return;
-            }
-            let v: Value = match fs::read(p)
-                .map_err(std::io::Error::other)
-                .and_then(|b| serde_json::from_slice(&b).map_err(std::io::Error::other))
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    r.error(p.display(), e);
-                    return;
-                }
-            };
-            let persistence = &v["persistence"];
-            let plugin = &persistence["metadata"]["pluginProviderPersistence"]["data"];
-            let id = text(persistence, "sessionId");
-            let key = match text(&v, "provider") {
-                "omp" => [text(persistence, "nativeHandle"), id]
-                    .into_iter()
-                    .find(|x| !x.is_empty())
-                    .map(|x| format!("omp:{x}")),
-                "agy" | "agy2" | "antigravity" => [
-                    text(plugin, "conversationId"),
-                    text(plugin, "sessionId"),
-                    id,
-                ]
-                .into_iter()
-                .find(|x| !x.is_empty())
-                .map(|x| format!("agy:{x}")),
-                _ => return,
-            };
-            let Some(key) = key else {
-                r.error(p.display(), "missing provider handle");
-                return;
-            };
-            let parent = [
-                text(&v["labels"], "paseo.parent-agent-id"),
-                text(&v, "parentAgentId"),
-                text(&v, "creatorAgentId"),
-            ]
-            .into_iter()
-            .find(|x| !x.is_empty())
-            .unwrap_or_default();
-            self.meta.insert(
-                key,
-                Meta {
-                    id: text(&v, "id").into(),
-                    parent: parent.into(),
-                    title: text(&v, "title").trim().into(),
-                    model: text(&v["config"], "model").into(),
-                    effort: text(&v["config"], "thinkingOptionId").into(),
-                    cwd: text(&v, "cwd").into(),
-                    created: v["createdAt"].clone(),
-                },
-            );
-        });
+    fn open() -> Result<Self> {
+        let db = crate::db()?;
+        // The CLI can open homes created by a previous version without starting the daemon.
+        db.execute_batch(include_str!("schema.sql"))?;
+        Self::new(db)
     }
+
+    fn new(db: Connection) -> Result<Self> {
+        db.execute_batch("PRAGMA temp_store=FILE")?;
+        Ok(Self {
+            db,
+            meta: HashMap::new(),
+            duplicates: HashSet::new(),
+            report: Report::default(),
+            desktop: false,
+        })
+    }
+
+    fn scratch() -> Result<Self> {
+        let db = Connection::open("")?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch("DROP TRIGGER index_event; PRAGMA synchronous=OFF")?;
+        Self::new(db)
+    }
+
+    fn parse(&mut self, large: bool, load: impl FnOnce(&mut Store) -> Result<()>) -> Result<()> {
+        if !large {
+            return load(self);
+        }
+        // Keep decompression, parsing and branch reconstruction outside the daemon's writer lock.
+        let mut scratch = Self::scratch()?;
+        load(&mut scratch)?;
+        self.report.errors.append(&mut scratch.report.errors);
+        let (staged, source, external): (String, String, String) =
+            scratch
+                .db
+                .query_row("SELECT id,source,external_id FROM agents", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+        let existing: Option<String> = self
+            .db
+            .query_row(
+                "SELECT id FROM agents WHERE source=? AND external_id=?",
+                params![source, external],
+                |r| r.get(0),
+            )
+            .optional()?;
+        self.report.events +=
+            control::publish(&mut scratch.db, &staged, existing.as_deref(), None)?;
+        self.report.sessions += 1;
+        Ok(())
+    }
+
+    fn progress(&mut self, source: &str, n: usize, total: usize) -> Result<()> {
+        space()?;
+        if self.desktop {
+            control::report(&mut self.report);
+            let name = catalog::name(source);
+            control::progress(if total == 0 {
+                format!("Reading {name}…")
+            } else {
+                format!("Importing {name} · {n} of {total}")
+            });
+        }
+        Ok(())
+    }
+
     fn unchanged(&mut self, p: &str, s: &str) -> Result<bool> {
         let found = self
             .db
@@ -269,6 +360,21 @@ impl Store {
         Ok(())
     }
 }
+fn available(db: &Connection, agent: &str) -> Result<()> {
+    if db
+        .prepare_cached(
+            "SELECT 1 FROM agents WHERE id=?1 AND (state!='idle'
+        OR EXISTS(SELECT 1 FROM inbox WHERE agent=?1)
+        OR EXISTS(SELECT 1 FROM import_moves WHERE agent=?1)
+        OR EXISTS(SELECT 1 FROM events WHERE agent=?1 AND key IS NULL))",
+        )?
+        .exists([agent])?
+    {
+        return Err("Session already continued or active in Plywake".into());
+    }
+    Ok(())
+}
+
 fn remember(db: &Connection, path: &str, s: &str) -> Result<()> {
     db.prepare_cached("INSERT OR REPLACE INTO import_files VALUES(?,?)")?
         .execute([path, s])?;
@@ -301,6 +407,7 @@ impl<'a> Session<'a> {
             .query_row([source, external], |r| r.get(0))
             .optional()?;
         let id = if let Some(id) = existing {
+            available(db, &id)?;
             id
         } else {
             let id = crate::id();
@@ -342,30 +449,7 @@ impl<'a> Session<'a> {
             .execute([key, &self.id])?;
         Ok(())
     }
-    fn finish(mut self, db: &Connection, path: &str, meta: Option<&Meta>) -> Result<u64> {
-        if let Some(m) = meta {
-            if !m.id.is_empty() {
-                self.reference(db, &format!("paseo:{}", m.id))?;
-            }
-            if !m.parent.is_empty() {
-                self.parent = format!("paseo:{}", m.parent);
-            }
-            if !m.title.is_empty() {
-                self.title.clone_from(&m.title);
-            }
-            if !m.model.is_empty() {
-                self.model.clone_from(&m.model);
-            }
-            if !m.effort.is_empty() {
-                self.effort.clone_from(&m.effort);
-            }
-            if self.cwd.is_empty() {
-                self.cwd.clone_from(&m.cwd);
-            }
-            if let Some(t) = timestamp(db, &m.created)? {
-                self.created = self.created.min(t);
-            }
-        }
+    fn finish(mut self, db: &Connection, path: &str) -> Result<u64> {
         if self.title.is_empty() {
             let project = Path::new(&self.cwd)
                 .file_name()

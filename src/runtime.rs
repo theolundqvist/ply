@@ -2,6 +2,7 @@ mod bash;
 mod history;
 mod meter;
 mod prompt;
+mod tools;
 
 use crate::{Result, db, emit, home, id, provider};
 use bash::Batch;
@@ -150,36 +151,20 @@ fn steer(db: &mut Connection, agent: &str) -> Result<usize> {
     Ok(inputs.len())
 }
 
-fn execute(batch: Batch<'_>, call: &Value, group: i64, report: Option<&History>) -> Result<()> {
-    let started = Instant::now();
-    let mut media = Vec::new();
-    let mut result = if call["name"] != "shell" {
-        json!({"isError":true,"error":"Unknown tool. Only shell is available."})
-    } else {
-        batch
-            .run(&call["arguments"], &mut media)
-            .unwrap_or_else(|e| json!({"isError":true,"error":e.to_string()}))
-    };
-    result["tool_ms"] = json!(started.elapsed().as_millis());
-    if let Some(history) = report {
-        result["meter"] = history.meter.report(&history.model);
-    }
-    let mut data =
-        json!({"id":batch.id,"name":call["name"],"group":group,"isError":result["isError"]});
-    if !media.is_empty() {
-        data["media"] = Value::Array(media);
-    }
-    emit(
-        batch.db,
-        batch.agent,
-        "tool",
-        &result.to_string(),
-        Some(&data),
-    )?;
-    Ok(())
+pub fn run(agent: &str, seq: i64, cancel: &AtomicBool) -> Result<()> {
+    let shutdown = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut tools = tools::Tools::new(scope, agent, cancel, &shutdown);
+        run_loop(agent, seq, cancel, &mut tools)
+    })
 }
 
-pub fn run(agent: &str, seq: i64, cancel: &AtomicBool) -> Result<()> {
+fn run_loop(
+    agent: &str,
+    seq: i64,
+    cancel: &AtomicBool,
+    tools: &mut tools::Tools<'_, '_>,
+) -> Result<()> {
     let mut db = db()?;
     let (cwd, auto, effort): (String, bool, String) = db.query_row(
         "SELECT cwd,title_source='auto',effort FROM agents WHERE id=?",
@@ -234,30 +219,15 @@ pub fn run(agent: &str, seq: i64, cancel: &AtomicBool) -> Result<()> {
             body.as_str().unwrap_or_default(),
             Some(&assistant),
         )?;
-        let calls = assistant["calls"].as_array().map_or(&[][..], Vec::as_slice);
-        if !calls.is_empty() {
+        let calls = assistant["calls"].as_array_mut();
+        let answered = calls.as_ref().is_none_or(|c| c.is_empty());
+        if let Some(calls) = calls.filter(|c| !c.is_empty()) {
             history.refresh(&db, agent, false)?;
-            for (i, call) in calls.iter().enumerate() {
-                let batch = Batch {
-                    db: &db,
-                    agent,
-                    cwd,
-                    cancel,
-                    id: call["id"].as_str().ok_or("missing provider call ID")?,
-                };
-                execute(
-                    batch,
-                    call,
-                    group,
-                    (i + 1 == calls.len()).then_some(&history),
-                )?;
-            }
+            tools.execute(&db, cwd, calls, group, &history)?;
         }
-        if cancel.load(Ordering::Relaxed) {
-            return Err("interrupted".into());
-        }
+        let completed = tools.collect(&db, answered)?;
         fresh = steer(&mut db, agent)?;
-        if calls.is_empty() && fresh == 0 {
+        if answered && !completed && fresh == 0 {
             return Ok(());
         }
     }

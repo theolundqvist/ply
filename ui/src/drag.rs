@@ -45,6 +45,33 @@ impl Layout {
             )
         }
     }
+    fn grid_positions(
+        &self,
+        mut origin: [usize; 2],
+        out: &mut Vec<(usize, [usize; 2])>,
+    ) -> [usize; 2] {
+        match self {
+            Self::Pane(id) => {
+                out.push((*id, origin));
+                [1, 1]
+            }
+            Self::Split {
+                horizontal,
+                first,
+                second,
+                ..
+            } => {
+                let axis = usize::from(!horizontal);
+                let mut size = first.grid_positions(origin, out);
+                origin[axis] += size[axis];
+                let other = second.grid_positions(origin, out);
+                size[axis] += other[axis];
+                size[1 - axis] = size[1 - axis].max(other[1 - axis]);
+                size
+            }
+        }
+    }
+
     pub fn order(&self, ids: &mut Vec<usize>) {
         match self {
             Self::Pane(i) => ids.push(*i),
@@ -66,53 +93,67 @@ impl Pane {
 }
 
 pub(super) struct Grid {
-    pub cells: Vec<usize>,
+    pub cells: Vec<Option<usize>>,
     pub overflow: Vec<usize>,
     discard: Vec<usize>,
 }
 
 impl Preview {
-    pub(super) fn plan_grid(&self, capacity: usize, cx: &App) -> Grid {
+    pub(super) fn plan_grid(&self, cols: usize, rows: usize, cx: &App) -> Grid {
+        let capacity = cols * rows;
         let mut current = vec![];
-        self.tabs[self.current].tree.order(&mut current);
-        current.sort_by_key(|id| {
-            let started = self.panes[id].started;
-            (started.is_none(), started)
-        });
-        let mut cells = Vec::with_capacity(capacity);
+        self.tabs[self.current]
+            .tree
+            .grid_positions([0, 0], &mut current);
+        let (mut occupied, blanks): (Vec<_>, Vec<_>) = current
+            .into_iter()
+            .partition(|(id, _)| !self.panes[id].blank(cx));
         let mut overflow = vec![];
-        let mut discard = vec![];
-        for id in current {
-            if self.panes[&id].blank(cx) {
-                discard.push(id);
-            } else if cells.len() < capacity {
-                cells.push(id);
-            } else {
-                overflow.push(id);
-            }
+        if occupied.len() > capacity {
+            occupied.sort_by_key(|(id, _)| {
+                let started = self.panes[id].started;
+                (started.is_none(), started)
+            });
+            overflow.extend(occupied.drain(capacity..).map(|(id, _)| id));
         }
-        let reuse = discard.len().min(capacity - cells.len());
-        cells.extend(discard.drain(..reuse));
+        let mut cells = vec![None; capacity];
+        let mut displaced = vec![];
+        for group in [occupied, blanks] {
+            for (id, [col, row]) in group {
+                if col < cols && row < rows && cells[row * cols + col].is_none() {
+                    cells[row * cols + col] = Some(id);
+                } else {
+                    displaced.push(id);
+                }
+            }
+            let free = cells.iter_mut().filter(|s| s.is_none());
+            let mut assigned = 0;
+            for (slot, &id) in free.zip(&displaced) {
+                *slot = Some(id);
+                assigned += 1;
+            }
+            displaced.drain(..assigned);
+        }
         Grid {
             cells,
             overflow,
-            discard,
+            discard: displaced,
         }
     }
 
     pub fn arrange_grid(&mut self, cols: usize, rows: usize, cx: &mut App) {
-        let capacity = cols * rows;
         let Grid {
-            mut cells,
+            cells,
             overflow,
             discard,
-        } = self.plan_grid(capacity, cx);
+        } = self.plan_grid(cols, rows, cx);
         for id in discard {
             self.panes.remove(&id);
         }
-        while cells.len() < capacity {
-            cells.push(self.new_pane(cx));
-        }
+        let cells: Vec<_> = cells
+            .into_iter()
+            .map(|id| id.unwrap_or_else(|| self.new_pane(cx)))
+            .collect();
         let tab = &mut self.tabs[self.current];
         tab.tree = Layout::grid(&cells, cols);
         tab.zoom = false;

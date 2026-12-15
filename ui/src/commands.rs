@@ -25,6 +25,7 @@ pub enum Page {
     Title,
     Find,
     Usage,
+    Import,
     SessionUsage,
     Accounts,
     AddAccount,
@@ -35,6 +36,8 @@ pub enum Page {
     Files,
     Grid,
     Mcp,
+    McpTools,
+    McpTool,
 }
 impl Page {
     pub fn title(self) -> &'static str {
@@ -46,6 +49,8 @@ impl Page {
             Files => "Remove attachment",
             Grid => "Pane grid",
             Mcp => "MCP servers",
+            McpTools => "Tools",
+            McpTool => "Arguments",
             Commands => "Commands",
             Slash => "Slash commands",
             Sessions => "Sessions",
@@ -68,6 +73,7 @@ impl Page {
             Title => "Rename session",
             Find => "Find in conversation",
             Usage => "Usage",
+            Import => "Import",
             SessionUsage => "Session usage",
             Accounts => "Accounts",
             AddAccount => "Add account",
@@ -141,6 +147,7 @@ commands![
     (Show(Subagents), "Open subagents", "subagents", ""),
     (Show(Crons), "View scheduled runs", "crons", ""),
     (Show(Usage), "Account usage", "usage", ""),
+    (Show(Import), "Import", "import", ""),
     (
         Show(SessionUsage),
         "Session context and cost",

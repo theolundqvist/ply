@@ -9,6 +9,7 @@ mod terminal;
 use commands::{Action, Page, Preferences};
 mod artifact;
 mod chat;
+mod import;
 mod live;
 mod quota;
 mod remote;
@@ -296,11 +297,11 @@ struct Preview {
     jobs: Value,
     pr_states: Value,
     pr_refresh: Option<std::time::Instant>,
-    mcp: Value,
     moving: Option<drag::Moving>,
     error: Option<SharedString>,
     models: palette::models::Catalog,
     quota: quota::Usage,
+    imports: import::Imports,
     sessions: Value,
     crons: Value,
     usage: Value,
@@ -334,6 +335,7 @@ impl Preview {
             error: None,
             models: Default::default(),
             quota: Default::default(),
+            imports: Default::default(),
             sessions: Value::Null,
             crons: Value::Null,
             usage: Value::Null,
@@ -342,7 +344,6 @@ impl Preview {
             jobs: Value::Null,
             pr_states: Value::Null,
             pr_refresh: None,
-            mcp: Value::Null,
             moving: None,
             next: 1,
             tabs: vec![Tab::new("Workspace", 0)],
@@ -677,6 +678,19 @@ impl Preview {
         } else if let Some(status) = &self.update_status {
             tools = tools.child(status.clone());
         }
+        if let Some(status) = self.import_status() {
+            tools = tools.child(
+                div()
+                    .id("open-import")
+                    .cursor_pointer()
+                    .text_color(rgb(ACCENT))
+                    .child(status)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.show(Page::Import, cx);
+                        v.refocus(w, cx);
+                    })),
+            );
+        }
         if self.update_available {
             tools = tools.child(
                 div()
@@ -777,7 +791,8 @@ impl Render for Preview {
                     } else {
                         e.position.y
                     };
-                    let ratio = (f32::from(p) - h.area.min[h.axis]) / h.area.size()[h.axis];
+                    let ratio =
+                        (f32::from(p) - h.area.min[h.axis] + 1.) / (h.area.size()[h.axis] + 1.);
                     this.tabs[this.current].tree.resize(h.index, ratio);
                     cx.notify();
                 }

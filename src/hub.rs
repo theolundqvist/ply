@@ -33,16 +33,111 @@ pub fn shutdown() {
     stdio::shutdown();
 }
 
-pub fn services() -> Result<Value> {
-    let source = registry::Source::current()?;
-    if source.external() {
-        let hub = stdio::shared()?;
-        let catalog = unpack(hub.receive(hub.call(json!({}))?)?)?;
-        return Ok(rows(&catalog)?
+pub fn services(args: &[String]) -> Result<Value> {
+    // Keep discovery separate from CLI argument parsing: a name is never a flag
+    // and a request with a tool always asks for its schema.
+    let params = match args {
+        [] => {
+            let source = registry::Source::current()?;
+            if !source.external() {
+                return source.services();
+            }
+            json!({})
+        }
+        [service] if !service.is_empty() => json!({"service":service}),
+        [service, tool] if !service.is_empty() && !tool.is_empty() => {
+            json!({"service":service, "tool":tool, "op":"schema"})
+        }
+        _ => return Err("Invalid MCP discovery path".into()),
+    };
+    let hub = stdio::shared()?;
+    let result = unpack(hub.receive(hub.call(params)?)?)?;
+    let text = result.as_str().ok_or("Expected MCP discovery text")?;
+    match args {
+        [] => Ok(rows(&result)?
             .map(|name| json!({"name":name,"source":"OMP"}))
-            .collect());
+            .collect()),
+        [_] => {
+            let mut tools = Vec::new();
+            for row in rows(&result)? {
+                let (name, summary) = row.split_once(" — ").ok_or("Invalid MCP tool summary")?;
+                tools.push(json!({"name":name,"summary":summary}));
+            }
+            if tools.is_empty()
+                && !text
+                    .lines()
+                    .next()
+                    .is_some_and(|s| s.ends_with(" — 0 tools"))
+            {
+                return Err("Invalid MCP tool catalog".into());
+            }
+            Ok(Value::Array(tools))
+        }
+        _ => describe(text),
     }
-    source.services()
+}
+
+fn describe(text: &str) -> Result<Value> {
+    // Descriptions can contain their own headings and fenced examples.
+    let (about, block) = text
+        .rsplit_once("\n## Arguments\n```json\n")
+        .ok_or("Missing MCP arguments")?;
+    let (_, description) = about.split_once('\n').ok_or("Missing MCP tool heading")?;
+    let (schema, _) = block.split_once("\n```").ok_or("Incomplete MCP schema")?;
+    let schema: Value = serde_json::from_str(schema)?;
+    let schema = schema.as_object().ok_or("Expected an MCP input object")?;
+    let required = schema.get("required").and_then(Value::as_array);
+    let mut arguments = Vec::new();
+    if let Some(properties) = schema.get("properties") {
+        for (name, prop) in properties.as_object().ok_or("Invalid MCP arguments")? {
+            arguments.push(json!({
+                "name":name,
+                "description":prop["description"].as_str().unwrap_or_default(),
+                "type":argument_type(prop),
+                "required":required.is_some_and(|keys| keys.iter().any(|key| key == name)),
+            }));
+        }
+    }
+    let mut result = json!({"description":description.trim()});
+    result["arguments"] = Value::Array(arguments);
+    Ok(result)
+}
+
+fn argument_type(schema: &Value) -> String {
+    match &schema["type"] {
+        Value::String(t) if t == "array" && schema["items"].is_object() => {
+            format!("array of {}", argument_type(&schema["items"]))
+        }
+        Value::String(t) => t.clone(),
+        Value::Array(types) => types
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" | "),
+        _ => {
+            for key in ["anyOf", "oneOf", "allOf"] {
+                if let Some(options) = schema[key].as_array() {
+                    let sep = if key == "allOf" { " & " } else { " | " };
+                    return options
+                        .iter()
+                        .map(argument_type)
+                        .collect::<Vec<_>>()
+                        .join(sep);
+                }
+            }
+            if let Some(reference) = schema["$ref"].as_str().and_then(|s| s.strip_prefix("#/")) {
+                return reference.rsplit('/').next().unwrap_or(reference).to_owned();
+            }
+            match &schema["enum"][0] {
+                Value::String(_) => "string",
+                Value::Number(_) => "number",
+                Value::Bool(_) => "boolean",
+                _ if schema["properties"].is_object() => "object",
+                _ => "any",
+            }
+            .into()
+        }
+    }
 }
 
 pub fn handle(args: &[String]) -> Result<Value> {

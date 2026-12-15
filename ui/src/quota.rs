@@ -6,8 +6,8 @@ mod chart;
 
 const DAY: i64 = 86_400_000;
 const WINDOWS: [(&str, &str); 3] = [("weekly", "Weekly"), ("5h", "5h"), ("fable", "Fable")];
-const SOFT: u32 = 0xbcbcbc;
-const GOLD: u32 = 0xe7be82;
+pub(super) const SOFT: u32 = 0xbcbcbc;
+pub(super) const GOLD: u32 = 0xe7be82;
 const LINE: u32 = 0x383838;
 const CODEX: u32 = 0xd4d4d4;
 
@@ -48,29 +48,44 @@ fn reset_time(t: i64, now: i64, relative: bool, format: &str) -> String {
     }
 }
 
-fn row() -> Div {
+pub(super) fn row() -> Div {
     div().flex().items_center().w_full().flex_none()
 }
-fn label(text: impl Into<SharedString>, color: u32) -> Div {
+pub(super) fn label(text: impl Into<SharedString>, color: u32) -> Div {
     div()
         .flex_none()
         .whitespace_nowrap()
         .text_color(rgb(color))
         .child(text.into())
 }
-fn bold(text: &'static str) -> Div {
+pub(super) fn bold(text: impl Into<SharedString>) -> Div {
     label(text, 0xf5f5f5).font_weight(FontWeight::SEMIBOLD)
 }
-fn mono(text: impl Into<SharedString>, color: u32) -> Div {
+pub(super) fn mono(text: impl Into<SharedString>, color: u32) -> Div {
     label(text, color)
         .font_family(chat::MONO)
         .text_size(unit(13.))
 }
-fn space() -> Div {
+pub(super) fn space() -> Div {
     div().flex_1()
 }
-fn rule() -> Div {
+pub(super) fn rule() -> Div {
     div().w_full().flex_none().h(px(1.)).bg(rgb(LINE))
+}
+pub(super) fn card(width: f32, pad: f32) -> Div {
+    div()
+        .occlude()
+        .w(unit(width))
+        .px(unit(pad))
+        .overflow_hidden()
+        .bg(rgb(0x212121))
+        .rounded(unit(13.))
+        .shadow_xl()
+        .border_1()
+        .border_color(rgb(0x494949))
+        .text_color(rgb(FG))
+        .text_size(unit(15.))
+        .line_height(unit(20.))
 }
 fn bubble(text: SharedString) -> Div {
     label(text, FG)
@@ -85,7 +100,7 @@ fn bubble(text: SharedString) -> Div {
         .rounded(unit(5.))
         .shadow_md()
 }
-struct Tip(SharedString);
+pub(super) struct Tip(pub(super) SharedString);
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         bubble(self.0.clone())
@@ -571,19 +586,7 @@ impl Preview {
         {
             legend = legend.child(label(stamp(t, "%H:%M %Z"), DIM));
         }
-        let card = div()
-            .occlude()
-            .w(unit(width))
-            .px(unit(pad))
-            .overflow_hidden()
-            .bg(rgb(0x212121))
-            .rounded(unit(13.))
-            .shadow_xl()
-            .border_1()
-            .border_color(rgb(0x494949))
-            .text_color(rgb(FG))
-            .text_size(unit(15.))
-            .line_height(unit(20.));
+        let card = card(width, pad);
         let scroll = div().id(("usage-scroll", self.quota.window));
         if height < 220. || inner < 280. {
             card.child(

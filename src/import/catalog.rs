@@ -1,0 +1,446 @@
+use super::*;
+use std::io::{BufReader, Seek, SeekFrom};
+
+pub(super) fn name(source: &str) -> &'static str {
+    match source {
+        "omp" => "OMP",
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "agy" | "agy2" => "Antigravity",
+        "paseo" => "Paseo",
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn provider(source: &'static str) -> &'static str {
+    if source == "agy2" { "agy" } else { source }
+}
+
+#[derive(Default)]
+pub(super) struct Item {
+    pub source: &'static str,
+    pub external: String,
+    pub path: PathBuf,
+    pub owner: Option<Arc<Meta>>,
+    pub running: bool,
+    pub blocked: Option<String>,
+    pub title: String,
+    pub updated: i64,
+    pub cwd: String,
+    pub model: String,
+    pub steps: i64,
+    pub version: String,
+}
+
+impl Item {
+    pub fn key(&self) -> String {
+        format!("{}:{}", provider(self.source), self.external)
+    }
+
+    fn row(&self) -> Value {
+        let source = match self.source {
+            "agy" => "Antigravity · AGY",
+            "agy2" => "Antigravity · AGY2",
+            source => name(source),
+        };
+        let source = if self.owner.is_some() {
+            format!("Paseo · {source}")
+        } else {
+            source.into()
+        };
+        json!({"id":self.key(),"title":self.title,"cwd":self.cwd,"source":source,"model":self.model,
+            "steps":self.steps,"updated":self.updated,"running":self.running,"blocked":self.blocked})
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Index {
+    pub sources: Vec<Value>,
+    pub sessions: Vec<Value>,
+    pub items: HashMap<String, Item>,
+}
+
+struct Scan {
+    index: Index,
+    existing: HashSet<String>,
+    taken: HashSet<String>,
+    known: HashMap<&'static str, HashSet<String>>,
+    statuses: HashMap<String, Value>,
+    matched: HashSet<String>,
+    since: i64,
+    omp_index: Option<Connection>,
+}
+
+pub(super) fn scan() -> Result<Index> {
+    let (home, paseo) = roots(None)?;
+    let mut store = Store::new(crate::db()?)?;
+    control::progress("Reading Paseo agents…".into());
+    store.paseo(&paseo.join("agents"));
+    let statuses = if store.meta.is_empty() {
+        HashMap::new()
+    } else {
+        paseo::list().unwrap_or_else(|e| {
+            store.report.error("Paseo", e);
+            HashMap::new()
+        })
+    };
+    let omp_dir = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("omp");
+    let mut scan = Scan {
+        index: Index::default(),
+        existing: HashSet::new(),
+        taken: HashSet::new(),
+        known: HashMap::new(),
+        statuses,
+        matched: HashSet::new(),
+        since: crate::now() - 24 * 60 * 60 * 1000,
+        omp_index: Connection::open_with_flags(
+            omp_dir.join("transcripts.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok(),
+    };
+    {
+        let mut stmt = store.db.prepare("SELECT source||':'||external_id,state!='idle' OR EXISTS(SELECT 1 FROM inbox WHERE agent=a.id) OR EXISTS(SELECT 1 FROM import_moves WHERE agent=a.id) FROM agents a WHERE source IS NOT NULL AND external_id IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if row.get::<_, bool>(1)? {
+                scan.taken.insert(key.clone());
+            }
+            scan.existing.insert(key);
+        }
+    }
+    for source in ["omp", "claude", "codex"] {
+        control::progress(format!("Reading {}…", name(source)));
+        let files = if source == "omp" {
+            omp::files(&mut store, &home, &paseo, None)?
+        } else {
+            native::files(source, &home, None, false, &mut store.report)
+        };
+        for (n, file) in files.into_iter().enumerate() {
+            if n % 1000 == 999 {
+                control::progress(format!("Reading {} · {} files", name(source), n + 1));
+            }
+            if let Err(e) = scan.file(&store, source, &file) {
+                store.report.error(file.display(), e);
+            }
+        }
+    }
+    control::progress("Reading Antigravity conversations…".into());
+    for (source, account) in agy::accounts(&mut store, &home, None, SOURCES)? {
+        for (id, mut c) in account.items {
+            let mut item = Item {
+                source,
+                external: id,
+                path: account.root.clone(),
+                updated: c.updated,
+                steps: c.steps.unwrap_or_default(),
+                running: c.running,
+                title: std::mem::take(&mut c.title),
+                cwd: std::mem::take(&mut c.cwd),
+                model: std::mem::take(&mut c.agent),
+                ..Item::default()
+            };
+            if item.updated == 0 {
+                item.updated = c.file.as_deref().map_or(0, modified);
+            }
+            if c.file.is_none() {
+                item.blocked = Some("Conversation database unavailable".into());
+            }
+            if scan.register(&store, &mut item, !c.parent.is_empty()) && item.steps > 0 {
+                if c.running && !item.running {
+                    item.blocked = Some("Antigravity still reports activity".into());
+                }
+                if c.file.is_some() {
+                    match agy::signature(&c) {
+                        Ok(version) => item.version = version,
+                        Err(e) => item.blocked = Some(e.to_string()),
+                    }
+                }
+                scan.add(item);
+            }
+        }
+    }
+    for (id, row) in &scan.statuses {
+        if row["status"] == "running" && !scan.matched.contains(id) {
+            let reason = format!(
+                "No matching journal for running {} session",
+                text(row, "provider")
+            );
+            store.report.error(format!("Paseo {id}"), &reason);
+            let mut item = Item {
+                source: "paseo",
+                external: id.clone(),
+                running: true,
+                blocked: Some(reason),
+                title: text(row, "name").into(),
+                cwd: text(row, "cwd").into(),
+                model: text(row, "provider").into(),
+                updated: timestamp(&store.db, &row["updatedAt"])?.unwrap_or_default(),
+                ..Item::default()
+            };
+            if item.title.is_empty() {
+                item.title = format!("Paseo · {id}");
+            }
+            scan.index.items.insert(item.key(), item);
+        }
+    }
+    for &source in SOURCES {
+        let (detail, found, matched) = if source == "paseo" {
+            let count = store.meta.iter().filter(|(k, m)| **k == m.key).count();
+            ("Session titles and workspaces", count, scan.matched.len())
+        } else {
+            let Some(ids) = scan.known.get(source) else {
+                continue;
+            };
+            let detail = match source {
+                "omp" => "Claude, Codex and Gemini",
+                "claude" => "Local projects and subagents",
+                "codex" => "Sessions and archives",
+                "agy" => "AGY",
+                _ => "AGY2",
+            };
+            (detail, ids.len(), ids.intersection(&scan.existing).count())
+        };
+        if found > 0 {
+            scan.index.sources.push(json!({"id":source,"name":name(source),"detail":detail,"found":found,"matched":matched}));
+        }
+    }
+    let mut sessions: Vec<_> = scan.index.items.values().collect();
+    sessions.sort_by(|a, b| {
+        b.running
+            .cmp(&a.running)
+            .then(b.updated.cmp(&a.updated))
+            .then(a.external.cmp(&b.external))
+    });
+    scan.index.sessions = sessions.into_iter().map(Item::row).collect();
+    control::errors(&Value::Array(store.report.errors));
+    Ok(scan.index)
+}
+
+impl Scan {
+    fn register(&mut self, store: &Store, item: &mut Item, child: bool) -> bool {
+        let key = item.key();
+        self.known
+            .entry(item.source)
+            .or_default()
+            .insert(key.clone());
+        let path_key = format!("{}:{}", provider(item.source), item.path.display());
+        let meta = store.meta.get(&key).or_else(|| store.meta.get(&path_key));
+        if let Some(m) = meta {
+            self.matched.insert(m.id.clone());
+            if m.archived {
+                return false;
+            }
+            item.owner = Some(m.clone());
+            if !m.title.is_empty() {
+                item.title.clone_from(&m.title);
+            }
+            if !m.model.is_empty() {
+                item.model.clone_from(&m.model);
+            }
+            if !m.cwd.is_empty() {
+                item.cwd.clone_from(&m.cwd);
+            }
+            item.updated = item.updated.max(m.updated);
+            let state = self.statuses.get(&m.id).map(|row| text(row, "status"));
+            item.running = state.unwrap_or(&m.status) == "running";
+            if !matches!(state, Some("running" | "idle" | "closed")) {
+                item.blocked = Some("Paseo could not confirm the agent state".into());
+            }
+            if item.source == "omp"
+                && m.handle.starts_with('/')
+                && item.path != Path::new(&m.handle)
+            {
+                item.blocked = Some("Paseo is using a different journal".into());
+            }
+            if store.duplicates.contains(&key) || store.duplicates.contains(&path_key) {
+                item.blocked = Some("More than one Paseo agent owns this session".into());
+            }
+        }
+        !self.taken.contains(&key)
+            && (item.running
+                || (item.updated >= self.since
+                    && !child
+                    && meta.is_none_or(|m| m.parent.is_empty())))
+    }
+
+    fn add(&mut self, mut item: Item) {
+        if item.running && item.owner.is_none() {
+            item.blocked = Some(format!(
+                "Pause this session in {} first, then rescan",
+                name(item.source)
+            ));
+        } else if !Path::new(&item.cwd).is_dir() {
+            item.blocked = Some("The original working directory is unavailable".into());
+        }
+        if item.title.is_empty() {
+            item.title = format!(
+                "{} · {}",
+                name(item.source),
+                item.external.chars().take(12).collect::<String>()
+            );
+        }
+        let key = item.key();
+        if let Some(other) = self.index.items.get_mut(&key) {
+            if other.path != item.path {
+                other.blocked = Some("Multiple journals claim this session".into());
+            }
+        } else {
+            self.index.items.insert(key, item);
+        }
+    }
+
+    fn file(&mut self, store: &Store, source: &'static str, file: &Path) -> Result<()> {
+        let mut item = Item {
+            source,
+            path: file.into(),
+            updated: modified(file),
+            ..Item::default()
+        };
+        let child = if source == "omp" {
+            if file.extension().is_none_or(|ext| ext != "jsonl") {
+                // Canonical OMP archives use the root journal's timestamp and UUID.
+                let filename = file.file_name().unwrap().to_string_lossy();
+                let stem = filename.split('.').next().unwrap();
+                if let Some((_, id)) = stem.rsplit_once('_').filter(|(_, id)| id.len() == 36) {
+                    item.external = id.into();
+                } else {
+                    let api = archive::Api::load()?;
+                    let raw = filename.contains(".jsonl.");
+                    let mut bundle = api.open(file, raw)?;
+                    while let Some(path) = bundle.next()? {
+                        if raw || path.extension().is_some_and(|s| s == "jsonl") {
+                            let (v, _) = omp::header(
+                                &mut BufReader::new(&mut bundle),
+                                &mut Vec::new(),
+                                &mut 0,
+                            )?;
+                            item.external = text(&v, "id").into();
+                            break;
+                        }
+                    }
+                    if item.external.is_empty() {
+                        return Err("Archive has no session journal".into());
+                    }
+                }
+                self.register(store, &mut item, false);
+                return Ok(());
+            }
+            let mut reader = BufReader::new(fs::File::open(file)?);
+            let (header, title) = omp::header(&mut reader, &mut Vec::new(), &mut 0)?;
+            item.external = text(&header, "id").into();
+            item.title = title;
+            item.cwd = text(&header, "cwd").into();
+            !text(&header, "parentSession").is_empty()
+                || file
+                    .parent()
+                    .is_some_and(|p| p.with_extension("jsonl").is_file())
+        } else {
+            let (external, header) = native::identity(source, file)?;
+            item.external = external;
+            item.cwd = text(&header, "cwd").into();
+            header.pointer("/source/subagent").is_some() || item.external.contains(':')
+        };
+        if !self.register(store, &mut item, child) {
+            return Ok(());
+        }
+        if source == "omp"
+            && let Some(db) = &self.omp_index
+        {
+            item.steps = db
+                .query_row(
+                    "SELECT messages FROM files WHERE path=? AND session_id=?",
+                    params![file.to_string_lossy(), item.external],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+        }
+        item.version = stamp(file)?;
+        if item.steps == 0 || item.owner.is_none() {
+            describe(&mut item)?;
+        }
+        if item.owner.is_none() && stamp(file)? != item.version {
+            item.running = true;
+        }
+        if item.steps > 0 || item.running {
+            self.add(item);
+        }
+        Ok(())
+    }
+}
+
+fn describe(item: &mut Item) -> Result<()> {
+    let mut reader = BufReader::new(fs::File::open(&item.path)?);
+    let (mut buf, mut line) = (Vec::new(), 0);
+    let indexed = item.steps > 0;
+    if indexed && reader.get_ref().metadata()?.len() > 256 * 1024 {
+        reader.seek(SeekFrom::End(-256 * 1024))?;
+        std::io::BufRead::read_until(&mut reader, b'\n', &mut buf)?;
+    }
+    let mut running = true;
+    while let Some(v) = omp::next(&mut reader, &mut buf, &mut line)? {
+        let p = if item.source == "codex" {
+            &v["payload"]
+        } else {
+            &v["message"]
+        };
+        if item.cwd.is_empty() {
+            item.cwd = text(&v, "cwd").into();
+        }
+        if !text(p, "model").is_empty() {
+            item.model = text(p, "model").into();
+        }
+        if v["type"] == "model_change" {
+            item.model = text(&v, "model").into();
+        }
+        if item.owner.as_ref().is_none_or(|m| m.title.is_empty())
+            && let Some(name) = v["customTitle"].as_str().or_else(|| v["title"].as_str())
+        {
+            item.title = name.into();
+        }
+        if v["type"] == "event_msg" {
+            match text(p, "type") {
+                "task_started" => running = true,
+                "task_complete" | "turn_aborted" => running = false,
+                _ => (),
+            }
+        }
+        if matches!(text(p, "role"), "user" | "assistant") {
+            if !indexed {
+                item.steps += 1;
+            }
+            if item.title.is_empty() && p["role"] == "user" {
+                let mut s = String::new();
+                omp::append_content(&mut s, &p["content"]);
+                item.title = title(&s);
+            }
+            match item.source {
+                "codex" if p["phase"] == "final_answer" => running = false,
+                "codex" if p["role"] == "user" => running = true,
+                "codex" => (),
+                "claude" => {
+                    running = p["role"] != "assistant"
+                        || !matches!(
+                            text(p, "stop_reason"),
+                            "end_turn" | "max_tokens" | "stop_sequence" | "refusal"
+                        )
+                }
+                _ => {
+                    running = p["role"] != "assistant"
+                        || !matches!(
+                            text(p, "stopReason"),
+                            "stop" | "length" | "error" | "aborted" | "cancelled" | "interrupted"
+                        )
+                }
+            }
+        }
+    }
+    if item.owner.is_none() {
+        item.running = running;
+    }
+    Ok(())
+}

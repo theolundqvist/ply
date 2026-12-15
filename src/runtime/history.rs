@@ -143,16 +143,10 @@ fn attachments(data: &mut Value, body: &mut String) -> Vec<Value> {
 
 impl History {
     pub fn new(db: &Connection, agent: &str) -> Result<Self> {
-        let (model, source, external): (String, Option<String>, Option<String>) = db.query_row(
-            "SELECT model,source,external_id FROM agents WHERE id=?",
-            [agent],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let session =
-            external.filter(|_| acp_profile(&model).is_some_and(|p| source.as_deref() == Some(p)));
+        let model = db.query_row("SELECT model FROM agents WHERE id=?", [agent], |r| r.get(0))?;
         Ok(Self {
             model,
-            session,
+            session: None,
             messages: Vec::new(),
             cursor: 0,
             edits: Edits::default(),

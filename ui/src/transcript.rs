@@ -73,6 +73,10 @@ impl Pane {
         })
     }
 
+    pub(super) fn row_count(&self) -> usize {
+        self.visible_rows().count()
+    }
+
     pub(super) fn top_block(&self) -> usize {
         match self.visible_rows().nth(self.scroll.top_item()) {
             Some(Row::Block(i) | Row::Work { start: i, .. }) => i,
@@ -101,6 +105,10 @@ impl Pane {
         self.visible_rows()
             .position(|row| matches!(row, Row::Block(i) if i == index))
             .unwrap()
+    }
+
+    pub(super) fn thinking(&self) -> bool {
+        self.state == "running" && matches!(self.activity.as_str(), "" | "Thinking" | "Queued")
     }
 
     pub(super) fn transcript<'a>(
@@ -140,7 +148,7 @@ impl Pane {
                             .child(if open { "▾" } else { "▸" })
                             .child(label)
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                let p = v.panes.get_mut(&id).unwrap();
+                                let p = v.transcript_pane(id);
                                 p.smooth = None;
                                 p.page = (!open).then_some(start);
                                 if open {
@@ -154,6 +162,15 @@ impl Pane {
                 }
             })
             .chain(stream)
+            .chain(self.thinking().then(|| {
+                div()
+                    .px(unit(6.))
+                    .py(unit(2.))
+                    .text_size(unit(14.))
+                    .line_height(unit(22.))
+                    .text_color(rgb(DIM))
+                    .child("Thinking…")
+            }))
     }
 }
 

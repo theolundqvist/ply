@@ -3,6 +3,7 @@ use commands::{COMMANDS, Page::*};
 use live::{rows, s, usage};
 
 mod accounts;
+mod mcp;
 pub(super) mod models;
 mod typography;
 
@@ -14,6 +15,8 @@ pub struct Palette {
     index: usize,
     scroll: ScrollHandle,
     models: Option<models::List>,
+    mcp: mcp::Browser,
+    pub(super) reading: Option<Box<import::Reading>>,
     _watch: Subscription,
     search: Option<Task<()>>,
     slider: Option<typography::Slider>,
@@ -33,6 +36,8 @@ enum Pick {
     Account(String),
     AccountUpdate(Value),
     RefreshAccounts,
+    Mcp(usize),
+    RetryMcp,
     SignIn(&'static str),
     ResetColours,
     Go(usize),
@@ -64,7 +69,7 @@ impl Entry {
         self
     }
 }
-fn age(ms: i64) -> String {
+pub(super) fn age(ms: i64) -> String {
     let seconds = ms.max(0) / 1000;
     match seconds {
         0..60 => "now".into(),
@@ -94,6 +99,8 @@ impl Preview {
                 if let Some(list) = &mut menu.models {
                     list.ids.clear();
                     v.filter_models(cx);
+                } else if menu.page == Import {
+                    v.filter_import(cx);
                 } else {
                     menu.scroll.scroll_to_item(0);
                     if menu.page == Sessions {
@@ -119,6 +126,8 @@ impl Preview {
             index: 0,
             scroll: ScrollHandle::new(),
             models: matches!(page, Model | DefaultModel).then(models::List::default),
+            mcp: Default::default(),
+            reading: None,
             _watch: watch,
             search: None,
             slider: typography::Slider::new(page),
@@ -136,6 +145,9 @@ impl Preview {
         if page == Sessions {
             let _ = self.tx.send((live::SESSIONS, json!({"op":"sessions"})));
         }
+        if page == Import {
+            self.show_import(cx);
+        }
         if page.directory() {
             self.poll();
         }
@@ -145,7 +157,7 @@ impl Preview {
                 .send((live::JOBS, json!({"op":"job","args":["list","--all"]})));
         }
         if page == Mcp {
-            let _ = self.tx.send((live::MCP, json!({"op":"services"})));
+            self.load_mcp(cx);
         }
         if page == Pulls {
             self.refresh_prs(cx);
@@ -198,7 +210,7 @@ impl Preview {
                         LineSpacing,
                     ),
                     ("Accounts", "Usage and sign-in".into(), Accounts),
-                    ("MCP servers", "View services".into(), Mcp),
+                    ("MCP servers", "Browse tools".into(), Mcp),
                 ] {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
                 }
@@ -209,9 +221,10 @@ impl Preview {
                     out.push(Entry::new(label, if on { "On" } else { "Off" }, pick));
                 }
             }
-            Mcp => {
-                for item in rows(&self.mcp) {
-                    out.push(Entry::new(s(&item["name"]), s(&item["source"]), Pick::Info));
+            Mcp | McpTools | McpTool => {
+                menu.mcp_entries(&mut out);
+                if !menu.mcp_ready() {
+                    return out;
                 }
             }
             Grid | Model | DefaultModel | Font | LineSpacing | Colour(_) => {}
@@ -461,7 +474,7 @@ impl Preview {
             Accounts | AddAccount | EditAccount => {
                 accounts::entries(&self.quota.data, &mut out, page, &menu.account, input)
             }
-            Usage => {}
+            Usage | Import => {}
             SessionUsage => {
                 out.push(
                     Entry::new(
@@ -578,6 +591,11 @@ impl Preview {
                 let _ = self.tx.send((live::QUOTA, json!({"op":"refresh-usage"})));
                 self.panel = Some(menu);
             }
+            Pick::Mcp(i) => self.open_mcp(menu, i, cx),
+            Pick::RetryMcp => {
+                self.panel = Some(menu);
+                self.load_mcp(cx);
+            }
             Pick::SignIn(command) => {
                 let task = cx
                     .background_executor()
@@ -680,6 +698,17 @@ impl Preview {
         }
     }
 
+    fn palette_back(&mut self, cx: &App) {
+        self.panel = self
+            .panel
+            .take()
+            .and_then(|menu| menu.parent)
+            .filter(|parent| {
+                parent.page != Commands || parent.input.read(cx).value().trim().is_empty()
+            })
+            .map(|parent| *parent);
+    }
+
     pub fn palette_key(
         &mut self,
         key: &str,
@@ -707,6 +736,9 @@ impl Preview {
                 self.favorite(id.clone(), w, cx);
             }
             return true;
+        }
+        if menu.page == Import {
+            return self.import_key(key, cmd, w, cx);
         }
         if menu.page == Usage && key != "escape" {
             match key {
@@ -757,17 +789,26 @@ impl Preview {
             };
             return true;
         }
-        match key {
-            "escape" => {
-                self.panel = self
-                    .panel
-                    .take()
-                    .and_then(|menu| menu.parent)
-                    .filter(|parent| {
-                        parent.page != Commands || parent.input.read(cx).value().trim().is_empty()
-                    })
-                    .map(|parent| *parent);
+        if menu.page == McpTool && menu.mcp_ready() {
+            let distance = match key {
+                "up" | "down" | "tab" => 44. * self.settings.scale(),
+                "pageup" | "pagedown" => f32::from(w.viewport_size().height) * 0.6,
+                "enter" => return true,
+                _ => 0.,
+            };
+            if distance != 0. {
+                let mut offset = menu.scroll.offset();
+                offset.y += px(if key.ends_with("up") {
+                    distance
+                } else {
+                    -distance
+                });
+                menu.scroll.set_offset(offset);
+                return true;
             }
+        }
+        match key {
+            "escape" => self.palette_back(cx),
             "up" | "down" | "tab" | "enter" => {
                 let list = self.entries(menu, cx);
                 let len = menu.models.as_ref().map_or(list.len(), |m| m.ids.len());
@@ -808,6 +849,10 @@ impl Preview {
         if page == Usage {
             return self.overlay(self.quota_panel(w, cx), cx).items_center();
         }
+        if page == Import {
+            let card = self.import_panel(menu, w, cx);
+            return self.overlay(card, cx).items_center();
+        }
         let rows = self.entries(menu, cx);
         let active = menu.index.min(rows.len().saturating_sub(1));
         let small = matches!(page, Effort | DefaultEffort);
@@ -821,6 +866,10 @@ impl Preview {
             .overflow_y_scroll()
             .track_scroll(&menu.scroll)
             .p(unit(6.));
+        let tool_detail = page == McpTool && menu.mcp_ready();
+        if tool_detail {
+            list = list.child(menu.mcp_description());
+        }
         if rows.is_empty() && menu.models.is_none() {
             list = list.child(
                 div()
@@ -830,7 +879,11 @@ impl Preview {
                     .child(if page == Folder {
                         "Use an absolute path on scape-agent".to_owned()
                     } else if menu.input.read(cx).value().is_empty() {
-                        format!("No {}", page.title().to_lowercase())
+                        if page == Mcp {
+                            "No MCP servers".into()
+                        } else {
+                            format!("No {}", page.title().to_lowercase())
+                        }
                     } else {
                         "No matches".into()
                     }),
@@ -863,6 +916,10 @@ impl Preview {
             ))
         };
         for (i, e) in rows.into_iter().enumerate() {
+            if tool_detail {
+                list = list.child(mcp::argument(e));
+                continue;
+            }
             let shortcut = matches!(page, Commands | Slash);
             let selected = i == active && !matches!(e.pick, Pick::Info);
             let mut line = div()
@@ -950,6 +1007,7 @@ impl Preview {
                 v.pick(e.pick.clone(), w, cx);
             })));
         }
+        let nested_mcp = matches!(page, McpTools | McpTool);
         let header = div()
             .flex()
             .items_center()
@@ -962,7 +1020,8 @@ impl Preview {
                 div()
                     .text_color(rgb(ACCENT))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(page.title()),
+                    .when(nested_mcp, |d| d.max_w(relative(0.55)).truncate())
+                    .child(menu.heading()),
             )
             .child(
                 div()
@@ -993,9 +1052,13 @@ impl Preview {
                     .cursor_pointer()
                     .text_color(rgb(DIM))
                     .text_size(unit(12.))
-                    .child("Esc")
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.panel = None;
+                    .child(if nested_mcp { "Back  Esc" } else { "Esc" })
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if nested_mcp {
+                            v.palette_back(cx);
+                        } else {
+                            v.panel = None;
+                        }
                         v.refocus(w, cx);
                     })),
             );
@@ -1040,21 +1103,18 @@ impl Preview {
                 }
                 grid = grid.child(line);
             }
-            let capacity = (i % 6 + 1) * (i / 6 + 1);
-            let plan = self.plan_grid(capacity, cx);
+            let plan = self.plan_grid(i % 6 + 1, i / 6 + 1, cx);
+            let added = plan.cells.iter().filter(|id| id.is_none()).count();
             grid.child(div().text_color(rgb(DIM)).text_size(unit(13.)).child(
                 if !plan.overflow.is_empty() {
                     format!(
                         "Longest running first · {} more in a new tab",
                         plan.overflow.len()
                     )
-                } else if capacity > plan.cells.len() {
-                    format!(
-                        "Longest running first · {} new panes",
-                        capacity - plan.cells.len()
-                    )
+                } else if added > 0 {
+                    format!("{added} new {}", if added == 1 { "pane" } else { "panes" })
                 } else {
-                    "Longest running first in this tab".into()
+                    "Rearrange this tab".into()
                 },
             ))
             .into_any_element()
@@ -1108,6 +1168,8 @@ impl Preview {
             .occlude()
             .w(unit(if page == Sessions {
                 850.
+            } else if nested_mcp {
+                740.
             } else if small {
                 440.
             } else {

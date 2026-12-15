@@ -38,7 +38,7 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     let term = title.unwrap_or(query);
     let indexed = title.is_none() && term.chars().nth(2).is_some() && !term.contains('\0');
     let mut sql = String::from(
-        "WITH hits AS (SELECT id, NULL seq FROM agents WHERE parent IS NULL AND instr(lower(title),lower(?1))>0",
+        "WITH hits AS (SELECT id, NULL seq FROM agents WHERE (parent IS NULL OR source IS NOT NULL) AND instr(lower(title),lower(?1))>0",
     );
     if title.is_none() && !term.is_empty() {
         sql.push_str(" UNION ALL SELECT e.agent, max(e.seq) FROM events e ");
@@ -47,14 +47,14 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         } else {
             sql.push_str("WHERE instr(lower(e.body),lower(?1))>0");
         }
-        sql.push_str(" AND e.kind='user' GROUP BY e.agent");
+        sql.push_str(" AND (e.kind='user' OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*')) GROUP BY e.agent");
     }
     sql.push_str("), matches AS (SELECT id,max(seq) seq FROM hits GROUP BY id)
         SELECT a.id,a.title,a.state,a.updated,
             (SELECT count(*) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error')) steps,
             substr(e.body,max(1,instr(lower(e.body),lower(?1))-44),140) snippet
         FROM matches m JOIN agents a ON a.id=m.id LEFT JOIN events e ON e.seq=m.seq
-        WHERE a.parent IS NULL ORDER BY a.updated DESC,a.id");
+        WHERE a.parent IS NULL OR (a.source IS NOT NULL AND ?1<>'') ORDER BY a.updated DESC,a.id");
     let result = if indexed {
         rows(
             db,
@@ -65,6 +65,37 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         rows(db, &sql, [term])?
     };
     Ok(json!({"query":query,"rows":result,"now":crate::now()}))
+}
+
+fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> {
+    let order = if older {
+        "<? ORDER BY seq DESC LIMIT 101"
+    } else {
+        ">? ORDER BY seq LIMIT 200"
+    };
+    rows(
+        db,
+        &format!(
+            "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' ELSE kind END kind,body,
+                CASE WHEN kind='user' THEN json_extract(data,'$.attachments') WHEN kind='media' THEN data END data,
+                CASE WHEN kind='assistant' THEN json_array_length(data,'$.calls') END calls,
+                CASE WHEN kind IN ('shell','output') THEN json_extract(data,'$.id')
+                     WHEN kind IN ('tool_call','tool_result','tool') THEN json_extract(data,'$.toolCallId') END tool_id,
+                CASE WHEN kind IN ('shell','output') THEN json_extract(data,'$.index') END tool_index
+             FROM events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','error','end','tool_call','tool_result','media')
+             OR (kind='tool' AND key GLOB 'i:*')) AND seq{order}"
+        ),
+        (id, cursor),
+    )
+}
+
+pub(crate) fn preview(db: &Connection, id: &str, before: i64) -> Result<Value> {
+    let mut page = events(db, id, before, true)?;
+    let rows = page.as_array_mut().unwrap();
+    let more = rows.len() > 100;
+    rows.truncate(100);
+    rows.reverse();
+    Ok(json!({"events":page,"more":more}))
 }
 
 pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value> {
@@ -82,6 +113,7 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
                     WHEN e.kind IN ('shell','output','tool_call') THEN 'Running tool'
                     WHEN e.kind IN ('delta','media') THEN 'Generating'
                     WHEN e.kind IN ('delivery','session','tool','tool_result') THEN 'Thinking'
+                    WHEN e.kind='background' THEN 'Background tool'
                     WHEN e.kind='activity' AND json_extract(e.data,'$.sessionUpdate')='tool_call_update' THEN 'Running tool'
                     ELSE 'Working' END
                 FROM events e WHERE e.agent=a.id AND e.seq>=d.seq AND e.kind!='user'
@@ -107,18 +139,7 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
     let mut refresh_usage = directory;
     for (id, cursor) in opened.as_object().ok_or("expected open sessions")? {
         let cursor = cursor.as_i64().ok_or("invalid cursor")?;
-        let events = rows(
-            &tx,
-            "SELECT seq,kind,body,
-                CASE WHEN kind='user' THEN json_extract(data,'$.attachments') WHEN kind='media' THEN data END data,
-                CASE WHEN kind='assistant' THEN json_array_length(data,'$.calls') END calls,
-                CASE WHEN kind IN ('shell','output') THEN json_extract(data,'$.id')
-                     WHEN kind IN ('tool_call','tool_result') THEN json_extract(data,'$.toolCallId') END tool_id,
-                CASE WHEN kind IN ('shell','output') THEN json_extract(data,'$.index') END tool_index
-             FROM events WHERE agent=? AND seq>? AND kind IN ('user','assistant','delta','shell','output','error','end','tool_call','tool_result','media')
-             ORDER BY seq LIMIT 200",
-            (id, cursor),
-        )?;
+        let events = events(&tx, id, cursor, false)?;
         if let Some(batch) = events.as_array().filter(|v| !v.is_empty()) {
             if !refresh_usage && (cursor == 0 || batch.iter().any(|e| e["kind"] == "assistant")) {
                 refresh_usage = true;

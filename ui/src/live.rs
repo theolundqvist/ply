@@ -4,7 +4,6 @@ use std::time::Duration;
 const SNAPSHOT: usize = usize::MAX;
 pub const FORK: usize = usize::MAX - 1;
 pub const JOBS: usize = usize::MAX - 2;
-pub const MCP: usize = usize::MAX - 3;
 pub const SESSIONS: usize = usize::MAX - 7;
 pub const QUOTA: usize = usize::MAX - 8;
 pub const CATALOG: usize = usize::MAX - 6;
@@ -48,9 +47,9 @@ impl Price {
     }
     fn label(&self) -> String {
         match (self.missing, self.subtotal) {
-            (0, n) => format!("${n:.3}"),
+            (0, n) => format!("${n:.1}"),
             (_, 0.) => "Unpriced".into(),
-            (_, n) => format!("≥${n:.3}"),
+            (_, n) => format!("≥${n:.1}"),
         }
     }
 }
@@ -135,7 +134,7 @@ impl Pane {
             page: None,
         }
     }
-    fn append(&mut self, events: &Value) {
+    pub(super) fn append(&mut self, events: &Value, mut unmatched: impl FnMut(&Value)) {
         let follow = self.at_bottom();
         let previous = self.cursor;
         for e in rows(events) {
@@ -155,10 +154,13 @@ impl Pane {
                     self.blocks.push(Block::tool(e, body));
                 }
                 "output" | "tool_result" | "tool" => {
-                    for block in self.blocks.iter_mut().rev() {
-                        if block.append_result(e, body) {
-                            break;
-                        }
+                    if !self
+                        .blocks
+                        .iter_mut()
+                        .rev()
+                        .any(|b| b.append_result(e, body))
+                    {
+                        unmatched(e);
                     }
                 }
                 "user" => {
@@ -259,6 +261,7 @@ impl Preview {
                     if tick.elapsed() >= Duration::from_secs(1) {
                         tick = std::time::Instant::now();
                         v.save_workspace(cx);
+                        v.poll_import();
                         if v.online
                             && v.panel.as_ref().is_some_and(|p| {
                                 matches!(p.page, Page::Usage | Page::Accounts | Page::AddAccount)
@@ -346,6 +349,7 @@ impl Preview {
                 self.filter_models(cx);
                 if self.workspace.loaded {
                     self.poll();
+                    self.recover_import();
                 } else {
                     let _ = self.tx.send((workspace::LOAD, json!({"op":"workspace"})));
                 }
@@ -355,6 +359,10 @@ impl Preview {
                 self.error = Some(e.into());
             }
             Update::Reply(id, mut reply) => {
+                if matches!(id, import::STATUS | import::CONTINUE) {
+                    self.import_reply(id, reply, cx);
+                    return;
+                }
                 if id == CATALOG {
                     self.models.receive(reply);
                     self.filter_models(cx);
@@ -362,6 +370,9 @@ impl Preview {
                 }
                 if id == workspace::SAVE || id == workspace::LOAD {
                     self.workspace_reply(id, reply, cx);
+                    if id == workspace::LOAD && self.workspace.loaded {
+                        self.recover_import();
+                    }
                     return;
                 }
                 if id == SNAPSHOT {
@@ -395,10 +406,6 @@ impl Preview {
                     }) {
                         self.session_results = data.take();
                     }
-                    return;
-                }
-                if id == MCP {
-                    self.mcp = data.take();
                     return;
                 }
                 if id == JOBS {
@@ -477,7 +484,7 @@ impl Preview {
                         p.cwd = s(&row["cwd"]).into();
                     }
                     if let Some(events) = data["events"].get(&p.agent) {
-                        p.append(events);
+                        p.append(events, |_| {});
                         if rows(events).len() < 200
                             && let Some(y) = p.restore_offset.take()
                         {
@@ -534,7 +541,7 @@ impl Preview {
         let q = if p.agent.is_empty() {
             json!({"op":"spawn","key":key,"cwd":p.cwd,"args":["-m",p.model,"-e",p.effort,"--",message]})
         } else {
-            json!({"op":"send","key":key,"args":[p.agent,"--",message]})
+            json!({"op":"send","key":key,"args":[p.agent,"--steer","--",message]})
         };
         match remote::send(&self.tx, id, q, &draft.files) {
             Ok(()) => p.pending = Some(message.to_owned()),
@@ -588,7 +595,7 @@ impl Preview {
         if live {
             let activity = if running {
                 match p.activity.as_str() {
-                    "" | "Queued" => "Thinking",
+                    _ if p.thinking() => "",
                     "Running tool" if compact => "Tool",
                     activity => activity,
                 }
@@ -603,7 +610,8 @@ impl Preview {
                     .unwrap_or_default()
                     .as_millis() as u64;
                 let seconds = now.saturating_sub(start) / 1000;
-                format!("{activity} {}:{:02}", seconds / 60, seconds % 60)
+                let prefix = if activity.is_empty() { "" } else { " " };
+                format!("{activity}{prefix}{}:{:02}", seconds / 60, seconds % 60)
             } else {
                 activity.to_owned()
             };

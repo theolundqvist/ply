@@ -22,6 +22,9 @@ pub fn wake() {
     *REVISION.lock().unwrap() += 1;
     CHANGE.notify_all();
 }
+pub(crate) fn work_version() -> u64 {
+    WORK.load(Ordering::Acquire)
+}
 pub fn dispatch() {
     WORK.fetch_add(1, Ordering::Release);
     wake();
@@ -195,7 +198,8 @@ fn request(c: &mut Connection, usage: &mut desktop::Usage, mut q: Value) -> Resu
             )
         }
         Some("desktop") => desktop::snapshot(c, &q, usage),
-        Some("services") => hub::services(),
+        Some("import") => import::request(c, &q),
+        Some("services") => hub::services(&args).map_err(|_| "MCP discovery failed".into()),
         Some("catalog") => crate::catalog::discover(c),
         Some("refresh-usage") => {
             quota::refresh();

@@ -532,7 +532,7 @@ impl Table {
                         .when(direction.is_some(), |d| d.bg(rgb(0x3c3c3c)))
                         .hover(|s| s.bg(rgb(0x414141)))
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            let blocks = &mut v.panes.get_mut(&pane).unwrap().blocks;
+                            let blocks = &mut v.transcript_pane(pane).blocks;
                             if let Some(Block {
                                 body: Body::Message { sections, .. },
                                 ..
@@ -684,7 +684,7 @@ impl Tool {
             .cursor_pointer()
             .hover(|s| s.bg(rgb(0x2b2b2b)))
             .on_click(cx.listener(move |v, _, _, cx| {
-                let p = v.panes.get_mut(&pane).unwrap();
+                let p = v.transcript_pane(pane);
                 p.smooth = None;
                 p.page = (!open).then_some(index);
                 if open {

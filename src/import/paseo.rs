@@ -1,0 +1,198 @@
+use super::*;
+use std::process::Command;
+
+fn read(db: &Connection, path: &Path) -> Result<Meta> {
+    let v: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let persistence = &v["persistence"];
+    let plugin = &persistence["metadata"]["pluginProviderPersistence"]["data"];
+    let provider = text(&v, "provider");
+    let source = match provider {
+        "omp" | "claude" | "codex" => provider,
+        "claude-code" => "claude",
+        "agy" | "agy2" | "antigravity" => "agy",
+        _ => return Err(format!("Unsupported Paseo provider: {provider}").into()),
+    };
+    let handle = text(persistence, "nativeHandle");
+    let external = [
+        text(plugin, "conversationId"),
+        text(plugin, "sessionId"),
+        text(persistence, "sessionId"),
+        handle,
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .ok_or("Missing provider handle")?;
+    let parent = [
+        text(&v["labels"], "paseo.parent-agent-id"),
+        text(&v, "parentAgentId"),
+        text(&v, "creatorAgentId"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let id = text(&v, "id");
+    if id.is_empty() || id.starts_with('-') || id.contains(char::is_whitespace) {
+        return Err("Invalid Paseo agent ID".into());
+    }
+    Ok(Meta {
+        id: id.into(),
+        parent: parent.into(),
+        title: text(&v, "title").trim().into(),
+        model: text(&v["config"], "model").into(),
+        effort: text(&v["config"], "thinkingOptionId").into(),
+        cwd: text(&v, "cwd").into(),
+        created: v["createdAt"].clone(),
+        provider: provider.into(),
+        key: format!("{source}:{external}"),
+        handle: handle.into(),
+        path: path.into(),
+        status: text(&v, "lastStatus").into(),
+        archived: !v["archivedAt"].is_null(),
+        updated: timestamp(db, &v["updatedAt"])?.unwrap_or_default(),
+    })
+}
+
+impl Store {
+    pub(super) fn paseo(&mut self, root: &Path) {
+        if !root.exists() {
+            return;
+        }
+        walk(root, &mut self.report, &mut |p, report| {
+            if p.extension().is_none_or(|x| x != "json") {
+                return;
+            }
+            let m = match read(&self.db, p) {
+                Ok(m) => Arc::new(m),
+                Err(e) => {
+                    report.error(p.display(), e);
+                    return;
+                }
+            };
+            let mut keys = vec![m.key.clone()];
+            if m.handle.starts_with('/') {
+                keys.push(format!("{}:{}", m.key.split_once(':').unwrap().0, m.handle));
+            }
+            for key in keys {
+                if let Some(other) = self.meta.get(&key) {
+                    if !other.archived && !m.archived && other.id != m.id {
+                        self.duplicates.insert(key.clone());
+                    }
+                    if (!other.archived, other.updated) >= (!m.archived, m.updated) {
+                        continue;
+                    }
+                }
+                self.meta.insert(key, m.clone());
+            }
+        });
+    }
+
+    pub(super) fn apply_meta(&mut self) -> Result<()> {
+        let db = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for (key, m) in &self.meta {
+            if *key != m.key {
+                continue;
+            }
+            let agent: Option<String> = db.prepare_cached("SELECT agent FROM import_refs WHERE ref=?1 OR ref=?2 ORDER BY ref=?1 DESC LIMIT 1")?
+                .query_row(params![key, format!("{}:{}", key.split_once(':').unwrap().0, m.handle)], |r| r.get(0)).optional()?;
+            let Some(agent) = agent else { continue };
+            db.prepare_cached("INSERT OR REPLACE INTO import_refs VALUES(?,?)")?
+                .execute(params![format!("paseo:{}", m.id), agent])?;
+            if !m.parent.is_empty() {
+                db.prepare_cached("INSERT OR REPLACE INTO import_parents VALUES(?,?)")?
+                    .execute(params![agent, format!("paseo:{}", m.parent)])?;
+            }
+            db.prepare_cached("UPDATE agents SET title=CASE WHEN title_source='import' AND ?2<>'' THEN ?2 ELSE title END,
+                cwd=coalesce(nullif(?3,''),cwd),model=coalesce(?4,model),effort=coalesce(?5,effort),created=min(created,coalesce(?6,created))
+                WHERE id=?1 AND state='idle' AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=?1)
+                AND NOT EXISTS(SELECT 1 FROM import_moves WHERE agent=?1)")?
+                .execute(params![agent,m.title,m.cwd,(!m.model.is_empty()).then(|| model(&m.model)),
+                    (!m.effort.is_empty()).then(|| effort(&m.effort)),timestamp(&db,&m.created)?])?;
+        }
+        db.commit()?;
+        Ok(())
+    }
+}
+
+fn cli(args: &[&str]) -> Result<Value> {
+    let (_, home) = roots(None)?;
+    let out = Command::new("timeout")
+        .args(["-k", "2", "25", "paseo", "agent"])
+        .args(args)
+        .arg("--json")
+        .arg("--home")
+        .arg(home)
+        .env_remove("PASEO_HOST")
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "Paseo agent {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+pub(super) fn list() -> Result<HashMap<String, Value>> {
+    let Value::Array(rows) = cli(&["ls", "--global", "--background"])? else {
+        return Err("Expected a list of Paseo agents".into());
+    };
+    Ok(rows
+        .into_iter()
+        .map(|row| (text(&row, "id").into(), row))
+        .collect())
+}
+
+fn field<'a>(v: &'a Value, upper: &str, lower: &str) -> &'a str {
+    v[upper].as_str().unwrap_or_else(|| text(v, lower))
+}
+
+pub(super) fn confirm(db: &Connection, m: &Meta, pause: bool) -> Result<String> {
+    let current = read(db, &m.path)?;
+    if current.id != m.id
+        || current.key != m.key
+        || current.handle != m.handle
+        || current.provider != m.provider
+        || current.archived
+    {
+        return Err("Paseo ownership changed. Rescan before moving.".into());
+    }
+    let v = cli(&["inspect", &m.id])?;
+    if field(&v, "Id", "id") != m.id
+        || field(&v, "Provider", "provider").split('/').next() != Some(m.provider.as_str())
+        || v["Archived"] == true
+        || v["archived"] == true
+    {
+        return Err("Paseo returned a different or archived agent".into());
+    }
+    if v["PendingPermissions"]
+        .as_array()
+        .or_else(|| v["pendingPermissions"].as_array())
+        .is_some_and(|p| !p.is_empty())
+    {
+        return Err("Resolve pending permissions in Paseo before moving".into());
+    }
+    match field(&v, "Status", "status") {
+        "idle" | "closed" => Ok(field(&v, "UpdatedAt", "updatedAt").to_owned()),
+        "running" if pause => {
+            let stopped = cli(&["stop", &m.id])?;
+            if stopped["agentIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id.as_str() != Some(m.id.as_str())))
+            {
+                return Err("Paseo returned an unexpected agent while pausing".into());
+            }
+            let wait = cli(&["wait", &m.id, "--timeout", "15"])?;
+            if wait["status"].as_str().is_some_and(|state| state != "idle") {
+                return Err(
+                    format!("Paseo did not become idle ({})", text(&wait, "status")).into(),
+                );
+            }
+            confirm(db, m, false)
+        }
+        state => Err(format!("Paseo did not confirm an idle session (state: {state})").into()),
+    }
+}
