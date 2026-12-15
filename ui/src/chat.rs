@@ -386,6 +386,7 @@ struct Table {
     columns: Vec<Column>,
     scroll: ScrollHandle,
     rows: Vec<Vec<Rich>>,
+    files: std::collections::BTreeMap<(usize, usize), super::artifact::Artifact>,
     order: Vec<usize>,
     sort: Option<(usize, bool)>,
 }
@@ -456,6 +457,7 @@ impl Table {
             columns,
             scroll: ScrollHandle::new(),
             order: (1..rows.len()).collect(),
+            files: Default::default(),
             rows,
             sort: None,
         }
@@ -514,6 +516,13 @@ impl Table {
                         .when(i != 0, |d| d.border_l_1().border_color(rgb(0x383838)))
                         .when(col.align == TextAlign::Center, |d| d.justify_center())
                         .when(col.align == TextAlign::Right, |d| d.justify_end());
+                    if let Some(file) = self.files.get(&(r, i)) {
+                        return cell
+                            .items_center()
+                            .justify_center()
+                            .child(file.draw(false, cx))
+                            .into_any_element();
+                    }
                     let label = div()
                         .min_w_0()
                         .when(rich.links.is_none(), |d| d.text_align(col.align))
@@ -641,6 +650,7 @@ struct Tool {
     preview: SharedString,
     breaks: usize,
     detail: Option<Box<OnceCell<Rich>>>,
+    input_only: bool,
     lazy: bool,
     through: i64,
     loading: Option<Task<()>>,
@@ -699,7 +709,7 @@ impl Tool {
             ToolKind::Call => "Tool",
             ToolKind::Notice => "From",
         };
-        let open = self.detail.is_some();
+        let open = self.detail.is_some() && !self.input_only;
         let running = self
             .started
             .filter(|start| turn_start.is_some_and(|turn| *start >= turn));
@@ -730,7 +740,11 @@ impl Tool {
                 p.smooth = None;
                 p.page = (!open).then_some(seq);
                 if open {
-                    p.blocks[i].collapse();
+                    p.blocks[i].set_visibility(if p.tool_view == super::ToolView::Inputs {
+                        super::ToolView::Inputs
+                    } else {
+                        super::ToolView::Calls
+                    });
                 } else if p.blocks[i].work {
                     p.inspect(i);
                     p.load_tool(pane, i, cx);
@@ -760,7 +774,10 @@ impl Tool {
                     .truncate()
                     .font_family(MONO)
                     .text_color(rgb(DIM))
-                    .child(self.preview.clone()),
+                    .when(
+                        self.detail.is_none() || self.kind == ToolKind::Notice,
+                        |d| d.child(self.preview.clone()),
+                    ),
             )
             .when(self.loading.is_some(), |d| d.child("Loading…"))
             .when_some(elapsed, |d, ms| {
@@ -787,10 +804,38 @@ impl Tool {
             .text_size(unit(16.))
             .line_height(unit(23.))
             .child(header)
+            .when(open && self.lazy && self.loading.is_none(), |d| {
+                let view = cx.weak_entity();
+                d.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, w, cx| {
+                            if bounds.intersects(&w.content_mask().bounds) {
+                                cx.defer(move |cx| {
+                                    let _ = view.update(cx, |v, cx| {
+                                        if let Some(p) = v.chat_pane(pane)
+                                            && let Some(i) = p.index(index as i64)
+                                        {
+                                            p.load_tool(pane, i, cx);
+                                        }
+                                    });
+                                });
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .when_some(self.detail.as_ref(), |d, detail| {
                 let body = detail.get_or_init(|| {
                     let mut draft = Draft::default();
-                    let text = self.body.trim_end_matches(['\n', '\r']);
+                    let text = if self.input_only {
+                        &self.body[..self.command_len]
+                    } else {
+                        &self.body
+                    };
+                    let text = text.trim_end_matches(['\n', '\r']);
                     let (command, output) = text.split_at(self.command_len.min(text.len()));
                     draft.literal(command, &style(MONO, FG));
                     draft.literal(output, &style(MONO, 0xbfbfbf));
@@ -888,6 +933,12 @@ impl Block {
     }
 
     pub fn media(data: &serde_json::Value, sent: bool) -> Self {
+        if !sent
+            && let Some(rows) = data["table"].as_array()
+            && let Some(block) = Self::display_table(rows)
+        {
+            return block;
+        }
         Self {
             seq: 0,
             bytes: data["data"].as_str().map_or(0, str::len),
@@ -896,6 +947,52 @@ impl Block {
             body: Body::Media(super::artifact::Artifact::new(data), sent),
             prs: OnceCell::new(),
         }
+    }
+
+    fn display_table(rows: &[serde_json::Value]) -> Option<Self> {
+        let width = rows.first()?.as_array()?.len();
+        if width == 0 {
+            return None;
+        }
+        let mut bytes = 0;
+        let mut cells = Vec::with_capacity(rows.len());
+        let mut files = std::collections::BTreeMap::new();
+        for (r, row) in rows.iter().enumerate() {
+            let row = row.as_array().filter(|row| row.len() == width)?;
+            let mut values = Vec::with_capacity(width);
+            for (i, item) in row.iter().enumerate() {
+                let mut draft = Draft::default();
+                let text = if let Some(text) = item.as_str() {
+                    text
+                } else {
+                    let path = item["source"].as_str()?;
+                    files.insert((r, i), super::artifact::Artifact::new(item));
+                    bytes += item["data"].as_str().map_or(0, str::len);
+                    path.rsplit('/').next()?
+                };
+                bytes += text.len();
+                let mut run = style(UI, FG);
+                if r == 0 {
+                    run.font.weight = FontWeight::SEMIBOLD;
+                }
+                draft.literal(text, &run);
+                values.push(draft.finish());
+            }
+            cells.push(values);
+        }
+        let mut table = Table::new(&vec![AlignKind::None; width], cells);
+        for &(_, i) in files.keys() {
+            table.columns[i].width = 320.;
+        }
+        table.files = files;
+        Some(Self {
+            seq: 0,
+            bytes,
+            user: false,
+            work: false,
+            body: Body::Message(vec![Section::Table(table)]),
+            prs: OnceCell::new(),
+        })
     }
 
     pub fn tool(event: &serde_json::Value, body: &str) -> Self {
@@ -925,6 +1022,7 @@ impl Block {
                 },
                 breaks: body.matches('\n').count(),
                 detail: None,
+                input_only: false,
                 lazy: event["lazy"] == true,
                 through: 0,
                 loading: None,
@@ -934,8 +1032,12 @@ impl Block {
         }
     }
 
-    pub fn running_since(&self, turn_start: Option<u64>) -> bool {
-        matches!(&self.body,Body::Tool(t) if t.started.zip(turn_start).is_some_and(|(start,turn)|start>=turn))
+    pub(super) fn running_start(&self, turn_start: Option<u64>) -> Option<u64> {
+        let Body::Tool(t) = &self.body else {
+            return None;
+        };
+        let turn = turn_start?;
+        t.started.filter(|&start| start >= turn)
     }
     pub fn is_tool(&self) -> bool {
         self.work && matches!(self.body, Body::Tool(_))
@@ -943,6 +1045,7 @@ impl Block {
 
     pub fn is_media(&self) -> bool {
         matches!(self.body, Body::Media(..))
+            || matches!(&self.body, Body::Message(s) if matches!(s.as_slice(),[Section::Table(t)] if !t.files.is_empty()))
     }
 
     pub fn append_result(&mut self, event: &serde_json::Value, text: &str) -> bool {
@@ -975,7 +1078,8 @@ impl Block {
         if text.is_empty() || (tool.kind == ToolKind::Call && text == tool.body) {
             return true;
         }
-        if tool.detail.is_none() && tool.body.len() - tool.command_len + text.len() > INLINE_OUTPUT
+        if (tool.detail.is_none() || tool.input_only)
+            && tool.body.len() - tool.command_len + text.len() > INLINE_OUTPUT
         {
             tool.defer_output();
             self.prs.take();
@@ -996,14 +1100,24 @@ impl Block {
 
     pub fn expand(&mut self) {
         if let Body::Tool(tool) = &mut self.body {
+            if tool.input_only {
+                tool.detail = None;
+            }
+            tool.input_only = false;
             tool.detail.get_or_insert_with(Default::default);
         }
     }
 
-    pub fn collapse(&mut self) {
+    pub(super) fn set_visibility(&mut self, level: super::ToolView) {
         if let Body::Tool(tool) = &mut self.body {
-            tool.detail = None;
-            if tool.body.len() - tool.command_len > INLINE_OUTPUT {
+            let full = self.work && level == super::ToolView::Full;
+            tool.input_only = self.work && level == super::ToolView::Inputs;
+            tool.detail = (full || tool.input_only).then(Default::default);
+            if !full {
+                tool.loading = None;
+                tool.pending.clear();
+            }
+            if !full && tool.body.len() - tool.command_len > INLINE_OUTPUT {
                 tool.defer_output();
                 self.prs.take();
             }

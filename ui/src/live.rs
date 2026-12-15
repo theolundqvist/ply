@@ -34,6 +34,7 @@ fn tokens_short(n: u64) -> String {
 struct Price {
     subtotal: f64,
     missing: u64,
+    missing_history: bool,
 }
 
 impl Price {
@@ -43,13 +44,29 @@ impl Price {
         } else {
             self.subtotal += row["priced_usd"].as_f64().unwrap_or_default();
             self.missing += row["unpriced_calls"].as_u64().unwrap_or(1);
+            self.missing_history |= row["missing_history"] == true;
         }
     }
+    fn incomplete(&self) -> bool {
+        self.missing > 0 || self.missing_history
+    }
     fn label(&self) -> String {
-        match (self.missing, self.subtotal) {
-            (0, n) => format!("${n:.1}"),
-            (_, 0.) => "Unpriced".into(),
-            (_, n) => format!("≥${n:.1}"),
+        let n = self.subtotal;
+        if n == 0. && self.incomplete() {
+            "Cost unavailable".into()
+        } else if n > 0. && n < 0.01 {
+            if self.incomplete() {
+                "<$0.01 priced"
+            } else {
+                "<$0.01"
+            }
+            .into()
+        } else if self.incomplete() {
+            format!("≥${:.2}", (n * 100.).floor() / 100.)
+        } else if n > 0. && n < 1. {
+            format!("${n:.2}")
+        } else {
+            format!("${n:.1}")
         }
     }
 }
@@ -81,20 +98,17 @@ pub fn breakdown(data: &Value, id: &str) -> Vec<(&'static str, String)> {
         let tokens = total.map_or_else(|| "—".into(), |n| format!("{n} tokens"));
         let value = match subtotal {
             None => tokens,
-            Some(subtotal) => format!(
-                "{tokens} · {}",
-                Price {
-                    subtotal,
-                    missing: price.missing
-                }
-                .label()
-            ),
+            Some(0.) if price.incomplete() => tokens,
+            Some(subtotal) => format!("{tokens} · {}", Price { subtotal, ..price }.label()),
         };
         result.push((name, value));
     }
     result.push(("Estimated API equivalent", price.label()));
     if price.missing > 0 {
-        result.push(("Unpriced requests", price.missing.to_string()));
+        result.push(("Requests without cost", price.missing.to_string()));
+    }
+    if price.missing_history {
+        result.push(("Imported history", "Cost unavailable".into()));
     }
     result
 }
@@ -115,7 +129,11 @@ pub fn usage(data: &Value, id: &str, cron: bool) -> String {
             capacity = row["capacity"].as_u64();
         }
     }
-    let price = format!("{} API", cost.label());
+    let price = if cost.incomplete() && cost.subtotal < 0.01 {
+        cost.label()
+    } else {
+        format!("{} API", cost.label())
+    };
     if cron {
         return price;
     }
@@ -141,6 +159,7 @@ impl Pane {
             resolved_effort: None,
             cursor: 0,
             history: Default::default(),
+            tool_view: Default::default(),
             blocks: vec![],
             stream: Default::default(),
             continuing: false,
@@ -149,6 +168,7 @@ impl Pane {
             input: cx.new(TextInput::composer),
             state: "idle".into(),
             activity: String::new(),
+            queued: 0,
             smooth: None,
             following: true,
             expanded: Default::default(),
@@ -316,15 +336,20 @@ impl Preview {
                     self.polling = false;
                 }
                 if let Some(err) = reply["error"].as_str() {
-                    self.error = Some(err.to_string().into());
-                    if let Some(p) = self.panes.get_mut(&id) {
-                        if let Some(t) = &mut p.term {
-                            t.failed();
-                            if t.job.is_empty() {
-                                p.term = None;
-                                p.title = "New agent".into();
-                                self.refocus_needed = true;
-                            }
+                    self.error = Some(if err == "unknown operation: compact" {
+                        "Compaction needs a newer server. Use Update daemon in the command palette."
+                            .into()
+                    } else {
+                        err.to_string().into()
+                    });
+                    if let Some(p) = self.panes.get_mut(&id)
+                        && let Some(t) = &mut p.term
+                    {
+                        t.failed();
+                        if t.job.is_empty() {
+                            p.term = None;
+                            p.title = "New agent".into();
+                            self.refocus_needed = true;
                         }
                     }
                     return;
@@ -374,8 +399,14 @@ impl Preview {
                     }
                     self.error = None;
                     if let Some(p) = self.panes.get_mut(&id) {
+                        if data["compact"].is_string() {
+                            p.latest(id, cx);
+                        }
                         if let Some(m) = data["model"].as_str() {
                             p.model = m.to_owned();
+                        }
+                        if let Some(e) = data["effort"].as_str() {
+                            p.effort = e.to_owned();
                         }
                     }
                     self.poll();
@@ -408,6 +439,7 @@ impl Preview {
                         p.state = s(&row["state"]).into();
                         p.started = row["started"].as_u64();
                         p.activity = s(&row["activity"]).into();
+                        p.queued = row["queued"].as_u64().unwrap_or_default();
                         p.parent = row["parent"].is_string();
                         if p.agent_cwd.as_deref() != row["cwd"].as_str() {
                             p.agent_cwd = row["cwd"].as_str().map(str::to_owned);

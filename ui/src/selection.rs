@@ -16,6 +16,9 @@ pub struct Selection {
 impl Global for Selection {}
 
 impl Selection {
+    pub fn active(&self) -> bool {
+        self.anchor.is_some()
+    }
     pub fn clear(cx: &mut App) {
         if cx.global::<Self>().anchor.is_some() {
             cx.set_global(Self::default());

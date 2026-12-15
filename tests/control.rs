@@ -502,6 +502,36 @@ fn long_session_opens_at_tail_and_finds_distant_tool_results() {
 }
 
 #[test]
+fn large_shell_streams_keep_exact_files_and_bounded_previews() {
+    let host = Host::new("long-output");
+    let id = host.root();
+    let text = "a".to_owned() + &"水".repeat(156000);
+    fs::write(host.dir.join("input"), &text).unwrap();
+    let batch = json!({"commands":[{"command":"cat input; cat input >&2; exit 7"}]});
+    let result = host.call(&["shell", &batch.to_string()], Some(&id));
+    let row = &result["results"][0];
+    assert_eq!(row["exit"], 7);
+    for stream in ["stdout", "stderr"] {
+        let shown = row[stream].as_str().unwrap();
+        let (prefix, note) = shown.split_once("\n[… ").unwrap();
+        let (count, path) = note
+            .trim_end_matches("]\n")
+            .split_once(" more chars in ")
+            .unwrap();
+        assert!(prefix.len() < 32000 && text.starts_with(prefix));
+        assert_eq!(
+            count.parse::<usize>().unwrap(),
+            text[prefix.len()..].chars().count()
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        let rendered:String=host.db().query_row("SELECT group_concat(body,'' ORDER BY seq) FROM events WHERE kind='output' AND json_extract(data,'$.stream')=?",[stream],|r|r.get(0)).unwrap();
+        assert_eq!(rendered, shown);
+    }
+    assert_ne!(row["stdout"], row["stderr"]);
+}
+
+#[test]
 fn independent_shell_results_and_pipeline_failure() {
     let h = Host::new("batch");
     let id = h.root();

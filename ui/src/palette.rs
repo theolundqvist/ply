@@ -30,6 +30,7 @@ pub struct Palette {
 #[derive(Clone)]
 enum Pick {
     Run(Action),
+    Visibility(ToolView),
     Project(projects::ProjectAction),
     Session(String),
     Tab(usize),
@@ -310,6 +311,20 @@ impl Preview {
                 }
                 out.push(Entry::new("Reset colours", "Defaults", Pick::ResetColours));
             }
+            Collapse => {
+                for (level, label) in [
+                    (ToolView::Full, "1   Show inputs and outputs"),
+                    (ToolView::Inputs, "2   Show inputs only"),
+                    (ToolView::Calls, "3   One row per tool call"),
+                    (ToolView::Grouped, "4   Group tool calls into one row"),
+                ] {
+                    out.push(Entry::new(
+                        label,
+                        if level == p.tool_view { "Selected" } else { "" },
+                        Pick::Visibility(level),
+                    ));
+                }
+            }
             Effort | DefaultEffort => {
                 let current = if page == DefaultEffort {
                     &pref.effort
@@ -325,7 +340,13 @@ impl Preview {
                 ] {
                     out.push(Entry::new(
                         name,
-                        if id == current { "Selected" } else { "" },
+                        if id == current {
+                            "Selected"
+                        } else if page == Effort && p.state == "running" {
+                            "Next request"
+                        } else {
+                            ""
+                        },
                         Pick::Choose(id.into()),
                     ));
                 }
@@ -650,6 +671,11 @@ impl Preview {
         let id = self.tabs[self.current].focus;
         let mut save = false;
         match pick {
+            Pick::Visibility(level) => {
+                let p = self.panes.get_mut(&id).unwrap();
+                p.tool_view = level;
+                p.reset_tools();
+            }
             Pick::Project(action) => save = self.pick_project(menu, action, cx),
             Pick::Breakdown => {
                 let mut menu = menu;

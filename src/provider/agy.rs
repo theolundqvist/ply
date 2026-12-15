@@ -14,6 +14,8 @@ struct Acp<'a> {
     pipe: Pipe<'a>,
     profile: &'a str,
     next_id: u64,
+    steering: Option<&'a str>,
+    steered: bool,
 }
 
 impl Acp<'_> {
@@ -28,8 +30,26 @@ impl Acp<'_> {
         let mut request = json!({"jsonrpc":"2.0","id":id,"method":method});
         request["params"] = params;
         self.pipe.send(&request)?;
+        let mut checked = None;
+        let mut steering = self
+            .steering
+            .take()
+            .zip(request["params"]["sessionId"].as_str().map(str::to_owned));
         drop(request);
-        while let Some(line) = self.pipe.line()? {
+        while let Some(line) = self.pipe.line_with(|pipe|{
+            if let Some((agent,session))=&steering {
+                let version=crate::daemon::work_version();
+                if checked!=Some(version) {
+                    checked=Some(version);
+                    if crate::db()?.prepare("SELECT 1 FROM inbox WHERE agent=? AND mode='steer' AND state='pending' LIMIT 1")?.exists([agent])? {
+                        pipe.send(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}))?;
+                        self.steered=true;
+                        steering=None;
+                    }
+                }
+            }
+            Ok(())
+        })? {
             if line.trim_ascii().is_empty() {
                 continue;
             }
@@ -305,6 +325,8 @@ pub(super) fn turn(
         pipe: Pipe::spawn(&mut command(profile, req)?, cancel)?,
         profile,
         next_id: 0,
+        steering: None,
+        steered: false,
     };
     let init = client.call("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"plywake","version":env!("CARGO_PKG_VERSION")}}), |_| Ok(()))?;
     let caps = &init["agentCapabilities"];
@@ -351,6 +373,9 @@ pub(super) fn turn(
     }
     let mut text = String::new();
     let mut times = ToolTimes::default();
+    if req["display_file"].is_string() {
+        client.steering = Some(agent);
+    }
     let response = client.call("session/prompt", params, |params| {
         if params["sessionId"] == session {
             update(&mut params["update"], &mut text, &mut times, emit)?;
@@ -374,6 +399,7 @@ pub(super) fn turn(
     usage(&mut answer, tokens, emit)?;
     match field(&response, "stopReason")? {
         "end_turn" | "refusal" => Ok(answer),
+        "cancelled" if client.steered => Ok(answer),
         reason => Err(format!("{profile} turn stopped: {reason}").into()),
     }
 }

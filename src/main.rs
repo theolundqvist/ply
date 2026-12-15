@@ -61,7 +61,9 @@ fn init() -> Result<()> {
         .mode(0o700)
         .create(&bin)?;
     let exe = env::current_exe()?;
-    for name in ["plywake", "agent", "context", "job", "display", "mcp"] {
+    for name in [
+        "ply", "plywake", "agent", "context", "job", "display", "mcp",
+    ] {
         let link = bin.join(name);
         if fs::read_link(&link).ok().as_ref() != Some(&exe) {
             if link.exists() && !link.is_symlink() {
@@ -179,7 +181,7 @@ fn deliver(
 }
 fn rpc(request: &Value) -> Result<Value> {
     let mut s = UnixStream::connect(home().join("server.sock"))
-        .map_err(|e| format!("Plywake daemon: {e}; start with plywake serve"))?;
+        .map_err(|e| format!("Ply daemon: {e}; start with ply serve"))?;
     let mut bytes = serde_json::to_vec(request)?;
     bytes.push(b'\n');
     s.write_all(&bytes)?;
@@ -201,32 +203,73 @@ fn snapshot(path: &std::path::Path, mime: &str) -> Result<Value> {
     fs::copy(path, &dest)?;
     Ok(json!({"path":dest,"source":path,"mime":mime}))
 }
+fn publish_media(item: &Value) -> Result<()> {
+    if let Some(out) = env::var_os("PLYWAKE_DISPLAY_FILE") {
+        let mut file = fs::OpenOptions::new().append(true).create(true).open(out)?;
+        file.write_all(format!("{item}\n").as_bytes())?;
+    } else if let Ok(agent) = env::var("PLYWAKE_AGENT") {
+        emit(&db()?, &agent, "media", "", Some(item))?;
+    }
+    Ok(())
+}
+
 fn display(args: &[String]) -> Result<Value> {
+    let file = |arg: &str| -> Result<PathBuf> {
+        let path = fs::canonicalize(arg)?;
+        if !path.is_file() {
+            return Err(format!("expected a file: {arg}").into());
+        }
+        Ok(path)
+    };
+    if args.first().is_some_and(|s| s == "--table") {
+        let [_, input] = args else {
+            return Err("display --table JSON|-".into());
+        };
+        let mut rows: Vec<Vec<Value>> = if input == "-" {
+            serde_json::from_reader(io::stdin().lock())?
+        } else {
+            serde_json::from_str(input)?
+        };
+        if rows.len() < 2
+            || rows[0].is_empty()
+            || !rows[0].iter().all(Value::is_string)
+            || rows.iter().any(|r| r.len() != rows[0].len())
+        {
+            return Err("Expected text headers and at least one row of the same width".into());
+        }
+        let mut files = Vec::new();
+        for cell in rows.iter_mut().skip(1).flatten() {
+            if let Some(name) = cell["file"].as_str() {
+                files.push((file(name)?, cell));
+            } else if !cell.is_string() {
+                return Err("Expected text or a {\"file\":\"path\"} cell".into());
+            }
+        }
+        let count = files.len();
+        for (path, cell) in files {
+            *cell = snapshot(&path, media::mime(&path))?;
+        }
+        let n = rows.len() - 1;
+        publish_media(&json!({"table":rows}))?;
+        return Ok(json!({"rows":n,"files":count}));
+    }
     if args.is_empty() {
-        return Err("display FILE ...".into());
+        return Err("display FILE ... | display --table JSON|-".into());
     }
     let mut items = Vec::new();
     for arg in args {
-        let path = fs::canonicalize(arg)?;
-        if !path.is_file() {
-            return Err("expected a file".into());
-        }
+        let path = file(arg)?;
         let item = snapshot(&path, media::mime(&path))?;
-        if let Some(out) = env::var_os("PLYWAKE_DISPLAY_FILE") {
-            let mut file = fs::OpenOptions::new().append(true).create(true).open(out)?;
-            file.write_all(format!("{item}\n").as_bytes())?;
-        } else if let Ok(agent) = env::var("PLYWAKE_AGENT") {
-            emit(&db()?, &agent, "media", "", Some(&item))?;
-        }
+        publish_media(&item)?;
         items.push(item);
     }
     Ok(Value::Array(items))
 }
-const HELP: &str = r#"plywake serve | init | bridge | rpc JSON | import [all|omp|claude|codex|agy|agy2|paseo] [PATH]
-plywake import paseo --agent ID  Copy one session as history without starting a turn
-plywake models [--enable astra,opus,... --default astra]
-plywake catalog  List available provider/model IDs
-plywake quota | refresh-usage  Read quota history or request a fresh account sample
+const HELP: &str = r#"ply serve | init | bridge | rpc JSON | import [all|omp|claude|codex|agy|agy2|paseo] [PATH]
+ply import paseo --agent ID  Copy one conversation without starting it
+ply models [--enable astra,opus,... --default astra]
+ply catalog  List available provider/model IDs
+ply quota | refresh-usage  Read quota history or request a fresh account sample
 agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [PROMPT]
 agent cwd [DIR]  Print or change the current agent’s directory for future commands
 agent list [--all|--by ID] [--limit N] [--offset N] | tree [ID] | show ID
@@ -234,11 +277,12 @@ agent search QUERY [--by ID] [--kind user|assistant|tool_call|title] [--limit N]
 agent logs ID [--after SEQ|--before SEQ] [--limit N] | wait ID | watch ID
 agent send ID TEXT [--steer|--interrupt|--queue] [--key KEY] [--image FILE]
 agent stop ID | kill ID | resume ID | detach ID | fork ID [--title TITLE]
+agent compact ID [manual|soft]
 agent title [--agent ID] TITLE | status [--agent ID] TEXT [--attention] | model ID -m MODEL -e EFFORT
 agent schedule (--cron 'M H D M W'|--every 15m|--at EPOCH_MS) (--agent ID|-m MODEL -e EFFORT) PROMPT
 agent automations [--all|--by ID] | pause ID | enable ID | unschedule ID
 job run|pty|list|read|input|resize|attach|logs|wait|stop|detach|status
-context list|read|drop|replace|restore|meter | display FILE ... | mcp [SERVICE [TOOL [JSON|--help]]]
+context list|read|drop|replace|restore|meter | display FILE ... | display --table JSON|- | mcp [SERVICE [TOOL [JSON|--help]]]
 Models: neon astra sol fable opus. Effort: auto low medium high xhigh. Use -- before literal arguments.
 Board: vb read CHANNEL | vb post CHANNEL TEXT | vb reply THREAD TEXT"#;
 fn run() -> Result<Value> {
@@ -308,7 +352,10 @@ fn run() -> Result<Value> {
         }
         _ => {
             let mut q = json!({"op":op,"args":rest,"caller":env::var("PLYWAKE_AGENT").ok(),"cwd":env::current_dir()?});
-            if matches!(op.as_str(), "spawn" | "send" | "fork" | "schedule") {
+            if matches!(
+                op.as_str(),
+                "spawn" | "send" | "fork" | "schedule" | "compact"
+            ) {
                 q["key"] = id().into();
             }
             rpc(&q)
@@ -321,7 +368,7 @@ fn main() {
         Ok(Value::String(s)) => println!("{s}"),
         Ok(v) => println!("{v}"),
         Err(e) => {
-            eprintln!("plywake: {e}");
+            eprintln!("ply: {e}");
             std::process::exit(1)
         }
     }

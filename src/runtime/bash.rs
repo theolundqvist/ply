@@ -2,9 +2,11 @@ use super::DisplayFile;
 use crate::{Result, emit, home};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -33,14 +35,49 @@ pub(super) struct Batch<'a> {
     pub id: &'a str,
 }
 
+const PREVIEW: usize = 16 * 1024;
+
+fn notice(count: usize, path: &Path) -> String {
+    format!("\n[… {count} more chars in {}]\n", path.display())
+}
+
+fn output_file(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+}
+
+pub(super) fn shorten_recorded(body: &mut String) -> Result<()> {
+    if body.len() <= PREVIEW * 2 {
+        return Ok(());
+    }
+    use sha2::{Digest, Sha256};
+    let path = home().join(format!("output-{:x}.log", Sha256::digest(body.as_bytes())));
+    if !path.try_exists()? {
+        let temp = home().join(format!("output-{}.tmp", crate::id()));
+        output_file(&temp)?.write_all(body.as_bytes())?;
+        std::fs::rename(temp, &path)?;
+    }
+    let cut = body.floor_char_boundary(PREVIEW);
+    let omitted = body[cut..].chars().count();
+    body.truncate(cut);
+    body.push_str(&notice(omitted, &path));
+    body.shrink_to_fit();
+    Ok(())
+}
+
 struct Stream {
     pipe: Option<std::fs::File>,
     bytes: Vec<u8>,
     sent: usize,
+    limit: usize,
+    spill: Option<(std::fs::File, PathBuf, usize)>,
 }
 
 impl Stream {
-    fn open(pipe: impl Into<std::os::fd::OwnedFd>) -> io::Result<Self> {
+    fn open(pipe: impl Into<std::os::fd::OwnedFd>, limit: usize) -> io::Result<Self> {
         let fd: std::os::fd::OwnedFd = pipe.into();
         let file = std::fs::File::from(fd);
         let fd = file.as_raw_fd();
@@ -52,6 +89,8 @@ impl Stream {
             pipe: Some(file),
             bytes: Vec::new(),
             sent: 0,
+            limit,
+            spill: None,
         })
     }
 
@@ -79,22 +118,57 @@ impl Stream {
         final_chunk: bool,
     ) -> Result<()> {
         let pending = &self.bytes[self.sent..];
-        if pending.is_empty() {
-            return Ok(());
+        let mut complete = pending.len();
+        if !final_chunk {
+            for (i, &byte) in pending.iter().enumerate().rev().take(3) {
+                if byte & 0xc0 == 0x80 {
+                    continue;
+                }
+                if byte >= 0xc2
+                    && std::str::from_utf8(&pending[i..]).is_err_and(|e| e.error_len().is_none())
+                {
+                    complete = i;
+                }
+                break;
+            }
         }
-        let count = match std::str::from_utf8(pending) {
-            Err(e) if !final_chunk && e.error_len().is_none() => e.valid_up_to(),
-            _ => pending.len(),
-        };
-        if count > 0 {
+        let send = |text: &str| {
             emit(
                 batch.db,
                 batch.agent,
                 "output",
-                &String::from_utf8_lossy(&pending[..count]),
+                text,
                 Some(&json!({"id":batch.id,"index":index,"stream":stream})),
-            )?;
-            self.sent += count;
+            )
+        };
+        let end = self.sent + complete;
+        let mut cut = end;
+        if self.spill.is_some() {
+            cut = self.sent;
+        } else if end > self.limit {
+            cut = self.limit;
+            while cut > self.sent && self.bytes[cut] & 0xc0 == 0x80 && self.limit - cut < 3 {
+                cut -= 1;
+            }
+            let path = home().join(format!("output-{}-{stream}.log", crate::id()));
+            let mut file = output_file(&path)?;
+            file.write_all(&self.bytes[..cut])?;
+            self.spill = Some((file, path, 0));
+        }
+        if cut > self.sent {
+            send(&String::from_utf8_lossy(&self.bytes[self.sent..cut]))?;
+            self.sent = cut;
+        }
+        if let Some((file, path, omitted)) = &mut self.spill {
+            let tail = &self.bytes[cut..end];
+            file.write_all(tail)?;
+            *omitted += String::from_utf8_lossy(tail).chars().count();
+            self.bytes.drain(cut..end);
+            if final_chunk {
+                let note = notice(*omitted, path);
+                send(&note)?;
+                self.bytes.extend_from_slice(note.as_bytes());
+            }
         }
         Ok(())
     }
@@ -161,6 +235,7 @@ impl Running {
         index: usize,
         command: &str,
         timeout: Option<Duration>,
+        limit: usize,
     ) -> Result<Self> {
         let display = DisplayFile::new()?;
         let start = Instant::now();
@@ -204,8 +279,8 @@ impl Running {
         }
         let mut process = Process(cmd.spawn()?);
         let streams = [
-            Stream::open(process.0.stdout.take().unwrap())?,
-            Stream::open(process.0.stderr.take().unwrap())?,
+            Stream::open(process.0.stdout.take().unwrap(), limit)?,
+            Stream::open(process.0.stderr.take().unwrap(), limit)?,
         ];
         Ok(Self {
             process,
@@ -246,7 +321,7 @@ impl Running {
                     break;
                 }
             }
-            if flush {
+            if flush || stream.bytes.len() - stream.sent >= buf.len() {
                 stream.flush(batch, self.index, name, reason.is_some())?;
             }
         }
@@ -334,7 +409,7 @@ impl Batch<'_> {
                         &json!({"id":self.id,"index":index,"parallel":parallel,"timeout":timeout.map_or(0.0, |t| t.as_secs_f64())}),
                     ),
                 )?;
-                match Running::spawn(self, index, command, timeout) {
+                match Running::spawn(self, index, command, timeout, PREVIEW / commands.len()) {
                     Ok(child) => {
                         running.push(child);
                         results.push(Value::Null);

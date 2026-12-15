@@ -29,7 +29,8 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>Plywake</string>
 <key>CFBundleIdentifier</key><string>com.theolundqvist.plywake</string>
-<key>CFBundleName</key><string>Plywake</string>
+<key>CFBundleName</key><string>Ply</string>
+<key>CFBundleDisplayName</key><string>Ply</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>$(date +%s)</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>

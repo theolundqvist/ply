@@ -106,6 +106,15 @@ impl TextInput {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+enum ToolView {
+    Full,
+    Inputs,
+    Calls,
+    #[default]
+    Grouped,
+}
+
 struct Pane {
     agent: String,
     agent_cwd: Option<String>,
@@ -115,12 +124,14 @@ struct Pane {
     resolved_effort: Option<String>,
     state: String,
     activity: String,
+    queued: u64,
     smooth: Option<std::time::Instant>,
     following: bool,
     expanded: std::collections::BTreeSet<i64>,
     restore_offset: Option<f32>,
     cursor: i64,
     history: history::History,
+    tool_view: ToolView,
     blocks: Vec<Block>,
     stream: transcript::Stream,
     continuing: bool,
@@ -348,7 +359,7 @@ impl Preview {
         if running_revision.is_some() {
             Self::watch_updates(cx);
         }
-        let settings = Preferences::load().expect("Read Plywake settings");
+        let settings = Preferences::load().expect("Read Ply settings");
         let primary = Pane::new(&settings, cx);
         let view = Self {
             tx,
@@ -1030,12 +1041,12 @@ fn main() {
             ..Default::default()
         };
         let opening = cx.open_window(options, move |w, cx| {
-            w.set_window_title("Plywake");
+            w.set_window_title("Ply");
             cx.new(|cx| Preview::new(w, cx))
         });
         cx.spawn(async move |cx| {
             if let Err(e) = opening.await {
-                eprintln!("Plywake: {e:#}");
+                eprintln!("Ply: {e:#}");
                 cx.update(|cx| cx.quit());
             }
         })

@@ -1,8 +1,7 @@
-use crate::{Connection, Result, Value, catalog::route, json, runtime};
-use std::collections::{BTreeMap, HashMap};
+use crate::{Connection, OptionalExtension, Result, Value, catalog::route, json, runtime};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-// The bridge keeps one connection open. Only fold newly appended replies, even
-// when the directory is visible and every poll asks for every agent.
+// A bridge polls repeatedly; fold the imported prefix once and only append new live replies.
 #[derive(Default)]
 pub struct Usage {
     agents: HashMap<String, Ledger>,
@@ -15,22 +14,48 @@ struct Ledger {
     model: String,
     last: i64,
     groups: BTreeMap<Option<String>, Totals>,
+    imported: Option<Imported>,
+}
+
+struct Imported {
+    source: String,
+    external: String,
+    version: Version,
+}
+
+#[derive(Default, PartialEq)]
+struct Version {
+    reply: i64,
+    usage: i64,
+    aggregate_at: Option<i64>,
+    before: Option<i64>,
+    paseo: Option<f64>,
+}
+
+impl Version {
+    fn through(&self) -> i64 {
+        self.reply.max(self.usage)
+    }
 }
 
 struct Totals {
     last: i64,
     tokens: Option<u64>,
     counts: [Option<u64>; 4],
-    priced: [f64; 4],
+    parts: Option<[f64; 4]>,
+    priced: f64,
     unpriced: u64,
+    missing_history: bool,
 }
 
 const EMPTY: Totals = Totals {
     last: 0,
     tokens: Some(0),
     counts: [Some(0); 4],
-    priced: [0.; 4],
+    parts: Some([0.; 4]),
+    priced: 0.,
     unpriced: 0,
+    missing_history: false,
 };
 
 fn provider_model(model: &str) -> Option<(&str, &str)> {
@@ -64,6 +89,9 @@ fn estimate(
         return None;
     };
     let uncached = input.checked_sub(cached)?.checked_sub(written)?;
+    if input == 0 && output == 0 {
+        return Some([0.; 4]);
+    }
     let (provider, id) = provider_model(model)?;
     let api = if provider == "openai-codex" {
         "openai"
@@ -71,7 +99,13 @@ fn estimate(
         provider
     };
     let cost = &pricing[api][id]["cost"];
-    let [fresh, read, generated, write] = crate::catalog::api_rates(model, cost, input)?;
+    let [fresh, read, generated, write] =
+        crate::catalog::api_rates(model, cost, input).or_else(|| {
+            if api == provider {
+                return None;
+            }
+            crate::catalog::api_rates(model, &pricing[provider][id]["cost"], input)
+        })?;
     Some(
         [
             fresh * uncached as f64,
@@ -83,26 +117,114 @@ fn estimate(
     )
 }
 
+fn counts(u: &Value) -> [Option<u64>; 4] {
+    if u["tokensMissing"] == true {
+        return [None; 4];
+    }
+    if let Some(input) = u["input_tokens"].as_u64() {
+        if u.get("cached_input_tokens").is_some() || u.get("cache_write_input_tokens").is_some() {
+            return [
+                Some(input),
+                Some(u["cached_input_tokens"].as_u64().unwrap_or_default()),
+                u["output_tokens"].as_u64(),
+                Some(u["cache_write_input_tokens"].as_u64().unwrap_or_default()),
+            ];
+        }
+        let cached = u["cache_read_input_tokens"].as_u64().unwrap_or_default();
+        let creation = &u["cache_creation"];
+        let written = u["cache_creation_input_tokens"].as_u64().or_else(|| {
+            creation["ephemeral_5m_input_tokens"]
+                .as_u64()
+                .unwrap_or_default()
+                .checked_add(
+                    creation["ephemeral_1h_input_tokens"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                )
+        });
+        return [
+            input
+                .checked_add(cached)
+                .and_then(|n| n.checked_add(written?)),
+            Some(cached),
+            u["output_tokens"].as_u64(),
+            written,
+        ];
+    }
+    let mut input = u["input"].as_u64();
+    let mut output = u["output"].as_u64();
+    let mut cached = u.get("cached").unwrap_or(&u["cacheRead"]).as_u64();
+    let written = u.get("cache_write").unwrap_or(&u["cacheWrite"]).as_u64();
+    // OMP and Claude report fresh input; normalized Plywake and Codex input includes both caches.
+    if u.get("cacheRead").is_some() || u.get("cacheWrite").is_some() {
+        let extra = &u["orchestration"];
+        cached =
+            cached.and_then(|n| n.checked_add(extra["cacheRead"].as_u64().unwrap_or_default()));
+        input = input.and_then(|n| {
+            n.checked_add(cached?)?
+                .checked_add(written?)?
+                .checked_add(extra["input"].as_u64().unwrap_or_default())
+        });
+        output = output.and_then(|n| n.checked_add(extra["output"].as_u64().unwrap_or_default()));
+    }
+    [input, cached, output, written]
+}
+
+fn recorded(u: &Value) -> Option<(f64, Option<[f64; 4]>)> {
+    let cost = &u["cost"];
+    if !cost.is_object() {
+        return u["usd"].as_f64().filter(|n| *n > 0.).map(|n| (n, None));
+    }
+    let parts = ["input", "cacheRead", "output", "cacheWrite"]
+        .map(|k| cost[k].as_f64().filter(|n| *n >= 0.));
+    let parts = match parts {
+        [Some(i), Some(r), Some(o), Some(w)] => Some([i, r, o, w]),
+        _ => None,
+    };
+    let sum = parts.map(|p| p.iter().sum::<f64>());
+    let total = [u["usd"].as_f64(), cost["total"].as_f64(), sum]
+        .into_iter()
+        .flatten()
+        .find(|n| *n > 0.)?;
+    Some((
+        total,
+        parts.filter(|_| sum.is_some_and(|s| (s - total).abs() <= 1e-9 * total)),
+    ))
+}
+
 impl Totals {
     fn add(&mut self, seq: i64, model: &str, u: &Value, pricing: &Value) {
-        let mut input = u["input"].as_u64();
-        let cached = u.get("cached").unwrap_or(&u["cacheRead"]).as_u64();
-        let written = u.get("cache_write").unwrap_or(&u["cacheWrite"]).as_u64();
-        // OMP imports use raw pi usage; Plywake input already includes both cache buckets.
-        if u.get("cacheRead").is_some() {
-            input = input.and_then(|n| Some(n + cached? + written?));
+        let counts = counts(u);
+        if seq > self.last {
+            self.last = seq;
+            self.tokens = u["contextTokens"].as_u64().or(counts[0]);
         }
-        let counts = [input, cached, u["output"].as_u64(), written];
-        self.last = seq;
-        self.tokens = input;
         for (total, count) in self.counts.iter_mut().zip(counts) {
-            *total = total.zip(count).map(|(a, b)| a + b);
+            *total = total.and_then(|n| n.checked_add(count?));
         }
-        let one_hour = u["cttl"]["ephemeral1h"].as_u64().unwrap_or_default();
-        if let Some(usd) = estimate(pricing, model, counts, one_hour) {
-            for (total, amount) in self.priced.iter_mut().zip(usd) {
-                *total += amount;
-            }
+        let charge = recorded(u)
+            .or_else(|| {
+                let one_hour = u["cttl"]["ephemeral1h"]
+                    .as_u64()
+                    .or_else(|| u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64())
+                    .unwrap_or_default();
+                let parts = estimate(pricing, model, counts, one_hour)?;
+                Some((parts.iter().sum(), Some(parts)))
+            })
+            .or_else(|| {
+                u["gateway_estimate_usd"]
+                    .as_f64()
+                    .filter(|n| *n > 0.)
+                    .map(|n| (n, None))
+            });
+        if let Some((price, parts)) = charge {
+            self.priced += price;
+            self.parts = self.parts.zip(parts).map(|(mut totals, parts)| {
+                for (total, amount) in totals.iter_mut().zip(parts) {
+                    *total += amount;
+                }
+                totals
+            });
         } else {
             self.unpriced += 1;
         }
@@ -110,12 +232,134 @@ impl Totals {
 
     fn row(&self, agent: &str, cron: Option<&str>, capacity: Option<u64>) -> Value {
         let [input, cached, output, written] = self.counts;
-        let [fresh, read, generated, write] = self.priced;
-        let priced = fresh + read + generated + write;
+        let complete = self.unpriced == 0 && !self.missing_history;
         json!({"agent":agent,"cron":cron,"last":self.last,"tokens":self.tokens,"capacity":capacity,
             "input":input,"cached":cached,"output":output,"written":written,
-            "uncached_usd":fresh+write,"cached_usd":read,"output_usd":generated,"written_usd":write,
-            "usd":(self.unpriced == 0).then_some(priced),"priced_usd":priced,"unpriced_calls":self.unpriced})
+            "uncached_usd":self.parts.map(|p|p[0]+p[3]),"cached_usd":self.parts.map(|p|p[1]),
+            "output_usd":self.parts.map(|p|p[2]),"written_usd":self.parts.map(|p|p[3]),
+            "usd":complete.then_some(self.priced),"priced_usd":self.priced,
+            "unpriced_calls":self.unpriced,"missing_history":self.missing_history})
+    }
+}
+
+impl Imported {
+    fn totals(&self, db: &Connection, id: &str, pricing: &Value) -> Result<Totals> {
+        let mut totals = EMPTY;
+        let v = &self.version;
+        if self.source == "agy" {
+            let usage = if v.aggregate_at.is_some() {
+                let raw: String = db.prepare_cached(
+                    "SELECT json_extract(data,'$.usage') FROM events WHERE key='i:'||?1||':agy:usage'
+                     AND agent=?1 AND kind='import_usage'",
+                )?.query_row([id], |r| r.get(0))?;
+                Some(serde_json::from_str(&raw)?)
+            } else {
+                super::agy_usage::imported(&self.external, v.before.unwrap_or(i64::MAX))?
+            };
+            if let Some(usage) = usage {
+                let models = usage["by_model"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(&usage));
+                for u in models {
+                    totals.add(0, u["model"].as_str().unwrap_or_default(), u, pricing);
+                }
+                totals.missing_history = totals.unpriced > 0;
+                totals.unpriced = 0;
+            } else if v.reply > 0 {
+                totals.missing_history = true;
+                totals.counts = [None; 4];
+            }
+            // A whole-conversation token sum is not the last prompt's context size.
+            totals.last = v.through();
+            totals.tokens = None;
+        } else {
+            self.replies(db, id, pricing, &mut totals)?;
+        }
+        if let Some(usd) = v.paseo.filter(|n| *n > 0. && *n >= totals.priced)
+            && (totals.missing_history || totals.unpriced > 0 || totals.priced == 0.)
+        {
+            totals.priced = usd;
+            totals.parts = None;
+            totals.unpriced = 0;
+            totals.missing_history = false;
+        }
+        Ok(totals)
+    }
+
+    fn replies(
+        &self,
+        db: &Connection,
+        id: &str,
+        pricing: &Value,
+        totals: &mut Totals,
+    ) -> Result<()> {
+        let mut stmt = db.prepare_cached(
+            "SELECT seq,coalesce(json_extract(data,'$.usage.model'),json_extract(data,'$.model')),
+                json_extract(data,'$.provider'),
+                json_extract(data,'$.usage'),coalesce(json_extract(data,'$.id'),json_extract(data,'$.requestId')),
+                coalesce(json_extract(data,'$.auxiliary'),0)
+             FROM (SELECT seq,data FROM events WHERE agent=?1 AND kind='assistant' AND key IS NOT NULL AND ?2
+                   UNION ALL SELECT seq,data FROM events WHERE agent=?1 AND kind='import_usage')
+             ORDER BY seq DESC",
+        )?;
+        let codex = self.source == "codex";
+        let mut rows = stmt.query((id, !codex || self.version.usage == 0))?;
+        let mut seen = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let model = row.get_ref(1)?.as_str_or_null()?.unwrap_or_default();
+            if model == "<synthetic>" {
+                continue;
+            }
+            // Claude streams several journal entries for the same message; the last has final usage.
+            if self.source == "claude"
+                && let Some(message) = row.get_ref(4)?.as_str_or_null()?.filter(|s| !s.is_empty())
+                && !seen.insert(message.to_owned())
+            {
+                continue;
+            }
+            let usage = row
+                .get_ref(3)?
+                .as_bytes_or_null()?
+                .map(serde_json::from_slice)
+                .transpose()?
+                .unwrap_or(Value::Null);
+            if codex && usage.is_null() {
+                continue;
+            }
+            let provider = row.get_ref(2)?.as_str_or_null()?.unwrap_or_default();
+            let provider = match (provider, self.source.as_str()) {
+                ("", _) if route(model).contains('/') => "",
+                ("", "claude") => "anthropic",
+                ("", "codex") => "openai-codex",
+                ("", _) if model.starts_with("claude-") => "anthropic",
+                ("", _) if model.starts_with("gpt-") => "openai",
+                _ => provider,
+            };
+            let qualified;
+            let model = if provider.is_empty()
+                || route(model) != model
+                || model.split_once('/').is_some_and(|(p, _)| p == provider)
+            {
+                model
+            } else {
+                qualified = format!("{provider}/{model}");
+                &qualified
+            };
+            let seq = if row.get::<_, bool>(5)? {
+                0
+            } else {
+                row.get(0)?
+            };
+            totals.add(seq, model, &usage, pricing);
+        }
+        if codex && self.version.reply > 0 && totals.last == 0 {
+            totals.missing_history = true;
+            totals.counts = [None; 4];
+            totals.tokens = None;
+            totals.last = self.version.reply;
+        }
+        Ok(())
     }
 }
 
@@ -126,13 +370,53 @@ impl Usage {
         sessions: &[Value],
         refresh: bool,
     ) -> Result<Option<Value>> {
-        if !refresh
-            && sessions.iter().all(|s| {
-                self.agents
-                    .get(s["id"].as_str().unwrap())
-                    .is_some_and(|a| a.model == s["model"].as_str().unwrap())
-            })
-        {
+        let mut changed = refresh;
+        for session in sessions {
+            let id = session["id"].as_str().unwrap();
+            let model = session["model"].as_str().unwrap();
+            let ledger = match self.agents.get_mut(id) {
+                Some(ledger) => ledger,
+                None => {
+                    let imported = db.prepare_cached(
+                        "SELECT source,external_id FROM agents WHERE id=? AND source IS NOT NULL",
+                    )?.query_row([id], |r| Ok(Imported {
+                        source: r.get(0)?, external: r.get(1)?, version: Version::default(),
+                    })).optional()?;
+                    changed = true;
+                    self.agents.entry(id.to_owned()).or_insert(Ledger {
+                        imported,
+                        ..Ledger::default()
+                    })
+                }
+            };
+            if ledger.model != model {
+                model.clone_into(&mut ledger.model);
+                changed = true;
+            }
+            if let Some(imported) = &mut ledger.imported
+                && ledger.last <= imported.version.through()
+            {
+                let version = db.prepare_cached(
+                    "SELECT coalesce((SELECT seq FROM events WHERE agent=?1 AND kind='assistant'
+                         AND key IS NOT NULL ORDER BY seq DESC LIMIT 1),0),
+                        coalesce((SELECT max(seq) FROM events WHERE agent=?1 AND kind='import_usage'),0),
+                        CASE WHEN ?2='agy' THEN (SELECT time FROM events WHERE key='i:'||?1||':agy:usage'
+                         AND agent=?1 AND kind='import_usage') END,
+                        CASE WHEN ?2='agy' THEN (SELECT time FROM events WHERE agent=?1 AND kind='session'
+                         AND key IS NULL AND body=?3 AND json_extract(data,'$.imported')=1 ORDER BY seq LIMIT 1) END,
+                        (SELECT json_extract(data,'$.usd') FROM events WHERE key='i:'||?1||':paseo:cost'
+                         AND agent=?1 AND kind='import_cost')",
+                )?.query_row((id, &imported.source, &imported.external), |r| Ok(Version {
+                    reply:r.get(0)?, usage:r.get(1)?, aggregate_at:r.get(2)?, before:r.get(3)?, paseo:r.get(4)?,
+                }))?;
+                if version != imported.version {
+                    imported.version = version;
+                    ledger.groups.clear();
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
             return Ok(None);
         }
         let mut catalog =
@@ -140,7 +424,10 @@ impl Usage {
         if let Some(row) = catalog.query([self.version])?.next()? {
             self.pricing = serde_json::from_slice(row.get_ref(1)?.as_bytes()?)?;
             self.version = row.get(0)?;
-            self.agents.clear();
+            for ledger in self.agents.values_mut() {
+                ledger.last = 0;
+                ledger.groups.clear();
+            }
         }
         let mut stmt = db.prepare_cached(
             "SELECT e.seq,coalesce(json_extract(e.data,'$.usage.model'),
@@ -159,13 +446,14 @@ impl Usage {
         let mut result = Vec::with_capacity(sessions.len());
         for session in sessions {
             let id = session["id"].as_str().unwrap();
-            let model = session["model"].as_str().unwrap();
-            let ledger = match self.agents.get_mut(id) {
-                Some(ledger) => ledger,
-                None => self.agents.entry(id.to_owned()).or_default(),
-            };
-            if ledger.model != model {
-                model.clone_into(&mut ledger.model);
+            let ledger = self.agents.get_mut(id).unwrap();
+            if ledger.groups.is_empty()
+                && let Some(imported) = &ledger.imported
+            {
+                ledger
+                    .groups
+                    .insert(None, imported.totals(db, id, &self.pricing)?);
+                ledger.last = imported.version.through();
             }
             let mut rows = stmt.query((id, ledger.last))?;
             while let Some(row) = rows.next()? {
@@ -185,7 +473,7 @@ impl Usage {
                 );
                 ledger.last = seq;
             }
-            let capacity = capacity(&self.pricing, model);
+            let capacity = capacity(&self.pricing, &ledger.model);
             if ledger.groups.is_empty() {
                 result.push(EMPTY.row(id, None, capacity));
             }

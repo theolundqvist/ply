@@ -18,6 +18,7 @@ CREATE INDEX IF NOT EXISTS transcript ON events(agent,seq);
 CREATE INDEX IF NOT EXISTS deliveries ON events(agent,seq) WHERE kind='delivery';
 CREATE INDEX IF NOT EXISTS responses ON events(agent,seq) WHERE kind='assistant';
 CREATE INDEX IF NOT EXISTS native_sessions ON events(agent,seq) WHERE kind='session';
+CREATE INDEX IF NOT EXISTS imported_usage ON events(agent,seq) WHERE kind='import_usage';
 CREATE INDEX IF NOT EXISTS completed_streams ON events(agent,seq) WHERE kind IN ('assistant','error','end');
 CREATE INDEX IF NOT EXISTS replay_markers ON events(agent,seq) WHERE kind IN ('compaction','reset_boundary','context');
 CREATE INDEX IF NOT EXISTS tool_finishes ON events(agent,coalesce(json_extract(data,'$.toolCallId'),json_extract(data,'$.id')),seq) WHERE kind IN ('shell_end','tool_result');
@@ -37,6 +38,11 @@ END;
 CREATE TABLE IF NOT EXISTS inbox(seq INTEGER PRIMARY KEY REFERENCES events(seq),agent TEXT NOT NULL,mode TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending');
 CREATE INDEX IF NOT EXISTS awaiting ON inbox(agent,state,seq);
 CREATE INDEX IF NOT EXISTS pending ON inbox(seq) WHERE state='pending';
+CREATE VIEW IF NOT EXISTS chat_events AS
+ SELECT e.seq,e.agent,coalesce(u.kind,e.kind) kind,coalesce(u.body,e.body) body,
+        CASE WHEN u.seq IS NULL THEN e.data ELSE u.data END data,e.time,e.key
+ FROM events e LEFT JOIN events u ON u.seq=CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.seq') END AND u.agent=e.agent
+ WHERE e.kind!='user' OR NOT EXISTS(SELECT 1 FROM inbox WHERE seq=e.seq);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS automations(
  id TEXT PRIMARY KEY, creator TEXT, owner TEXT, target TEXT, cwd TEXT NOT NULL,

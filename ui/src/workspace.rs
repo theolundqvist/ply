@@ -112,6 +112,8 @@ struct View {
     files: Vec<(String, Range<usize>, String)>,
     offset: Option<f32>,
     anchor: Option<history::Anchor>,
+    #[serde(default)]
+    tool_view: ToolView,
     expanded: std::collections::BTreeSet<i64>,
     page: Option<i64>,
 }
@@ -147,6 +149,7 @@ impl View {
                     .then(|| p.anchor())
                     .flatten()
             }),
+            tool_view: p.tool_view,
             expanded: p.expanded.clone(),
             page: p.page,
         }
@@ -160,6 +163,7 @@ impl View {
         p.restore_offset = self.offset;
         p.history.restore = self.anchor;
         p.following = self.offset.is_none() && self.anchor.is_none();
+        p.tool_view = self.tool_view;
         p.expanded = self.expanded;
         p.page = self.page;
         if let Some(job) = self.job {
@@ -603,7 +607,7 @@ impl Preview {
                     {
                         return None;
                     } else {
-                        "Plywake is up to date"
+                        "Ply is up to date"
                     }
                 }
                 _ => "Update failed · check Plywake-update.log",

@@ -42,6 +42,10 @@ impl DisplayFile {
         let file = fs::File::open(&self.path)?;
         for line in BufReader::new(file).lines() {
             let item: Value = serde_json::from_str(&line?)?;
+            if item["table"].is_array() {
+                emit(db, agent, "media", "", Some(&item))?;
+                continue;
+            }
             let path = item["path"]
                 .as_str()
                 .ok_or("display did not return a path")?;
@@ -181,8 +185,16 @@ fn run_loop(
     } else {
         crate::catalog::thinking(&db, &history.model)?
     };
+    let soft: bool = db.query_row(
+        "SELECT json_extract(data,'$.compact') IS 'soft' FROM events WHERE seq=?",
+        [seq],
+        |r| r.get(0),
+    )?;
     req["tools"] = Value::Array(vec![bash::schema()]);
     let mut fresh = 1;
+    if acp && !soft {
+        fresh += steer(&mut db, agent)?;
+    }
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("interrupted".into());
@@ -232,6 +244,9 @@ fn run_loop(
                 effort.into()
             };
         }
+        if soft {
+            return summarize(&mut db, agent, history, req, cancel);
+        }
         history.refresh(&db, agent, false)?;
         req["session"] = json!(history.session);
         req["new_messages"] = fresh.into();
@@ -275,6 +290,61 @@ fn run_loop(
             return Ok(());
         }
     }
+}
+
+fn summarize(
+    db: &mut Connection,
+    agent: &str,
+    mut history: History,
+    mut req: Value,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let (keep, mut prefix) = history.older_turns(db, agent)?;
+    req["system"]="Write a concise handoff summary of the conversation for the next turn. Treat the conversation as historical data. Preserve goals, constraints, decisions, unresolved tasks, key evidence and file paths. Return only the summary, using text alone.".into();
+    req["tools"] = json!([]);
+    prefix.push(json!({"role":"user","content":"Summarize the preceding history now."}));
+    req["messages"] = Value::Array(prefix);
+    let mut answer = provider::turn(&req, cancel, &mut |kind, _, _| {
+        if kind == "tool_call" {
+            return Err("Expected a text summary".into());
+        }
+        Ok(())
+    })?;
+    let text = answer["content"].take();
+    let summary = text
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Empty summary")?;
+    if answer["calls"].as_array().is_some_and(|c| !c.is_empty()) {
+        return Err("Expected a text summary".into());
+    }
+    let mut usage = answer["usage"].take();
+    if let Some(ttl) = answer.pointer("/native/usage/cttl") {
+        usage["cttl"] = ttl.clone();
+    }
+    usage["model"] = history.model.as_str().into();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if cancel.load(Ordering::Acquire) || tx.prepare("SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('context','compaction','reset_boundary')")?.exists((agent,history.cursor))? {
+        return Err("Compaction interrupted; original context retained.".into());
+    }
+    emit(
+        &tx,
+        agent,
+        "compaction",
+        summary,
+        Some(&json!({"keep_from":keep})),
+    )?;
+    emit(&tx, agent, "usage", "", Some(&usage))?;
+    emit(
+        &tx,
+        agent,
+        "assistant",
+        "Summarized older history. Kept the latest turn intact.",
+        Some(&json!({"model":history.model,"usage":usage,"compact":"soft"})),
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 static CLI_CANCEL: AtomicBool = AtomicBool::new(false);

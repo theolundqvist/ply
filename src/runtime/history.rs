@@ -17,7 +17,8 @@ const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind)
     AND (e.kind!='user' OR NOT EXISTS (SELECT 1 FROM inbox WHERE seq=e.seq)) ORDER BY e.seq";
 
 const BOUNDARY: &str = "SELECT seq,seq,kind,body,data,time,
-    CASE WHEN kind='reset_boundary' THEN json_extract(data,'$.plywakeAfter')
+    CASE WHEN key IS NULL THEN json_extract(data,'$.keep_from')
+         WHEN kind='reset_boundary' THEN json_extract(data,'$.plywakeAfter')
          ELSE coalesce(json_extract(data,'$.plywakeKeep'),json_extract(data,'$.firstKeptEntryId')) END
     FROM events WHERE agent=? AND kind IN ('compaction','reset_boundary','context')
     AND kind!='context' AND NOT coalesce(json_extract(data,'$.plywakeInactive'),0)
@@ -25,6 +26,9 @@ const BOUNDARY: &str = "SELECT seq,seq,kind,body,data,time,
 
 fn replay_start(db: &Connection, agent: &str, marker: &rusqlite::Row<'_>) -> Result<i64> {
     let end = marker.get(0)?;
+    if let rusqlite::types::ValueRef::Integer(keep) = marker.get_ref(6)? {
+        return Ok(keep - 1);
+    }
     let Some(id) = marker
         .get_ref(6)?
         .as_str_or_null()?
@@ -150,7 +154,8 @@ pub(super) struct History {
     pub session: Option<String>,
     pub meter: Meter,
     pending_feedback: bool,
-    cursor: i64,
+    recent_turn: Option<(i64, usize)>,
+    pub(super) cursor: i64,
     edits: Edits,
     entries: Vec<Entry>,
     calls: VecDeque<(String, String)>,
@@ -237,7 +242,24 @@ impl History {
             entries: Vec::new(),
             calls: VecDeque::new(),
             pending_feedback: false,
+            recent_turn: None,
         })
+    }
+
+    pub(super) fn older_turns(
+        &mut self,
+        db: &Connection,
+        agent: &str,
+    ) -> Result<(i64, Vec<Value>)> {
+        self.replay(db, agent, false, None)?;
+        let Some((keep, cut)) = self.recent_turn.filter(|(_, cut)| *cut > 0) else {
+            return Err("No older turns to summarize. The latest turn is kept intact.".into());
+        };
+        self.messages.truncate(cut);
+        if cut == 1 && self.messages[0]["recorded_kind"] == "compaction" {
+            return Err("No new turns to summarize.".into());
+        }
+        Ok((keep, std::mem::take(&mut self.messages)))
     }
 
     fn interrupted(&mut self) {
@@ -311,7 +333,8 @@ impl History {
                 Some(bytes) => serde_json::from_slice::<Value>(bytes)?,
                 None => Value::Null,
             };
-            if data["plywakeInactive"] == true
+            if (data["compact"] == "soft" && matches!(kind, "user" | "assistant"))
+                || data["plywakeInactive"] == true
                 || (kind == "custom_message"
                     && matches!(
                         data["customType"].as_str(),
@@ -334,7 +357,9 @@ impl History {
                     continue;
                 }
                 "session" => {
-                    self.session = if profile == Some(data["profile"].as_str().unwrap_or("agy")) {
+                    self.session = if cursor == self.cursor
+                        && profile == Some(data["profile"].as_str().unwrap_or("agy"))
+                    {
                         Some(row.get(3)?)
                     } else {
                         None
@@ -373,6 +398,9 @@ impl History {
                 }
             } else if matches!(kind, "branch_summary" | "custom_message") && body.is_empty() {
                 continue;
+            }
+            if !edited && matches!(kind, "tool" | "tool_result") && data["preview"] != true {
+                super::bash::shorten_recorded(&mut body)?;
             }
             let mut msg = json!({});
             let mut media = if edited {
@@ -423,6 +451,11 @@ impl History {
                 }
                 "user" => {
                     msg["role"] = "user".into();
+                    if data["compact"] == "manual" {
+                        body="Compact your working context now. Use context meter and context list to identify stale output, then context drop or context replace to remove redundant detail while preserving the goal, user constraints, decisions, open work, and recent evidence. Report briefly what changed, then stop.".into();
+                    } else if data["mode"] != "steer" {
+                        self.recent_turn = Some((cursor, self.messages.len()));
+                    }
                     // A final answer has no tool result to carry its measurements.
                     if std::mem::take(&mut self.pending_feedback) {
                         msg["previous_request"] = self.meter.last.clone();

@@ -110,7 +110,7 @@ impl<'s, 'env> Tools<'s, 'env> {
                 .as_str()
                 .ok_or("missing provider call ID")?
                 .to_owned();
-            let mut data = json!({"id":id,"group":group,"name":call["name"]});
+            let mut data = json!({"id":id,"group":group,"name":call["name"],"preview":true});
             let mut result = if call["name"] != "shell" {
                 json!({"isError":true,"error":"Unknown tool. Only shell is available."})
             } else if self.steering(c)? {
@@ -161,7 +161,7 @@ impl<'s, 'env> Tools<'s, 'env> {
                 };
                 let call = self.pending.remove(i);
                 out.result["background_call"] = call.id.into();
-                let mut data = json!({"group":call.group});
+                let mut data = json!({"group":call.group,"preview":true});
                 if !out.media.is_empty() {
                     data["attachments"] = Value::Array(out.media);
                 }

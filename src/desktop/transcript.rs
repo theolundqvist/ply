@@ -31,7 +31,7 @@ fn slice(
         ">?2 ORDER BY seq"
     };
     let mut stmt = db.prepare_cached(&format!(
-        "{EVENT_FIELDS} FROM events WHERE agent=?1 AND {VISIBLE} AND seq{ordering} LIMIT ?4"
+        "{EVENT_FIELDS} FROM chat_events AS events WHERE agent=?1 AND {VISIBLE} AND seq{ordering} LIMIT ?4"
     ))?;
     let mut rows = stmt.query((id, cursor, delta, limit + 1))?;
     let mut out = Vec::new();
@@ -114,7 +114,7 @@ pub(super) fn page(db: &Connection, id: &str, req: &Value) -> Result<Value> {
         } else {
             "<?2 ORDER BY seq DESC"
         };
-        db.query_row(&format!("SELECT seq FROM events WHERE agent=?1 AND kind='user' AND json_extract(data,'$.sender') IS NULL AND seq{direction} LIMIT 1"),(id,after.or(before).unwrap_or(i64::MAX)),|r|r.get(0)).optional()?
+        db.query_row(&format!("SELECT seq FROM chat_events WHERE agent=?1 AND kind='user' AND json_extract(data,'$.sender') IS NULL AND seq{direction} LIMIT 1"),(id,after.or(before).unwrap_or(i64::MAX)),|r|r.get(0)).optional()?
     } else {
         req["around"].as_i64()
     };
@@ -187,7 +187,7 @@ fn find(db: &Connection, id: &str, query: &str, before: i64, tools: bool) -> Res
         CASE WHEN kind IN ('shell','output') OR (kind='tool' AND json_extract(data,'$.role')='bashExecution') THEN json_extract(data,'$.id') WHEN kind IN ('tool_call','tool_result','tool') THEN json_extract(data,'$.toolCallId') END,
         CASE WHEN kind IN ('shell','output') THEN json_extract(data,'$.index') END,
         CASE WHEN kind='user' THEN json_extract(data,'$.sender') END
-        FROM events WHERE agent=?1 AND (seq<?4 OR ?3) AND (kind IN ('shell','tool_call')
+        FROM chat_events WHERE agent=?1 AND (seq<?4 OR ?3) AND (kind IN ('shell','tool_call')
             OR (?2 AND (kind IN ('user','error','media') OR (kind='assistant' AND body<>'')))
             OR (?3 AND (kind IN ('output','tool_result') OR (kind='tool' AND key GLOB 'i:*')))) ORDER BY seq DESC")?;
     let mut rows = stmt.query((id, !tools, !query.is_empty(), before))?;

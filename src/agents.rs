@@ -242,7 +242,7 @@ fn models(c: &Connection, a: &Args) -> Result<Value> {
         for &model in &list {
             if !MODELS.split(',').any(|id| id == model) && !crate::catalog::known(c, model)? {
                 return Err(format!(
-                    "unknown model: {model}; list available models with plywake catalog"
+                    "unknown model: {model}; list available models with ply catalog"
                 )
                 .into());
             }
@@ -474,7 +474,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let c = &*tx;
     let key = a.get("key").or(req["key"].as_str());
-    let stored = matches!(op, "send" | "spawn" | "fork" | "schedule");
+    let stored = matches!(op, "send" | "spawn" | "fork" | "schedule" | "compact");
     let mut signature = String::new();
     if stored {
         let key = key.ok_or("mutation requires a stable key")?;
@@ -520,6 +520,27 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             } else {
                 send(c, &id, &a.text(0)?, caller, &a, key.unwrap(), req)?
             }
+        }
+        "compact" => {
+            let id = target()?;
+            let method = a.words.get(1).map_or("manual", String::as_str);
+            if a.words.len() > 2 || !matches!(method, "manual" | "soft") {
+                return Err("usage: agent compact ID [manual|soft]".into());
+            }
+            let command = if method == "soft" {
+                "/compact soft"
+            } else {
+                "/compact"
+            };
+            let seq = deliver(
+                c,
+                &id,
+                command,
+                "queue",
+                key.unwrap(),
+                json!({"compact":method,"mode":"queue","sender":caller}),
+            )?;
+            json!({"id":id,"seq":seq,"key":key,"accepted":true,"compact":method})
         }
         "send" => {
             let id = target()?;

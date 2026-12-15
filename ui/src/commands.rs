@@ -36,6 +36,7 @@ pub enum Page {
     AddAccount,
     EditAccount,
     Tools,
+    Collapse,
     Terminals,
     Pulls,
     Files,
@@ -49,6 +50,7 @@ impl Page {
         use Page::*;
         match self {
             Tools => "Tool output",
+            Collapse => "Tool visibility",
             Terminals => "Running terminals",
             Pulls => "Pull requests",
             Files => "Remove attachment",
@@ -131,12 +133,12 @@ pub enum Action {
     Stop,
     Resume,
     Fork,
+    Compact(&'static str),
     Detach,
     Copy,
     Send,
     Quit,
     Terminal,
-    Collapse,
     Paste,
     Balance,
     Stack,
@@ -159,7 +161,7 @@ commands![
     (Show(Terminals), "Reattach terminal", "terminals", ""),
     (Show(Pulls), "Open PR Cockpit link", "prs", ""),
     (Show(Tools), "Inspect tool output", "tools", ""),
-    (Collapse, "Collapse all tool output", "collapse", ""),
+    (Show(Collapse), "Choose tool visibility", "collapse", ""),
     (Paste, "Paste from clipboard", "paste", "⌘V"),
     (Show(Files), "Remove attachment", "files", ""),
     (Show(Model), "Change model", "model", ""),
@@ -184,6 +186,8 @@ commands![
     (Stack, "Stack panes vertically", "stack", ""),
     (Show(Title), "Rename session", "title", ""),
     (Fork, "Fork session in a new tab", "fork", ""),
+    (Compact("manual"), "Compact context manually", "compact", ""),
+    (Compact("soft"), "Summarize older turns", "compact soft", ""),
     (Copy, "Copy last reply", "copy", ""),
     (Stop, "Stop current turn", "stop", ""),
     (Resume, "Resume stopped session", "resume", ""),
@@ -224,10 +228,10 @@ commands![
     (UndoClose, "Reopen closed pane", "reopen", "⌘Z"),
     (CheckUpdates, "Check for updates", "", "Update now"),
     (UpdateDaemon, "Update daemon", "", "Server · when idle"),
-    (Restart, "Restart Plywake", "", ""),
+    (Restart, "Restart Ply", "", ""),
     (Send, "Send draft", "", "Enter"),
     (Show(Commands), "Browse all commands", "help", "⌘K"),
-    (Quit, "Quit Plywake", "", "⌘Q")
+    (Quit, "Quit Ply", "", "⌘Q")
 ];
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -308,9 +312,10 @@ impl Preview {
             Show(Tools) => {
                 p.history.older || p.history.newer || p.blocks.iter().any(Block::is_tool)
             }
-            Collapse => p.blocks.iter().any(Block::is_tool),
+            Show(Collapse) => p.term.is_none(),
             Show(Model | Effort | SessionUsage) if p.term.is_some() => false,
             Show(Title) | Fork => !p.agent.is_empty(),
+            Compact(_) => !p.agent.is_empty() && !p.pending() && p.state != "killed",
             Show(Model) => p.state != "running" && !p.pending(),
             Show(Effort) => !p.pending(),
             Detach => p.parent,
@@ -358,18 +363,6 @@ impl Preview {
                 tab.tree = Layout::grid(&ids, 1);
                 tab.zoom = false;
             }
-            Collapse => {
-                let p = self.panes.get_mut(&focus).unwrap();
-                p.expanded.clear();
-                if p.page
-                    .is_some_and(|seq| p.blocks.iter().any(|b| b.seq == seq && b.work))
-                {
-                    p.page = None;
-                }
-                for b in &mut p.blocks {
-                    b.collapse();
-                }
-            }
             Paste => {
                 self.paste(w, cx);
             }
@@ -416,6 +409,20 @@ impl Preview {
             Copy => {
                 if let Some(text) = &self.panes[&focus].last_reply {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                }
+            }
+            Compact(method) => {
+                let p = self.panes.get_mut(&focus).unwrap();
+                let result = remote::key().map_err(|e| e.to_string()).and_then(|key| {
+                    remote::send(
+                        &self.tx,
+                        focus,
+                        json!({"op":"compact","key":key,"args":[p.agent,method]}),
+                        &[],
+                    )
+                });
+                if let Err(e) = result {
+                    self.error = Some(e.into());
                 }
             }
             Stop | Resume | Detach | Fork => {

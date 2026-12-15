@@ -27,6 +27,8 @@ pub(super) struct History {
     pub error: Option<(String, Fetch)>,
     pub restore: Option<Anchor>,
     anchor: Cell<Option<(usize, Pixels)>>,
+    pub scrolling: Cell<bool>,
+    edge_pending: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -168,19 +170,29 @@ impl Pane {
     }
 
     fn append(&mut self, events: &[Value], tail: bool) {
+        if !events.is_empty() {
+            self.history.scrolling.set(false);
+        }
         for e in events {
             let start = self.blocks.len();
             let body = s(&e["body"]);
             let kind = s(&e["kind"]);
             match kind {
-                "delta" if tail => self.stream.push_str(body),
+                "delta" if tail => {
+                    if self.stream.working && self.tool_view == ToolView::Grouped {
+                        self.reset_tools();
+                    }
+                    self.stream.push_str(body);
+                }
                 "end" if tail => self.stream.clear(),
                 "media" => self.blocks.push(Block::media(&e["data"], false)),
                 "shell" | "tool_call" => {
                     if tail {
                         self.stream.working = true;
                     }
-                    self.blocks.push(Block::tool(e, body));
+                    let mut block = Block::tool(e, body);
+                    block.set_visibility(self.tool_view);
+                    self.blocks.push(block);
                 }
                 "output" | "shell_end" | "tool_result" | "tool" => self.result(e),
                 "user" => {
@@ -236,6 +248,13 @@ impl Pane {
         };
         self.cursor = cursor;
         self.remember_reply(events);
+        if !initial
+            && events
+                .iter()
+                .any(|e| e["kind"] == "user" && e["sender"].is_null())
+        {
+            self.reset_tools();
+        }
         if initial {
             self.history.older = data["older"][&self.agent] == true;
             self.history.first = events.first().and_then(|e| e["seq"].as_i64()).unwrap_or(0);
@@ -479,7 +498,7 @@ impl Pane {
             -offset
         };
         self.following = down && !self.history.newer && gap <= px(2.);
-        if gap <= px(120.) {
+        if gap <= self.scroll.bounds().size.height.max(px(120.)) {
             self.request(id, if down { Newer } else { Older }, cx);
         }
     }
@@ -502,11 +521,15 @@ impl Preview {
         p.smooth = None;
         p.page = None;
         p.following = false;
-        cx.on_next_frame(w, move |v, _, cx| {
-            if let Some(p) = v.chat_pane(id) {
-                p.edge(id, dy < px(0.), cx);
-                cx.notify();
-            }
-        });
+        p.history.scrolling.set(true);
+        if p.history.edge_pending.replace(dy < px(0.)).is_none() {
+            cx.on_next_frame(w, move |v, _, cx| {
+                if let Some(p) = v.chat_pane(id)
+                    && let Some(down) = p.history.edge_pending.take()
+                {
+                    p.edge(id, down, cx);
+                }
+            });
+        }
     }
 }

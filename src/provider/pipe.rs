@@ -63,9 +63,17 @@ impl<'a> Pipe<'a> {
     }
 
     pub fn line(&mut self) -> Result<Option<&[u8]>> {
+        self.line_with(|_| Ok(()))
+    }
+
+    pub(super) fn line_with(
+        &mut self,
+        mut tick: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<Option<&[u8]>> {
         self.line.clear();
         loop {
             check(self.cancel)?;
+            tick(self)?;
             if !self.outgoing.is_empty() {
                 let stdin = self.child.stdin.as_mut().ok_or("provider input closed")?;
                 match stdin.write(&self.outgoing[self.written..]) {

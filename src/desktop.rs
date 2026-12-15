@@ -2,6 +2,7 @@ use crate::{Connection, Result, Value, agents::rows, json};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{io::Read, path::Path};
 
+pub(crate) mod agy_usage;
 mod transcript;
 pub(crate) use transcript::transcript;
 mod usage;
@@ -93,7 +94,7 @@ fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> 
     rows(
         db,
         &format!(
-            "{EVENT_FIELDS} FROM events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
+            "{EVENT_FIELDS} FROM chat_events AS events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
              OR (kind='tool' AND key GLOB 'i:*')) AND seq{order}"
         ),
         (id, cursor),
@@ -123,6 +124,8 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
     reply["sessions"] = rows(
         &tx,
         "SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.updated,
+            (SELECT count(*) FROM inbox q JOIN events m ON m.seq=q.seq
+                WHERE q.agent=a.id AND q.state='pending' AND json_extract(m.data,'$.sender') IS NULL) queued,
             CASE WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
             CASE WHEN a.state='running' THEN coalesce((
                 SELECT CASE
@@ -185,7 +188,18 @@ pub fn snapshot(db: &Connection, req: &Value, usage: &mut Usage) -> Result<Value
 fn inline_media(events: &mut [Value], budget: &mut usize) {
     for e in events {
         if e["kind"] == "media" {
-            inline_small_media(&mut e["data"], budget);
+            if let Some(rows) = e["data"].get_mut("table").and_then(Value::as_array_mut) {
+                for cell in rows
+                    .iter_mut()
+                    .filter_map(Value::as_array_mut)
+                    .flatten()
+                    .filter(|v| v.is_object())
+                {
+                    inline_small_media(cell, budget);
+                }
+            } else {
+                inline_small_media(&mut e["data"], budget);
+            }
         } else if e["kind"] == "user"
             && let Some(files) = e["data"].as_array_mut()
         {
