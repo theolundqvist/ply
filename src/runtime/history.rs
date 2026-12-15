@@ -143,8 +143,10 @@ fn attachments(data: &mut Value, body: &mut String) -> Vec<Value> {
 
 impl History {
     pub fn new(db: &Connection, agent: &str) -> Result<Self> {
-        let model = db.query_row("SELECT model FROM agents WHERE id=?", [agent], |r| r.get(0))?;
+        let model: String =
+            db.query_row("SELECT model FROM agents WHERE id=?", [agent], |r| r.get(0))?;
         Ok(Self {
+            meter: Meter::new(db, &model)?,
             model,
             session: None,
             messages: Vec::new(),
@@ -152,7 +154,6 @@ impl History {
             edits: Edits::default(),
             entries: Vec::new(),
             calls: VecDeque::new(),
-            meter: Meter::new(),
             pending_feedback: false,
         })
     }
@@ -423,6 +424,7 @@ pub fn context(args: &[String]) -> Result<Value> {
         }
         "list" | "read" => {
             let ids = select(entries, args)?;
+            eprintln!("Context: {}", history.meter.snapshot());
             let mut values = Vec::new();
             for e in entries
                 .iter()
@@ -479,7 +481,10 @@ pub fn context(args: &[String]) -> Result<Value> {
             ids.sort_unstable();
             edit["ids"] = json!(ids);
             emit(&conn, &agent, "context", "", Some(&edit))?;
-            Ok(json!({"op":op,"ids":ids}))
+            Ok(
+                json!({"op":op,"ids":ids,"before_next_inference":history.meter.snapshot(),
+                "cache_impact":"The next request may have to reprocess everything from the earliest edit onward."}),
+            )
         }
         _ => Err(HELP.into()),
     }

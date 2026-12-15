@@ -6,6 +6,7 @@ pub(super) struct Meter {
     rates: Value,
     pub(super) last: Value,
     totals: [Option<u64>; 5],
+    window: Option<u64>,
     cost: Option<f64>,
     started: i64,
     steps: usize,
@@ -30,7 +31,7 @@ pub(super) fn catalog(model: &str) -> Option<(u64, &'static str)> {
 }
 
 impl Meter {
-    pub fn new() -> Self {
+    pub fn new(db: &rusqlite::Connection, model: &str) -> crate::Result<Self> {
         let rates = match fs::read(home().join("pricing.json")) {
             Ok(bytes) => {
                 serde_json::from_slice(&bytes).unwrap_or_else(|e| json!({"error":e.to_string()}))
@@ -38,14 +39,23 @@ impl Meter {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
             Err(e) => json!({"error":e.to_string()}),
         };
-        Self {
+        let mut window = rates[model]["context"]
+            .as_u64()
+            .or_else(|| catalog(model).map(|v| v.0));
+        if window.is_none()
+            && let Some((provider, id)) = crate::catalog::route(model).split_once('/')
+        {
+            window = db.query_row("SELECT (SELECT m.value ->> 'capacity' FROM settings s,json_each(s.value) p,json_each(p.value) m WHERE s.key='pricing' AND p.key=? AND m.key=?)", [provider,id], |row|row.get(0))?;
+        }
+        Ok(Self {
+            window,
             rates,
             last: Value::Null,
             totals: [Some(0); 5],
             cost: Some(0.0),
             started: now(),
             steps: 0,
-        }
+        })
     }
 
     pub fn start(&mut self, time: i64) {
@@ -79,18 +89,38 @@ impl Meter {
         self.steps += 1;
     }
 
+    fn remaining(&self) -> Option<u64> {
+        Some(self.window?.saturating_sub(self.last["input"].as_u64()?))
+    }
+
+    fn uncached(&self) -> Option<u64> {
+        self.last["input"]
+            .as_u64()?
+            .checked_sub(self.last["cached"].as_u64()?)
+    }
+
+    fn total_uncached(&self) -> Option<u64> {
+        self.totals[0]?.checked_sub(self.totals[2]?)
+    }
+
+    pub fn snapshot(&self) -> Value {
+        json!({"last_input":self.last["input"],"context_window":self.window,
+            "remaining_at_last_request":self.remaining(),
+            "cache_read":self.last["cached"],"uncached_input":self.uncached(),
+            "cache_write":self.last["cache_write"],"total_uncached_input":self.total_uncached()})
+    }
+
     pub fn report(&self, model: &str) -> Value {
         let mut totals = json!({});
         for (key, value) in COUNTERS.iter().zip(self.totals) {
             totals[*key] = value.into();
         }
+        totals["uncached_input"] = self.total_uncached().into();
         let mut report = json!({"model":model, "last":self.last, "total":totals, "steps":self.steps,
-            "elapsed_ms":now().saturating_sub(self.started)});
-        if let Some(window) = self.rates[model]["context"]
-            .as_u64()
-            .or_else(|| catalog(model).map(|(window, _)| window))
-        {
-            report["context_window"] = window.into();
+            "elapsed_ms":now().saturating_sub(self.started),"context_window":self.window,
+            "remaining_at_last_request":self.remaining()});
+        if self.last.is_object() {
+            report["last"]["uncached_input"] = self.uncached().into();
         }
         if self.steps > 0
             && let Some(cost) = self.cost

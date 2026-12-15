@@ -20,7 +20,7 @@ agent tree
 
 The parent can keep working and get notified when the review finishes. No separate delegation tool, predefined roles or orchestration framework.
 
-The agent sets its own timeouts, batches independent commands in parallel and decides what to keep in context. `context meter` reports usage. `context drop` and `context restore` change what the model sees without deleting the original transcript. No automatic compaction.
+The agent sets its own timeouts, batches independent commands in parallel and decides what to keep in context. `context meter` shows headroom at the last request, cache reads and writes, and uncached input for that request and the session. Uncached input includes cache writes. `context drop` and `context restore` change what the model sees without deleting the original transcript. Editing early messages can invalidate the cached suffix. No automatic compaction.
 
 The optional Antigravity adapter runs the official `agy` harness. It receives the same shell instructions, but controls its own tool interface.
 

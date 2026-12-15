@@ -1,0 +1,135 @@
+use super::*;
+use std::{cell::RefCell, ops::Range};
+use unicode_segmentation::UnicodeSegmentation;
+
+// Pane, message, Markdown section, displayed row and column.
+pub type Key = [usize; 5];
+type PointInText = (Key, usize);
+
+#[derive(Default)]
+pub struct Selection {
+    anchor: Option<PointInText>,
+    end: Option<PointInText>,
+    dragging: bool,
+    parts: RefCell<BTreeMap<Key, (SharedString, Range<usize>)>>,
+}
+impl Global for Selection {}
+
+impl Selection {
+    pub fn clear(cx: &mut App) {
+        if cx.global::<Self>().anchor.is_some() {
+            cx.set_global(Self::default());
+        }
+    }
+    pub fn finish(cx: &mut App) {
+        let s = cx.global_mut::<Self>();
+        if std::mem::take(&mut s.dragging) && s.anchor != s.end {
+            cx.stop_propagation();
+        }
+    }
+    pub fn copy(cx: &mut App) -> bool {
+        let mut text = String::new();
+        let mut previous: Option<Key> = None;
+        for (&key, (part, range)) in cx.global::<Self>().parts.borrow().iter() {
+            if let Some(last) = previous {
+                text.push(if last[..4] == key[..4] { '\t' } else { '\n' });
+            }
+            text.push_str(&part[range.clone()]);
+            previous = Some(key);
+        }
+        if text.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+    pub fn begin_frame(&self) {
+        self.parts.borrow_mut().clear();
+    }
+    fn range(&self, key: Key, text: &SharedString) -> Option<Range<usize>> {
+        let (a, b) = (self.anchor?, self.end?);
+        let ((first, start), (last, end)) = (a.min(b), a.max(b));
+        if key < first || key > last {
+            return None;
+        }
+        let start = if key == first { start } else { 0 };
+        let end = if key == last { end } else { text.len() };
+        if start >= end {
+            return None;
+        }
+        text.get(start..end)?;
+        self.parts
+            .borrow_mut()
+            .insert(key, (text.clone(), start..end));
+        Some(start..end)
+    }
+}
+
+pub fn styled(key: Key, text: SharedString, mut runs: Vec<TextRun>, cx: &App) -> StyledText {
+    if let Some(range) = cx.global::<Selection>().range(key, &text) {
+        let mut offset = 0;
+        let mut i = 0;
+        while i < runs.len() && offset < range.end {
+            let edge = if offset < range.start {
+                range.start
+            } else {
+                range.end
+            };
+            let n = runs[i].len;
+            if offset + n > edge {
+                let mut tail = runs[i].clone();
+                runs[i].len = edge - offset;
+                tail.len -= runs[i].len;
+                runs.insert(i + 1, tail);
+            }
+            if offset >= range.start {
+                runs[i].background_color = Some(rgba(0x519bf578).into());
+            }
+            offset += runs[i].len;
+            i += 1;
+        }
+    }
+    StyledText::new(text).with_runs(runs)
+}
+
+pub fn selectable(key: Key, text: SharedString, layout: TextLayout, body: impl IntoElement) -> Div {
+    let drag = layout.clone();
+    div()
+        .min_w_0()
+        .cursor(CursorStyle::IBeam)
+        .child(body)
+        .on_mouse_down(MouseButton::Left, move |event, w, cx| {
+            let at = layout
+                .index_for_position(event.position)
+                .unwrap_or_else(|i| i)
+                .min(text.len());
+            let range = match event.click_count {
+                1 => at..at,
+                2 => text
+                    .split_word_bound_indices()
+                    .find(|(i, s)| at < i + s.len())
+                    .map_or(at..at, |(i, s)| i..i + s.len()),
+                _ => 0..text.len(),
+            };
+            let s = cx.global_mut::<Selection>();
+            s.anchor = Some((key, range.start));
+            s.end = Some((key, range.end));
+            s.dragging = event.click_count == 1;
+            w.refresh();
+        })
+        .on_mouse_move(move |event, w, cx| {
+            let s = cx.global::<Selection>();
+            if event.pressed_button == Some(MouseButton::Left)
+                && s.dragging
+                && s.anchor.is_some_and(|(k, _)| k[0] == key[0])
+            {
+                let at = drag
+                    .index_for_position(event.position)
+                    .unwrap_or_else(|i| i);
+                if s.end != Some((key, at)) {
+                    cx.global_mut::<Selection>().end = Some((key, at));
+                    w.refresh();
+                }
+            }
+        })
+}

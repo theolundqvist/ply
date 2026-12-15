@@ -71,7 +71,7 @@ pub(super) fn system(agent: &str, cwd: &Path, title_auto: bool, model: &str) -> 
             "Your active route ({model}, {window} tokens): {pricing}."
         )?;
     }
-    text.push_str("Keep context fresh by trimming stale material and preserving useful cached prefixes to reduce cost and latency.\n");
+    text.push_str("Preserve cached history while there is room. Check context meter before editing: uncached input includes cache writes, and changing an early message can force the whole suffix to be processed again. Trim for a concrete space or relevance need.\n");
     if title_auto {
         text.push_str("On your first step set your tab title with agent title --auto 'SEARCH INDEX' (example). Choose 1–2 uppercase words naming the durable subsystem, not the task or opening words. No punctuation.\n");
     }

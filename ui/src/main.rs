@@ -13,6 +13,8 @@ mod import;
 mod live;
 mod quota;
 mod remote;
+mod selection;
+use selection::Selection;
 mod transcript;
 mod viewer;
 mod workspace;
@@ -423,6 +425,12 @@ impl Preview {
         let key = stroke.key.as_str();
         let m = stroke.modifiers;
         let cmd = m.platform || (!cfg!(target_os = "macos") && m.control);
+        if cmd && key == "c" && !m.alt && Selection::copy(cx) {
+            return true;
+        }
+        if !matches!(key, "cmd" | "shift" | "ctrl" | "alt") {
+            Selection::clear(cx);
+        }
         use Action::*;
         let id = self.tabs[self.current].focus;
         let terminal = self.panes[&id].term.is_some();
@@ -741,6 +749,7 @@ impl Preview {
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(BASE_REM * self.settings.scale()));
+        cx.global::<Selection>().begin_frame();
         self.follow_stream(window, cx);
         if std::mem::take(&mut self.refocus_needed) {
             self.refocus(window, cx);
@@ -768,6 +777,11 @@ impl Render for Preview {
             .font_family(UI)
             .text_size(unit(font_size))
             .line_height(unit(line_height))
+            .capture_any_mouse_down(|_, w, cx| {
+                Selection::clear(cx);
+                w.refresh();
+            })
+            .capture_any_mouse_up(|_, _, cx| Selection::finish(cx))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if let Some(drag) = &this.table_drag {
                     if e.pressed_button == Some(MouseButton::Left) {
@@ -889,6 +903,7 @@ fn main() {
             )])
             .expect("JetBrains Mono");
         input::bind(cx);
+        cx.set_global(Selection::default());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()

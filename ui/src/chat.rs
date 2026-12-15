@@ -1,4 +1,4 @@
-use super::{ACCENT, DIM, FG, Preview, RULE, cockpit::normalize, unit};
+use super::{ACCENT, DIM, FG, Preview, RULE, cockpit::normalize, selection, unit};
 use gpui::{prelude::*, *};
 use markdown::{
     ParseOptions,
@@ -97,12 +97,12 @@ struct Rich {
     links: Option<Rc<Links>>,
 }
 impl Rich {
-    fn draw(&self, id: usize, cx: &App) -> AnyElement {
+    fn draw(&self, key: selection::Key, cx: &App) -> AnyElement {
         let Some(links) = &self.links else {
             let mut runs = self.runs.clone();
             super::Theme::current(cx).paint(&mut runs);
-            return StyledText::new(self.text.clone())
-                .with_runs(runs)
+            let body = selection::styled(key, self.text.clone(), runs, cx);
+            return selection::selectable(key, self.text.clone(), body.layout().clone(), body)
                 .into_any_element();
         };
         let links = links.clone();
@@ -133,12 +133,17 @@ impl Rich {
             }
         }
         super::Theme::current(cx).paint(&mut decorated.runs);
-        let text = StyledText::new(decorated.text).with_runs(decorated.runs);
+        let content: SharedString = decorated.text.into();
+        let text = selection::styled(key, content.clone(), decorated.runs, cx);
         let layout = text.layout().clone();
-        let body = InteractiveText::new(("link", id), text).on_click(ranges, move |i, _, cx| {
-            cx.stop_propagation();
-            cx.open_url(&links[i].1);
-        });
+        let body = InteractiveText::new(("link", key[2] + key[4]), text).on_click(
+            ranges,
+            move |i, _, cx| {
+                cx.stop_propagation();
+                cx.open_url(&links[i].1);
+            },
+        );
+        let body = selection::selectable(key, content, layout.clone(), body);
         if badges.is_empty() {
             return body.into_any_element();
         }
@@ -512,9 +517,11 @@ impl Table {
                     let label = div()
                         .min_w_0()
                         .when(rich.links.is_none(), |d| d.text_align(col.align))
-                        .child(rich.draw(i, cx));
+                        .child(rich.draw([pane, index, part, pos, i], cx));
                     if r != 0 {
-                        return cell.child(label).into_any_element();
+                        return cell
+                            .child(label.when(col.align == TextAlign::Left, |d| d.flex_1()))
+                            .into_any_element();
                     }
                     let direction = self.sort.filter(|&(c, _)| c == i).map(|(_, desc)| desc);
                     let arrow = div()
@@ -748,7 +755,7 @@ impl Tool {
                         .py(unit(5.))
                         .border_l_2()
                         .border_color(rgb(RULE))
-                        .child(body.draw(0, cx)),
+                        .child(body.draw([pane, index, 0, 0, 0], cx)),
                 )
             })
     }
@@ -977,7 +984,7 @@ impl Block {
                         .iter()
                         .enumerate()
                         .map(|(part, section)| match section {
-                            Section::Text(text) => text.draw(part, cx),
+                            Section::Text(text) => text.draw([pane, index, part, 0, 0], cx),
                             Section::Table(table) => {
                                 table.draw(part, index, pane, cx).into_any_element()
                             }
