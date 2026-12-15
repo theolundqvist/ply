@@ -309,20 +309,7 @@ impl Preview {
             self.focus_existing(existing);
             return;
         }
-        let attached = job.as_ref().and_then(|job| {
-            live::rows(&self.jobs)
-                .iter()
-                .find(|row| row["id"] == *job)?
-                .get("cwd")?
-                .as_str()
-        });
-        let id = if let Some(path) = attached
-            && std::path::Path::new(path) != self.tabs[self.current].directory()
-        {
-            self.new_tab("Terminal", path.to_owned(), cx)
-        } else {
-            self.split_pane(true, cx)
-        };
+        let id = self.split_pane(true, cx);
         if job.is_none() {
             let cwd = &self.tabs[self.current].cwd;
             let _=self.tx.send((id,json!({"op":"job","args":["pty","--detach","--cwd",cwd,"--","env","TERM=xterm-256color","/usr/bin/fish","-i"]})));

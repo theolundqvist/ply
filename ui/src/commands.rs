@@ -148,7 +148,7 @@ pub struct Command {
 macro_rules! commands {($(($action:expr,$label:literal,$slash:literal,$keys:literal)),*$(,)?)=>{pub const COMMANDS:&[Command]=&[$(Command{action:$action,label:$label,slash:$slash,keys:$keys}),*];}}
 commands![
     (New, "New session in a tab", "new", "⌘T"),
-    (Show(Projects), "Switch project", "project", ""),
+    (Show(Projects), "Change project", "project", ""),
     (Show(Sessions), "Open session", "sessions", ""),
     (Terminal, "Open terminal", "terminal", "⌘⇧T"),
     (DetachTerminal, "Detach terminal", "detach-terminal", ""),
@@ -313,14 +313,7 @@ impl Preview {
             Copy => p.last_reply.is_some(),
             Send => p.pending.is_none() && !p.input.read(cx).value().trim().is_empty(),
             Balance | Stack | Columns | Swap(_) | Zoom | Show(Panes) => split,
-            Show(MoveTab) => {
-                split
-                    || self
-                        .tabs
-                        .iter()
-                        .enumerate()
-                        .any(|(i, tab)| i != self.current && tab.directory() == t.directory())
-            }
+            Show(MoveTab) => split || self.tabs.len() > 1,
             Show(Resize) => split && !t.zoom,
             Direction(key, _) => neighbor(&self.rects, t.focus, key).is_some(),
             Close => split || self.tabs.len() > 1 || p.term.is_some(),
@@ -373,7 +366,10 @@ impl Preview {
                 self.paste(w, cx);
             }
             New => {
-                self.new_tab("New session", self.tabs[self.current].cwd.clone(), cx);
+                let id = self.new_pane(cx);
+                self.tabs
+                    .push(self.tabs[self.current].sibling("New session", id));
+                self.select(self.tabs.len() - 1);
             }
             Switch(prev) => {
                 let n = self.tabs.len();

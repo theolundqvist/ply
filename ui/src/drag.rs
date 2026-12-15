@@ -161,7 +161,7 @@ impl Preview {
             tab.focus = cells[0];
         }
         if let Some(&first) = overflow.first() {
-            let mut extra = Tab::new("More panes", first, tab.cwd.clone());
+            let mut extra = tab.sibling("More panes", first);
             extra.tree = Layout::grid(&overflow, cols);
             self.tabs.insert(self.current + 1, extra);
         }
@@ -170,11 +170,7 @@ impl Preview {
         let source = self.current;
         let id = self.tabs[source].focus;
         if target == self.tabs.len() {
-            self.tabs
-                .push(Tab::new("New tab", id, self.tabs[source].cwd.clone()));
-        } else if self.tabs[target].directory() != self.tabs[source].directory() {
-            self.moving = None;
-            return;
+            self.tabs.push(self.tabs[source].sibling("New tab", id));
         } else {
             let tab = &mut self.tabs[target];
             let focus = tab.focus;

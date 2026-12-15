@@ -107,6 +107,7 @@ impl TextInput {
 
 struct Pane {
     agent: String,
+    agent_cwd: Option<String>,
     title: SharedString,
     model: String,
     effort: String,
@@ -260,6 +261,8 @@ fn at(r: Rect) -> Div {
 }
 #[derive(Clone, PartialEq)]
 struct Tab {
+    // A project is an explicit choice of preset, never inferred from an agent's cwd.
+    project: bool,
     cwd: String,
     title: SharedString,
     tree: Layout,
@@ -270,12 +273,18 @@ impl Tab {
     fn directory(&self) -> &std::path::Path {
         std::path::Path::new(&self.cwd)
     }
-    fn accepts_session(&self, cwd: Option<&str>) -> bool {
-        matches!(self.tree, Layout::Pane(_))
-            || cwd.is_some_and(|path| std::path::Path::new(path) == self.directory())
+    fn sibling(&self, title: &'static str, focus: usize) -> Self {
+        Self {
+            project: self.project,
+            ..Self::new(title, focus, self.cwd.clone())
+        }
+    }
+    fn project_path(&self) -> Option<&std::path::Path> {
+        self.project.then(|| self.directory())
     }
     fn new(title: &'static str, focus: usize, cwd: String) -> Self {
         Self {
+            project: false,
             cwd,
             title: title.into(),
             tree: Layout::Pane(focus),
@@ -640,8 +649,8 @@ impl Preview {
             .bg(rgb(0x222222))
             .text_size(unit(13.))
             .text_color(rgb(DIM));
-        let current = self.tabs[self.current].directory();
-        let mixed = self.tabs.iter().any(|tab| tab.directory() != current);
+        let current = self.tabs[self.current].project_path();
+        let mixed = self.tabs.iter().any(|tab| tab.project_path() != current);
         for (i, t) in self.tabs.iter().enumerate() {
             let active = i == self.current;
             if active && let Some(input) = &self.rename {
@@ -674,7 +683,7 @@ impl Preview {
                             .border_color(rgb(accent))
                     })
                     .when(!active, |d| {
-                        d.when(self.moving.is_some() && t.directory() == current, |d| {
+                        d.when(self.moving.is_some(), |d| {
                             d.hover(|d| d.bg(rgb(RULE)).text_color(rgb(accent)))
                         })
                         .on_mouse_up(
@@ -692,7 +701,9 @@ impl Preview {
                     .items_center()
                     .gap(unit(if mixed { 5. } else { 10. }))
                     .child((i + 1).to_string())
-                    .when(mixed, |d| d.child(self.settings.project_tile(&t.cwd, 16.)))
+                    .when(mixed && t.project, |d| {
+                        d.child(self.settings.project_tile(&t.cwd, 16.))
+                    })
                     .child(title)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.apply_name(cx);

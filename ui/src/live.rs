@@ -134,6 +134,7 @@ impl Pane {
             started: None,
             interrupt_scroll: false,
             agent: String::new(),
+            agent_cwd: None,
             title: "New agent".into(),
             model: settings.model.clone(),
             effort: settings.effort.clone(),
@@ -389,7 +390,6 @@ impl Preview {
                         p.agent = s(&row["id"]).into();
                     }
                 }
-                let mut directories = BTreeMap::new();
                 for (&id, p) in &mut self.panes {
                     if p.agent.is_empty() {
                         continue;
@@ -402,17 +402,11 @@ impl Preview {
                         p.started = row["started"].as_u64();
                         p.activity = s(&row["activity"]).into();
                         p.parent = row["parent"].is_string();
-                        if let Some(cwd) = row["cwd"].as_str() {
-                            directories.insert(id, cwd);
+                        if p.agent_cwd.as_deref() != row["cwd"].as_str() {
+                            p.agent_cwd = row["cwd"].as_str().map(str::to_owned);
                         }
                     }
                     p.snapshot(id, data, cx);
-                }
-                let count = self.tabs.len();
-                workspace::separate_projects(&mut self.tabs, &directories);
-                if self.tabs.len() != count {
-                    self.moving = None;
-                    self.drag = None;
                 }
                 if data["events"].as_object().is_some_and(|events| {
                     events.values().any(|batch| {
@@ -612,14 +606,10 @@ impl Preview {
             let title = row.map(|r| s(&r["title"]).to_owned());
             let tab = &self.tabs[self.current];
             let cwd = row.and_then(|r| r["cwd"].as_str());
-            let reuse = self.panes[&tab.focus].blank(cx) && tab.accepts_session(cwd);
-            let cwd = cwd.unwrap_or(&tab.cwd).to_owned();
-            let id = if reuse {
-                let tab = &mut self.tabs[self.current];
-                tab.cwd = cwd;
+            let id = if self.panes[&tab.focus].blank(cx) {
                 tab.focus
             } else {
-                self.new_tab("New session", cwd, cx)
+                self.new_tab("New session", cwd.unwrap_or(&tab.cwd).to_owned(), cx)
             };
             self.panes.get_mut(&id).unwrap().agent = agent.into();
             let t = &mut self.tabs[self.current];

@@ -96,34 +96,18 @@ fn tile(path: &str, name: &str, icon: &str, logo: Option<&Logo>, edge: f32) -> D
 }
 
 impl Preview {
-    fn can_change_project(&self) -> bool {
-        let mut ids = Vec::new();
-        self.tabs[self.current].tree.order(&mut ids);
-        ids.into_iter().all(|id| {
-            let pane = &self.panes[&id];
-            pane.agent.is_empty() && pane.term.is_none() && pane.pending.is_none()
-        })
-    }
-
     pub(super) fn project_choices(&self) -> Vec<Entry> {
         let tab = &self.tabs[self.current];
-        let switch = self.can_change_project();
-        // Open directories are usable even before the user gives them a name.
-        let paths = self
-            .settings
-            .projects
-            .keys()
-            .map(|p| p.as_path())
-            .chain(self.tabs.iter().map(Tab::directory))
-            .collect::<std::collections::BTreeSet<_>>();
+        let cwd = self.panes[&tab.focus]
+            .agent_cwd
+            .as_ref()
+            .unwrap_or(&tab.cwd);
         let mut entries = Vec::new();
-        for path in paths {
-            let hint = if path == tab.directory() {
+        for path in self.settings.projects.keys() {
+            let hint = if Some(path.as_path()) == tab.project_path() {
                 "Selected"
-            } else if switch {
-                "Switch project"
             } else {
-                "New tab"
+                "Set for tab"
             };
             let path = path.to_string_lossy();
             entries.push(
@@ -137,11 +121,11 @@ impl Preview {
         }
         entries.push(
             Entry::new(
-                "Add project",
+                "Create project",
                 "Enter",
-                Pick::Project(ProjectAction::Edit(tab.cwd.clone())),
+                Pick::Project(ProjectAction::Edit(cwd.clone())),
             )
-            .detail("Choose a directory on the host"),
+            .detail(cwd),
         );
         entries
     }
@@ -150,6 +134,7 @@ impl Preview {
 #[derive(Clone)]
 pub(super) enum ProjectAction {
     Select(String),
+    Directory(String),
     Edit(String),
     Name(String),
     Icon,
@@ -197,7 +182,18 @@ impl Palette {
             Projects => {
                 let tab = &view.tabs[view.current];
                 let mut entries = view.project_choices();
-                if let Some(project) = view.settings.projects.get(tab.directory()) {
+                entries.push(
+                    Entry::new(
+                        "Custom working directory",
+                        "Edit",
+                        Pick::Run(Action::Show(Folder)),
+                    )
+                    .detail(&tab.cwd),
+                );
+                if let Some(project) = tab
+                    .project_path()
+                    .and_then(|path| view.settings.projects.get(path))
+                {
                     entries.push(action(
                         &format!("Edit {}", project.name),
                         Edit(tab.cwd.clone()),
@@ -337,17 +333,24 @@ impl Preview {
             }
             Forget(path) => {
                 self.settings.projects.remove(Path::new(&path));
+                for tab in &mut self.tabs {
+                    if tab.directory() == Path::new(&path) {
+                        tab.project = false;
+                    }
+                }
+                return true;
+            }
+            Directory(path) => {
+                self.tabs[self.current].project = false;
+                self.tabs[self.current].cwd.clone_from(&path);
+                self.settings.folder = path;
                 return true;
             }
             Select(path) => path,
         };
-        if self.tabs[self.current].directory() != Path::new(&path) {
-            if self.can_change_project() {
-                self.tabs[self.current].cwd.clone_from(&path);
-            } else {
-                self.new_tab("New session", path.clone(), cx);
-            }
-        }
+        let tab = &mut self.tabs[self.current];
+        tab.project = true;
+        tab.cwd.clone_from(&path);
         self.settings.folder = path;
         true
     }

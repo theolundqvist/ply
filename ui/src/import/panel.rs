@@ -559,22 +559,16 @@ impl Imports {
                 .child(inline().justify_end().w(unit(98.)).child(activity)),
         )
     }
-    fn footer(&self, width: f32, tab: &Tab, cx: &Context<Preview>) -> Div {
+    fn footer(&self, width: f32, cx: &Context<Preview>) -> Div {
         let n = self.selected.len();
         let running = self.sessions().filter(|s| s.running).count();
         let plural = if n == 1 { "" } else { "s" };
         let title = if n == 0 {
             "Select sessions to move".into()
         } else {
-            let count = self
-                .sessions()
-                .map(|s| std::path::Path::new(&s.cwd))
-                .collect::<BTreeSet<_>>()
-                .len();
-            let tabs = if count == 1 { "tab" } else { "tabs" };
-            format!("{count} new {tabs}  ·  {n} pane{plural}")
+            format!("1 new tab  ·  {n} pane{plural}")
         };
-        let destination = if self.can_replace(tab) {
+        let destination = if n == 1 {
             inline()
                 .gap(unit(4.))
                 .children(
@@ -664,7 +658,6 @@ impl Imports {
     }
     fn live_list(
         &self,
-        tab: &Tab,
         input: &Entity<TextInput>,
         width: f32,
         height: f32,
@@ -737,7 +730,7 @@ impl Imports {
             .child(rule())
             .child(list)
             .child(rule())
-            .child(self.footer(width, tab, cx))
+            .child(self.footer(width, cx))
     }
 }
 
@@ -848,13 +841,7 @@ impl Preview {
         let body = if let Some(reading) = &menu.reading {
             self.read_session(reading, h, cx)
         } else if i.live {
-            i.live_list(
-                &self.tabs[self.current],
-                &menu.input,
-                inner.max(408.),
-                h,
-                cx,
-            )
+            i.live_list(&menu.input, inner.max(408.), h, cx)
         } else {
             i.history(inner.max(408.), h, cx)
         };

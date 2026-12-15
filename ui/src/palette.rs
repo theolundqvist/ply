@@ -257,7 +257,15 @@ impl Preview {
                         pref.effort.clone(),
                         DefaultEffort,
                     ),
-                    ("Projects", pref.project_name(&t.cwd).to_owned(), Projects),
+                    (
+                        "Projects",
+                        if t.project {
+                            pref.project_name(&t.cwd).to_owned()
+                        } else {
+                            "None".into()
+                        },
+                        Projects,
+                    ),
                     ("Working directory", t.cwd.clone(), Folder),
                     (Font.title(), format!("{} px", pref.font), Font),
                     (Colours.title(), "Customise".into(), Colours),
@@ -325,7 +333,7 @@ impl Preview {
                         },
                         "Enter",
                         if page == Folder {
-                            Pick::Project(projects::ProjectAction::Select(input.into()))
+                            Pick::Project(projects::ProjectAction::Directory(input.into()))
                         } else {
                             Pick::Choose(input.into())
                         },
@@ -414,7 +422,7 @@ impl Preview {
             }
             Tabs | MoveTab => {
                 for (i, tab) in self.tabs.iter().enumerate() {
-                    if page == MoveTab && (i == self.current || tab.directory() != t.directory()) {
+                    if page == MoveTab && i == self.current {
                         continue;
                     }
                     out.push(
@@ -423,7 +431,11 @@ impl Preview {
                             format!("Tab {}", i + 1),
                             Pick::Tab(i),
                         )
-                        .detail(pref.project_name(&tab.cwd)),
+                        .detail(if tab.project {
+                            pref.project_name(&tab.cwd)
+                        } else {
+                            &tab.cwd
+                        }),
                     );
                 }
                 if page == MoveTab && matches!(t.tree, Layout::Split { .. }) {
@@ -577,7 +589,10 @@ impl Preview {
         }
         if !q.is_empty() && !page.editing() && !matches!(page, Find | Tools | Sessions) {
             out.retain(|e| {
-                let hay = format!("{} {} {}", e.title, e.detail, e.hint).to_lowercase();
+                let mut hay = format!("{} {} {}", e.title, e.detail, e.hint).to_lowercase();
+                if matches!(e.pick, Pick::Run(Action::Show(Projects))) {
+                    hay.push_str(" switch project set tab project");
+                }
                 q.split_whitespace().all(|word| {
                     hay.contains(word)
                         || (word.contains('-') && hay.contains(&word.replace('-', " ")))
