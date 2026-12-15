@@ -177,6 +177,20 @@ fn deliver(
     }
     Ok(seq)
 }
+// A newly installed bridge can serve history while the previous daemon drains active turns.
+fn transcript_fallback(request: &Value, response: &Value) -> Option<Result<Value>> {
+    if request["op"] != "transcript" || response["error"] != "unknown operation: transcript" {
+        return None;
+    }
+    Some((|| {
+        let db = Connection::open_with_flags(
+            home().join("sessions.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        desktop::transcript(&db, request)
+    })())
+}
+
 fn rpc(request: &Value) -> Result<Value> {
     let mut s = UnixStream::connect(home().join("server.sock"))
         .map_err(|e| format!("Plywake daemon: {e}; start with plywake serve"))?;
@@ -187,7 +201,7 @@ fn rpc(request: &Value) -> Result<Value> {
     BufReader::new(s).read_line(&mut reply)?;
     let mut v: Value = serde_json::from_str(&reply)?;
     if let Some(e) = v["error"].as_str() {
-        return Err(e.to_owned().into());
+        return transcript_fallback(request, &v).unwrap_or_else(|| Err(e.to_owned().into()));
     }
     Ok(v["ok"].take())
 }
@@ -287,7 +301,14 @@ fn run() -> Result<Value> {
                 if reader.read_until(b'\n', &mut reply)? == 0 {
                     return Err("daemon disconnected".into());
                 }
-                out.write_all(&reply)?;
+                if reply.starts_with(br#"{"error":"#)
+                    && let Ok(q) = serde_json::from_str(&request)
+                    && let Some(result) = transcript_fallback(&q, &serde_json::from_slice(&reply)?)
+                {
+                    writeln!(out, "{}", daemon::reply(result))?;
+                } else {
+                    out.write_all(&reply)?;
+                }
                 out.flush()?;
             }
             Ok(Value::Null)

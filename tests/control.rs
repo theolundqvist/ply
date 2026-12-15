@@ -404,6 +404,47 @@ fn nested_ownership_and_independent_terminal() {
 }
 
 #[test]
+fn bridge_pages_history_when_the_running_daemon_predates_transcript() {
+    let mut host = Host::new("legacy");
+    let id = host.root();
+    host.db()
+        .execute(
+            "INSERT INTO events(agent,kind,body,time) VALUES(?,'assistant','older reply',1)",
+            [&id],
+        )
+        .unwrap();
+    host.crash();
+    let socket = host.dir.join("server.sock");
+    fs::remove_file(&socket).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let mut bridge = host
+        .cmd()
+        .arg("bridge")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = bridge.stdin.take().unwrap();
+    let q = json!({"op":"transcript","agent":id});
+    writeln!(input, "{q}\n{q}").unwrap();
+    drop(input);
+    let (mut client, _) = listener.accept().unwrap();
+    let mut requests = BufReader::new(client.try_clone().unwrap()).lines();
+    for error in ["unknown operation: transcript", "read failed"] {
+        assert_eq!(requests.next().unwrap().unwrap(), q.to_string());
+        writeln!(client, "{}", json!({"error":error})).unwrap();
+    }
+    let result = bridge.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&result.stdout)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(replies[0]["ok"]["events"][0]["body"], "older reply");
+    assert_eq!(replies[1]["error"], "read failed");
+}
+
+#[test]
 fn long_session_opens_at_tail_and_finds_distant_tool_results() {
     let h = Host::new("scroll");
     let agent = h.root();
