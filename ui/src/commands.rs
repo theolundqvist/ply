@@ -262,10 +262,8 @@ impl Preview {
                     if let Err(e) = self.settings.save() {
                         self.error = Some(e.to_string().into());
                     }
-                    for p in self.panes.values_mut() {
-                        if p.at_bottom() {
-                            p.scroll.scroll_to_bottom();
-                        }
+                    for p in self.panes.values() {
+                        p.scroll.remeasure();
                     }
                     w.refresh();
                 }

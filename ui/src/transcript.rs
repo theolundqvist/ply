@@ -1,105 +1,5 @@
 use super::*;
-use std::{
-    cell::{Cell, OnceCell},
-    rc::Rc,
-    time::Instant,
-};
-
-type AnchorLayout = Rc<Cell<Option<LayoutId>>>;
-
-enum Part {
-    Row {
-        anchor: Option<AnchorLayout>,
-        clip: bool,
-    },
-    Viewport {
-        anchor: AnchorLayout,
-        offset: Pixels,
-        scroll: ScrollHandle,
-    },
-}
-
-struct TranscriptElement {
-    inner: AnyElement,
-    part: Part,
-}
-
-impl Element for TranscriptElement {
-    type RequestLayoutState = ();
-    type PrepaintState = bool;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        w: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let layout = self.inner.request_layout(w, cx);
-        if let Part::Row {
-            anchor: Some(anchor),
-            ..
-        } = &self.part
-        {
-            anchor.set(Some(layout));
-        }
-        (layout, ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        w: &mut Window,
-        cx: &mut App,
-    ) -> bool {
-        match &self.part {
-            Part::Viewport {
-                anchor,
-                offset,
-                scroll,
-            } => {
-                // Apply the intra-row offset before GPUI clamps and paints the new page.
-                if let Some(layout) = anchor.get() {
-                    scroll.set_offset(point(
-                        px(0.),
-                        bounds.top() + *offset - w.layout_bounds(layout).top(),
-                    ));
-                }
-            }
-            Part::Row { clip: true, .. } if !bounds.intersects(&w.content_mask().bounds) => {
-                return false;
-            }
-            _ => {}
-        }
-        self.inner.prepaint(w, cx);
-        true
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        visible: &mut bool,
-        w: &mut Window,
-        cx: &mut App,
-    ) {
-        if *visible {
-            self.inner.paint(w, cx);
-        }
-    }
-}
+use std::{cell::OnceCell, time::Instant};
 
 #[derive(Default)]
 pub(super) struct Stream {
@@ -129,6 +29,7 @@ impl Stream {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Row {
     Block(usize),
     Work {
@@ -185,7 +86,10 @@ impl Pane {
     }
 
     pub(super) fn top_block(&self) -> usize {
-        match self.visible_rows().nth(self.scroll.top_item()) {
+        match self
+            .visible_rows()
+            .nth(self.scroll.logical_scroll_top().item_ix)
+        {
             Some(Row::Block(i) | Row::Work { start: i, .. }) => i,
             None => self.blocks.len(),
         }
@@ -249,133 +153,132 @@ impl Pane {
         output: Stateful<Div>,
         id: usize,
         cx: &mut Context<Preview>,
-    ) -> AnyElement {
+    ) -> impl IntoElement + use<> {
+        let rows: Vec<_> = self.visible_rows().collect();
         let progress = (!self.history.newer).then(|| self.progress()).flatten();
         let quiet = self.tool_view == ToolView::Quiet
             && self.history.automated
             && ["NO_REPLY", "NO REPLY"]
                 .iter()
                 .any(|token| token.starts_with(self.stream.text.trim()));
-        let stream = (!self.history.newer && !quiet)
-            .then(|| self.stream.block())
-            .flatten()
-            .map(|b| b.draw(self.blocks.len(), id, None, cx));
-        let clip = !cx.global::<Selection>().active();
-        let anchor = self
-            .history
-            .anchor
-            .take()
-            .map(|(row, offset)| (row, offset, AnchorLayout::default()));
-        let rows = self
-            .visible_rows()
-            .map(|row| match row {
-                Row::Block(i) => self.blocks[i]
-                    .draw(i, id, self.started, cx)
-                    .when(self.page == Some(self.blocks[i].seq), |d| {
-                        d.bg(rgb(0x303030))
-                    }),
-                Row::Work {
-                    start,
-                    end,
-                    notices,
-                    active,
-                    open,
-                } => {
-                    let first = self.blocks[start].seq;
-                    let last = self.blocks[end - 1].seq;
-                    let group = &self.blocks[start..end];
-                    let label = if notices {
-                        Block::notice_counts(group)
-                    } else {
-                        match group.iter().filter(|b| b.is_tool()).count() {
-                            0 => "Work".into(),
-                            1 => "1 tool call".into(),
-                            n => format!("{n} tool calls"),
-                        }
-                    };
-                    div().child(
-                        div()
-                            .id(("work", start))
-                            .flex()
-                            .items_center()
-                            .gap(unit(8.))
-                            .px(unit(6.))
-                            .py(unit(2.))
-                            .rounded(unit(5.))
-                            .text_size(unit(14.))
-                            .line_height(unit(22.))
-                            .text_color(rgb(DIM))
-                            .cursor_pointer()
-                            .hover(|d| d.text_color(rgb(FG)))
-                            .child(if open { "▾" } else { "▸" })
-                            .child(label)
-                            .when(active && !open, |d| {
-                                let running = self.blocks[start..end]
-                                    .iter()
-                                    .filter(|b| b.running_start(self.started).is_some())
-                                    .count();
-                                d.when(running > 0, |d| {
-                                    d.child(
-                                        div()
-                                            .text_color(rgb(ACCENT))
-                                            .child(format!("· {running} still running")),
-                                    )
-                                })
-                            })
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                let p = v.transcript_pane(id);
-                                p.smooth = None;
-                                p.page = (!open).then_some(first);
-                                if open {
-                                    p.expanded.retain(|seq| !(first..=last).contains(seq));
-                                } else {
-                                    p.expanded.insert(first);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                }
-            })
-            .chain(stream)
-            .chain(progress.map(|status| {
-                div()
-                    .flex_none()
-                    .h(unit(26.))
-                    .truncate()
-                    .px(unit(6.))
-                    .py(unit(2.))
-                    .text_size(unit(14.))
-                    .line_height(unit(22.))
-                    .text_color(rgb(DIM))
-                    .child(status)
-            }));
-        let output = output
-            .children(rows.enumerate().map(|(position, row)| {
-                let target = anchor
-                    .as_ref()
-                    .filter(|(index, ..)| *index == position)
-                    .map(|(_, _, layout)| layout.clone());
-                TranscriptElement {
-                    inner: row.into_any_element(),
-                    part: Part::Row {
-                        anchor: target,
-                        clip,
-                    },
-                }
-            }))
-            .into_any_element();
-        if let Some((_, offset, anchor)) = anchor {
-            TranscriptElement {
-                inner: output,
-                part: Part::Viewport {
-                    anchor,
-                    offset,
-                    scroll: self.scroll.clone(),
-                },
-            }
-            .into_any_element()
+        let stream = !self.history.newer && !quiet && self.stream.block().is_some();
+        let count = rows.len() + usize::from(stream) + usize::from(progress.is_some());
+        let old = self.scroll.item_count();
+        if let Some((row, offset)) = self.history.anchor.take() {
+            self.scroll.reset(count);
+            self.scroll.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: -offset,
+            });
         } else {
-            output
+            if count != old {
+                self.scroll
+                    .splice(old.min(count)..old, count.saturating_sub(old));
+            }
+            if self.at_bottom() && self.smooth.is_none() {
+                self.scroll.scroll_to_end();
+            }
+        }
+        output.child(
+            list(
+                self.scroll.clone(),
+                cx.processor(move |view, position: usize, _, cx| {
+                    let pane = view.transcript_pane(id);
+                    if let Some(&row) = rows.get(position) {
+                        return pane.draw_row(row, id, cx).into_any_element();
+                    }
+                    if stream && position == rows.len() {
+                        return pane
+                            .stream
+                            .block()
+                            .unwrap()
+                            .draw(pane.blocks.len(), id, None, cx)
+                            .into_any_element();
+                    }
+                    div()
+                        .h(unit(26.))
+                        .truncate()
+                        .px(unit(6.))
+                        .py(unit(2.))
+                        .text_size(unit(14.))
+                        .line_height(unit(22.))
+                        .text_color(rgb(DIM))
+                        .child(progress.clone().unwrap())
+                        .into_any_element()
+                }),
+            )
+            .size_full(),
+        )
+    }
+
+    fn draw_row(&self, row: Row, id: usize, cx: &mut Context<Preview>) -> Div {
+        match row {
+            Row::Block(i) => self.blocks[i]
+                .draw(i, id, self.started, cx)
+                .when(self.page == Some(self.blocks[i].seq), |d| {
+                    d.bg(rgb(0x303030))
+                }),
+            Row::Work {
+                start,
+                end,
+                notices,
+                active,
+                open,
+            } => {
+                let first = self.blocks[start].seq;
+                let last = self.blocks[end - 1].seq;
+                let group = &self.blocks[start..end];
+                let label = if notices {
+                    Block::notice_counts(group)
+                } else {
+                    match group.iter().filter(|b| b.is_tool()).count() {
+                        0 => "Work".into(),
+                        1 => "1 tool call".into(),
+                        n => format!("{n} tool calls"),
+                    }
+                };
+                div().child(
+                    div()
+                        .id(("work", start))
+                        .flex()
+                        .items_center()
+                        .gap(unit(8.))
+                        .px(unit(6.))
+                        .py(unit(2.))
+                        .rounded(unit(5.))
+                        .text_size(unit(14.))
+                        .line_height(unit(22.))
+                        .text_color(rgb(DIM))
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(rgb(FG)))
+                        .child(if open { "▾" } else { "▸" })
+                        .child(label)
+                        .when(active && !open, |d| {
+                            let running = self.blocks[start..end]
+                                .iter()
+                                .filter(|b| b.running_start(self.started).is_some())
+                                .count();
+                            d.when(running > 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(rgb(ACCENT))
+                                        .child(format!("· {running} still running")),
+                                )
+                            })
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let p = v.transcript_pane(id);
+                            p.smooth = None;
+                            p.page = (!open).then_some(first);
+                            if open {
+                                p.expanded.retain(|seq| !(first..=last).contains(seq));
+                            } else {
+                                p.expanded.insert(first);
+                            }
+                            cx.notify();
+                        })),
+                )
+            }
         }
     }
 }
@@ -397,11 +300,11 @@ impl Preview {
                 }
                 if !v.rects.iter().any(|(visible, _)| visible == id) {
                     p.smooth = None;
-                    p.scroll.scroll_to_bottom();
+                    p.scroll.scroll_to_end();
                     continue;
                 }
-                let mut offset = p.scroll.offset();
-                let bottom = -p.scroll.max_offset().y;
+                let mut offset = p.scroll.scroll_px_offset_for_scrollbar();
+                let bottom = -p.scroll.max_offset_for_scrollbar().y;
                 let gap = offset.y - bottom;
                 if gap <= px(0.) {
                     p.smooth = None;
@@ -415,7 +318,7 @@ impl Preview {
                     offset.y = bottom + remaining;
                     p.smooth = Some(now);
                 }
-                p.scroll.set_offset(offset);
+                p.scroll.set_offset_from_scrollbar(offset);
                 moved = true;
             }
             if moved {

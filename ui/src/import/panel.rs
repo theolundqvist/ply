@@ -807,8 +807,7 @@ impl Preview {
             .flex_1()
             .min_h_0()
             .py(unit(8.))
-            .overflow_y_scroll()
-            .track_scroll(&p.scroll)
+            .overflow_hidden()
             .on_scroll(cx.listener(|v, event: &ScrollEvent, w, cx| {
                 v.scroll_chat(PREVIEW, event, w, cx);
             }))

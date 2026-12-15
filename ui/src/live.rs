@@ -183,7 +183,7 @@ impl Pane {
             stream: Default::default(),
             continuing: false,
             outbox: Default::default(),
-            scroll: ScrollHandle::new(),
+            scroll: ListState::new(0, ListAlignment::Top, px(900.)),
             input: cx.new(TextInput::composer),
             state: "idle".into(),
             indicator: Indicator::new("idle", ""),

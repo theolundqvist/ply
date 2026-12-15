@@ -160,7 +160,8 @@ impl View {
                 .map(|a| (a.token.clone(), a.span.clone(), a.name.clone()))
                 .collect(),
             offset: p.restore_offset.or_else(|| {
-                (!p.at_bottom() && p.smooth.is_none()).then(|| p.scroll.offset().y.into())
+                (!p.at_bottom() && p.smooth.is_none())
+                    .then(|| p.scroll.scroll_px_offset_for_scrollbar().y.into())
             }),
             anchor: p.history.restore.or_else(|| {
                 (!p.at_bottom() && p.smooth.is_none())

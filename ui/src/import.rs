@@ -533,11 +533,8 @@ impl Preview {
                     } else {
                         44. * self.settings.scale()
                     };
-                    let mut offset = scroll.offset();
                     let down = key.ends_with("down");
-                    offset.y += px(if down { -dy } else { dy });
-                    offset.y = offset.y.clamp(-scroll.max_offset().y, px(0.));
-                    scroll.set_offset(offset);
+                    scroll.scroll_by(px(if down { dy } else { -dy }));
                     reading.pane.edge(PREVIEW, down, cx);
                 }
                 _ => (),

@@ -16,9 +16,6 @@ pub struct Selection {
 impl Global for Selection {}
 
 impl Selection {
-    pub fn active(&self) -> bool {
-        self.anchor.is_some()
-    }
     pub fn clear(cx: &mut App) {
         if cx.global::<Self>().anchor.is_some() {
             cx.set_global(Self::default());
@@ -47,7 +44,11 @@ impl Selection {
         true
     }
     pub fn begin_frame(&self) {
-        self.parts.borrow_mut().clear();
+        if let (Some((a, _)), Some((b, _))) = (self.anchor, self.end) {
+            self.parts
+                .borrow_mut()
+                .retain(|key, _| (a.min(b)..=a.max(b)).contains(key));
+        }
     }
     fn range(&self, key: Key, text: &SharedString) -> Option<Range<usize>> {
         let (a, b) = (self.anchor?, self.end?);
@@ -58,6 +59,7 @@ impl Selection {
         let start = if key == first { start } else { 0 };
         let end = if key == last { end } else { text.len() };
         if start >= end {
+            self.parts.borrow_mut().remove(&key);
             return None;
         }
         text.get(start..end)?;
@@ -115,6 +117,7 @@ pub fn selectable(key: Key, text: SharedString, layout: TextLayout, body: impl I
                 _ => 0..text.len(),
             };
             let s = cx.global_mut::<Selection>();
+            s.parts.get_mut().clear();
             s.anchor = Some((key, range.start));
             s.end = Some((key, range.end));
             s.dragging = event.click_count == 1;

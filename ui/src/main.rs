@@ -156,7 +156,7 @@ struct Pane {
     outbox: outbox::Outbox,
     page: Option<i64>,
     input: Entity<TextInput>,
-    scroll: ScrollHandle,
+    scroll: ListState,
     last_reply: Option<String>,
     parent: Option<(String, SharedString)>,
     term: Option<terminal::Terminal>,
@@ -251,8 +251,7 @@ impl Pane {
             .min_h_0()
             .px(unit(14.))
             .py(unit(6.))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .overflow_hidden()
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
                 v.scroll_chat(id, event, w, cx);
             }));
@@ -1091,22 +1090,6 @@ impl Render for Preview {
                 self.workspace
                     .reads
                     .mark(&pane.agent, pane.history.result_seq);
-            }
-            if pane.is_chat()
-                && pane.history.anchor.get().is_none()
-                && pane.smooth.is_none()
-                && pane.restore_offset.is_none()
-                && !pane.blocks.is_empty()
-            {
-                if pane.at_bottom() {
-                    pane.scroll.scroll_to_bottom();
-                } else if pane.scroll.bounds().size.width > px(0.)
-                    && (f32::from(pane.scroll.bounds().size.width) - r.size()[0]).abs() > 1.
-                {
-                    pane.history
-                        .anchor
-                        .set(Some(pane.scroll.logical_scroll_top()));
-                }
             }
             if let Some(term) = self.panes.get_mut(&id).unwrap().term.as_mut() {
                 root = root.child(term.render(id, r, id == tab.focus, &self.tx, window, cx));
