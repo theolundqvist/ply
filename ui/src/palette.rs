@@ -66,6 +66,7 @@ pub struct Palette {
     pub(super) session_parent: Option<String>,
     models: Option<models::List>,
     fonts: Vec<String>,
+    pub(super) backdrop: Option<Entity<AnalyticsBackdrop>>,
     mcp: mcp::Browser,
     pub(super) reading: Option<Box<import::Reading>>,
     _watch: Subscription,
@@ -336,6 +337,10 @@ impl Preview {
             pr_filter: 0,
             breakdown: false,
             analytics: None,
+            backdrop: (page == Analytics).then(|| {
+                let owner = cx.weak_entity();
+                cx.new(|_| AnalyticsBackdrop(owner))
+            }),
             phone: None,
             capture: None,
         });
@@ -2045,7 +2050,10 @@ impl Preview {
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x00000080))
+                    .when(
+                        !self.panel.as_ref().is_some_and(|p| p.page == Analytics),
+                        |d| d.bg(rgba(0x00000080)),
+                    )
                     .occlude()
                     .on_mouse_down(
                         MouseButton::Left,

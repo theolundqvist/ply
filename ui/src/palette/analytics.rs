@@ -222,6 +222,7 @@ impl Timeline {
         chart
             .linked(width, height, focus, cursor, Some(brush.clone()))
             .cursor(CursorStyle::Crosshair)
+            .on_mouse_move(cx.listener(|_, _, _, cx| cx.notify()))
             .on_mouse_down(MouseButton::Left, move |event, w, cx| {
                 brush.begin(event.position.x);
                 w.refresh();

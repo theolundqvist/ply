@@ -1166,6 +1166,18 @@ impl Preview {
             .child(tools)
     }
 }
+struct AnalyticsBackdrop(WeakEntity<Preview>);
+
+impl Render for AnalyticsBackdrop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0
+            .update(cx, |view, cx| {
+                view.workspace_surface(div().size_full(), window, cx)
+            })
+            .unwrap()
+    }
+}
+
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(BASE_REM * self.settings.scale()));
@@ -1191,7 +1203,7 @@ impl Render for Preview {
         if Theme::current(cx) != colours {
             cx.set_global(colours);
         }
-        let mut root = div()
+        let root = div()
             .relative()
             .size_full()
             .overflow_hidden()
@@ -1243,13 +1255,30 @@ impl Render for Preview {
                     this.finish_drag(cx);
                 }),
             );
-        // Chart cursor frames shouldn't lay out and paint the transcripts behind the modal.
-        if let Some(menu) = &self.panel
-            && menu.page == Page::Analytics
-            && self.viewer.is_none()
-        {
-            return root.child(self.palette(menu, window, cx));
-        }
+        let root = if let Some(backdrop) = self.panel.as_ref().and_then(|m| m.backdrop.as_ref()) {
+            root.child(
+                backdrop
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+        } else {
+            self.workspace_surface(root, window, cx)
+        };
+        root.when_some(self.panel.as_ref(), |d, menu| {
+            d.child(self.palette(menu, window, cx))
+        })
+        .when_some(self.viewer.as_ref(), |d, viewer| d.child(viewer.draw(cx)))
+    }
+}
+
+impl Preview {
+    fn workspace_surface(
+        &mut self,
+        mut root: Div,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tab = &self.tabs[self.current];
         let bar_scale = self.bar_scale(cx);
         for &(id, r) in &self.rects {
             let pane = self.panes.get_mut(&id).unwrap();
@@ -1316,10 +1345,6 @@ impl Render for Preview {
                         .rounded(unit(7.)),
                 )
             })
-            .when_some(self.panel.as_ref(), |d, menu| {
-                d.child(self.palette(menu, window, cx))
-            })
-            .when_some(self.viewer.as_ref(), |d, viewer| d.child(viewer.draw(cx)))
     }
 }
 

@@ -463,6 +463,7 @@ impl Chart {
     }
     pub fn view(&self, width: f32, height: f32, focus: Option<i64>) -> Div {
         self.linked(width, height, focus, Rc::new(Cell::new(None)), None)
+            .on_mouse_move(|_, w, _| w.refresh())
     }
     pub fn linked(
         &self,
@@ -477,7 +478,6 @@ impl Chart {
             .h(unit(height + 36.))
             .relative()
             .flex_none()
-            .on_mouse_move(|_, w, _| w.refresh())
             .hover(|d| d.bg(rgba(0xffffff03)));
         for i in 0..3 {
             let f = i as f32 / 2.;
