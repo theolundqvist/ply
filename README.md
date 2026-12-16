@@ -185,6 +185,8 @@ Run `ply states` on the host for a JSON snapshot of the 50 most recently updated
 
 Each row has `state` (`working`, `done`, `waiting_user`, `waiting_other` or `erroring`), `reason` and the original `runtime` state. `done` means inactive, not necessarily successful: `reason: stopped` distinguishes interruptions and kills. Turn errors and active provider backoff count as `erroring`. A failed shell command alone doesn't. Recognizable waits like `job wait`, `sleep` and `pr-cockpit listen` count as `waiting_other` after 30 seconds if all foreground commands are waits. Long builds still count as work.
 
+On macOS, select **Settings → Mac notifications · Waiting for you** to cycle through Off (default), 1, 2, 5 and 10 minutes. Allow notifications when prompted. With Ply running, a new unread request in an open top-level chat shows one local banner after the delay, even if you're using another app. Read the reply or resume the agent to clear the banner. Click it to focus that chat. These alerts work without an Apple push certificate and use local question/approval heuristics if Jev is off. They are separate from iPhone alerts.
+
 **Settings → Waiting for you (Jev)** is off by default. When enabled, the observer sends Jev the final reply (first and last 2,048 characters for long replies) through the OMP gateway. Only reply hashes and labels are cached. `ply states --local` skips network requests. This setting is separate from Auto effort.
 
 ## Desktop

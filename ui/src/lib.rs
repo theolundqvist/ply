@@ -25,6 +25,7 @@ mod live;
 #[path = "../../shared/telemetry.rs"]
 mod telemetry;
 use indicator::Indicator;
+mod notifications;
 mod outbox;
 mod preferences;
 mod quota;
@@ -481,6 +482,7 @@ struct Preview {
     hard_context: u16,
     jev_status: bool,
     report_activity: bool,
+    alerts: notifications::Alerts,
     polling: Option<live::Poll>,
     initial: bool,
     startup: Option<startup::Startup>,
@@ -523,6 +525,7 @@ impl Preview {
             hard_context: 600,
             jev_status: false,
             report_activity: false,
+            alerts: Default::default(),
             polling: None,
             initial: true,
             startup,
@@ -572,6 +575,7 @@ impl Preview {
         };
         let weak = cx.weak_entity();
         let handle = window.window_handle();
+        notifications::listen(handle, cx);
         cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle() != handle {
                 return;

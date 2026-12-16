@@ -98,6 +98,7 @@ enum Pick {
     Filter(crate::filters::FilterAction),
     CompleteFilter(std::ops::Range<usize>, String, Option<Indicator>),
     ToggleField(extensions::Field),
+    Notifications,
     Project(projects::ProjectAction),
     Session(String),
     Tab(usize),
@@ -496,6 +497,16 @@ impl Preview {
                     if self.jev_status { "On" } else { "Off" },
                     Pick::Run(Action::ToggleJevStatus),
                 ));
+                if cfg!(target_os = "macos") {
+                    out.push(Entry::new(
+                        "Mac notifications · Waiting for you",
+                        match pref.notification_minutes {
+                            0 => "Off".to_owned(),
+                            n => format!("After {n} min"),
+                        },
+                        Pick::Notifications,
+                    ));
+                }
                 out.push(Entry::new(
                     "Reopen workspace",
                     if pref.reopen { "On" } else { "Off" },
@@ -891,6 +902,28 @@ impl Preview {
                     self.error = Some(e.into());
                     self.panel = Some(menu);
                 }
+            }
+            Pick::Notifications => {
+                self.settings.notification_minutes = match self.settings.notification_minutes {
+                    0 => 1,
+                    1 => 2,
+                    2 => 5,
+                    5 => 10,
+                    _ => 0,
+                };
+                if self.settings.notification_minutes == 0 {
+                    self.alerts.clear(cx);
+                } else if self.settings.notification_minutes == 1 {
+                    // Trigger macOS authorization now, not on the first real wait.
+                    cx.show_system_notification(SystemNotification {
+                        tag: "ply-notifications".into(),
+                        title: "Waiting alerts enabled".into(),
+                        body: "Ply will notify you when an agent needs your input.".into(),
+                        actions: vec![],
+                    });
+                }
+                self.panel = Some(menu);
+                save = true;
             }
             Pick::ToggleField(field) => {
                 self.extensions.status_bar.toggle(&mut self.settings, field);

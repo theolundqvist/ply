@@ -460,7 +460,7 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                views::capabilities(json!({"op":"desktop","commands":true,"recent_input":self.report_activity && recent_input(),"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
+                views::capabilities(json!({"op":"desktop","commands":true,"recent_input":self.report_activity && recent_input(),"children":children,"read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(self.settings.notification_minutes),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
                     "directory_children":children_only,"directory_parent":parent,
                     "defer_usage":poll != Poll::Live || self.initial})),
             ))
@@ -778,6 +778,9 @@ impl Preview {
                     }
                     p.snapshot(id, data, cx);
                     p.apply_revisions(data, cx);
+                }
+                if !visible_batch {
+                    self.notify_waits(data, cx);
                 }
                 for tab in &mut self.tabs {
                     if let Some(id) = tab.title_pane
