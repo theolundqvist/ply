@@ -550,6 +550,7 @@ impl Preview {
         })
         .detach();
         view.alerts.active = window.is_window_active();
+        view.alerts.started = rail::now();
         if view.settings.notify {
             view.enable_notifications(false, window, cx);
         }

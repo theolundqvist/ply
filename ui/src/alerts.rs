@@ -6,21 +6,23 @@ use std::collections::BTreeSet;
 pub(super) struct Alerts {
     // Frames stop while the window is hidden, so follow activation events.
     pub active: bool,
+    // Launch time. Replies from before it are not news.
+    pub started: i64,
     badge: usize,
-    // Latest reply observed per chat. Only a newer one notifies, so chats
-    // that were already unread at launch stay quiet.
+    // Latest reply observed per chat. Only a newer one notifies.
     notices: BTreeMap<String, i64>,
     posted: BTreeSet<String>,
     listening: bool,
 }
 
 impl Alerts {
-    fn advance(&mut self, id: &str, notice: i64) -> bool {
+    fn advance(&mut self, id: &str, notice: i64, updated: i64) -> bool {
         match self.notices.get_mut(id) {
             Some(seen) => notice > std::mem::replace(seen, notice),
+            // A new chat can reply before it is first observed.
             None => {
                 self.notices.insert(id.into(), notice);
-                false
+                updated > self.started
             }
         }
     }
@@ -29,13 +31,13 @@ impl Alerts {
     // scan. The chat on screen counts as read: its pane marks it once drawn.
     fn scan<'a>(
         &mut self,
-        chats: impl Iterator<Item = (&'a str, Option<i64>)>,
+        chats: impl Iterator<Item = (&'a str, Option<i64>, i64)>,
         reads: &indicator::Reads,
         watching: Option<&str>,
     ) -> (BTreeSet<&'a str>, Vec<&'a str>) {
         let (mut unread, mut fresh) = (BTreeSet::new(), Vec::new());
-        for (id, notice) in chats {
-            let newer = notice.is_some_and(|n| self.advance(id, n));
+        for (id, notice, updated) in chats {
+            let newer = notice.is_some_and(|n| self.advance(id, n, updated));
             // Judge by the last reply seen. A snapshot can omit a chat's
             // indicator, which doesn't make the chat read.
             let Some(&notice) = self.notices.get(id) else {
@@ -78,10 +80,11 @@ impl Preview {
             .iter()
             .filter(|r| r["parent"].is_null())
             .map(|r| live::s(&r["id"]));
-        let chats = open
-            .chain(rest)
-            .filter(|id| !id.is_empty())
-            .map(|id| (id, self.indicators[id]["notice"].as_i64()));
+        let chats = open.chain(rest).filter(|id| !id.is_empty()).map(|id| {
+            let info = &self.indicators[id];
+            let updated = info["updated"].as_i64().unwrap_or_default();
+            (id, info["notice"].as_i64(), updated)
+        });
         let watching = self.watching(alerts.active);
         let (unread, fresh) = alerts.scan(chats, &self.workspace.reads, watching);
         if alerts.badge != unread.len() {
@@ -235,36 +238,47 @@ mod tests {
     #[test]
     fn only_new_replies_to_unwatched_chats_notify() {
         let mut alerts = Alerts::default();
+        alerts.started = 100;
         let mut reads = Reads::default();
         reads.baseline = Some(6);
-        let mut scan = |chats: &[(&'static str, Option<i64>)], reads: &Reads, watching| {
+        // (chat, latest reply, last activity)
+        let mut scan = |chats: &[(&'static str, Option<i64>, i64)], reads: &Reads, watching| {
             let (unread, fresh) = alerts.scan(chats.iter().copied(), reads, watching);
             (unread.into_iter().collect::<Vec<_>>(), fresh)
         };
 
         // Launch: unread chats are counted but are not news.
-        let launch = [("a", Some(9)), ("b", Some(5)), ("c", None)];
+        let launch = [("a", Some(9), 50), ("b", Some(5), 60), ("c", None, 0)];
         assert_eq!(scan(&launch, &reads, None), (vec!["a"], vec![]));
 
         // An open chat is also a sidebar session. Count and notify it once.
-        let reply = [("b", Some(11)), ("a", Some(9)), ("b", Some(11))];
+        let reply = [
+            ("b", Some(11), 110),
+            ("a", Some(9), 50),
+            ("b", Some(11), 110),
+        ];
         assert_eq!(scan(&reply, &reads, None), (vec!["a", "b"], vec!["b"]));
         assert_eq!(scan(&reply, &reads, None), (vec!["a", "b"], vec![]));
 
         // A reply read as it arrives is neither counted nor announced later.
-        let watched = [("a", Some(12)), ("b", Some(11))];
+        let watched = [("a", Some(12), 120), ("b", Some(11), 110)];
         assert_eq!(scan(&watched, &reads, Some("a")), (vec!["b"], vec![]));
         assert_eq!(scan(&watched, &reads, None), (vec!["a", "b"], vec![]));
 
         // A dropped indicator neither clears the chat nor replays its reply.
-        let dropped = [("a", None), ("b", Some(11))];
+        let dropped = [("a", None, 0), ("b", Some(11), 110)];
         assert_eq!(scan(&dropped, &reads, None), (vec!["a", "b"], vec![]));
         assert_eq!(scan(&watched, &reads, None), (vec!["a", "b"], vec![]));
 
         // Reading clears a chat. Its next reply is news again.
         reads.mark("a", 12);
         assert_eq!(scan(&dropped, &reads, None), (vec!["b"], vec![]));
-        let next = [("a", Some(13)), ("b", Some(11))];
+        let next = [("a", Some(13), 130), ("b", Some(11), 110)];
         assert_eq!(scan(&next, &reads, None), (vec!["a", "b"], vec!["a"]));
+
+        // A chat started this session can reply before it is first seen.
+        let spawned = [("d", Some(14), 140)];
+        assert_eq!(scan(&spawned, &reads, None), (vec!["d"], vec!["d"]));
+        assert_eq!(scan(&spawned, &reads, None), (vec!["d"], vec![]));
     }
 }
