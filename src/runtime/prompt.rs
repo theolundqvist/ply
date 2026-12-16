@@ -11,7 +11,7 @@ use std::{
 const COMMANDS: &str = "Shell: Bash, separate stdout/stderr. Persistent jobs: job. Host: ply --help, ply commands QUERY. ply spawn runs a subagent in the background; --root creates an independent root. Session costs: ply usage [ID]. Desktop actions affect the user’s screen: ply ui --help. Model aliases: astra sol opus fable neon. Board: vb. MCP: mcp [SERVICE [TOOL --help]]. Show the user only: display FILE... or display --table JSON.\n\
 Context: context meter/list/read/drop/replace/restore. Manage context for performance and cost.\n\
 Batched agent/job notices support silent completion via NO_REPLY.\n\
-Don’t keep the user in the dark. Briefly say what you’re doing now and then; tool calls and subagent messages may be hidden.\n";
+Lead with what changed or needs attention. Use **bold** for key results, `code` for commands and identifiers, and *italics* sparingly for emphasis.\n";
 
 fn describe(path: &Path) -> io::Result<String> {
     let mut lines = BufReader::new(fs::File::open(path)?).lines();
