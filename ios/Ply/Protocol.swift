@@ -35,7 +35,43 @@ struct DirectoryPage: Decodable {
 struct FileRef: Codable, Hashable {
     let path: String
     let source, name, mime: String?
-    var label: String { URL(fileURLWithPath: name ?? source ?? path).lastPathComponent }
+    var data: String?
+
+    var imageExtension: String? {
+        switch mime?.split(separator: ";", maxSplits: 1).first?.lowercased() {
+        case "image/png": return "png"
+        case "image/jpeg", "image/jpg": return "jpg"
+        case "image/gif": return "gif"
+        case "image/webp": return "webp"
+        case "image/svg+xml": return "svg"
+        case nil, "application/octet-stream":
+            let ext = ((name ?? source ?? path) as NSString).pathExtension.lowercased()
+            return ["png", "jpg", "jpeg", "gif", "webp", "svg"].contains(ext) ? ext : nil
+        default: return nil
+        }
+    }
+
+    var label: String {
+        let file = name ?? source ?? path
+        let label = file.isEmpty ? "Attachment" : URL(fileURLWithPath: file).lastPathComponent
+        if (label as NSString).pathExtension.isEmpty, let ext = imageExtension { return "\(label).\(ext)" }
+        return label
+    }
+}
+
+extension FileRef {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        data = try fields.decodeIfPresent(String.self, forKey: .data)
+        if data != nil {
+            path = try fields.decodeIfPresent(String.self, forKey: .path) ?? ""
+        } else {
+            path = try fields.decode(String.self, forKey: .path)
+        }
+        source = try fields.decodeIfPresent(String.self, forKey: .source)
+        name = try fields.decodeIfPresent(String.self, forKey: .name)
+        mime = try fields.decodeIfPresent(String.self, forKey: .mime)
+    }
 }
 
 enum MediaCell: Decodable {
@@ -79,6 +115,7 @@ struct Snapshot: Decodable {
     let head: [String: Int64]?
     let older: [String: Bool]?
     let queued: [String: [String]]?
+    let queue_seqs: [String: [Int64?]]?
     let children: [String: Children]?
     let usage: [Usage]?
 }
@@ -90,13 +127,19 @@ struct History: Decodable {
 
 struct Transcript {
     private(set) var cursor: Int64 = 0
-    private(set) var older = false
+    private(set) var before: Int64?
     private(set) var events: [Event] = []
     private(set) var stream = ""
+    private var windowStart: Int64 = 0
+    var older: Bool { before != nil }
 
     mutating func apply(_ snapshot: Snapshot, for id: String) {
-        if cursor == 0 { older = snapshot.older?[id] ?? false }
-        for event in snapshot.events[id] ?? [] where event.seq > cursor {
+        let incoming = snapshot.events[id] ?? []
+        if cursor == 0, snapshot.older?[id] == true {
+            windowStart = incoming.first?.seq ?? (snapshot.head?[id] ?? 0) + 1
+            before = windowStart
+        }
+        for event in incoming where event.seq > cursor {
             cursor = event.seq
             switch event.kind {
             case "delta": stream += event.body
@@ -117,9 +160,12 @@ struct Transcript {
     }
 
     mutating func prepend(_ page: History) {
-        let first = events.first?.seq ?? Int64.max
-        events.insert(contentsOf: page.events.filter { $0.seq < first && $0.kind != "delta" && $0.body != "NO_REPLY" }, at: 0)
-        older = page.older ?? false
+        let boundary = before ?? events.first?.seq ?? Int64.max
+        guard let first = page.events.first?.seq, first < boundary else { before = nil; return }
+        before = page.older == true ? first : nil
+        events.insert(contentsOf: page.events.lazy.filter {
+            $0.seq < boundary && $0.kind != "delta" && $0.body != "NO_REPLY"
+        }, at: 0)
     }
 }
 
@@ -211,18 +257,35 @@ extension SSHBridge {
         throw Problem("Missing upload receipt.")
     }
 
-    func download(_ file: FileRef) async throws -> URL {
+    func mediaBytes(_ file: FileRef, limitMB: Int) async throws -> Data {
         struct Chunk: Decodable { let offset, size: Int; let base64: String }
+        let limit = limitMB * 1024 * 1024
+        try Task.checkCancellation()
+        if let encoded = file.data {
+            guard encoded.utf8.count <= (limit + 2) / 3 * 4 else { throw Problem("Preview is larger than \(limitMB) MB.") }
+            guard let data = Data(base64Encoded: encoded), data.count <= limit else { throw Problem("Invalid attachment.") }
+            return data
+        }
         var bytes = Data(), size: Int?
         repeat {
             let chunk: Chunk = try await call(["op": "media", "path": file.path, "offset": bytes.count])
-            guard chunk.size <= 64 * 1024 * 1024 else { throw Problem("Preview is larger than 64 MB.") }
+            try Task.checkCancellation()
+            guard chunk.size <= limit else { throw Problem("Preview is larger than \(limitMB) MB.") }
             guard size == nil || size == chunk.size, let part = Data(base64Encoded: chunk.base64),
                   chunk.offset == bytes.count + part.count, chunk.offset <= chunk.size,
                   !part.isEmpty || chunk.offset == chunk.size else { throw Problem("Invalid download cursor.") }
-            size = chunk.size
+            if size == nil {
+                if chunk.offset == chunk.size { return part }
+                bytes.reserveCapacity(chunk.size)
+                size = chunk.size
+            }
             bytes.append(part)
         } while bytes.count != size
+        return bytes
+    }
+
+    func download(_ file: FileRef) async throws -> URL {
+        let bytes = try await mediaBytes(file, limitMB: 64)
         let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let url = directory.appending(component: file.label)
@@ -233,9 +296,9 @@ extension SSHBridge {
 
 extension Transcript {
     struct Row: Identifiable {
+        var id: Int64
         let event: Event
         var tools: [Event]
-        var id: Int64 { event.seq }
     }
 
     // Group after merging pages so a run spanning a page boundary stays one row.
@@ -244,12 +307,14 @@ extension Transcript {
         var group: Int?
         for event in events {
             if event.tool, let group {
+                // Keep the tool nearest the initial window as the row ID as either end grows.
+                if result[group].id < windowStart { result[group].id = event.seq }
                 result[group].tools.append(event)
                 continue
             }
             // Media stays visible without splitting a run of commands.
             if event.kind != "media" { group = event.tool ? result.count : nil }
-            result.append(Row(event: event, tools: event.tool ? [event] : []))
+            result.append(Row(id: event.seq, event: event, tools: event.tool ? [event] : []))
         }
         return result
     }

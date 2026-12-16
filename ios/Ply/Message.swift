@@ -60,15 +60,14 @@ struct Message: View {
             if event.kind == "error" {
                 Text(verbatim: event.body).font(.subheadline.monospaced())
                     .foregroundStyle(Color(rgb: 0xff9285)).textSelection(.enabled)
-            } else if !event.body.isEmpty {
+            } else if showsBody {
                 RichText(source: event.body).equatable()
             }
             switch event.data {
             case .files(let files):
                 ForEach(files.indices, id: \.self) { index in
-                    attachment(files[index])
-                        .padding(.horizontal, 12)
-                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    Attachment(file: files[index], bridge: bridge,
+                               placement: event.kind == "user" && event.sender == nil ? .human : .media, open: open)
                 }
             case .table(let rows):
                 if let columns = rows.lazy.map(\.count).max(), columns > 0 {
@@ -76,7 +75,7 @@ struct Message: View {
                         if rows[row].indices.contains(column) {
                             switch rows[row][column] {
                             case .text(let text): Text(verbatim: text).textSelection(.enabled)
-                            case .file(let file): attachment(file)
+                            case .file(let file): Attachment(file: file, bridge: bridge, placement: .cell, open: open)
                             }
                         }
                     }
@@ -86,12 +85,9 @@ struct Message: View {
         }
     }
 
-    private func attachment(_ file: FileRef) -> some View {
-        Button { open(file) } label: {
-            Label(file.label, systemImage: "paperclip")
-                .font(.subheadline.weight(.medium)).foregroundStyle(Color.messageLink)
-                .frame(minHeight: 40, alignment: .leading).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+    private var showsBody: Bool {
+        if event.kind == "media", case .files(let files) = event.data, files.first?.path == event.body { return false }
+        return !event.body.isEmpty
     }
 }
 

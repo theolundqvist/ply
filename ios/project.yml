@@ -15,12 +15,18 @@ settings:
     GENERATE_INFOPLIST_FILE: YES
     TARGETED_DEVICE_FAMILY: '1,2'
     MARKETING_VERSION: 1.0
-    CURRENT_PROJECT_VERSION: 3
+    CURRENT_PROJECT_VERSION: 4
 targets:
   Ply:
     type: application
     platform: iOS
     sources: [Ply]
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleURLTypes:
+          - CFBundleURLName: PR Cockpit
+            CFBundleURLSchemes: [prcockpit]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ludvig.ply

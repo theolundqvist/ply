@@ -10,6 +10,7 @@ struct Chat: View {
     @State private var agent: String?
     @State private var transcript = Transcript()
     @State private var queued: [String] = []
+    @State private var queueSeqs: [Int64?] = []
     @State private var children = 0
     @State private var usage: Snapshot.Usage?
     @State private var text = ""
@@ -26,6 +27,13 @@ struct Chat: View {
     @State private var offline: String?
     @State private var editing = false
     @State private var follow = true
+    @State private var position = ScrollPosition(idType: Int64.self)
+    @State private var scrolling = false
+    @State private var nearTop = false
+    @State private var historyError = false
+    @State private var earlier: History?
+    @State private var loadingBefore: Int64?
+    @State private var anchors = ReadingAnchors()
     @State private var initialized = false
     @State private var refresh = UUID()
     @State private var preview: URL?
@@ -104,6 +112,7 @@ struct Chat: View {
                     guard let info = page.sessions.first else { throw Problem("Session not found.") }
                     current = info; model = info.model ?? model; effort = info.effort ?? effort
                     queued = page.queued?[agent] ?? []
+                    queueSeqs = page.queue_seqs?[agent] ?? []
                     children = page.children?[agent]?.count ?? 0
                     usage = page.usage?.first ?? usage
                     transcript.apply(page, for: agent)
@@ -138,13 +147,10 @@ struct Chat: View {
     }
 
     private var history: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 15) {
-                    if transcript.older {
-                        Button("Load earlier messages") { loadEarlier() }.frame(maxWidth: .infinity)
-                    }
-                    ForEach(transcript.rows) { row in
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 15) {
+                ForEach(transcript.rows) { row in
+                    readingRow(row.id) {
                         TranscriptRow(row: row, agent: agent ?? "", bridge: bridge) { file in
                             Task {
                                 do { preview = try await bridge.download(file) }
@@ -152,34 +158,114 @@ struct Chat: View {
                             }
                         }
                     }
-                    if !transcript.stream.isEmpty { RichText(source: transcript.stream).equatable() }
-                    if running {
-                        HStack { ProgressView().controlSize(.small); Text(current?.activity ?? "Working") }
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Color.clear.frame(height: 1).id("bottom")
-                }.padding(.horizontal, 16).padding(.top, 12)
-            }
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .scrollDismissesKeyboard(.interactively)
-            .onScrollGeometryChange(for: Bool.self) { g in
-                g.contentSize.height - g.visibleRect.maxY < 70
-            } action: { _, near in if near { follow = true } }
-            .onScrollPhaseChange { _, phase in if phase == .interacting { follow = false } }
-            .onChange(of: transcript.cursor) { _, _ in if follow { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .onChange(of: focused) { _, value in if value && follow { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .overlay(alignment: .bottomTrailing) {
-                if !follow {
-                    Button("Latest", systemImage: "arrow.down") { follow = true; proxy.scrollTo("bottom", anchor: .bottom) }
-                        .labelStyle(.iconOnly).buttonStyle(.borderedProminent).buttonBorderShape(.circle).padding()
                 }
+                if !transcript.stream.isEmpty {
+                    readingRow(0) { RichText(source: transcript.stream).equatable() }
+                }
+                if running {
+                    HStack { ProgressView().controlSize(.small); Text(current?.activity ?? "Working") }
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Color.clear.frame(height: 1)
+            }
+            .scrollTargetLayout()
+            .padding(.horizontal, 16).padding(.top, transcript.older ? 48 : 12)
+            .overlay(alignment: .top) {
+                if historyError {
+                    Button("Couldn’t load earlier messages. Retry") { historyError = false }
+                        .font(.footnote).padding(.top, 10)
+                } else if loadingBefore != nil {
+                    ProgressView().controlSize(.small).padding(.top, 10)
+                        .accessibilityLabel("Loading earlier messages")
+                }
+            }
+        }
+        .scrollPosition($position)
+        .onScrollGeometryChange(for: Bool.self) { g in
+            g.visibleRect.minY < 320 && g.visibleRect.height > 0 && g.contentSize.height > 0
+                && (!follow || g.contentSize.height < g.visibleRect.height + 320)
+        } action: { _, near in nearTop = near }
+        .task(id: active && (nearTop || loadingBefore != nil) && !historyError && earlier == nil ? transcript.before : nil) {
+            guard active, nearTop, !historyError, earlier == nil,
+                  let agent, let before = transcript.before else { return }
+            loadingBefore = before
+            defer { if loadingBefore == before { loadingBefore = nil } }
+            do {
+                let page: History = try await bridge.call(["op": "transcript", "agent": agent, "before": before])
+                guard !Task.isCancelled, self.agent == agent, transcript.before == before else { return }
+                earlier = page
+            } catch {
+                if !Task.isCancelled { historyError = true }
+            }
+        }
+        .onChange(of: active && nearTop && !scrolling && earlier != nil) { _, ready in
+            guard ready, let earlier else { return }
+            let anchor = anchors.center
+            transcript.prepend(earlier)
+            self.earlier = nil
+            if follow { position.scrollTo(edge: .bottom) }
+            else if let anchor {
+                position.scrollTo(id: anchor.key, anchor: UnitPoint(x: 0.5, y: anchor.value))
+            }
+        }
+        .defaultScrollAnchor(.bottomLeading, for: .initialOffset)
+        .defaultScrollAnchor(.bottomLeading, for: .alignment)
+        .scrollDismissesKeyboard(.interactively)
+        .onScrollGeometryChange(for: Bool.self) { g in
+            g.contentSize.height - g.visibleRect.maxY < 70
+        } action: { _, near in if near { follow = true } }
+        .onScrollPhaseChange { _, phase in
+            scrolling = phase != .idle
+            if phase == .interacting { follow = false }
+        }
+        .onChange(of: transcript.cursor) { _, _ in if follow { position.scrollTo(edge: .bottom) } }
+        .onChange(of: focused) { _, value in if value && follow { position.scrollTo(edge: .bottom) } }
+        .overlay(alignment: .bottomTrailing) {
+            if !follow {
+                Button("Latest", systemImage: "arrow.down") { follow = true; position.scrollTo(edge: .bottom) }
+                    .labelStyle(.iconOnly).buttonStyle(.borderedProminent).buttonBorderShape(.circle).padding()
             }
         }
     }
 
+    private final class ReadingAnchors {
+        var visible: [Int64: CGFloat] = [:]
+        var center: (key: Int64, value: CGFloat)? {
+            visible.min { abs($0.value - 0.5) < abs($1.value - 0.5) }
+        }
+    }
+
+    private func readingRow<Content: View>(_ id: Int64, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .onGeometryChange(for: CGFloat?.self) { [older = transcript.older] g in
+                guard older, let viewport = g.bounds(of: .scrollView),
+                      viewport.minY < g.size.height, viewport.maxY > 0 else { return nil }
+                let space = viewport.height - g.size.height
+                if space == 0 { return viewport.minY == 0 ? 0 : nil }
+                return -viewport.minY / space
+            } action: { anchors.visible[id] = $0 }
+            .onDisappear { anchors.visible[id] = nil }
+            .id(id)
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 9) {
-            ForEach(queued.indices, id: \.self) { i in Text(queued[i]).lineLimit(1).font(.caption) }
+            ForEach(queued.indices, id: \.self) { i in
+                HStack {
+                    Text(verbatim: queued[i]).lineLimit(1).font(.caption)
+                    Spacer(minLength: 0)
+                    if let agent, queueSeqs.indices.contains(i), let seq = queueSeqs[i] {
+                        Button("Copy message", systemImage: "doc.on.doc") {
+                            Task {
+                                do {
+                                    let text: String = try await bridge.call(["op": "transcript", "agent": agent, "message": seq])
+                                    UIPasteboard.general.string = text
+                                } catch { self.error = error.localizedDescription }
+                            }
+                        }.labelStyle(.iconOnly)
+                    }
+                }
+            }
             if let error {
                 Button { self.error = nil } label: { Text(error).font(.footnote).foregroundStyle(.orange) }
             }
@@ -277,17 +363,6 @@ struct Chat: View {
                 clearPending()
                 UserDefaults.standard.removeObject(forKey: storage)
                 text = ""; files = []; follow = true; agent = id; refresh = UUID()
-            } catch { self.error = error.localizedDescription }
-        }
-    }
-
-    private func loadEarlier() {
-        guard let agent, let first = transcript.events.first else { return }
-        follow = false
-        Task {
-            do {
-                let page: History = try await bridge.call(["op": "transcript", "agent": agent, "before": first.seq])
-                if transcript.events.first?.seq == first.seq { transcript.prepend(page) }
             } catch { self.error = error.localizedDescription }
         }
     }

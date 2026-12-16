@@ -27,6 +27,7 @@ struct PlyApp: App {
                             .navigationDestination(for: Route.self) { route in
                                 switch route {
                                 case .sessions: Sessions(parent: nil)
+                                case .pullRequest(let key): PullRequestView(key: key).id(key)
                                 case .plugin(let id):
                                     if let source = workspace.desktop?.panes[id]?.source {
                                         PluginPane(source: source, server: workspace.bridge.server)
@@ -43,6 +44,14 @@ struct PlyApp: App {
                 }
             }
             .environment(workspace)
+            .environment(\.openURL, OpenURLAction { url in
+                guard let key = PullRequestView.key(from: url) else { return .systemAction }
+                workspace.openPR(key)
+                return .handled
+            })
+            .onOpenURL { url in
+                if let key = PullRequestView.key(from: url) { workspace.openPR(key) }
+            }
             .preferredColorScheme(.dark)
             .tint(.ply)
             .onChange(of: phase) { _, value in
@@ -53,6 +62,7 @@ struct PlyApp: App {
 }
 
 enum Route: Hashable {
+    case pullRequest(String)
     case sessions
     case plugin(Int)
     case panes(Int)
@@ -65,6 +75,14 @@ final class Workspace {
     var bridge: SSHBridge
     var hello: Hello?
     var path: [Route] = []
+    private var pendingPR: String?
+
+    func openPR(_ key: String) {
+        guard hello != nil else { pendingPR = key; return }
+        settings = false
+        if case .pullRequest = path.last { path.removeLast() }
+        path.append(.pullRequest(key))
+    }
     var settings = false
     var desktop: Desktop?
     var projectFilter: String?
@@ -89,6 +107,10 @@ final class Workspace {
         directories = [info.cwd]
         hello = info
         settings = false
+        if let key = pendingPR {
+            pendingPR = nil
+            openPR(key)
+        }
         UserDefaults.standard.set(try JSONEncoder().encode(server), forKey: "server")
         seen = UserDefaults.standard.dictionary(forKey: seenKey) as? [String: Int64] ?? [:]
     }

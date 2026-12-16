@@ -108,7 +108,7 @@ struct MarkdownBlock {
                 text[run.range].font = Font.system(.subheadline, design: .monospaced)
             }
             if let link = run.link {
-                if ["http", "https", "mailto"].contains(link.scheme?.lowercased() ?? "") {
+                if ["http", "https", "mailto"].contains(link.scheme?.lowercased() ?? "") || PullRequestView.key(from: link) != nil {
                     text[run.range].foregroundColor = Color.messageLink
                 } else {
                     text[run.range].link = nil

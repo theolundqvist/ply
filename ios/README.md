@@ -28,6 +28,10 @@ The home screen shows the last workspace saved by the Mac, in desktop order. A s
 
 Use the magnifying glass to search all sessions. Tool calls between messages collapse into one line; expand it and tap a command to fetch its output. The model menu uses the server catalog. During a turn tap **Steer** to switch to **Queue**. If the connection drops during submission, **Retry** reuses the saved request and receipt key. Files upload when selected. Tap a plugin pane to open it full screen. Plugins run on the host; SwiftUI renders their views and sends taps back. Each visit starts with the saved desktop state and never writes it back. Actions can still change host data. Terminal and dashboard panes remain desktop-only.
 
+Scroll up for earlier messages and tap the down arrow to return to the latest reply. Tap an inline image or table thumbnail to open the original. The copy button beside a queued or paused message copies the full text.
+
+`prcockpit://pr/owner/repo/number` opens the PR title and description in Ply through the host’s PR Cockpit backend. Confirm **Approve for safe merge** to record consent in Cockpit, or revoke it from the same view. This does not submit a GitHub review or merge the PR.
+
 Run the Ply scheme's tests with ⌘U. The optional live read test requires a paired SSH test server on `127.0.0.1` in the simulator's preset, with at least one non-empty session. It reads the directory, latest transcript, incremental updates and tool output without sending a prompt.
 
 ## Optional Mac build worker
