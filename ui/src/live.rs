@@ -673,10 +673,6 @@ impl Preview {
         if !p.is_chat() {
             return;
         }
-        if matches!(p.state.as_str(), "killing" | "killed") {
-            self.error = Some("Resume the stopped session before sending a message".into());
-            return;
-        }
         let draft = p.input.read(cx);
         let message = draft.value();
         if message.trim().is_empty() {

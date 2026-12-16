@@ -422,6 +422,44 @@ fn typed_search_and_dedup_across_reconnect() {
 }
 
 #[test]
+fn only_a_new_user_send_resumes_a_killed_session() {
+    let h = Host::new("resume-on-send");
+    let root = h.root();
+    let other = h.root();
+    let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&root));
+    let child = child["id"].as_str().unwrap();
+    // Leave the root without a pane so accepted messages stay pending.
+    assert_eq!(
+        h.request(&json!({"op":"agent-panes","opened":[]}))["ok"],
+        true
+    );
+    h.call(&["send", &root, "old task"], None);
+    h.call(&["kill", &root], None);
+    let state = || h.call(&["show", &root], None)["state"].take();
+    let send = json!({"op":"send","key":"new","args":[root,"--steer","--","new task"]});
+    let mut from_agent = send.clone();
+    from_agent["caller"] = json!(other);
+    assert!(h.request(&from_agent)["error"].is_string());
+    assert!(h.request(&json!({"op":"send","key":"empty","args":[root," "]}))["error"].is_string());
+    assert_eq!(state(), "killed");
+
+    let receipt = h.request(&send);
+    assert_eq!(receipt["ok"]["accepted"], true);
+    assert_eq!(state(), "idle");
+    assert_eq!(h.call(&["show", child], None)["state"], "killed");
+    let log = h.call(&["logs", &root], None);
+    assert_eq!(log[0]["delivery"], "cancelled");
+    assert_eq!(log[1]["delivery"], "pending");
+    assert_eq!(log[1]["body"], "new task");
+
+    // A lost receipt retried after another kill must not undo that kill.
+    h.call(&["kill", &root], None);
+    assert_eq!(h.request(&send), receipt);
+    assert_eq!(state(), "killed");
+    assert_eq!(h.call(&["logs", &root], None).as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn nested_ownership_and_detached_terminal() {
     let mut h = Host::new("owner");
     let root = h.root();

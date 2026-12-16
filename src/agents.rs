@@ -350,6 +350,14 @@ pub(crate) fn alive(c: &Connection, agent: &str) -> Result<()> {
     }
     Ok(())
 }
+fn resume(c: &Connection, id: &str) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE agents SET state='idle',updated=?1
+         WHERE id=?2 AND state IN ('killed','error','interrupted')
+         AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=?2 AND state='running')",
+        (now(), id),
+    )? != 0)
+}
 fn send(
     c: &Connection,
     target: &str,
@@ -694,6 +702,11 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         }
         "send" => {
             let id = target()?;
+            // Only a new user message can wake a stopped session. Keep this
+            // after receipt lookup and in the same transaction as delivery.
+            if caller.is_none() {
+                resume(c, &id)?;
+            }
             if a.has("interrupt") {
                 interrupt = Some(id.clone());
             }
@@ -721,7 +734,9 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         }
         "resume" => {
             let id = target()?;
-            if c.execute("UPDATE agents SET state='idle',updated=? WHERE id=? AND state IN ('killed','error','interrupted') AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=? AND state='running')",params![now(),id,id])?==0{return Err("not stopped or cleanup still running".into())}
+            if !resume(c, &id)? {
+                return Err("not stopped or cleanup still running".into());
+            }
             c.execute(
                 "UPDATE inbox SET state='pending' WHERE agent=? AND state='held'",
                 [&id],
