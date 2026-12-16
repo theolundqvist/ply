@@ -279,7 +279,11 @@ cd ply
 
 Use **⌘K → Add account** or `ply login claude`, `ply login codex`, `ply login agy` on the host. Claude and Codex use the [OMP auth gateway](deploy/ply-gateway.service) (`omp`); Antigravity uses the official `agy` CLI. Install the CLI for the providers you want. New Neon sessions pick an account with at least 20% quota left when possible, then stick to it until exhausted.
 
-`ply mcp` lists services. `ply mcp SERVICE TOOL --help` shows arguments. Ply includes its own Rust hub for stdio and Streamable HTTP. Add servers under `mcpServers` in `~/.config/ply/mcp.json`. `ply-mcp` exposes the same hub to other MCP clients over stdio. Individual tools can have their own dependencies. Agents and configured commands run as your host user without a sandbox.
+`ply mcp` and the desktop MCP picker show one connection per service name. `ply mcp search QUERY` searches only those defaults. `ply mcp SERVICE TOOL --help` shows arguments.
+
+Ply uses the first enabled registration it recognizes, starting with its own registry before importing other clients. To choose a default, define the service under `mcpServers` in `~/.config/ply/mcp.json`. Identical registrations share a connection. Different registrations keep their own settings and credentials. Use `ply mcp --all` to see sources and call an alternate by its listed name, e.g. `ply mcp docs-1`. Ply never retries a tool on a different connection.
+
+Ply supports stdio and Streamable HTTP. Other MCP clients can register just `ply-mcp` over stdio to access the hub through a single tool. Ply ignores registrations of its own adapter. Individual tools can have their own dependencies. Agents and configured commands run as your host user without a sandbox.
 
 `${env:NAME}` in an MCP header, argument or environment entry uses the host environment or the systemd credential `mcp-NAME`. Keep private values out of the registry.
 
