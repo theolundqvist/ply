@@ -1210,6 +1210,7 @@ impl Preview {
                 match menu.page {
                     FontFamily => {
                         self.settings.font_family = value.into();
+                        self.panel = Some(menu);
                         save = true;
                     }
                     Model | Effort => {
