@@ -1,11 +1,15 @@
 use crate::{
     Connection, Result, Value, agents, id, json,
-    registry::{Command, Entry, HOST, all},
+    registry::{COMMANDS, Command, HOST},
 };
 use std::{
     sync::{Mutex, mpsc},
     time::Duration,
 };
+
+pub const UI_HELP: &str = "ui commands [QUERY]   List desktop actions without opening anything
+ui [--agent ID] NAME  Run an action on the user’s desktop
+Example: ui session-usage opens a panel. For usage data only, use agent usage [ID].";
 
 pub fn help() -> Value {
     let mut lines: Vec<_> = HOST
@@ -14,19 +18,35 @@ pub fn help() -> Value {
         .collect();
     lines.push("Models: neon astra sol fable opus. Effort: auto low medium high xhigh. Use -- before literal arguments.".into());
     lines.push("Board: vb read CHANNEL | vb post CHANNEL TEXT | vb reply THREAD TEXT".into());
+    lines.push("Desktop actions affect the user’s screen: ui --help".into());
     lines.join("\n").into()
 }
 
-pub fn list(query: &[String]) -> Value {
+pub fn list(query: &[String], desktop: bool) -> Value {
     let query = query.join(" ").to_lowercase();
     let matches = |s: &str| {
+        if query.is_empty() {
+            return true;
+        }
         let text = s.to_lowercase();
         query.split_whitespace().all(|word| text.contains(word))
     };
-    Value::Array(all().map(|entry| match entry {
-        Entry::Desktop(c) => json!({"command":format!("agent command {}",c.name()),"label":c.label,"confirmation":c.confirm_remote()}),
-        Entry::Host(c) => json!({"command":c.name,"usage":c.usage}),
-    }).filter(|row| matches(&format!("{} {} {}",row["command"],row["label"],row["usage"]))).collect())
+    if desktop {
+        COMMANDS
+            .iter()
+            .filter_map(|c| {
+                let command = format!("ui {}", c.name());
+                matches(&format!("{command} {}", c.label)).then(
+                    || json!({"command":command,"label":c.label,"confirmation":c.confirm_remote()}),
+                )
+            })
+            .collect()
+    } else {
+        HOST.iter()
+            .filter(|c| matches(&format!("{} {}", c.name, c.usage)))
+            .map(|c| json!({"command":c.name,"usage":c.usage}))
+            .collect()
+    }
 }
 
 // Unlike durable layout changes, interactive commands must never replay on
@@ -41,11 +61,11 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 pub fn run(db: &Connection, caller: Option<&str>, args: &[String]) -> Result<Value> {
     let args = agents::Args::parse(args)?;
     if args.flags.keys().any(|key| key != "agent") {
-        return Err("expected agent command [--agent ID] NAME".into());
+        return Err(UI_HELP.into());
     }
     let name = args.words.join(" ");
     let command =
-        Command::find(&name).ok_or("unknown desktop action; search with agent commands QUERY")?;
+        Command::find(&name).ok_or("unknown desktop action; search with ui commands QUERY")?;
     let target = args
         .get("agent")
         .or(caller)

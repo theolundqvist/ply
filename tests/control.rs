@@ -1637,19 +1637,32 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     let agent = host.root();
     let rows = host.call(&["commands", "pane"], None);
     let rows = rows.as_array().unwrap();
-    assert!(rows.iter().any(|r| r["command"] == "agent command balance"));
     assert!(rows.iter().any(|r| r["command"] == "agent join-pane"));
+    let actions = host.call(&["ui", "commands", "session-usage"], None);
+    assert_eq!(actions[0]["command"], "ui session-usage");
+    assert!(
+        host.call(&["commands", "session-usage"], None)
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    host.db().execute("INSERT INTO events(agent,kind,body,time,data) VALUES(?,'assistant','reply',1,?)",(&agent,json!({"usage":{"model":"astra","input":150,"output":12,"cached":100,"cache_write":0}}).to_string())).unwrap();
+    let usage = host.call(&["usage"], Some(&agent));
+    assert_eq!(usage[0]["input"], 150);
+    assert_eq!(usage, host.call(&["usage", &agent], None));
     let poll = || {
         host.request(&json!({"op":"desktop","opened":{},"commands":true}))["ok"]["command"].take()
     };
+    assert!(poll().is_null());
     for (name, expected, success) in [
+        ("session-usage", "Show(SessionUsage)", true),
         ("balance", "Balance", true),
         ("Split down", "Split(false)", false),
     ] {
         let child = host
             .cmd()
             .env("PLYWAKE_AGENT", &agent)
-            .args(["command", name])
+            .args(["ui", name])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

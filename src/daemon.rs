@@ -385,7 +385,15 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
         Some("dashboard-read") => desktop::dashboard::read(&q),
         Some("filter" | "filters") => crate::filters::run(&args),
         Some("project" | "projects") => crate::projects::run(c, &q, &args),
-        Some("command") => crate::commands::run(c, q["caller"].as_str(), &args),
+        Some("ui") => crate::commands::run(c, q["caller"].as_str(), &args),
+        Some("usage") => {
+            let target = match args.as_slice() {
+                [] => q["caller"].as_str().ok_or("usage: agent usage ID")?,
+                [id] => id,
+                _ => return Err("usage: agent usage [ID]".into()),
+            };
+            desktop::session_usage(c, &agents::resolve(c, target)?)
+        }
         Some("command-result") => crate::commands::finish(&q),
         Some("desktop") => {
             let mut snapshot = desktop::snapshot(c, &q, client)?;

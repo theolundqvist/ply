@@ -289,8 +289,8 @@ macro_rules! host {
 // Executed by the same CLI binary whether launched from a terminal or the palette.
 host! {
     "agent help" => "[layout]  Desktop tabs, panes and tmux-style splits",
-    "agent commands" => "[QUERY]  Search all desktop and CLI commands",
-    "agent command" => "[--agent ID] NAME  Run a desktop command on a connected desktop",
+    "agent commands" => "[QUERY]  Search host commands",
+    "agent usage" => "[ID]  Read session token counts and API-equivalent costs without opening a panel",
     "agent spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]",
     #[cfg(feature = "plugins")]
     "agent plugin" => "NAME [--right|--down] [--from ID]",
@@ -366,25 +366,9 @@ host! {
     "ply shell" => "JSON|-",
 }
 
-#[allow(dead_code)] // Only the CLI and registry checks need the combined view.
-pub enum Entry {
-    Desktop(&'static Command),
-    Host(&'static HostCommand),
-}
-
-/// `agent commands` lists both sets. The palette searches desktop actions and
-/// accepts host commands only when the full command name has been entered.
-#[allow(dead_code)]
-pub fn all() -> impl Iterator<Item = Entry> {
-    COMMANDS
-        .iter()
-        .map(Entry::Desktop)
-        .chain(HOST.iter().map(Entry::Host))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Action, Command, Entry, Page, all};
+    use super::{Action, COMMANDS, Command, HOST, Page};
 
     #[test]
     fn subagents_defaults_to_the_current_session() {
@@ -395,16 +379,14 @@ mod tests {
     #[test]
     fn commands_have_unique_invocations_and_every_action_round_trips() {
         let mut names = std::collections::BTreeSet::new();
-        for entry in all() {
-            let invocation = match entry {
-                Entry::Desktop(action) => {
-                    for key in [action.name().as_str(), action.id, action.label] {
-                        assert_eq!(Command::find(key).unwrap().id, action.id, "{key}");
-                    }
-                    format!("agent command {}", action.name())
-                }
-                Entry::Host(cmd) => cmd.name.into(),
-            };
+        for cmd in HOST {
+            assert!(names.insert(cmd.name.to_owned()), "{}", cmd.name);
+        }
+        for action in COMMANDS {
+            for key in [action.name().as_str(), action.id, action.label] {
+                assert_eq!(Command::find(key).unwrap().id, action.id, "{key}");
+            }
+            let invocation = format!("ui {}", action.name());
             assert!(names.insert(invocation.clone()), "{invocation}");
         }
         for name in [

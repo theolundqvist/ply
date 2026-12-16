@@ -171,9 +171,9 @@ Each row has `state` (`working`, `done`, `waiting_user`, `waiting_other` or `err
 
 Press **⌘K** to find any command, setting or project, or type `/` in an empty composer.
 
-⌘K and `agent commands [QUERY]` share the [command registry](shared/commands.rs). In ⌘K, type a CLI command such as `agent tree` or `agent logs ID --limit 5` and press Enter. CLI commands only appear when you type their full name, so searching `agent` shows desktop actions rather than CLI syntax. Output opens in a terminal tab. The command uses the originating pane’s directory and agent identity. Quotes group arguments; the palette doesn't interpret shell pipelines or substitutions.
+`agent commands [QUERY]` searches host commands. `agent usage [ID]` returns session token counts and API-equivalent costs as JSON without touching the desktop. In ⌘K, type a full host command such as `agent logs ID --limit 5` to run it in a terminal tab using the originating pane’s directory and agent identity.
 
-From the CLI, `agent command balance` runs the same **Balance panes** action as ⌘K. You can also use its label: `agent command "Balance panes"`. Commands target the caller’s open pane, or the focused pane outside an agent. Use `--agent ID` to target another open pane. Interactive actions open their regular picker; sensitive actions such as sending a draft, using the clipboard or quitting require desktop confirmation. Unlike queued placements, these actions require a connected desktop and never replay after reconnecting.
+`ui commands [QUERY]` lists desktop actions. `ui session-usage` opens the usage panel; `ui balance` rearranges panes. Actions target the caller’s open pane, or the focused pane outside an agent. Use `ui --agent ID NAME` to target another pane. Sensitive actions such as sending a draft, using the clipboard or quitting require desktop confirmation. These actions require a connected desktop and never replay after reconnecting.
 
 To look up a shortcut, press **⌘K** and type `cmd+u` or `cmd+shift+t`. Ply shows the assigned command, including any custom binding.
 

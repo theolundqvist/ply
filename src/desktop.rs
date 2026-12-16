@@ -10,6 +10,15 @@ mod usage;
 
 pub(crate) use usage::estimate_call;
 
+pub(super) fn session_usage(db: &Connection, id: &str) -> Result<Value> {
+    let tx = db.unchecked_transaction()?;
+    let model: String = tx.query_row("SELECT model FROM agents WHERE id=?", [id], |row| {
+        row.get(0)
+    })?;
+    let rows = usage::Usage::default().rows(&tx, &[json!({"id":id,"model":model})], true)?;
+    Ok(rows.expect("a forced usage refresh always returns rows"))
+}
+
 fn inline_small_media(item: &mut Value, budget: &mut usize) {
     if *budget == 0 || item["mime"] != "image/svg+xml" || item["data"].is_string() {
         return;

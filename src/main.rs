@@ -73,7 +73,7 @@ fn init_home() -> Result<()> {
         .create(&bin)?;
     let exe = env::current_exe()?;
     for name in [
-        "ply", "plywake", "agent", "context", "job", "display", "inspect", "mcp",
+        "ply", "plywake", "agent", "ui", "context", "job", "display", "inspect", "mcp",
     ] {
         let link = bin.join(name);
         if fs::read_link(&link).ok().as_ref() != Some(&exe) {
@@ -401,7 +401,7 @@ fn run() -> Result<Value> {
     let mut a = env::args();
     let exe = a.next().unwrap();
     let mut args: Vec<_> = a.collect();
-    if let Some(name @ ("agent" | "job" | "context" | "mcp" | "display" | "inspect")) =
+    if let Some(name @ ("agent" | "ui" | "job" | "context" | "mcp" | "display" | "inspect")) =
         exe.rsplit('/').next()
     {
         args.insert(0, name.into());
@@ -428,6 +428,7 @@ fn run() -> Result<Value> {
                 "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
                 | "split-window" | "new-window" | "join-pane" | "break-pane",
             ) => Ok(panes::help().into()),
+            Some("ui") => Ok(commands::UI_HELP.into()),
             Some("display") => Ok(DISPLAY_HELP.into()),
             Some("inspect") => Ok(INSPECT_HELP.into()),
             Some("filter" | "filters") => Ok(filters::HELP.into()),
@@ -450,7 +451,16 @@ fn run() -> Result<Value> {
         {
             Ok(filters::HELP.into())
         }
-        "commands" => Ok(commands::list(rest)),
+        "commands" => Ok(commands::list(rest, false)),
+        "ui" if rest.is_empty()
+            || matches!(
+                rest.first().map(String::as_str),
+                Some("help" | "--help" | "-h")
+            ) =>
+        {
+            Ok(commands::UI_HELP.into())
+        }
+        "ui" if rest[0] == "commands" => Ok(commands::list(&rest[1..], true)),
         "init" => {
             init()?;
             Ok(json!({"home":home(),"bin":home().join("bin")}))
