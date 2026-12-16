@@ -1207,7 +1207,7 @@ impl Block {
                     let mut collect = |rich: &Rich| {
                         if let Some(links) = &rich.links {
                             for (_, url) in links.iter() {
-                                if url.starts_with("prcockpit://pr/") && !prs.contains(url) {
+                                if url.starts_with("prcockpit://") && !prs.contains(url) {
                                     prs.push(url.clone());
                                 }
                             }

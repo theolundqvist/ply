@@ -10,6 +10,7 @@ fn parts(url: &str) -> Option<(&str, &str, &str, &str)> {
         .or_else(|| url.strip_prefix("pr://"));
     let path = native
         .or_else(|| url.strip_prefix("https://github.com/"))
+        .or_else(|| url.strip_prefix("prcockpit://github.com/"))
         .or_else(|| url.strip_prefix("http://github.com/"))?;
     let (owner, rest) = path.split_once('/')?;
     let (repo, rest) = rest.split_once('/')?;
@@ -40,6 +41,10 @@ fn parts(url: &str) -> Option<(&str, &str, &str, &str)> {
 }
 pub fn normalize(url: &str) -> Option<String> {
     let (o, r, n, tail) = parts(url)?;
+    // Cockpit parses GitHub subpages and fragments only on its GitHub URL route.
+    if !tail.is_empty() && !tail.starts_with("?comment=") {
+        return Some(format!("prcockpit://github.com/{o}/{r}/pull/{n}{tail}"));
+    }
     Some(format!("prcockpit://pr/{o}/{r}/{n}{tail}"))
 }
 fn load(keys: Vec<String>) -> Value {
@@ -151,7 +156,9 @@ impl Preview {
         for b in &self.panes[&self.tabs[self.current].focus].blocks {
             for url in b.pr_links() {
                 if let Some((o, r, n, _)) = parts(url) {
-                    links.insert(format!("{o}/{r}#{n}"), url.clone());
+                    links
+                        .entry(format!("{o}/{r}#{n}"))
+                        .or_insert_with(|| format!("prcockpit://pr/{o}/{r}/{n}"));
                 }
             }
         }
