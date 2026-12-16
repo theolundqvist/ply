@@ -793,8 +793,8 @@ impl Tool {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    // A notice previews a message, not a command.
-                    .when(!notice, |d| d.font_family(MONO))
+                    // One truncated line: match the chat text, whose size the
+                    // wider monospace face would visibly exceed.
                     .text_color(rgb(DIM))
                     .when(self.detail.is_none() || notice, |d| {
                         d.child(self.preview.clone())
