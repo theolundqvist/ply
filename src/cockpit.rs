@@ -261,17 +261,20 @@ fn port() -> Result<u16> {
 }
 
 // Use the existing mention/listen index, including sessions without a live pane.
-pub(crate) fn session_prs(c: &Connection) -> Result<Value> {
+// Prefer the focused session when a PR is shared, even if a different session
+// was active more recently. Older clients omit the focus and get recency order.
+pub(crate) fn session_prs(c: &Connection, focused: Option<&str>) -> Result<Value> {
     let mut stmt = c.prepare_cached(
         "WITH mentions AS (
             SELECT l.key, a.id, substr(a.title,1,120) title, a.updated,
-                   row_number() OVER (PARTITION BY l.key COLLATE NOCASE ORDER BY a.updated DESC,a.id) rank
+                   row_number() OVER (PARTITION BY l.key COLLATE NOCASE
+                                      ORDER BY a.id=?1 DESC,a.updated DESC,a.id) rank
             FROM cockpit_listeners l JOIN agents a ON a.id=l.agent
             WHERE a.state NOT IN ('killing','killed')
               AND NOT EXISTS(SELECT 1 FROM import_archives WHERE agent=a.id)
-        ) SELECT key,id,title FROM mentions WHERE rank=1 ORDER BY updated DESC,key LIMIT 500",
+        ) SELECT key,id,title FROM mentions WHERE rank=1 ORDER BY id=?1 DESC,updated DESC,key LIMIT 500",
     )?;
-    let entries = stmt.query_map([], |r| {
+    let entries = stmt.query_map([focused], |r| {
         Ok(json!({"key": r.get::<_, String>(0)?, "agent": r.get::<_, String>(1)?, "title": r.get::<_, String>(2)?}))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Value::Array(entries))
@@ -605,7 +608,11 @@ fn session_prs_include_unopened_sessions_once_and_skip_killed_agents() {
     c.execute("UPDATE agents SET state='killed' WHERE id='gone'", [])
         .unwrap();
     assert_eq!(
-        session_prs(&c).unwrap(),
+        session_prs(&c, None).unwrap(),
         json!([{"key":"Demo/app#42","title":"new","agent":"new"}])
+    );
+    assert_eq!(
+        session_prs(&c, Some("old")).unwrap(),
+        json!([{"key":"demo/app#42","title":"old","agent":"old"}])
     );
 }

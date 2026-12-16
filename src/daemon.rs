@@ -482,7 +482,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
             Ok(snapshot)
         }
         Some("transcript") => desktop::transcript(c, &q),
-        Some("session-prs") => crate::cockpit::session_prs(c),
+        Some("session-prs") => crate::cockpit::session_prs(c, q["focused"].as_str()),
         Some("pull-requests") => crate::cockpit::inbox(),
         Some("pull-request") => crate::cockpit::pull_request(&q),
         Some("pull-request-media") => crate::cockpit::media::chunk(&q),

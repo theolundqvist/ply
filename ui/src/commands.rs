@@ -113,6 +113,8 @@ pub struct Preferences {
     #[serde(default)]
     pub emphasize_final_answers: bool,
     #[serde(default)]
+    pub pr_all_sessions: bool,
+    #[serde(default)]
     pub colours: colours::Colours,
     #[serde(default)]
     zoom_steps: i8,
@@ -219,6 +221,7 @@ impl Default for Preferences {
             collapse_updates: false,
             chat_visibility: BTreeMap::new(),
             emphasize_final_answers: false,
+            pr_all_sessions: false,
             colours: Default::default(),
             zoom_steps: 0,
             reopen: true,

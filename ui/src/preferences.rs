@@ -220,6 +220,26 @@ mod tests {
     use super::{Preferences, Sync, fs, json, legacy};
 
     #[test]
+    fn pr_scope_defaults_to_this_session_and_syncs_independently() {
+        let mut stored = json!(Preferences::default());
+        stored.as_object_mut().unwrap().remove("pr_all_sessions");
+        let mut prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert!(!prefs.pr_all_sessions);
+        let mut sync = Sync::new(&prefs);
+        sync.ready = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        prefs.pr_all_sessions = true;
+        sync.save(&prefs, &tx).unwrap();
+        let changes = rx.try_recv().unwrap().1["changes"].take();
+        assert_eq!(changes, json!({"pr_all_sessions": true}));
+        super::wire::apply(&mut stored, &changes).unwrap();
+        let restored: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert!(restored.pr_all_sessions);
+        stored["pr_all_sessions"] = json!("all");
+        assert!(super::wire::validate(&stored).is_err());
+    }
+
+    #[test]
     fn chat_visibility_is_pinned_until_removed_and_syncs_independently() {
         use super::ToolView;
         let mut prefs = Preferences::default();

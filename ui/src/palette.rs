@@ -16,6 +16,11 @@ mod sessions;
 mod typography;
 pub(crate) use sessions::{SessionGroups, session_request};
 
+const PR_MODIFIER: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl+"
+};
 const PR_FILTERS: [&str; 6] = ["All", "Open", "Ready", "Merging", "Merged", "Closed"];
 const GRID_COLS: usize = 6;
 const INITIAL_GRID_ROWS: usize = 4;
@@ -390,12 +395,13 @@ impl Preview {
             self.load_mcp(cx);
         }
         if page == Pulls {
+            let focused = self.panes[&self.tabs[self.current].focus].agent.clone();
             let pulls = self.pr_links(&Value::Null);
             let menu = self.panel.as_mut().unwrap();
             menu.pulls = pulls;
             let target = menu.input.entity_id();
             menu.search = Some(cx.spawn(async move |view, cx| {
-                let saved = remote::metadata(json!({"op":"session-prs"}))
+                let saved = remote::metadata(json!({"op":"session-prs", "focused": focused}))
                     .await
                     .unwrap_or_default();
                 let _ = view.update(cx, |v, cx| {
@@ -977,7 +983,11 @@ impl Preview {
                 }
             }
             Pulls => {
-                for pull in &menu.pulls {
+                for pull in menu
+                    .pulls
+                    .iter()
+                    .filter(|p| pref.pr_all_sessions || p.current)
+                {
                     let key = &pull.key;
                     let state = &self.pr_states[key];
                     let title = state["title"].as_str().unwrap_or(key);
@@ -1313,6 +1323,63 @@ impl Preview {
         }
         self.refocus(w, cx);
     }
+    fn set_pr_scope(&mut self, all: bool, cx: &mut Context<Self>) {
+        if all == self.settings.pr_all_sessions {
+            return;
+        }
+        self.settings.pr_all_sessions = all;
+        if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
+            self.error = Some(e.to_string().into());
+        }
+        if let Some(menu) = &self.panel {
+            self.filter_prs(menu.pr_filter, cx);
+        }
+    }
+
+    fn pr_scope(&self, cx: &mut Context<Self>) -> Div {
+        let options = ["This session", "All sessions"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let all = i == 1;
+                let selected = all == self.settings.pr_all_sessions;
+                div()
+                    .id(("pr-scope", i))
+                    .px(unit(9.))
+                    .rounded(unit(4.))
+                    .cursor_pointer()
+                    .text_color(rgb(if selected { ACCENT } else { FG }))
+                    .when(selected, |d| d.bg(rgb(0x383838)))
+                    .when(!selected, |d| d.hover(|d| d.bg(rgb(RULE))))
+                    .child(label)
+                    .on_click(cx.listener(move |v, _, _, cx| v.set_pr_scope(all, cx)))
+            });
+        div()
+            .flex()
+            .items_center()
+            .gap(unit(8.))
+            .px(unit(12.))
+            .py(unit(8.))
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .text_size(unit(13.))
+            .child(
+                div()
+                    .flex()
+                    .gap(unit(2.))
+                    .p(unit(2.))
+                    .rounded(unit(6.))
+                    .bg(rgb(0x191919))
+                    .children(options),
+            )
+            .child(
+                div()
+                    .text_size(unit(11.))
+                    .text_color(rgb(DIM))
+                    .child(format!("{PR_MODIFIER}S")),
+            )
+    }
+
     fn filter_prs(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(menu) = &mut self.panel {
             menu.pr_filter = index;
@@ -1450,6 +1517,10 @@ impl Preview {
         }
         if menu.page == ProjectIcon && cmd && key == "v" {
             return self.paste_logo(cx);
+        }
+        if menu.page == Pulls && cmd && key == "s" {
+            self.set_pr_scope(!self.settings.pr_all_sessions, cx);
+            return true;
         }
         if menu.page == Pulls
             && cmd
@@ -1610,7 +1681,7 @@ impl Preview {
         let small = matches!(page, Effort | DefaultEffort);
         let height = f32::from(w.viewport_size().height);
         let max_h = (height * 0.8
-            - (if page == Pulls { 110. } else { 64. }) * self.settings.scale())
+            - (if page == Pulls { 152. } else { 64. }) * self.settings.scale())
         .max(96.);
         let mut list = div()
             .id("results")
@@ -1635,9 +1706,13 @@ impl Preview {
                             "Use an absolute path on the session host".to_owned()
                         } else if matches!(page, ProjectName | ProjectRename) {
                             "Enter a project name".into()
+                        } else if page == Pulls && menu.pr_filter != 0 {
+                            "No matches".into()
                         } else if menu.input.read(cx).value().is_empty() {
                             if page == Mcp {
                                 "No MCP servers".into()
+                            } else if page == Pulls && !self.settings.pr_all_sessions {
+                                "No pull requests in this session".into()
                             } else if page == Subagents {
                                 "None".into()
                             } else {
@@ -1998,13 +2073,9 @@ impl Preview {
         } else {
             div()
                 .child(header)
+                .when(page == Pulls, |d| d.child(self.pr_scope(cx)))
                 .child(list)
                 .when(page == Pulls, |d| {
-                    let modifier = if cfg!(target_os = "macos") {
-                        "⌘"
-                    } else {
-                        "Ctrl+"
-                    };
                     d.child(
                         div()
                             .flex()
@@ -2031,7 +2102,7 @@ impl Preview {
                                         div()
                                             .text_color(rgb(DIM))
                                             .text_size(unit(11.))
-                                            .child(format!("{modifier}{i}")),
+                                            .child(format!("{PR_MODIFIER}{i}")),
                                     )
                                     .child(*label)
                                     .on_click(cx.listener(move |v, _, _, cx| v.filter_prs(i, cx)))

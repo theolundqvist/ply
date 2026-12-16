@@ -97,7 +97,7 @@ Link to a resource from a chat with `[Open report](ply://plugin/reports/weekly-7
 
 With `scape-staging` configured in MCP, `[Review draft](ply://plugin/scape-draft/DRAFT_ID)` reads the existing Scape draft and its delivery status on demand. **Refresh** checks again. The viewer cannot create, edit or send mail.
 
-On desktop, open `/prs` or click **PRs** in the status bar to see pull requests across sessions. The current chat comes first. Search by session title, PR title or `owner/repo#number`. Alongside links from open chats, the picker includes up to 500 PRs tracked by the daemon from recent sessions, even after you close their tabs. Update the daemon as well as the desktop for closed tabs.
+On desktop, open `/prs` or click **PRs** in the status bar. The picker starts on **This session**. Pick **All sessions** to see other chats too, with the current chat first. Press **⌘S** (**Ctrl+S** on Linux) to switch without losing your search or status filter. Ply remembers the last scope you chose. Search by session title, PR title or `owner/repo#number`. Alongside links from open chats, the picker includes up to 500 PRs tracked by the daemon from recent sessions, even after you close their tabs. Update the daemon as well as the desktop for closed tabs.
 
 [Install PR Cockpit](plugins/README.md) on your Ply host to enable **Tabs → PR Cockpit** on iPhone and `ply plugin pr-cockpit` on desktop. It reads the local Cockpit inbox. Opening a PR is read-only; only a separate confirmation changes safe-merge approval.
 

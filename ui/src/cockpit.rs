@@ -154,12 +154,12 @@ pub(super) struct Pull {
     pub key: String,
     pub url: String,
     pub session: String,
-    current: bool,
+    pub current: bool,
 }
 
 #[derive(Default)]
 struct List {
-    seen: std::collections::HashSet<String>,
+    seen: std::collections::HashMap<String, usize>,
     pulls: Vec<Pull>,
 }
 impl List {
@@ -168,7 +168,18 @@ impl List {
             return;
         };
         let key = format!("{o}/{r}#{n}");
-        if self.seen.insert(key.to_ascii_lowercase()) {
+        let index = *self
+            .seen
+            .entry(key.to_ascii_lowercase())
+            .or_insert(self.pulls.len());
+        if let Some(pull) = self.pulls.get_mut(index) {
+            // Another pane can have a visible link to a PR whose mention in
+            // this session only appears in the daemon's saved history.
+            if current && !pull.current {
+                pull.current = true;
+                session.clone_into(&mut pull.session);
+            }
+        } else {
             self.pulls.push(Pull {
                 key,
                 url: format!("prcockpit://pr/{o}/{r}/{n}"),
@@ -190,7 +201,10 @@ impl List {
                 );
             }
         }
+    }
+    fn finish(mut self) -> Vec<Pull> {
         self.pulls.sort_by_key(|p| !p.current);
+        self.pulls
     }
 }
 impl Preview {
@@ -210,7 +224,7 @@ impl Preview {
             }
         }
         list.saved(saved, &self.panes[&focus].agent);
-        list.pulls
+        list.finish()
     }
     pub fn refresh_prs(&mut self, cx: &mut Context<Self>) {
         let started = std::time::Instant::now();
@@ -259,6 +273,7 @@ fn session_prs_prioritize_current_and_collapse_comment_links() {
     let mut list = List::default();
     list.add("https://github.com/org/app/pull/1#discussion", "Here", true);
     list.add("pr://org/app/2", "Other", false);
+    list.add("pr://org/app/3", "Other", false);
     list.saved(
         &json!([
             {"key":"Org/App#1","agent":"other","title":"Other"},
@@ -268,13 +283,17 @@ fn session_prs_prioritize_current_and_collapse_comment_links() {
         ]),
         "current",
     );
+    let pulls = list.finish();
     assert_eq!(
-        list.pulls
-            .iter()
-            .map(|p| p.key.as_str())
-            .collect::<Vec<_>>(),
+        pulls.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(),
         ["org/app#1", "org/app#3", "org/app#2", "org/app#4"]
     );
-    assert_eq!(list.pulls[0].url, "prcockpit://pr/org/app/1");
-    assert_eq!(list.pulls[0].session, "Here");
+    assert_eq!(pulls[0].url, "prcockpit://pr/org/app/1");
+    assert_eq!(pulls[0].session, "Here");
+    let current: Vec<_> = pulls
+        .iter()
+        .filter(|p| p.current)
+        .map(|p| (p.key.as_str(), p.session.as_str()))
+        .collect();
+    assert_eq!(current, [("org/app#1", "Here"), ("org/app#3", "Here")]);
 }

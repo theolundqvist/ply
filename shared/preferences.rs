@@ -63,6 +63,7 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
         || data
             .get("emphasize_final_answers")
             .is_some_and(|v| !v.is_boolean())
+        || data.get("pr_all_sessions").is_some_and(|v| !v.is_boolean())
         || data
             .get("automatic_notifications")
             .is_some_and(|v| !v.is_boolean())
