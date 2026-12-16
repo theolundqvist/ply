@@ -71,6 +71,7 @@ pub struct Palette {
     pr_filter: usize,
     breakdown: bool,
     analytics: Option<analytics::State>,
+    pub(crate) phone: Option<phone::Pairing>,
     capture: Option<Capture>,
 }
 struct Capture {
@@ -205,6 +206,7 @@ impl Preview {
                 .to_owned()
                 .into(),
             Font => self.settings.font.to_string().into(),
+            StatusBarScale => self.settings.status_bar_scale.to_string().into(),
             PreferredContext => format!("{}000", self.preferred_context).into(),
             HardContext => format!("{}000", self.hard_context).into(),
             Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
@@ -296,6 +298,7 @@ impl Preview {
             pr_filter: 0,
             breakdown: false,
             analytics: None,
+            phone: None,
             capture: None,
         });
         if matches!(page, Model | DefaultModel) {
@@ -320,6 +323,9 @@ impl Preview {
         }
         if page == Import {
             self.show_import(cx);
+        }
+        if page == ConnectPhone {
+            self.begin_pairing(cx);
         }
         if page == Analytics {
             self.load_analytics(cx);
@@ -497,6 +503,11 @@ impl Preview {
                 ));
             }
             StatusBar => {
+                out.push(Entry::new(
+                    StatusBarScale.title(),
+                    format!("{}%", pref.status_bar_scale),
+                    Pick::Run(Action::Show(StatusBarScale)),
+                ));
                 for (field, name) in extensions::Field::ALL {
                     out.push(Entry::new(
                         name,
@@ -511,8 +522,8 @@ impl Preview {
                     return out;
                 }
             }
-            Grid | Model | DefaultModel | Font | LineSpacing | PreferredContext | HardContext
-            | Colour(_) => {}
+            Grid | Model | DefaultModel | Font | StatusBarScale | LineSpacing
+            | PreferredContext | HardContext | Colour(_) => {}
             Colours => {
                 for (i, &name) in colours::NAMES.iter().enumerate() {
                     out.push(Entry::new(
@@ -536,7 +547,11 @@ impl Preview {
                 ] {
                     out.push(Entry::new(
                         label,
-                        if level == p.tool_view { "Selected" } else { "" },
+                        if level == self.settings.tool_view {
+                            "Selected"
+                        } else {
+                            ""
+                        },
                         Pick::Visibility(level),
                     ));
                 }
@@ -780,7 +795,7 @@ impl Preview {
             Accounts | AddAccount | EditAccount => {
                 accounts::entries(&self.quota.data, &mut out, page, &menu.account, input)
             }
-            Usage | Import | Analytics => {}
+            Usage | Import | Analytics | ConnectPhone => {}
             SessionUsage => {
                 if !p.agent.is_empty() {
                     out.push(Entry::new(
@@ -882,11 +897,11 @@ impl Preview {
                 self.panel = Some(menu);
                 save = true;
             }
-            Pick::Visibility(level) => self
-                .panes
-                .get_mut(&id)
-                .unwrap()
-                .set_tool_view(level, id, cx),
+            Pick::Visibility(level) => {
+                self.settings.tool_view = level;
+                self.apply_tool_view(cx);
+                save = true;
+            }
             Pick::Project(action) => save = self.pick_project(menu, action, cx),
             Pick::Breakdown => {
                 let mut menu = menu;
@@ -1285,6 +1300,10 @@ impl Preview {
         if page == Usage {
             return self.overlay(self.quota_panel(w, cx), cx).items_center();
         }
+        if page == ConnectPhone {
+            let card = self.phone_panel(menu, w, cx);
+            return self.overlay(card, cx).items_center();
+        }
         if page == Analytics {
             let card = self.analytics_panel(menu, w, cx);
             return self.overlay(card, cx).items_center();
@@ -1399,7 +1418,9 @@ impl Preview {
                         .bg(rgb(self.settings.colours.0[*slot])),
                 );
             }
-            if let Pick::CompleteFilter(_, _, Some(dot)) = &e.pick {
+            if self.jev_status
+                && let Pick::CompleteFilter(_, _, Some(dot)) = &e.pick
+            {
                 line = line.child(dot.dot(("filter-status", i)));
             }
             let hint = div()

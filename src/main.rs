@@ -6,6 +6,8 @@ mod costs;
 mod daemon;
 mod desktop;
 mod filters;
+#[path = "../shared/telemetry.rs"]
+mod telemetry;
 use ply::{Result, hub, id};
 mod import;
 mod jobs;
@@ -476,6 +478,7 @@ fn run() -> Result<Value> {
                 env::set_var("PATH", path);
                 env::set_var("PLY_HOME", fs::canonicalize(home())?);
             }
+            let _guard = telemetry::init("server", option_env!("PLY_REVISION").map(str::to_owned));
             daemon::serve()?;
             Ok(Value::Null)
         }

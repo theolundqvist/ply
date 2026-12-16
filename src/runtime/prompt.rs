@@ -63,6 +63,7 @@ fn discover(root: &Path, skills: &mut BTreeMap<String, PathBuf>) -> Result<()> {
 
 pub(super) fn system(
     agent: &str,
+    parent: Option<&str>,
     cwd: &Path,
     title_auto: bool,
     model: &str,
@@ -72,6 +73,12 @@ pub(super) fn system(
         "Ply agent {agent} · {model} · {}\n{COMMANDS}",
         cwd.display()
     );
+    if let Some(parent) = parent {
+        writeln!(
+            text,
+            "You’re a subagent. Communicate with your parent via IPC (`agent send {parent} -- 'message'`) instead of user-facing chat."
+        )?;
+    }
     if let Some(window) = meter.window {
         writeln!(text, "Route input limit: {window} tokens.")?;
     }

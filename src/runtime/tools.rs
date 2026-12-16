@@ -137,8 +137,8 @@ impl<'s, 'env> Tools<'s, 'env> {
                 }
             };
             if i + 1 == count {
-                result["meter"] = history.meter.report(&history.model);
-                if result["meter"]["last"]["input"]
+                result["meter"] = history.meter.brief();
+                if result["meter"]["input"]
                     .as_u64()
                     .is_some_and(|n| n >= history.meter.hard)
                     && let Some(instruction) = result["meter"]

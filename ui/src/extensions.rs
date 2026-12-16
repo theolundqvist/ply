@@ -262,6 +262,7 @@ impl Preview {
         let indicator = self.extensions.styled(indicator);
         // Visibility overrides never rewrite the custom layout or affect Sessions.
         let pane = row.is_none();
+        let scale = if pane { self.bar_scale(cx) } else { 1. };
         let state = !pane || self.shown(Field::State);
         let subagents = !pane || self.shown(Field::Subagents);
         let parent = if pane && subagents {
@@ -275,7 +276,11 @@ impl Preview {
             }
             let mut ink = if row.is_some() { 0xbebebe } else { DIM };
             let text = match item {
-                Item::StateDot => return Some(indicator.dot((dot, index)).into_any_element()),
+                Item::StateDot => {
+                    return self
+                        .jev_status
+                        .then(|| indicator.dot((dot, index)).into_any_element());
+                }
                 Item::Subagents => return self.subagents(agent, (children, index), cx),
                 Item::StateHint => indicator.hint().to_owned(),
                 Item::ModelEffort => {
@@ -314,7 +319,7 @@ impl Preview {
                 div()
                     .font_family(chat::MONO)
                     .whitespace_nowrap()
-                    .text_size(unit(13.))
+                    .text_size(unit(13. * scale))
                     .text_color(rgb(ink))
                     .max_w(relative(0.55))
                     .truncate()

@@ -137,6 +137,8 @@ Spaces mean **OR**. **AND** binds more tightly. Use parentheses to group terms a
 
 The tab dot and `status:` use the highest-priority pane, including panes hidden by zoom: `waiting_user` → `errored` → `working` → `unread` (green) → `waiting_other` → `idle`. `status:done` matches unread or idle. Toggle tab and pane dots in **Settings → Status bar → State**. Hiding dots doesn't affect matching.
 
+**Settings → Status bar → Pane status bar scale** changes the height and font of pane headers together, independently of tab and chat text size.
+
 The strip, numbered shortcuts, next/previous tab and tab pickers follow live matches. Filtering never closes a tab. If there are no matches or your current tab stops matching while you're reading, it stays open outside the results.
 
 From the host, with a desktop connected:
@@ -242,7 +244,7 @@ Use `/import` to bring over conversations from Paseo, OMP, Claude Code, Codex an
 
 Ply archives the original Paseo agents after saving their history. Only main agents get panes. Running subagents continue; inactive ones stay closed with their history intact. Scheduled messages and other fixed routes are not redirected automatically.
 
-`/collapse` sets how much each pane shows: full tool calls, inputs only, one line per call, or grouped calls. Level 5 also folds agent messages, job wakes and silent acknowledgements into an expandable count. Progress updates, replies, errors and your messages stay visible, even when the agent calls a tool in the same response. Each pane remembers its level across restarts. Sending a message resets temporary expansions.
+`/collapse` sets tool visibility across all current and future panes: full tool calls, inputs only, one line per call, or grouped calls. Level 5 also folds agent messages, job wakes and silent acknowledgements into an expandable count. Progress updates, replies, errors and your messages stay visible. Sending a message resets temporary expansions.
 
 Use `/effort` or click the model label while a chat is running to change reasoning effort. The next model request uses the new setting without interrupting the current request. For Antigravity, that means the next turn.
 
@@ -250,7 +252,7 @@ On the host, `ply import paseo --agent ID` copies one unarchived session by its 
 
 `/usage` shows how much you have left across accounts and when each limit resets.
 
-`/analytics` plots the current session’s context and per-request tokens or cost on the same timeline. The total input comes from usage records; the split by role is estimated. Hover a drop for the edits, the whole turn’s cost and the next request’s cost. Use ←/→ to step through compactions and Tab to switch units. `agent analytics [ID]` returns the data without opening the desktop.
+`/analytics` plots measured input with an estimated split by role. Drag across either graph to zoom both, press **3** for the last three hours or **0** to reset. Use ←/→ to step through compactions and Tab to switch between tokens and cost. `agent analytics [ID]` returns the data without opening the desktop.
 
 `/import` shows daily or cumulative API-equivalent spend across local histories before you import anything. It counts overlapping records once and flags missing prices and unreadable files.
 
@@ -266,7 +268,7 @@ The session host runs Linux. Install current stable Rust, Git, Bash, curl, pkg-c
 
 ```sh
 sudo apt install build-essential git curl pkg-config sqlite3 libsqlite3-dev libcurl4-openssl-dev libssl-dev
-git clone https://github.com/theolundqvist/plywake.git ply
+git clone https://github.com/theolundqvist/ply.git
 cd ply
 ./deploy/install-linux.sh
 ```
@@ -283,14 +285,15 @@ If an import holds SQLite’s write lock, running turns wait to save their resul
 
 For a local Linux desktop, run `cargo run --locked --manifest-path ui/Cargo.toml` in another shell with `ply` on `PATH`.
 
-On macOS, install the Xcode command line tools and rustup. In a clone of this repo, replace `my-linux-host` with your own SSH alias or `user@host`. The installer checks passwordless SSH before saving the host.
+On macOS, use a trusted SSH alias or `user@host`. With rustup on the Mac and Rust on the Linux host, this installs a missing server over SSH, checks the connection, builds the Mac app and enables updates. On Debian and Ubuntu the host installer uses apt for missing system packages (root or passwordless sudo required).
 
 ```sh
-rustup toolchain install 1.100.1 --profile minimal
 ./deploy/install-updates.sh --host my-linux-host
 ```
 
 This installs Ply at `~/Applications/Ply.app` and builds updates from `main`. Choose **Restart Ply** from ⌘K to switch to the latest build.
+
+To pair an iPhone, open `/connect-phone` and scan the QR code in Ply on the same Wi-Fi. Compare the codes before approving on your Mac. If your server uses Twingate, sign in on the phone first. The phone keeps its own key and can run agents on the host.
 
 **⌘K → Update daemon** builds `main` on the host while you work. If the binary is unchanged, it skips the restart. Otherwise it waits for imports to finish, queues new turns and gives active turns up to 90 seconds to finish or pause between tool batches. If the updater disconnects while waiting, the pause expires after 10 seconds. The first update from an older daemon can only wait for a quiet moment.
 

@@ -13,12 +13,8 @@ use std::{
 // The gateway owns provider auth and wire translation. curl expands only the gateway
 // bearer from its file: neither the request JSON nor the process arguments contain it.
 fn gateway(path: &str, accept: &str) -> Result<Command> {
-    let url = env::var("PLY_GATEWAY_URL")
-        .or_else(|_| env::var("PLYWAKE_GATEWAY_URL"))
-        .unwrap_or_else(|_| "http://127.0.0.1:4000".into());
-    let token = if let Some(path) =
-        env::var_os("PLY_GATEWAY_TOKEN_FILE").or_else(|| env::var_os("PLYWAKE_GATEWAY_TOKEN_FILE"))
-    {
+    let url = env::var("PLY_GATEWAY_URL").unwrap_or_else(|_| "http://127.0.0.1:4000".into());
+    let token = if let Some(path) = env::var_os("PLY_GATEWAY_TOKEN_FILE") {
         (!path.is_empty()).then(|| PathBuf::from(path))
     } else {
         let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);

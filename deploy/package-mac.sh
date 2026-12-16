@@ -36,6 +36,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$(date +%s)</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>Pair with your phone when you choose Connect phone.</string>
 <key>LSMultipleInstancesProhibited</key><true/>
 </dict></plist>
 PLIST

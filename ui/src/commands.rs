@@ -25,6 +25,7 @@ impl Page {
             Model => "Session model",
             Effort => "Reasoning effort",
             StatusBar => "Status bar",
+            StatusBarScale => "Pane status bar scale",
             Settings => "Settings",
             DefaultModel => "Default model",
             DefaultEffort => "Default effort",
@@ -52,6 +53,7 @@ impl Page {
             Import => "Import",
             SessionUsage => "Session usage",
             Analytics => "Session analytics",
+            ConnectPhone => "Connect phone",
             Accounts => "Accounts",
             AddAccount => "Add account",
             EditAccount => "Account name",
@@ -94,6 +96,10 @@ pub struct Preferences {
     pub font: u16,
     #[serde(default = "default_spacing")]
     pub spacing: u16,
+    #[serde(default = "default_bar_scale")]
+    pub status_bar_scale: u16,
+    #[serde(default)]
+    pub(super) tool_view: ToolView,
     #[serde(default)]
     pub colours: colours::Colours,
     #[serde(default)]
@@ -127,6 +133,9 @@ fn read_favorites<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SharedSt
     }
     Ok(favorites)
 }
+fn default_bar_scale() -> u16 {
+    100
+}
 fn default_spacing() -> u16 {
     165
 }
@@ -142,9 +151,7 @@ impl Preferences {
     }
     pub(super) fn path() -> PathBuf {
         PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-            .join(if crate::workspace::legacy_bundle() {
-                "Library/Application Support/Plywake"
-            } else if cfg!(target_os = "macos") {
+            .join(if cfg!(target_os = "macos") {
                 "Library/Application Support/Ply"
             } else {
                 ".config/ply"
@@ -165,6 +172,8 @@ impl Default for Preferences {
             filters: Default::default(),
             font: 18,
             spacing: default_spacing(),
+            status_bar_scale: default_bar_scale(),
+            tool_view: ToolView::default(),
             colours: Default::default(),
             zoom_steps: 0,
             reopen: true,

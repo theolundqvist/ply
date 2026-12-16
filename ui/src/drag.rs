@@ -224,7 +224,8 @@ impl Preview {
             return;
         };
         let mut tree = self.tabs[self.current].tree.clone();
-        let title_height = ROW * self.settings.scale();
+        let title_height =
+            ROW * self.settings.scale() * f32::from(self.settings.status_bar_scale) / 100.;
         if p[1] < r.min[1] + title_height {
             tree.swap(src, target);
             drag.preview = Some((tree, r));

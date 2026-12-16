@@ -148,6 +148,14 @@ impl Sync {
 }
 
 impl Preview {
+    pub(super) fn apply_tool_view(&mut self, cx: &mut Context<Self>) {
+        for (&id, pane) in &mut self.panes {
+            if pane.is_chat() && pane.tool_view != self.settings.tool_view {
+                pane.set_tool_view(self.settings.tool_view, id, cx);
+            }
+        }
+    }
+
     pub(super) fn load_preferences(&mut self, info: &mut Value) -> io::Result<()> {
         let data = info["preferences"].take();
         if self.preferences.sent.is_some() {

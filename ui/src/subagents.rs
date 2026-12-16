@@ -79,7 +79,7 @@ impl Preview {
         let group = &self.children.groups[agent];
         let count = group["count"].as_u64().filter(|n| *n > 0)?;
         let options = &self.extensions.subagents;
-        let working = if options.show_working {
+        let working = if self.jev_status && options.show_working {
             Indicator::working_child(group, &self.indicators)
                 .map(|state| self.extensions.styled(state))
         } else {

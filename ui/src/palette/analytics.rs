@@ -1,5 +1,5 @@
 use super::*;
-use charts::{Chart, Sample, amount, small};
+use charts::{Brush, Chart, Sample, amount, small};
 use quota::{GOLD, bold, card, row, rule, space, stamp};
 use std::{cell::Cell, rc::Rc};
 
@@ -27,10 +27,104 @@ pub(super) struct Timeline {
     context: Chart,
     usage: [Chart; 2],
     dollars: bool,
-    episodes: Vec<(i64, String, String)>,
+    episodes: Vec<Episode>,
     selected: usize,
-    gaps: String,
+    full: (i64, i64),
+    window: (i64, i64),
+    brush: Rc<Brush>,
     summary: String,
+}
+struct Episode {
+    time: i64,
+    title: String,
+    summary: String,
+    breakdown: String,
+    rows: Rc<[[String; 7]]>,
+}
+impl Episode {
+    fn render(&self, index: usize) -> Div {
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(unit(4.))
+            .child(div().text_size(unit(14.)).child(self.summary.clone()));
+        if !self.breakdown.is_empty() {
+            section = section.child(
+                div()
+                    .text_size(unit(13.))
+                    .text_color(rgb(DIM))
+                    .child(self.breakdown.clone()),
+            );
+        }
+        let rows = self.rows.clone();
+        if rows.is_empty() {
+            return section;
+        }
+        let line = |cells: &[String; 7], header: bool| {
+            let mut r = row().gap(unit(6.)).h(unit(22.));
+            for (i, cell) in cells.iter().enumerate() {
+                let color = if header {
+                    DIM
+                } else {
+                    match i {
+                        2 => USAGE[0].1,
+                        3 => USAGE[1].1,
+                        4 => USAGE[2].1,
+                        _ => FG,
+                    }
+                };
+                r = r.child(
+                    small(cell.clone(), color)
+                        .when(i != 1, |d| d.w(unit(if i == 0 { 63. } else { 78. })))
+                        .when(i == 1, |d| d.flex_1().min_w_0().truncate())
+                        .when(i > 1, |d| d.text_right()),
+                );
+            }
+            r
+        };
+        let header = [
+            "Time",
+            "Request / resulting action",
+            "Cached",
+            "Uncached",
+            "Output",
+            "Cache hit",
+            "Cost",
+        ]
+        .map(str::to_owned);
+        let count = rows.len();
+        section.child(
+            div().id(("episode", index)).overflow_x_scroll().child(
+                div().min_w(unit(690.)).child(line(&header, true)).child(
+                    uniform_list(("requests", index), count, move |range, _, _| {
+                        range.map(|i| line(&rows[i], false)).collect::<Vec<_>>()
+                    })
+                    .h(unit(22. * count.min(5) as f32))
+                    .w_full(),
+                ),
+            ),
+        )
+    }
+}
+fn request_row(p: &Value, action: String) -> [String; 7] {
+    let counts = p["input"].as_u64().zip(p["cached"].as_u64());
+    let fresh = counts.map_or_else(
+        || "—".into(),
+        |(i, c)| amount(i.saturating_sub(c) as f64, false),
+    );
+    let hit = counts.filter(|(i, _)| *i > 0).map_or_else(
+        || "—".into(),
+        |(i, c)| format!("{:.1}%", 100. * c as f64 / i as f64),
+    );
+    [
+        stamp(time(p), "%H:%M:%S"),
+        action,
+        tokens(&p["cached"]),
+        fresh,
+        tokens(&p["output"]),
+        hit,
+        cost(&p["usd"]),
+    ]
 }
 fn cost(v: &Value) -> String {
     v.as_f64()
@@ -59,6 +153,59 @@ fn append(note: &mut String, text: &str) {
     note.push_str(text);
 }
 impl Timeline {
+    fn zoom(&mut self, range: (i64, i64)) {
+        let (start, end) = range;
+        if start >= end
+            || self.window == range
+            || !(self.context.has_points(start, end) || self.usage[0].has_points(start, end))
+        {
+            return;
+        }
+        self.window = range;
+        self.context.zoom(start, end);
+        for chart in &mut self.usage {
+            chart.zoom(start, end);
+        }
+        if let Some(i) = self
+            .episodes
+            .iter()
+            .rposition(|e| self.context.contains(e.time))
+        {
+            self.selected = i;
+        }
+    }
+    fn plot(
+        &self,
+        chart: &Chart,
+        width: f32,
+        height: f32,
+        cursor: Rc<Cell<Option<i64>>>,
+        cx: &Context<Preview>,
+    ) -> Div {
+        let brush = self.brush.clone();
+        let focus = self.episodes.get(self.selected).map(|e| e.time);
+        let release =
+            |v: &mut Preview, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Preview>| {
+                if let Some(State::Ready(t)) = v.panel.as_mut().and_then(|p| p.analytics.as_mut())
+                    && let Some((a, b)) = t.brush.finish(event.position.x)
+                {
+                    let (start, end) = t.window;
+                    let at = |f: f64| start + ((end - start) as f64 * f).round() as i64;
+                    t.zoom((at(a), at(b)));
+                }
+                cx.notify();
+            };
+        chart
+            .linked(width, height, focus, cursor, Some(brush.clone()))
+            .cursor(CursorStyle::Crosshair)
+            .on_mouse_down(MouseButton::Left, move |event, w, cx| {
+                brush.begin(event.position.x);
+                w.refresh();
+                cx.stop_propagation();
+            })
+            .on_mouse_up(MouseButton::Left, cx.listener(release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(release))
+    }
     fn parse(data: Value) -> Self {
         let points = rows(&data["points"]);
         let mut context = Vec::with_capacity(points.len());
@@ -139,10 +286,16 @@ impl Timeline {
             p.as_u64()
                 .and_then(|i| context_index.get(i as usize).copied().flatten())
         };
+        let mut operations = BTreeMap::<usize, (String, bool)>::new();
         for tool in rows(&data["tools"]) {
             let mut op = format!("context {}", s(&tool["op"]));
             if let Some(n) = tool["count"].as_u64() {
                 op.push_str(&format!(" ×{n}"));
+            }
+            if let Some(point) = tool["point"].as_u64() {
+                let (label, edited) = operations.entry(point as usize).or_default();
+                append(label, &op);
+                *edited |= matches!(s(&tool["op"]), "drop" | "replace" | "restore");
             }
             if let Some(i) = index(&tool["point"]) {
                 append(&mut context[i].note, &op);
@@ -199,11 +352,75 @@ impl Timeline {
                     ..Default::default()
                 });
             }
-            episodes.push((
-                t,
-                format!("{}   {}", stamp(time(e), "%d %b %H:%M:%S"), kind),
-                detail,
-            ));
+            let mut calls = Vec::new();
+            let after_index = e["after_point"].as_u64();
+            let mut included = false;
+            let mut peak = None;
+            let mut prior_edit = None;
+            for r in rows(&e["requests"]) {
+                let Some(i) = r.as_u64() else { continue };
+                let Some(p) = points.get(i as usize) else {
+                    continue;
+                };
+                if let Some(usd) = p["usd"].as_f64()
+                    && peak.is_none_or(|(max, _)| usd > max)
+                {
+                    peak = Some((usd, time(p)));
+                }
+                let (mut action, edited) =
+                    operations.get(&(i as usize)).cloned().unwrap_or_default();
+                if let Some(cached) = prior_edit.take() {
+                    action = format!(
+                        "Cache {} → {}  {action}",
+                        tokens(cached),
+                        tokens(&p["cached"])
+                    );
+                } else if Some(i) == after_index {
+                    append(&mut action, "First after edit");
+                }
+                included |= Some(i) == after_index;
+                if edited {
+                    prior_edit = Some(&p["cached"]);
+                }
+                if action.is_empty() {
+                    action = if p["kind"] == "soft" {
+                        "Summary".into()
+                    } else {
+                        s(&p["model"]).to_owned()
+                    };
+                }
+                calls.push(request_row(p, action));
+            }
+            if !included && let Some(p) = after {
+                calls.push(request_row(p, "First after edit · outside turn".into()));
+            }
+            let mut breakdown = String::new();
+            if e["uncached_usd"].is_number() {
+                breakdown = format!(
+                    "Uncached {}   ·   Cached {}   ·   Output {}",
+                    cost(&e["uncached_usd"]),
+                    cost(&e["cached_usd"]),
+                    cost(&e["output_usd"])
+                );
+            }
+            if let Some((before, after)) = e["before"].as_i64().zip(e["after"].as_i64())
+                && before > after
+            {
+                append(&mut breakdown, &format!("{} tokens freed", before - after));
+            }
+            if let Some((usd, at)) = peak {
+                append(
+                    &mut breakdown,
+                    &format!("Highest request ${usd:.4} at {}", stamp(at, "%H:%M:%S")),
+                );
+            }
+            episodes.push(Episode {
+                time: t,
+                title: format!("{}   {}", stamp(time(e), "%d %b %H:%M:%S"), kind),
+                summary: detail,
+                breakdown,
+                rows: calls.into(),
+            });
         }
         let times = context.iter().chain(&tokens_plot).map(|p| p.time);
         let start = times.clone().min().unwrap_or(0);
@@ -228,11 +445,9 @@ impl Timeline {
                 spend
             ),
             episodes,
-            gaps: rows(&data["gaps"])
-                .iter()
-                .map(s)
-                .collect::<Vec<_>>()
-                .join(" "),
+            full: (start, end),
+            window: (start, end),
+            brush: Default::default(),
         }
     }
 }
@@ -270,6 +485,8 @@ impl Preview {
                     t.selected = (t.selected + 1).min(t.episodes.len().saturating_sub(1))
                 }
                 "tab" | "space" => t.dollars = !t.dollars,
+                "0" => t.zoom(t.full),
+                "3" => t.zoom(((t.full.1 - 3 * 3_600_000).max(t.full.0), t.full.1)),
                 _ => return true,
             }
             cx.notify();
@@ -328,8 +545,17 @@ impl Preview {
             }
             Some(State::Ready(t)) => {
                 let selected = t.episodes.get(t.selected);
-                let focus = selected.map(|e| e.0);
-                let h = ((height - 334.) / 2.).clamp(88., 217.);
+                let latest = t.context.latest();
+                let rows = selected.map_or(0, |e| e.rows.len().min(5));
+                let h = ((height
+                    - 326.
+                    - if rows == 0 {
+                        0.
+                    } else {
+                        50. + 22. * rows as f32
+                    })
+                    / 2.)
+                    .clamp(85., 217.);
                 let cursor = Rc::new(Cell::new(None));
                 if inner <= 790. {
                     body = body.child(small(t.summary.clone(), DIM));
@@ -340,11 +566,15 @@ impl Preview {
                             .gap(unit(11.))
                             .flex_wrap()
                             .child(bold("Context window"))
-                            .child(t.context.legend()),
+                            .child(t.context.legend())
+                            .child(space())
+                            .when_some(latest,|d,n|d.child(small(format!("Latest {}",amount(n,false)),ACCENT)))
+                            .when(t.full.1-t.full.0>3*3_600_000,|d| d.child(button("Last 3h","3",t.window.0==t.full.1-3*3_600_000 && t.window.1==t.full.1)))
+                            .when(t.window!=t.full,|d|d.child(button("Reset zoom","0",false))),
                     )
-                    .child(t.context.linked(inner, h, focus, cursor.clone()))
+                    .child(t.plot(&t.context,inner,h,cursor.clone(),cx))
                     .child(small(
-                        "Estimated composition  ·  White: context command  ·  Gold: compaction",
+                        "Drag to zoom  ·  Estimated composition  ·  White: context command  ·  Gold: compaction",
                         DIM,
                     ))
                     .child(rule());
@@ -364,9 +594,9 @@ impl Preview {
                             ))
                             .child(button("USD", if t.dollars { "" } else { "tab" }, t.dollars)),
                     )
-                    .child(usage.linked(inner, h, focus, cursor))
+                    .child(t.plot(usage, inner, h, cursor, cx))
                     .child(rule());
-                if let Some((_, title, detail)) = selected {
+                if let Some(episode) = selected {
                     body = body
                         .child(
                             row()
@@ -377,23 +607,14 @@ impl Preview {
                                     t.selected + 1,
                                     t.episodes.len()
                                 )))
-                                .child(small(title.clone(), GOLD))
+                                .child(small(episode.title.clone(), GOLD))
                                 .child(space())
                                 .child(button("← Previous", "left", false))
                                 .child(button("Next →", "right", false)),
                         )
-                        .child(div().text_size(unit(14.)).child(detail.clone()));
+                        .child(episode.render(t.selected));
                 } else {
                     body = body.child(small("No recorded compactions", DIM));
-                }
-                if !t.gaps.is_empty() {
-                    body = body.child(
-                        div()
-                            .text_size(unit(12.))
-                            .line_height(unit(16.))
-                            .text_color(rgb(GOLD))
-                            .child(t.gaps.clone()),
-                    );
                 }
             }
             _ => body = body.child(small("Reading session history…", DIM)),

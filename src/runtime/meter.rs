@@ -9,7 +9,7 @@ pub(super) struct Meter {
     pub(super) window: Option<u64>,
     pub(super) preferred: u64,
     pub(super) hard: u64,
-    route_cost: Value,
+    pricing: Value,
     model: String,
     cost: Option<f64>,
     started: i64,
@@ -39,18 +39,22 @@ impl Meter {
             Err(e) => json!({"error":e.to_string()}),
         };
         let mut window = rates[model]["context"].as_u64();
-        let mut route_cost = Value::Null;
+        let mut pricing = Value::Null;
         if let Some((provider, id)) = crate::catalog::route(model).split_once('/') {
             let provider = if provider == "agy2" {
                 "antigravity-cli"
             } else {
                 provider
             };
-            let raw:Option<String> = db.query_row("SELECT (SELECT m.value FROM settings s,json_each(s.value) p,json_each(p.value) m WHERE s.key='pricing' AND p.key=? AND m.key=?)", [provider,id], |row|row.get(0))?;
-            if let Some(raw) = raw {
-                let mut entry: Value = serde_json::from_str(&raw)?;
-                window = window.or_else(|| entry["capacity"].as_u64());
-                route_cost = entry["cost"].take();
+            let mut query=db.prepare_cached("SELECT p.key,m.value FROM settings s,json_each(s.value) p,json_each(p.value) m WHERE s.key='pricing' AND (p.key=?1 OR (?1='openai-codex' AND p.key='openai')) AND m.key=?2")?;
+            let mut rows = query.query((provider, id))?;
+            while let Some(row) = rows.next()? {
+                let name = row.get_ref(0)?.as_str()?;
+                let entry: Value = serde_json::from_slice(row.get_ref(1)?.as_bytes()?)?;
+                if name == provider {
+                    window = window.or_else(|| entry["capacity"].as_u64());
+                }
+                pricing[name][id] = entry;
             }
         }
         let window = window.or_else(|| super::capacity(model));
@@ -60,7 +64,7 @@ impl Meter {
             preferred: preferred.min(window.unwrap_or(u64::MAX)),
             hard: super::hard_limit(db, window)?,
             model: model.into(),
-            route_cost,
+            pricing,
             rates,
             last: Value::Null,
             totals: [Some(0); 5],
@@ -74,6 +78,51 @@ impl Meter {
         self.started = time;
     }
 
+    pub(super) fn feedback(&self, usage: &mut Value, turn: &mut Option<f64>) {
+        let cost = crate::desktop::estimate_call(&self.pricing, &self.model, usage);
+        *turn = turn.zip(cost).map(|(sum, n)| sum + n);
+        usage["request_usd"] = cost.into();
+        usage["turn_usd"] = (*turn).into();
+        if self.last["model"] == usage["model"]
+            && self.last["failed"] != true
+            && usage["request_ms"].is_number()
+            && self.last["request_ms"].is_number()
+            && let (Some(previous), Some(input), Some(cached)) = (
+                self.last["cached"].as_u64(),
+                usage["input"].as_u64(),
+                usage["cached"].as_u64(),
+            )
+            && previous.min(input) > cached
+        {
+            usage["cache_notice"] = format!(
+                "Cache reads {previous}→{cached}; {} uncached.",
+                input - cached
+            )
+            .into();
+        }
+    }
+
+    pub(super) fn brief(&self) -> Value {
+        let mut result = json!({"input":self.last["input"],"cached":self.last["cached"]});
+        for key in ["turn_usd", "request_usd"] {
+            if key == "request_usd" && self.last[key] == self.last["turn_usd"] {
+                continue;
+            }
+            if let Some(n) = self.last[key].as_f64() {
+                result[key] = ((n * 1e6).round() / 1e6).into();
+            } else if key == "turn_usd" {
+                result[key] = Value::Null;
+            }
+        }
+        if let Some(notice) = self.last["cache_notice"].as_str() {
+            result["cache_notice"] = notice.into();
+        }
+        if let Some(reminder) = self.reminder(&self.last) {
+            result["context_reminder"] = reminder.into();
+        }
+        result
+    }
+
     pub fn record(&mut self, mut usage: Value) {
         let tokens = COUNTERS.map(|key| usage[key].as_u64());
         for (total, count) in self.totals.iter_mut().zip(tokens) {
@@ -82,16 +131,23 @@ impl Meter {
         if let [Some(input), Some(output), Some(cached), Some(written), _] = tokens {
             let model = usage["model"].as_str().unwrap_or_default();
             let rates = &self.rates[model];
-            for (key, n) in [
-                ("input", input.saturating_sub(cached + written)),
-                ("output", output),
-                ("cached", cached),
-                ("cache_write", written),
-            ] {
-                if n > 0 {
-                    self.cost = self
-                        .cost
-                        .and_then(|total| Some(total + rates[key].as_f64()? * n as f64 / 1e6));
+            if !rates.is_object() {
+                self.cost = self
+                    .cost
+                    .zip(usage["request_usd"].as_f64())
+                    .map(|(sum, n)| sum + n);
+            } else {
+                for (key, n) in [
+                    ("input", input.saturating_sub(cached + written)),
+                    ("output", output),
+                    ("cached", cached),
+                    ("cache_write", written),
+                ] {
+                    if n > 0 {
+                        self.cost = self
+                            .cost
+                            .and_then(|total| Some(total + rates[key].as_f64()? * n as f64 / 1e6));
+                    }
                 }
             }
         } else {
@@ -127,9 +183,15 @@ impl Meter {
                 custom["cache_write"].as_f64(),
             )
         } else {
+            let (provider, id) = crate::catalog::route(&self.model).split_once('/')?;
+            let provider = if provider == "agy2" {
+                "antigravity-cli"
+            } else {
+                provider
+            };
             let [input, read, _, write] = crate::catalog::api_rates(
                 &self.model,
-                &self.route_cost,
+                &self.pricing[provider][id]["cost"],
                 self.last["input"].as_u64().unwrap_or_default(),
             )?;
             (input, read, Some(write))

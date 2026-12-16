@@ -9,24 +9,25 @@ if (( EUID == 0 )); then
     units=/etc/systemd/system
     manager=(systemctl)
 fi
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+if command -v apt-get >/dev/null && { ! command -v sqlite3 >/dev/null || ! command -v cc >/dev/null ||
+    ! command -v git >/dev/null || ! command -v curl >/dev/null || ! pkg-config --exists libcurl sqlite3 openssl; }; then
+    elevate=()
+    if (( EUID != 0 )); then elevate=(sudo -n); fi
+    "${elevate[@]}" apt-get update
+    "${elevate[@]}" apt-get install -y build-essential git curl pkg-config sqlite3 libsqlite3-dev libcurl4-openssl-dev libssl-dev
+fi
 for tool in cargo pkg-config curl sqlite3; do
     command -v "$tool" >/dev/null || { echo "Install $tool first." >&2; exit 1; }
 done
 pkg-config --exists libcurl sqlite3 || { echo 'Install the SQLite and libcurl development packages.' >&2; exit 1; }
 sqlite3 :memory: "CREATE VIRTUAL TABLE probe USING fts5(body,tokenize='trigram');"
-if "${manager[@]}" is-active --quiet plywake.service plywake-gateway.service; then
-    echo 'Stop and disable the previous server and gateway before installing Ply.' >&2
-    exit 1
-fi
 if "${manager[@]}" is-active --quiet ply.service; then
-    echo 'Ply is already running. Choose Update daemon in the desktop.' >&2
-    exit 1
+    "${manager[@]}" enable ply.service
+    "$bin/ply" bridge <<<'{"op":"hello"}' | grep -q '"protocol":1'
+    exit 0
 fi
 cargo build --locked --release -j 2
-# Keep absolute paths in stored sessions valid across the rename.
-if [[ -d "$HOME/.plywake" && ! -e "$HOME/.ply" ]]; then
-    ln -sT .plywake "$HOME/.ply"
-fi
 install -d "$bin" "$units"
 for name in ply ply-mcp; do
     install -m755 "${CARGO_TARGET_DIR:-target}/release/$name" "$bin/.$name.new"

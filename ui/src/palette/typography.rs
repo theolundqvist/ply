@@ -15,6 +15,7 @@ impl Slider {
             Font => (12, 32, 1),
             PreferredContext | HardContext => (10, 1000, 10),
             LineSpacing => (100, 250, 5),
+            StatusBarScale => (60, 200, 5),
             Colour(_) => (0, 255, 1),
             _ => return None,
         };
@@ -56,6 +57,11 @@ impl Palette {
         let value = self.input.read(cx).value().trim();
         match self.page {
             Font => value.parse().ok().filter(|v| (1..=256).contains(v)),
+            StatusBarScale => value
+                .trim_end_matches('%')
+                .parse()
+                .ok()
+                .filter(|v| (50..=300).contains(v)),
             PreferredContext | HardContext => value
                 .strip_suffix(['k', 'K'])
                 .or_else(|| value.strip_suffix("000"))?
@@ -97,6 +103,7 @@ impl Palette {
         let slider = self.slider.as_ref().unwrap();
         let value = self.typed(cx).unwrap_or_else(|| match self.page {
             Font => pref.font,
+            StatusBarScale => pref.status_bar_scale,
             PreferredContext | HardContext => slider.min,
             Colour(i) => ((pref.colours.0[i] >> slider.shift()) & 255) as u16,
             _ => pref.spacing,
@@ -108,6 +115,7 @@ impl Palette {
         };
         if (self.page == Font && (1..=256).contains(&value))
             || (self.page == LineSpacing && (50..=1000).contains(&value))
+            || (self.page == StatusBarScale && (50..=300).contains(&value))
             || (matches!(self.page, PreferredContext | HardContext) && value > 0)
             || (matches!(self.page, Colour(_)) && value <= 255)
         {
@@ -138,6 +146,15 @@ impl Preview {
         }
         theme
     }
+    pub(crate) fn bar_scale(&self, cx: &App) -> f32 {
+        let percent = self
+            .panel
+            .as_ref()
+            .filter(|m| m.page == StatusBarScale)
+            .and_then(|m| m.typed(cx))
+            .unwrap_or(self.settings.status_bar_scale);
+        f32::from(percent) / 100.
+    }
     pub(crate) fn chat_type(&self, cx: &App) -> (f32, f32) {
         let mut size = self.settings.font;
         let mut spacing = self.settings.spacing;
@@ -160,6 +177,7 @@ impl Preview {
         match menu.page {
             Colour(_) => self.settings.colours = self.preview_colours(cx),
             Font => self.settings.font = n,
+            StatusBarScale => self.settings.status_bar_scale = n,
             PreferredContext | HardContext => {
                 let (id, op) = if menu.page == HardContext {
                     (live::HARD_CONTEXT, "hard-context")
@@ -296,6 +314,8 @@ impl Preview {
                 "tokens"
             } else if menu.page == Font {
                 "px"
+            } else if menu.page == StatusBarScale {
+                "%"
             } else {
                 "×"
             }));
@@ -382,6 +402,8 @@ impl Preview {
                             "Enter a whole number"
                         } else if menu.page == Font {
                             "Enter 1–256 px"
+                        } else if menu.page == StatusBarScale {
+                            "Enter 50–300%"
                         } else {
                             "Enter 0.50–10.00×"
                         }

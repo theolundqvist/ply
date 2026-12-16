@@ -6,32 +6,18 @@ use std::{fs, io, ops::Range};
 pub const AGENTS: usize = usize::MAX - 14;
 pub const LOAD: usize = usize::MAX - 4;
 pub const SAVE: usize = usize::MAX - 5;
-// The updater installed before the rename still packages a Plywake.app.
-// Keep its preferences, SSH host and restart target together until migration.
-pub(crate) fn legacy_bundle() -> bool {
-    cfg!(target_os = "macos")
-        && std::env::current_exe().is_ok_and(|p| p.ends_with("Contents/MacOS/Plywake"))
-}
 
 #[cfg(target_os = "macos")]
 fn installed_app() -> io::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(
         std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
     )
-    .join(if legacy_bundle() {
-        "Applications/Plywake.app"
-    } else {
-        "Applications/Ply.app"
-    }))
+    .join("Applications/Ply.app"))
 }
 
 fn installed_exe() -> io::Result<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
-    return Ok(installed_app()?.join(if legacy_bundle() {
-        "Contents/MacOS/Plywake"
-    } else {
-        "Contents/MacOS/Ply"
-    }));
+    return Ok(installed_app()?.join("Contents/MacOS/Ply"));
     #[cfg(not(target_os = "macos"))]
     {
         // After an atomic install Linux appends " (deleted)" to the running executable path.
@@ -147,10 +133,6 @@ struct View {
     files: Vec<(String, Range<usize>, String)>,
     offset: Option<f32>,
     anchor: Option<history::Anchor>,
-    #[serde(default)]
-    tool_view: ToolView,
-    #[serde(default, skip_serializing, rename = "hide_activity")]
-    legacy_hide_activity: bool,
     expanded: std::collections::BTreeSet<i64>,
     page: Option<i64>,
 }
@@ -191,8 +173,6 @@ impl View {
                     .then(|| p.anchor())
                     .flatten()
             }),
-            tool_view: p.tool_view,
-            legacy_hide_activity: false,
             expanded: p.expanded.clone(),
             page: p.page,
         }
@@ -210,11 +190,6 @@ impl View {
         p.restore_offset = self.offset;
         p.history.restore = self.anchor;
         p.following = self.offset.is_none() && self.anchor.is_none();
-        p.tool_view = if self.legacy_hide_activity {
-            ToolView::Quiet
-        } else {
-            self.tool_view
-        };
         p.expanded = self.expanded;
         p.page = self.page;
         if let Some(path) = self.dashboard {
@@ -326,7 +301,6 @@ impl Preview {
             let next = self.new_pane(cx);
             let fresh = self.panes.get_mut(&next).unwrap();
             fresh.agent_cwd = previous.agent_cwd;
-            fresh.tool_view = previous.tool_view;
             fresh.model = previous.model;
             fresh.effort = previous.effort;
             let tab = &mut self.tabs[index];
@@ -781,10 +755,9 @@ impl Preview {
         // Pre-icon LaunchAgents package newer executables using an old local script.
         // Only migrate stock copies when running from the managed Ply.app.
         #[cfg(target_os = "macos")]
-        if !legacy_bundle()
-            && std::env::current_exe()
-                .ok()
-                .is_some_and(|exe| installed_exe().is_ok_and(|installed| exe == installed))
+        if std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| installed_exe().is_ok_and(|installed| exe == installed))
         {
             cx.background_executor()
                 .spawn(async {

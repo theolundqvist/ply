@@ -39,8 +39,10 @@ fn spending(req: &Value) -> Result<Value> {
             .spawn(|| {
                 let result = spend::scan(|partial| {
                     let mut state = SPEND.lock().unwrap();
-                    state.revision += 1;
-                    state.data = partial;
+                    if state.data["days"].is_null() {
+                        state.revision += 1;
+                        state.data = partial;
+                    }
                 });
                 let mut state = SPEND.lock().unwrap();
                 state.data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
@@ -106,10 +108,9 @@ fn selection(req: &Value, key: &str) -> Result<Vec<String>> {
 }
 
 const CONTINUE: &str = "Moved to Ply, continue.";
-const LEGACY_CONTINUE: &str = "Moved to Plywake, continue.";
 
 pub(crate) fn continue_children(db: &Connection, agent: &str, key: &str, body: &str) -> Result<()> {
-    if !matches!(body, CONTINUE | LEGACY_CONTINUE) || !key.starts_with("move:") {
+    if body != CONTINUE || !key.starts_with("move:") {
         return Ok(());
     }
     let mut pending = db.prepare_cached(
@@ -152,8 +153,8 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
         let keys = selection(req, "ids")?;
         db.execute("UPDATE import_moves SET acked=1 WHERE key IN (SELECT value FROM json_each(?))
             AND EXISTS(SELECT 1 FROM events e WHERE e.key=import_moves.key AND e.agent=import_moves.agent
-                AND e.kind='user' AND (e.body IN (?,?) OR json_extract(e.data,'$.paseoHandoff')=1))",
-            params![serde_json::to_string(&keys)?, CONTINUE,LEGACY_CONTINUE])?;
+                AND e.kind='user' AND (e.body=? OR json_extract(e.data,'$.paseoHandoff')=1))",
+            params![serde_json::to_string(&keys)?, CONTINUE])?;
         crate::cockpit::moved(db)?;
     }
     let mut state = STATE.lock().unwrap();

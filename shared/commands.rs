@@ -30,6 +30,7 @@ pub enum Page {
     Effort,
     Settings,
     StatusBar,
+    StatusBarScale,
     DefaultModel,
     DefaultEffort,
     Folder,
@@ -56,6 +57,7 @@ pub enum Page {
     Import,
     SessionUsage,
     Analytics,
+    ConnectPhone,
     Accounts,
     AddAccount,
     EditAccount,
@@ -147,6 +149,7 @@ commands![
     (Show(Usage), "Account usage", "usage", ""),
     (Show(Import), "Import", "import", ""),
     (Show(Analytics), "Session analytics", "analytics", ""),
+    (Show(ConnectPhone), "Connect phone", "connect-phone", ""),
     (
         Show(SessionUsage),
         "Session context and cost",
@@ -230,6 +233,12 @@ commands![
     (Show(Font), "Font size", "", "Settings"),
     (Show(LineSpacing), "Line spacing", "", "Settings"),
     (Show(StatusBar), "Status bar", "", "Settings"),
+    (
+        Show(StatusBarScale),
+        "Pane status bar scale",
+        "",
+        "Settings"
+    ),
     (Show(Colours), "Colours", "", "Settings"),
     (ToggleReopen, "Reopen workspace", "", "Settings"),
     (ToggleJevStatus, "Waiting for you (Jev)", "", "Settings"),
@@ -266,26 +275,28 @@ impl Command {
     // New actions require approval until classified. Never let a host silently
     // operate on a local draft, clipboard, account, running session or app lifecycle.
     pub fn confirm_remote(&self) -> bool {
-        !matches!(
-            self.action,
-            Show(_)
-                | CurrentSubagents
-                | New
-                | Split(_)
-                | Balance
-                | Columns
-                | Stack
-                | Swap(_)
-                | Direction(_, _)
-                | Zoom
-                | ZoomIn
-                | ZoomOut
-                | ResetZoom
-                | Switch(_)
-                | Jump(_)
-                | Bottom
-                | Rename
-        )
+        self.action == Show(ConnectPhone)
+            || !matches!(
+                self.action,
+                Show(_)
+                    | CurrentSubagents
+                    | New
+                    | Split(_)
+                    | Balance
+                    | Columns
+                    | Stack
+                    | Swap(_)
+                    | Direction(_, _)
+                    | Zoom
+                    | ZoomIn
+                    | ZoomOut
+                    | ResetZoom
+                    | Switch(_)
+                    | Jump(_)
+                    | Bottom
+                    | Close
+                    | Rename
+            )
     }
 }
 

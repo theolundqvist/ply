@@ -9,6 +9,7 @@ mod commands;
 mod dashboard;
 mod drag;
 mod palette;
+mod phone;
 mod terminal;
 mod views;
 use commands::{Action, Page, Preferences};
@@ -16,10 +17,13 @@ mod artifact;
 mod chat;
 mod extensions;
 mod filters;
+mod frames;
 mod history;
 mod import;
 mod indicator;
 mod live;
+#[path = "../../shared/telemetry.rs"]
+mod telemetry;
 use indicator::Indicator;
 mod outbox;
 mod preferences;
@@ -191,15 +195,16 @@ impl Pane {
         } else {
             DIM
         };
+        let scale = view.bar_scale(cx);
         let title = div()
             .flex()
             .items_center()
-            .gap(unit(12.))
-            .h(unit(ROW))
+            .gap(unit(12. * scale))
+            .h(unit(ROW * scale))
             .flex_none()
-            .px(unit(9.))
-            .text_size(unit(14.))
-            .line_height(unit(ROW))
+            .px(unit(9. * scale))
+            .text_size(unit(14. * scale))
+            .line_height(unit(ROW * scale))
             .border_b_1()
             .border_color(rgb(RULE))
             .text_color(rgb(ink))
@@ -229,7 +234,7 @@ impl Pane {
                 },
                 cx,
             )
-            .child(view.details(id, r.size()[0] / view.settings.scale(), cx));
+            .child(view.details(id, r.size()[0] / (view.settings.scale() * scale), cx));
         let pane = at(r)
             .id(("pane", id))
             .flex()
@@ -833,9 +838,10 @@ impl Preview {
                     .items_center()
                     .gap(unit(if mixed { 5. } else { 10. }))
                     .child(shortcuts::tab_label(position))
-                    .when(self.shown(extensions::Field::State), |d| {
-                        d.child(self.tab_indicator(t).dot(("tab-dot", i)))
-                    })
+                    .when(
+                        self.jev_status && self.shown(extensions::Field::State),
+                        |d| d.child(self.tab_indicator(t).dot(("tab-dot", i))),
+                    )
                     .when(mixed && t.project, |d| {
                         d.child(self.settings.project_tile(&t.cwd, 16.))
                     })
@@ -1094,6 +1100,7 @@ impl Render for Preview {
                     this.finish_drag(cx);
                 }),
             );
+        let bar_scale = self.bar_scale(cx);
         for &(id, r) in &self.rects {
             let pane = &self.panes[&id];
             if tab.focus == id
@@ -1112,7 +1119,14 @@ impl Render for Preview {
                     .mark(&pane.agent, pane.history.result_seq);
             }
             if let Some(term) = self.panes.get_mut(&id).unwrap().term.as_mut() {
-                root = root.child(term.render(id, r, id == tab.focus, &self.tx, window, cx));
+                root = root.child(term.render(
+                    id,
+                    r,
+                    (id == tab.focus, bar_scale),
+                    &self.tx,
+                    window,
+                    cx,
+                ));
             } else {
                 root = root.child(self.panes[&id].draw(id, r, window, self, cx));
             }
@@ -1175,7 +1189,16 @@ pub fn run() {
     let Some(_lock) = workspace::instance().expect("Open workspace lock") else {
         return;
     };
+    let mut guard = telemetry::init("desktop", workspace::installed_revision());
     gpui_platform::application().run(move |cx| {
+        if guard.is_some() {
+            frames::start(cx);
+            cx.on_app_quit(move |_| {
+                drop(guard.take());
+                std::future::ready(())
+            })
+            .detach();
+        }
         #[cfg(target_os = "macos")]
         install_dock_icon();
         cx.text_system()

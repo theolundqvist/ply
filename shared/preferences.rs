@@ -42,6 +42,15 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
         || !data["spacing"]
             .as_u64()
             .is_some_and(|n| (50..=1000).contains(&n))
+        || data
+            .get("status_bar_scale")
+            .is_some_and(|v| !v.as_u64().is_some_and(|n| (50..=300).contains(&n)))
+        || data.get("tool_view").is_some_and(|v| {
+            !matches!(
+                v.as_str(),
+                Some("Full" | "Inputs" | "Calls" | "Grouped" | "Quiet")
+            )
+        })
         || !data["reopen"].is_boolean()
         || !data["metrics"].is_boolean()
         || data.get("favorites").is_some_and(|v| {

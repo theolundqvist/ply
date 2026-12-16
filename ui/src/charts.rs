@@ -1,6 +1,11 @@
 use super::*;
+use image::{Frame, RgbaImage};
 use quota::{GOLD, bold, label, row, space, stamp};
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 pub(crate) const DAY: i64 = 86_400_000;
 const LEFT: f32 = 63.;
@@ -54,9 +59,37 @@ pub(crate) fn small(t: impl Into<SharedString>, ink: u32) -> Div {
     label(t, ink).text_size(unit(12.)).line_height(unit(17.))
 }
 
+#[derive(Default)]
+pub(crate) struct Brush {
+    bounds: Cell<(Pixels, Pixels)>,
+    anchor: Cell<Option<Pixels>>,
+}
+impl Brush {
+    fn clamp(&self, x: Pixels) -> Pixels {
+        let (left, right) = self.bounds.get();
+        x.clamp(left, right)
+    }
+    pub fn begin(&self, x: Pixels) {
+        self.anchor.set(Some(self.clamp(x)));
+    }
+    pub fn finish(&self, x: Pixels) -> Option<(f64, f64)> {
+        let a = self.anchor.take()?;
+        let b = self.clamp(x);
+        let (left, right) = self.bounds.get();
+        if (a - b).abs() < px(4.) || right <= left {
+            return None;
+        }
+        let ratio = |v: Pixels| f64::from((v - left) / (right - left));
+        Some((ratio(a.min(b)), ratio(a.max(b))))
+    }
+}
 #[derive(Clone)]
 pub(crate) struct Chart {
     samples: Rc<[Sample]>,
+    range: std::ops::Range<usize>,
+    texture: Rc<RefCell<Option<Arc<RenderImage>>>>,
+    markers: Rc<[usize]>,
+    present: [bool; 6],
     keys: &'static [(&'static str, u32)],
     start: i64,
     end: i64,
@@ -76,28 +109,66 @@ impl Chart {
         samples.sort_by_key(|s| s.time);
         let start = samples.first().map_or(0, |s| s.time);
         let end = samples.last().map_or(0, |s| s.time);
-        let peak = samples.iter().map(Sample::total).fold(0., f64::max);
-        let step = 10_f64.powf(peak.max(0.000001).log10().floor() - 1.);
-        let high = if peak > 0. {
-            (peak / step).ceil() * step
-        } else {
-            1.
-        };
+        let markers = samples
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.marker || (!daily && !bars && !s.note.is_empty())).then_some(i))
+            .collect();
         Self {
+            range: 0..0,
             samples: samples.into(),
+            texture: Default::default(),
+            markers,
+            present: [false; 6],
             keys,
             start,
             end,
-            high,
+            high: 1.,
             dollars,
             bars,
             daily,
         }
+        .domain(start, end)
     }
     pub fn domain(mut self, start: i64, end: i64) -> Self {
+        self.zoom(start, end);
+        self
+    }
+    pub fn zoom(&mut self, start: i64, end: i64) {
         self.start = start;
         self.end = end;
-        self
+        self.range = self.samples.partition_point(|s| s.time < start)
+            ..self.samples.partition_point(|s| s.time <= end);
+        let mut peak = 0.0_f64;
+        self.present = [false; 6];
+        for s in &self.samples[self.range.clone()] {
+            peak = peak.max(s.total());
+            for (show, v) in self.present.iter_mut().zip(s.parts) {
+                *show |= v > 0.;
+            }
+        }
+        let step = 10_f64.powf(peak.max(0.000001).log10().floor() - 1.);
+        self.high = if peak > 0. {
+            (peak / step).ceil() * step
+        } else {
+            1.
+        };
+        self.texture = Default::default();
+    }
+    pub fn latest(&self) -> Option<f64> {
+        self.samples
+            .iter()
+            .rev()
+            .find(|p| !p.missing)
+            .map(Sample::total)
+    }
+    pub fn contains(&self, time: i64) -> bool {
+        (self.start..=self.end).contains(&time)
+    }
+    pub fn has_points(&self, start: i64, end: i64) -> bool {
+        self.samples
+            .get(self.samples.partition_point(|p| p.time < start))
+            .is_some_and(|p| p.time <= end)
     }
     fn ratio(&self, t: i64) -> f32 {
         if self.end <= self.start {
@@ -114,7 +185,7 @@ impl Chart {
             .gap_y(unit(3.))
             .items_center();
         for (i, &(name, ink)) in self.keys.iter().enumerate() {
-            if !self.samples.iter().any(|s| s.parts[i] > 0.) {
+            if !self.present[i] {
                 continue;
             }
             legend = legend.child(
@@ -158,8 +229,9 @@ impl Chart {
         )
     }
     fn nearest(&self, t: i64) -> Option<&Sample> {
-        let i = self.samples.partition_point(|p| p.time < t);
-        self.samples[i.saturating_sub(1)..]
+        let visible = &self.samples[self.range.clone()];
+        let i = visible.partition_point(|p| p.time < t);
+        visible[i.saturating_sub(1)..]
             .iter()
             .take(2)
             .min_by_key(|p| p.time.abs_diff(t))
@@ -220,6 +292,58 @@ impl Chart {
         }
         tip
     }
+    // Paint the static stacks once per viewport, not once per pointer event.
+    fn raster(&self, width: usize, height: usize, scale: f32) -> Arc<RenderImage> {
+        let mut image = RgbaImage::new(width as u32, height as u32);
+        let buf = image.as_mut();
+        let samples = &self.samples[self.range.clone()];
+        let x = |s: &Sample| (self.ratio(s.time) * (width - 1) as f32).round() as usize;
+        let bar = if self.daily {
+            width as f32 * DAY as f32 / (self.end - self.start).max(DAY) as f32
+        } else {
+            width as f32 / samples.len().max(1) as f32
+        };
+        let bar = (bar.min(scale * if self.daily { 32. } else { 13. }) - scale)
+            .round()
+            .max(1.) as usize;
+        for (i, s) in samples.iter().enumerate() {
+            let center = x(s);
+            let (left, right) = if self.bars || samples.len() == 1 {
+                (
+                    center.saturating_sub(bar / 2),
+                    (center + bar.div_ceil(2)).min(width),
+                )
+            } else {
+                let end = samples
+                    .get(i + 1)
+                    .filter(|p| !p.missing)
+                    .map_or(center + 1, x);
+                (center, end.max(center + 1))
+            };
+            let mut bottom = height;
+            let mut sum = 0.;
+            for (part, &(_, ink)) in s.parts.iter().zip(self.keys) {
+                if *part <= 0. {
+                    continue;
+                }
+                sum += part;
+                let top = height.saturating_sub((sum / self.high * height as f64).round() as usize);
+                let pixel = (ink | 0xff000000).to_le_bytes();
+                for y in top..bottom {
+                    buf[(y * width + left) * 4..(y * width + right) * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .fill(pixel);
+                }
+                bottom = top;
+            }
+            if s.missing && self.bars {
+                let offset = ((height - 1) * width + center) * 4;
+                buf[offset..offset + 4].copy_from_slice(&(GOLD | 0xff000000).to_le_bytes());
+            }
+        }
+        Arc::new(RenderImage::new([Frame::new(image)]))
+    }
     fn paint(
         &self,
         b: Bounds<Pixels>,
@@ -242,67 +366,28 @@ impl Chart {
         for dx in [0., 0.5, 1.] {
             rect(w, LEFT, TOP + dx * height, plot, 1., 0x383838);
         }
-        if self.bars || self.samples.len() == 1 {
-            let bar = if self.daily {
-                (plot * DAY as f32 / (self.end - self.start).max(DAY) as f32).clamp(1., 32.)
-            } else {
-                (plot / self.samples.len().max(1) as f32).clamp(1., 13.)
-            };
-            for s in self.samples.iter() {
-                let mut sum = 0.;
-                let left = x(s.time) - bar / 2.;
-                let right = (left + (bar - 1.).max(1.)).min(LEFT + plot + 0.5);
-                let left = left.max(LEFT - 0.5);
-                let extent = (right - left).max(1.);
-                for (i, &(_, ink)) in self.keys.iter().enumerate() {
-                    let v = s.parts[i];
-                    if v > 0. {
-                        let top = y(sum + v);
-                        rect(w, left, top, extent, (y(sum) - top).max(0.6), ink);
-                        sum += v;
-                    }
-                }
-                if s.missing {
-                    rect(w, left, y(0.) - 2., extent, 2., GOLD);
-                }
-            }
-        } else {
-            for (i, &(_, ink)) in self.keys.iter().enumerate() {
-                for part in self.samples.split(|s| s.missing && s.total() == 0.) {
-                    if part.is_empty() || !part.iter().any(|s| s.parts[i] > 0.) {
-                        continue;
-                    }
-                    let mut path = PathBuilder::fill();
-                    let base = |s: &Sample| s.parts[..i].iter().sum::<f64>();
-                    let top = |s: &Sample| y(base(s) + s.parts[i]);
-                    path.move_to(xy(x(part[0].time), top(&part[0])));
-                    for pair in part.windows(2) {
-                        let right = x(pair[1].time);
-                        path.line_to(xy(right, top(&pair[0])));
-                        path.line_to(xy(right, top(&pair[1])));
-                    }
-                    let last = part.last().unwrap();
-                    let end = (x(last.time) + 1.).min(LEFT + plot);
-                    path.line_to(xy(end, top(last)));
-                    path.line_to(xy(end, y(base(last))));
-                    for pair in part.windows(2).rev() {
-                        let right = x(pair[1].time);
-                        path.line_to(xy(right, y(base(&pair[1]))));
-                        path.line_to(xy(right, y(base(&pair[0]))));
-                    }
-                    path.line_to(xy(x(part[0].time), y(base(&part[0]))));
-                    path.close();
-                    if let Ok(p) = path.build() {
-                        w.paint_path(p, rgb(ink));
-                    }
-                }
-            }
+        let scale = k * w.scale_factor();
+        let dim = (
+            (plot * scale).round().max(1.) as usize,
+            (height * scale).round().max(1.) as usize,
+        );
+        let mut image = self.texture.borrow_mut();
+        if image.as_ref().is_none_or(|img| {
+            img.size(0) != size(DevicePixels(dim.0 as i32), DevicePixels(dim.1 as i32))
+        }) {
+            *image = Some(self.raster(dim.0, dim.1, scale));
         }
-        for s in self
-            .samples
-            .iter()
-            .filter(|s| s.marker || (!self.daily && !s.note.is_empty() && !self.bars))
-        {
+        let area = Bounds::new(xy(LEFT, TOP), size(px(plot * k), px(height * k)));
+        let _ = w.paint_image(
+            area,
+            area,
+            Default::default(),
+            image.as_ref().unwrap().clone(),
+            0,
+            false,
+        );
+        for &i in self.markers.iter().filter(|i| self.range.contains(i)) {
+            let s = &self.samples[i];
             let radius = if s.marker { 4. } else { 2. };
             let r = px(radius * k);
             let center = xy(x(s.time), y(s.total()));
@@ -314,12 +399,28 @@ impl Chart {
                 .corner_radii(r),
             );
         }
-        if let Some(t) = focus {
+        if !self.daily
+            && !self.bars
+            && let Some(last) = self.samples[self.range.clone()]
+                .last()
+                .filter(|s| !s.missing)
+        {
+            let r = px(3. * k);
+            let center = xy(x(last.time), y(last.total()));
+            w.paint_quad(
+                fill(
+                    Bounds::new(center - point(r, r), size(r * 2., r * 2.)),
+                    rgb(FG),
+                )
+                .corner_radii(r),
+            );
+        }
+        if let Some(t) = focus.filter(|t| self.contains(*t)) {
             rect(w, x(t), TOP, 1., height, 0xe5e5e5);
         }
     }
     pub fn view(&self, width: f32, height: f32, focus: Option<i64>) -> Div {
-        self.linked(width, height, focus, Rc::new(Cell::new(None)))
+        self.linked(width, height, focus, Rc::new(Cell::new(None)), None)
     }
     pub fn linked(
         &self,
@@ -327,6 +428,7 @@ impl Chart {
         height: f32,
         focus: Option<i64>,
         cursor: Rc<Cell<Option<i64>>>,
+        brush: Option<Rc<Brush>>,
     ) -> Div {
         let mut graph = div()
             .w(unit(width))
@@ -372,6 +474,7 @@ impl Chart {
         }
         let chart = self.clone();
         let active = cursor.clone();
+        let input = brush.clone();
         graph.child(
             canvas(
                 move |bounds, w, cx| {
@@ -379,7 +482,16 @@ impl Chart {
                     let scale = f32::from(bounds.size.width) / width;
                     let ratio = (f32::from(mouse.x - bounds.left()) / scale - LEFT)
                         / (width - LEFT - RIGHT);
-                    let sample = if bounds.contains(&mouse) && (0.0..=1.0).contains(&ratio) {
+                    if let Some(input) = &input {
+                        input.bounds.set((
+                            bounds.left() + px(LEFT * scale),
+                            bounds.right() - px(RIGHT * scale),
+                        ));
+                    }
+                    let sample = if input.as_ref().is_none_or(|b| b.anchor.get().is_none())
+                        && bounds.contains(&mouse)
+                        && (0.0..=1.0).contains(&ratio)
+                    {
                         let t =
                             chart.start + ((chart.end - chart.start) as f64 * ratio as f64) as i64;
                         chart.nearest(t)
@@ -409,6 +521,19 @@ impl Chart {
                 },
                 move |bounds, (chart, hint), w, cx| {
                     chart.paint(bounds, width, height, cursor.get().or(focus), w);
+                    if let Some(input) = &brush
+                        && let Some(a) = input.anchor.get()
+                    {
+                        let b = input.clamp(w.mouse_position().x);
+                        let k = f32::from(bounds.size.width) / width;
+                        w.paint_quad(fill(
+                            Bounds::new(
+                                point(a.min(b), bounds.top() + px(TOP * k)),
+                                size((a - b).abs(), px(height * k)),
+                            ),
+                            rgba(0x9bd9ff55),
+                        ));
+                    }
                     if chart.bars || chart.daily {
                         cursor.set(None);
                     }
@@ -454,7 +579,7 @@ impl Spend {
             self.total = data["total"].as_f64();
         }
         let mut notes = Vec::new();
-        if self.busy {
+        if self.busy && !data["days"].is_array() {
             notes.push(format!("Reading {} / {}", n("scanned"), n("files")));
         }
         if n("unpriced") > 0 {
@@ -466,7 +591,7 @@ impl Spend {
         if let Some(v) = data["undated"].as_f64().filter(|v| *v > 0.) {
             notes.push(format!("${v:.2} undated"));
         }
-        self.partial = self.busy || n("unpriced") > 0 || n("errors") > 0;
+        self.partial = n("unpriced") > 0 || n("errors") > 0;
         self.detail = notes.join(" · ");
         if self.busy && !data["days"].is_array() {
             return;

@@ -142,6 +142,7 @@ fn infer(
     acp: bool,
     history: &mut History,
     cancel: &AtomicBool,
+    turn_cost: &mut Option<f64>,
 ) -> Result<Value> {
     let mut stream = Stream {
         db,
@@ -196,6 +197,9 @@ fn infer(
         usage["request_ms"] = elapsed;
         usage["cached_prefix_tokens"] = usage["cached"].clone();
     }
+    if response.is_ok() || usage["input"].is_number() {
+        history.meter.feedback(&mut usage, turn_cost);
+    }
     if let Ok(msg) = &mut response {
         msg["usage"] = usage.clone();
     } else {
@@ -212,8 +216,9 @@ fn infer_with_recovery(
     acp: bool,
     history: &mut History,
     cancel: &AtomicBool,
+    turn_cost: &mut Option<f64>,
 ) -> Result<Value> {
-    let error = match infer(db, agent, req, acp, history, cancel) {
+    let error = match infer(db, agent, req, acp, history, cancel, turn_cost) {
         Err(e) if e.is::<provider::ContextOverflow>() && !cancel.load(Ordering::Acquire) => e,
         other => return other,
     };
@@ -231,7 +236,7 @@ fn infer_with_recovery(
     )?;
     let notice = "Earlier tool exchanges omitted to fit the context window. Use context list/read for original evidence before repeating work.";
     req["system"] = format!("{}\n{notice}", req["system"].as_str().unwrap_or_default()).into();
-    let answer = infer(db, agent, req, acp, history, cancel)?;
+    let answer = infer(db, agent, req, acp, history, cancel, turn_cost)?;
 
     // Never persist a speculative reduction after another rejection, a stop,
     // or a conflicting edit. Only the successful reply can trigger tools.
@@ -314,6 +319,7 @@ fn run_loop(
     let acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"model":history.model});
     let mut automatic: Option<(Value, &str)> = None;
+    let mut turn_cost = Some(0.);
     let levels = if acp {
         None
     } else {
@@ -338,15 +344,25 @@ fn run_loop(
         if cancel.load(Ordering::Relaxed) {
             return Err("interrupted".into());
         }
-        let (effort, cwd, auto, resolved): (String, String, bool, Option<String>) = db.query_row(
-            "SELECT effort,cwd,title_source='auto',resolved_effort FROM agents WHERE id=?",
+        let (effort, cwd, auto, resolved, parent): (
+            String,
+            String,
+            bool,
+            Option<String>,
+            Option<String>,
+        ) = db.query_row(
+            "SELECT effort,cwd,title_source='auto',resolved_effort,parent FROM agents WHERE id=?",
             [agent],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         req["notification"] = notification.into();
         if req["cwd"] != cwd {
             req["system"] = prompt::system(
                 crate::agents::address(&db, agent)?,
+                parent
+                    .as_deref()
+                    .map(|id| crate::agents::address(&db, id))
+                    .transpose()?,
                 Path::new(&cwd),
                 auto,
                 &history.model,
@@ -396,7 +412,15 @@ fn run_loop(
         } else {
             None
         };
-        let response = infer_with_recovery(&mut db, agent, &mut req, acp, &mut history, cancel);
+        let response = infer_with_recovery(
+            &mut db,
+            agent,
+            &mut req,
+            acp,
+            &mut history,
+            cancel,
+            &mut turn_cost,
+        );
         if let Some(display) = display {
             display.collect(&db, agent, &mut Vec::new())?;
         }

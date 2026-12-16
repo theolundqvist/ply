@@ -180,7 +180,7 @@ impl Pane {
             resolved_effort: None,
             cursor: 0,
             history: Default::default(),
-            tool_view: Default::default(),
+            tool_view: settings.tool_view,
             blocks: vec![],
             stream: Default::default(),
             import_source: None,
@@ -383,6 +383,7 @@ impl Preview {
                 if let Err(e) = self.load_preferences(&mut info) {
                     self.error = Some(format!("Could not load preferences: {e}").into());
                 }
+                self.apply_tool_view(cx);
                 self.jev_status = info["jev_status"] == true;
                 if let Some(n) = info["hard_context"].as_u64() {
                     self.hard_context = n as u16;
@@ -438,6 +439,7 @@ impl Preview {
                     if let Err(e) = self.preferences_reply(reply) {
                         self.error = Some(format!("Could not save preferences: {e}").into());
                     } else {
+                        self.apply_tool_view(cx);
                         self.save_workspace(cx);
                     }
                     return;
@@ -742,14 +744,15 @@ impl Preview {
             return view.details();
         }
         let running = p.state == "running";
+        let scale = self.bar_scale(cx);
         let compact = width < 320.;
         let reserve = if running { 45. } else { 0. };
         let remaining = width - reserve;
         let mut details = div()
             .flex()
-            .min_w(unit(reserve))
+            .min_w(unit(reserve * scale))
             .overflow_hidden()
-            .gap(unit(if compact { 6. } else { 10. }))
+            .gap(unit(if compact { 6. } else { 10. } * scale))
             .items_center()
             .text_color(rgb(DIM));
         if p.history.loading.is_some() {

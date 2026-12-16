@@ -24,10 +24,10 @@ const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind)
 
 const BOUNDARY: &str = "SELECT seq,seq,kind,body,data,time,
     CASE WHEN key IS NULL THEN json_extract(data,'$.keep_from')
-         WHEN kind='reset_boundary' THEN coalesce(json_extract(data,'$.plyAfter'),json_extract(data,'$.plywakeAfter'))
-         ELSE coalesce(json_extract(data,'$.plyKeep'),json_extract(data,'$.plywakeKeep'),json_extract(data,'$.firstKeptEntryId')) END
+         WHEN kind='reset_boundary' THEN json_extract(data,'$.plyAfter')
+         ELSE coalesce(json_extract(data,'$.plyKeep'),json_extract(data,'$.firstKeptEntryId')) END
     FROM events WHERE agent=? AND kind IN ('compaction','reset_boundary','context')
-    AND kind!='context' AND NOT coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0)
+    AND kind!='context' AND NOT coalesce(json_extract(data,'$.plyInactive'),0)
     ORDER BY seq DESC LIMIT 1";
 
 pub(crate) fn replay_start(
@@ -48,7 +48,7 @@ pub(crate) fn replay_start(
     };
     let lookup = |id: &str| {
         db.prepare_cached(
-            "SELECT seq,coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0) FROM events
+            "SELECT seq,coalesce(json_extract(data,'$.plyInactive'),0) FROM events
              WHERE agent=?1 AND seq=coalesce((SELECT seq FROM events WHERE key=?2),
                                               (SELECT seq FROM events WHERE key=?2||':1'))",
         )?
@@ -66,7 +66,7 @@ pub(crate) fn replay_start(
         && let Some(child) = db
             .prepare_cached(
                 "SELECT json_extract(data,'$.id') FROM events WHERE agent=?1 AND seq<?2
-                 AND json_extract(data,'$.parentId')=?3 AND NOT coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0)
+                 AND json_extract(data,'$.parentId')=?3 AND NOT coalesce(json_extract(data,'$.plyInactive'),0)
                  ORDER BY seq DESC LIMIT 1",
             )?
             .query_row((agent, end, id), |r| r.get::<_, String>(0))
@@ -384,7 +384,7 @@ impl History {
                 None => Value::Null,
             };
             if (data["compact"] == "soft" && matches!(kind, "user" | "assistant"))
-                || data.get("plyInactive").unwrap_or(&data["plywakeInactive"]) == true
+                || data["plyInactive"] == true
                 || (kind == "custom_message"
                     && matches!(
                         data["customType"].as_str(),
@@ -447,12 +447,7 @@ impl History {
                 None => row.get(3)?,
             };
             if kind == "compaction" && !edited {
-                let key = if data.get("plyReplacement").is_some() {
-                    "plyReplacement"
-                } else {
-                    "plywakeReplacement"
-                };
-                if let Some(Value::String(replacement)) = data.get_mut(key) {
+                if let Some(Value::String(replacement)) = data.get_mut("plyReplacement") {
                     body = std::mem::take(replacement);
                 }
                 if body.is_empty() && !data["attachments"].is_array() {
@@ -519,7 +514,11 @@ impl History {
                     }
                     // A final answer has no tool result to carry its measurements.
                     if std::mem::take(&mut self.pending_feedback) {
-                        msg["previous_request"] = self.meter.last.clone();
+                        msg["previous_request"] = if self.meter.last.get("turn_usd").is_some() {
+                            self.meter.brief()
+                        } else {
+                            self.meter.last.clone()
+                        };
                     } else if let Some(feedback) = data.get_mut("previous_request") {
                         msg["previous_request"] = feedback.take();
                     }

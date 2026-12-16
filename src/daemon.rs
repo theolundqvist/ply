@@ -539,7 +539,10 @@ fn connection(s: UnixStream) -> Result<()> {
     while r.read_line(&mut line)? != 0 {
         let result = serde_json::from_str(&line)
             .map_err(Into::into)
-            .and_then(|q| request(&mut c, &mut client, q));
+            .and_then(|q| {
+                let _timing = telemetry::Request::start(&q);
+                request(&mut c, &mut client, q)
+            });
         serde_json::to_writer(&mut out, &reply(result))?;
         out.write_all(b"\n")?;
         out.flush()?;
