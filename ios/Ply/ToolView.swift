@@ -75,10 +75,17 @@ extension Transcript {
         var work: [Event]
 
         var summary: String {
-            [(work.filter(\.tool).count, "tool call"), (work.filter(\.progress).count, "update"),
-             (work.filter { $0.background && !$0.wake }.count, "agent message"),
-             (work.filter { $0.background && $0.wake }.count, "job wake")]
-                .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }.joined(separator: " · ")
+            var calls = 0, updates = 0, messages = 0, wakes = 0
+            for event in work {
+                if event.tool { calls += 1 }
+                else if event.progress { updates += 1 }
+                else if event.wake { wakes += 1 }
+                else { messages += 1 }
+            }
+            let counts = [(calls, "tool call"), (updates, "update"), (messages, "agent message"), (wakes, "job wake")]
+            return counts.compactMap { count, noun -> String? in
+                count == 0 ? nil : "\(count) \(noun)\(count == 1 ? "" : "s")"
+            }.joined(separator: " · ")
         }
     }
 
