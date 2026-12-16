@@ -1,6 +1,8 @@
 //! The phone's SSH connection goes away in the background. Keep only the
 //! latest successful turn per root/device; no polling through session history.
 use super::*;
+#[path = "../../shared/ping.rs"]
+mod message;
 use curl::easy::{Easy, HttpVersion, List};
 use std::sync::atomic::AtomicI64;
 
@@ -101,7 +103,15 @@ fn configure(db: &mut Connection, q: &Value, provider: Option<&Provider>) -> Res
 
 // A ping does not depend on the final answer or Jev. Rate-limit the request
 // atomically, before fan-out to devices (including when the Mac has focus).
-pub(super) fn ping(db: &mut Connection, agent: &str, time: i64) -> Result<Value> {
+pub(super) fn ping(
+    db: &mut Connection,
+    agent: &str,
+    time: i64,
+    text: Option<&str>,
+) -> Result<Value> {
+    if text.is_some_and(|s| !message::valid(s)) {
+        return Err("Use one line of 1–100 characters".into());
+    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let turn: i64 = tx
         .query_row(
@@ -123,7 +133,7 @@ pub(super) fn ping(db: &mut Connection, agent: &str, time: i64) -> Result<Value>
             json!({"requested":false,"reason":"Already requested or rate limited. Do not retry."}),
         );
     }
-    tx.execute("INSERT OR REPLACE INTO agent_pings(agent,turn,head,since) VALUES(?,?,(SELECT max(seq) FROM events),?)",(agent,turn,time))?;
+    tx.execute("INSERT OR REPLACE INTO agent_pings(agent,turn,head,since,message) VALUES(?,?,(SELECT max(seq) FROM events),?,?)",(agent,turn,time,text.map(str::trim)))?;
     // end_seq is an events key: the turn's user event for a ping, the
     // successful end event for automatic alerts. They can never collide.
     tx.execute("INSERT OR REPLACE INTO ios_waits(device,agent,end_seq,since) SELECT device,?,?,? FROM ios_devices",(agent,turn,time))?;
@@ -148,7 +158,7 @@ struct Wait {
     end: i64,
     token: String,
     minutes: i64,
-    ping: bool,
+    ping: Option<String>,
 }
 
 enum Outcome {
@@ -158,7 +168,46 @@ enum Outcome {
     Rejected,
 }
 
-fn send(provider: &Provider, wait: &Wait) -> Result<Outcome> {
+fn notification_title(db: &Connection, agent: &str) -> Result<String> {
+    // Workspace tabs are [title, layout, focus, zoom]. Walk only layout leaves,
+    // never draft text or unrelated workspace fields.
+    let (name, tab): (String, Option<String>) = db.query_row(
+        "SELECT title, (
+        SELECT json_extract(t.value,'$[0]') FROM workspace w,
+          json_each(w.state,'$.tabs') t, json_tree(t.value,'$[1]') leaf
+        WHERE w.id=1 AND leaf.key='Pane' AND leaf.type='integer'
+          AND json_extract(w.state,'$.panes.' || leaf.atom || '.agent')=?1 LIMIT 1
+    ) FROM agents WHERE id=?1",
+        [agent],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let clean = |s: &str| {
+        s.trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect::<String>()
+    };
+    let mut name = clean(&name);
+    if name.is_empty() {
+        name = "Ply".into();
+    }
+    if let Some(tab) = tab.map(|t| clean(&t)).filter(|t| !t.is_empty()) {
+        name.push_str(&format!(" [{tab}]"));
+    }
+    Ok(name)
+}
+
+fn alert(title: &str, ping: Option<&str>) -> Value {
+    let body = match ping {
+        Some(text) if message::valid(text) => text,
+        Some(_) => message::DEFAULT,
+        None => "Waiting for your input.",
+    };
+    json!({"title":title,"body":body})
+}
+
+fn send(provider: &Provider, wait: &Wait, title: &str) -> Result<Outcome> {
     let host = if provider.production {
         "api.push.apple.com"
     } else {
@@ -176,12 +225,7 @@ fn send(provider: &Provider, wait: &Wait) -> Result<Outcome> {
     headers.append(&format!("apns-collapse-id: ply-{}", wait.end))?;
     headers.append("Content-Type: application/json")?;
     http.http_headers(headers)?;
-    // No transcript, title, paths or server address on the lock screen.
-    let alert = if wait.ping {
-        json!({"title":"Agent ping","body":"Open Ply to see the message."})
-    } else {
-        json!({"title":"Waiting for you","body":"An agent needs your input."})
-    };
+    let alert = alert(title, wait.ping.as_deref());
     let body = json!({"aps":{"alert":alert,"sound":"default"},
         "device":wait.device,"agent":wait.agent});
     http.post_fields_copy(body.to_string().as_bytes())?;
@@ -200,7 +244,7 @@ fn send(provider: &Provider, wait: &Wait) -> Result<Outcome> {
 }
 
 fn current(db: &Connection, w: &Wait) -> Result<bool> {
-    if w.ping {
+    if w.ping.is_some() {
         return Ok(db
             .prepare_cached("SELECT 1 FROM active_pings WHERE agent=? AND turn=?")?
             .exists((&w.agent, w.end))?);
@@ -226,7 +270,7 @@ fn deliver(
         return Ok(());
     }
     let due = db.prepare_cached(
-        "SELECT w.device,w.agent,w.end_seq,d.token,d.minutes, EXISTS(SELECT 1 FROM agent_pings WHERE agent=w.agent AND turn=w.end_seq) FROM ios_waits w
+        "SELECT w.device,w.agent,w.end_seq,d.token,d.minutes, (SELECT coalesce(message,'') FROM agent_pings WHERE agent=w.agent AND turn=w.end_seq) FROM ios_waits w
          JOIN ios_devices d USING(device) WHERE w.since+d.minutes*60000<? AND w.retry<=? AND d.topic=?
          ORDER BY w.since LIMIT 16",
     )?.query_map((time, time, &provider.topic), |r| {
@@ -239,7 +283,7 @@ fn deliver(
             break;
         }
         let key = (&w.device, &w.agent, w.end);
-        if current(db, &w)? && (w.ping || states::waiting_for_user(db, &w.agent)?) {
+        if current(db, &w)? && (w.ping.is_some() || states::waiting_for_user(db, &w.agent)?) {
             // Inference can take seconds. Recheck activity, turn and subscription
             // outside any long-lived read transaction right before delivery.
             if !away() {
@@ -304,7 +348,10 @@ fn tick(db: &Connection) -> Result<()> {
         .compare_exchange(0, time, Ordering::Relaxed, Ordering::Relaxed)
         .ok();
     if let Some(provider) = provider() {
-        deliver(db, &provider, time, &LAST_INPUT, send)?;
+        deliver(db, &provider, time, &LAST_INPUT, |provider, wait| {
+            let title = notification_title(db, &wait.agent)?;
+            send(provider, wait, &title)
+        })?;
     }
     Ok(())
 }
@@ -373,6 +420,22 @@ mod tests {
         count
     }
     #[test]
+    fn iphone_preview_uses_the_matching_split_tab_not_the_transcript() {
+        let db = fixture();
+        assert_eq!(notification_title(&db, "a").unwrap(), "title");
+        let state = json!({"tabs":[["Other",{"Pane":1},1,false],["Deploy",{"Split":{"first":{"Pane":2},"second":{"Pane":3}}},2,false]],
+            "panes":{"1":{"agent":"x"},"2":{"agent":"y"},"3":{"agent":"a","draft":"private"}}});
+        db.execute("INSERT INTO workspace VALUES(1,?)", [state.to_string()])
+            .unwrap();
+        let title = notification_title(&db, "a").unwrap();
+        assert_eq!(
+            alert(&title, Some("Build failed")),
+            json!({"title":"title [Deploy]","body":"Build failed"})
+        );
+        assert_eq!(alert(&title, None)["body"], "Waiting for your input.");
+    }
+
+    #[test]
     fn apns_transport_supports_http2() {
         assert!(curl::Version::get().feature_http2());
     }
@@ -440,12 +503,28 @@ mod tests {
         assert_eq!(finish_reply(&mut db, "Can you approve?"), 0);
         let turn = running(&db, "a");
         let t = now();
-        assert_eq!(ping(&mut db, "a", t).unwrap()["requested"], true);
+        assert_eq!(
+            ping(&mut db, "a", t, Some("Build failed")).unwrap()["requested"],
+            true
+        );
         assert_eq!(sent(&db, t + MINUTE, 0), 0);
         assert_eq!(sent(&db, t + MINUTE + 1, t + 100), 0);
-        assert_eq!(sent(&db, t + MINUTE + 101, t + 100), 1);
+        let mut count = 0;
+        deliver(
+            &db,
+            &provider(),
+            t + MINUTE + 101,
+            &AtomicI64::new(t + 100),
+            |_, w| {
+                assert_eq!(w.ping.as_deref(), Some("Build failed"));
+                count += 1;
+                Ok(Outcome::Sent)
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 1);
         assert_eq!(
-            ping(&mut db, "a", t + 6 * MINUTE).unwrap()["requested"],
+            ping(&mut db, "a", t + 6 * MINUTE, None).unwrap()["requested"],
             false
         );
         configure(&mut db, &subscription(1), Some(&provider())).unwrap();
@@ -460,20 +539,23 @@ mod tests {
         configure(&mut db, &subscription(1), Some(&provider())).unwrap();
         let turn = running(&db, "a");
         let t = now();
-        ping(&mut db, "a", t).unwrap();
+        ping(&mut db, "a", t, None).unwrap();
         emit(&db, "a", "assistant", "Here it is.", None).unwrap();
         finish(&mut db, "a", turn, "idle", "").unwrap();
         assert_eq!(sent(&db, t + MINUTE + 1, 0), 1);
         let turn = running(&db, "a");
-        assert_eq!(ping(&mut db, "a", t + MINUTE).unwrap()["requested"], false);
         assert_eq!(
-            ping(&mut db, "a", t + 6 * MINUTE).unwrap()["requested"],
+            ping(&mut db, "a", t + MINUTE, None).unwrap()["requested"],
+            false
+        );
+        assert_eq!(
+            ping(&mut db, "a", t + 6 * MINUTE, None).unwrap()["requested"],
             true
         );
         finish(&mut db, "a", turn, "idle", "").unwrap();
         running(&db, "a");
         assert_eq!(sent(&db, t + 8 * MINUTE, 0), 0);
-        ping(&mut db, "a", t + 12 * MINUTE).unwrap();
+        ping(&mut db, "a", t + 12 * MINUTE, None).unwrap();
         let mut q = subscription(1);
         q["action"] = "disable".into();
         configure(&mut db, &q, None).unwrap();
@@ -490,13 +572,13 @@ mod tests {
         }
         db.execute("UPDATE agents SET parent='a' WHERE id='b'", [])
             .unwrap();
-        assert!(ping(&mut db, "b", t).is_err());
+        assert!(ping(&mut db, "b", t, None).is_err());
         for id in ["c", "d", "e"] {
-            assert_eq!(ping(&mut db, id, t).unwrap()["requested"], true);
+            assert_eq!(ping(&mut db, id, t, None).unwrap()["requested"], true);
         }
-        assert_eq!(ping(&mut db, "f", t).unwrap()["requested"], false);
+        assert_eq!(ping(&mut db, "f", t, None).unwrap()["requested"], false);
         assert_eq!(
-            ping(&mut db, "f", t + 5 * MINUTE).unwrap()["requested"],
+            ping(&mut db, "f", t + 5 * MINUTE, None).unwrap()["requested"],
             true
         );
     }

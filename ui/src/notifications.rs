@@ -1,11 +1,12 @@
 //! Mac pings are independent of Jev, unread markers and transcript loading.
 //! An explicit ping takes precedence over an inferred wait for the same turn.
 use super::*;
-use std::time::{Duration, Instant};
+#[path = "../../shared/ping.rs"]
+mod message;
 #[path = "../../shared/waiting.rs"]
 mod waiting;
 
-// Keep the original preferences wire format (0 is Off, 1..10 are minutes).
+// Keep the original preferences wire format (any nonzero delay now means immediate).
 pub(super) const IMMEDIATE: u8 = u8::MAX;
 pub(super) fn enabled(prefs: &Preferences) -> bool {
     cfg!(target_os = "macos") && prefs.notification_minutes != 0
@@ -24,23 +25,16 @@ enum Trigger {
 }
 struct Wait {
     trigger: Trigger,
-    since: Instant,
     sent: bool,
     seen: bool,
     local_wait: bool,
 }
 impl Wait {
-    fn due(&mut self, now: Instant, minutes: u8, focused: bool, waiting: Option<bool>) -> bool {
+    fn due(&mut self, focused: bool, waiting: Option<bool>) -> bool {
         // A ping seen in the active conversation must never fire later when
         // switching tabs, even if the pane was scrolled up at the time.
         self.seen |= focused;
-        let elapsed = now.saturating_duration_since(self.since);
-        if self.sent
-            || self.seen
-            || !waiting.unwrap_or(self.local_wait)
-            || minutes == 0
-            || (minutes != IMMEDIATE && elapsed <= Duration::from_secs(u64::from(minutes) * 60))
-        {
+        if self.sent || self.seen || !waiting.unwrap_or(self.local_wait) {
             return false;
         }
         self.sent = true;
@@ -82,10 +76,8 @@ impl Preview {
         if !enabled(&self.settings) {
             return;
         }
-        let minutes = self.settings.notification_minutes;
         let focus = &self.panes[&self.tabs[self.current].focus];
         let focused = |agent: &str| active && focus.is_chat() && focus.agent == agent;
-        let now = Instant::now();
         let mut previous = std::mem::take(&mut self.alerts.pending);
         // Baseline new subscriptions without announcing the backlog. A ping
         // can also target a background root with no tab open yet.
@@ -111,16 +103,20 @@ impl Preview {
                 .filter(|w| w.trigger == Trigger::Ping(id))
                 .unwrap_or(Wait {
                     trigger: Trigger::Ping(id),
-                    since: now.checked_sub(Duration::from_millis(age)).unwrap_or(now),
                     sent: false,
                     seen: false,
                     local_wait: true,
                 });
-            if wait.due(now, minutes, focused(agent), Some(true)) {
+            if wait.due(focused(agent), Some(true)) {
                 cx.show_system_notification(SystemNotification {
                     tag: tag(agent).into(),
                     title: "Agent ping".into(),
-                    body: "Open Ply to see the message.".into(),
+                    body: row["message"]
+                        .as_str()
+                        .filter(|s| message::valid(s))
+                        .unwrap_or(message::DEFAULT)
+                        .to_owned()
+                        .into(),
                     actions: vec![],
                 });
             }
@@ -162,7 +158,6 @@ impl Preview {
                 } else {
                     Wait {
                         trigger: Trigger::Reply(seq),
-                        since: now,
                         sent: false,
                         seen: false,
                         local_wait: pane
@@ -179,7 +174,7 @@ impl Preview {
                 } else {
                     Some(false)
                 };
-                if wait.due(now, minutes, focused(agent), waiting) {
+                if wait.due(focused(agent), waiting) {
                     previous.remove(agent);
                     cx.show_system_notification(SystemNotification {
                         tag: tag(agent).into(),
@@ -224,11 +219,10 @@ pub(super) fn listen(handle: AnyWindowHandle, cx: &App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, IMMEDIATE, Instant, Trigger, Wait};
-    fn ping(now: Instant) -> Wait {
+    use super::{Trigger, Wait};
+    fn ping() -> Wait {
         Wait {
             trigger: Trigger::Ping(12),
-            since: now,
             local_wait: true,
             sent: false,
             seen: false,
@@ -236,26 +230,21 @@ mod tests {
     }
     #[test]
     fn immediate_unless_viewing_this_chat() {
-        let now = Instant::now();
-        let mut visible = ping(now);
-        assert!(!visible.due(now, IMMEDIATE, true, None));
-        assert!(!visible.due(now + Duration::from_secs(90), IMMEDIATE, false, None));
-        let mut hidden = ping(now);
-        assert!(hidden.due(now, IMMEDIATE, false, None));
-        assert!(!hidden.due(now, IMMEDIATE, false, None));
+        let mut visible = ping();
+        assert!(!visible.due(true, None));
+        assert!(!visible.due(false, None));
+        let mut hidden = ping();
+        assert!(hidden.due(false, None));
+        assert!(!hidden.due(false, None));
     }
     #[test]
-    fn delay_can_change_and_each_reply_only_fires_once() {
-        let since = Instant::now();
+    fn inferred_wait_fires_once_when_status_changes() {
         let mut wait = Wait {
             trigger: Trigger::Reply(12),
-            ..ping(since)
+            ..ping()
         };
-        assert!(!wait.due(since + Duration::from_secs(60), 1, false, None));
-        assert!(!wait.due(since + Duration::from_secs(61), 2, false, None));
-        assert!(!wait.due(since + Duration::from_secs(61), 0, false, None));
-        assert!(!wait.due(since + Duration::from_secs(61), 1, false, Some(false)));
-        assert!(wait.due(since + Duration::from_secs(61), 1, false, None));
-        assert!(!wait.due(since + Duration::from_secs(150), 1, false, Some(true)));
+        assert!(!wait.due(false, Some(false)));
+        assert!(wait.due(false, Some(true)));
+        assert!(!wait.due(false, Some(true)));
     }
 }

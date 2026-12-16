@@ -3012,10 +3012,18 @@ fn notify_is_an_explicit_rate_limited_ping_not_a_transcript_message() {
         host.request(&json!({"op":"notify","caller":agent,"args":["--agent","other"]}))["error"]
             .is_string()
     );
-    assert_eq!(notify()["requested"], true);
+    assert!(
+        host.request(&json!({"op":"notify","caller":agent,"args":["one\ntwo"]}))["error"]
+            .is_string()
+    );
+    assert_eq!(
+        host.call(&["notify", "Build failed — check signing"], Some(&agent))["requested"],
+        true
+    );
     assert_eq!(notify()["requested"], false);
     let page = snapshot();
     assert_eq!(page["ping_head"], 1);
+    assert_eq!(page["pings"][0]["message"], "Build failed — check signing");
     assert_eq!(page["pings"][0]["agent"], agent);
     assert!(!page["pings"].to_string().contains("private"));
     assert!(

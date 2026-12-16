@@ -270,7 +270,7 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
             .into();
         reply["pings"] = rows(
             &tx,
-            "SELECT id,agent,?1-since age FROM active_pings WHERE since>=?1-7200000 ORDER BY since DESC LIMIT 80",
+            "SELECT id,agent,?1-since age,message FROM active_pings WHERE since>=?1-7200000 ORDER BY since DESC LIMIT 80",
             [now],
         )?;
     }

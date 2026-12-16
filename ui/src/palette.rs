@@ -577,25 +577,23 @@ impl Preview {
                 ));
                 if cfg!(target_os = "macos") {
                     out.push(Entry::new(
-                        "Mac notifications · Agent pings",
-                        match pref.notification_minutes {
-                            0 => "Off".to_owned(),
-                            notifications::IMMEDIATE => "Immediately".to_owned(),
-                            n => format!("After {n} min"),
+                        "Mac notifications",
+                        if pref.notification_minutes == 0 {
+                            "Off"
+                        } else {
+                            "On"
                         },
                         Pick::Notifications,
                     ));
-                    if pref.notification_minutes != 0 {
-                        out.push(Entry::new(
-                            "Also notify for inferred waits",
-                            if pref.automatic_notifications {
-                                "On"
-                            } else {
-                                "Off"
-                            },
-                            Pick::AutomaticNotifications,
-                        ));
-                    }
+                    out.push(Entry::new(
+                        "Inferred waits",
+                        if pref.automatic_notifications {
+                            "On"
+                        } else {
+                            "Off"
+                        },
+                        Pick::AutomaticNotifications,
+                    ));
                 }
                 out.push(Entry::new(
                     "Reopen workspace",
@@ -1059,21 +1057,15 @@ impl Preview {
                 save = true;
             }
             Pick::Notifications => {
-                self.settings.notification_minutes = match self.settings.notification_minutes {
-                    0 => notifications::IMMEDIATE,
-                    notifications::IMMEDIATE => 1,
-                    1 => 2,
-                    2 => 5,
-                    5 => 10,
-                    _ => 0,
-                };
-                if self.settings.notification_minutes == 0 {
+                if self.settings.notification_minutes != 0 {
+                    self.settings.notification_minutes = 0;
                     self.alerts.clear(cx);
-                } else if self.settings.notification_minutes == notifications::IMMEDIATE {
+                } else {
+                    self.settings.notification_minutes = notifications::IMMEDIATE;
                     // Trigger macOS authorization now, not on the first real wait.
                     cx.show_system_notification(SystemNotification {
                         tag: "ply-notifications".into(),
-                        title: "Agent pings enabled".into(),
+                        title: "Mac notifications enabled".into(),
                         body: "Ply will skip alerts for the chat you’re viewing.".into(),
                         actions: vec![],
                     });

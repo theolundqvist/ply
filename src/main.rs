@@ -102,6 +102,9 @@ fn init_schema(c: &Connection) -> Result<()> {
     if !c.column_exists(None, "ios_devices", "automatic")? {
         c.execute_batch("ALTER TABLE ios_devices ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0; DELETE FROM ios_waits;")?;
     }
+    if !c.column_exists(None, "agent_pings", "message")? {
+        c.execute_batch("ALTER TABLE agent_pings ADD COLUMN message TEXT")?;
+    }
     c.execute_batch(quota::SCHEMA)?;
     jobs::init(c)
 }

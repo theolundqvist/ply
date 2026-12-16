@@ -382,15 +382,18 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
             Ok(info)
         }
         Some("notify") => {
-            if !args.is_empty() {
-                return Err(crate::commands::NOTIFY_HELP.into());
-            }
+            let text = match args.as_slice() {
+                [] => None,
+                [text] if !text.starts_with('-') => Some(text.as_str()),
+                _ => return Err(crate::commands::NOTIFY_HELP.into()),
+            };
             push::ping(
                 c,
                 q["caller"]
                     .as_str()
                     .ok_or("ply notify requires a running agent")?,
                 now(),
+                text,
             )
         }
         Some("ios-notifications") => push::settings(c, &q),

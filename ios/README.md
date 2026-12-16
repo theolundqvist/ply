@@ -44,7 +44,7 @@ By default, only a running top-level agent calling `ply notify` can trigger an a
 
 The host checks every five seconds. The delay and one minute of Mac inactivity run concurrently. Typing or moving the pointer in another app counts. Keep an updated Ply running on the Mac: a sleeping, disconnected or closed desktop stops reporting and counts as away. No keyboard events leave the Mac, just a recent-activity flag while subscriptions exist. The iPhone app suppresses foreground banners for the chat you’re viewing.
 
-Push works even when Ply isn't running on the phone. Tapping the generic alert opens the session on the paired server. Apple receives the device token, app ID and opaque installation and session IDs, not your transcript, project or session title. Host access (e.g. Twingate) is still required to open the chat.
+Push works even when Ply isn't running on the phone. Tapping the alert opens the session on the paired server. The title is **Agent name [Tab name]** (agent only if no tab). Apple receives those names, the explicit `ply notify "Short reason"` preview, device token, app ID and opaque installation and session IDs. Use only lock-screen-safe text. Inferred alerts use a generic body, never a transcript excerpt. Host access (e.g. Twingate) is still required to open the chat.
 
 ### One-time Apple setup
 

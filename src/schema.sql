@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS ios_waits(
 -- Keep one ping per root, separate from the transcript and read markers.
 CREATE TABLE IF NOT EXISTS agent_pings(
  id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL UNIQUE REFERENCES agents(id) ON DELETE CASCADE,
- turn INTEGER NOT NULL, head INTEGER NOT NULL, since INTEGER NOT NULL
+ turn INTEGER NOT NULL, head INTEGER NOT NULL, since INTEGER NOT NULL, message TEXT
 );
 CREATE INDEX IF NOT EXISTS recent_pings ON agent_pings(since);
 CREATE VIEW IF NOT EXISTS active_pings AS
