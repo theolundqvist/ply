@@ -149,7 +149,9 @@ impl Stream<'_> {
             self.usage = data.cloned();
             return Ok(());
         }
-        if !self.quiet {
+        if kind == "activity" && data.is_some_and(|d| d["retryAt"].is_number()) {
+            self.buffer.clear();
+        } else if !self.quiet {
             self.flush(false)?;
         }
         emit(self.db, self.agent, kind, body, data)?;

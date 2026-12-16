@@ -305,32 +305,41 @@ pub(super) fn turn(
 ) -> Result<Value> {
     let mut retries = 0;
     let mut stalls = 0;
+    let mut replacing = false;
     loop {
         let mut started = false;
         let result = attempt(model, req, cancel, &mut |kind, body, data| {
             started |= kind != "usage";
+            // Clients replace the unfinished stream at the next assistant event.
+            if replacing && kind == "delta" {
+                return Ok(());
+            }
             emit(kind, body, data)
         });
         let Err(error) = &result else { return result };
         if !started && error.to_string().contains("(code=context_length_exceeded)") {
             return Err(ContextOverflow(error.to_string()).into());
         }
-        if started || retries >= MAX_RETRIES {
+        if retries >= MAX_RETRIES {
             return result;
         }
-        let (reason, delay) = if error
+        let (reason, delay) = if error.is::<StalledArguments>() && stalls < 2 {
+            // A stalled argument stream has not returned any calls to the executor.
+            replacing |= started;
+            stalls += 1;
+            (
+                "Retrying stalled Codex tool call",
+                Duration::from_millis(250 * stalls),
+            )
+        } else if started {
+            return result;
+        } else if error
             .downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
         {
             (
                 "Gateway unavailable",
                 Duration::from_secs(1 << retries.min(3)),
-            )
-        } else if error.is::<StalledArguments>() && stalls < 2 {
-            stalls += 1;
-            (
-                "Retrying stalled Codex tool call",
-                Duration::from_millis(250 * stalls),
             )
         } else if model.starts_with("openai-codex/")
             && let Some(delay) = capacity_delay(&error.to_string(), retries)

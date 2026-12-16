@@ -1291,7 +1291,20 @@ case "$(cat scenario)" in
   whitespace|whitespace_partial|whitespace_reset|whitespace_stuck)
     scenario=$(cat scenario)
     if [ "$scenario" = whitespace_partial ]; then
-        echo 'data: {"type":"text_delta","delta":"visible"}'
+        case "$(wc -l < requests)" in
+          1)
+            sleep .06
+            echo 'data: {"type":"text_delta","delta":"visible"}'
+            echo 'data: {"type":"text_delta","delta":" [ST"}' ;;
+          2)
+            echo 'data: {"type":"text_delta","delta":"replacement"}'
+            echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"replacement"},{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo once >> performed","timeout":2}]}}]}}'
+            exit ;;
+          *) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"complete [STOP]"}]}}'; exit ;;
+        esac
+    fi
+    if [ "$scenario" = whitespace_stuck ]; then
+        echo 'data: {"type":"text_delta","delta":"still trying"}'
     fi
     if [ "$scenario" != whitespace ] || [ "$(wc -l < requests)" -eq 1 ]; then
         awk 'BEGIN{for(i=0;i<31;i++) print "data: {\"type\":\"toolcall_delta\",\"contentIndex\":1,\"delta\":\"   \"}"}'
@@ -1359,7 +1372,7 @@ esac
     for (scenario, attempts, success) in [
         ("whitespace", 2, true),
         ("whitespace_reset", 1, true),
-        ("whitespace_partial", 1, false),
+        ("whitespace_partial", 3, true),
         ("whitespace_stuck", 3, false),
     ] {
         let agent = submit(scenario);
@@ -1367,6 +1380,29 @@ esac
         let events = host.call(&["logs", &agent], None);
         let events = events.as_array().unwrap();
         assert_eq!(requests(), attempts, "{scenario}");
+        if scenario == "whitespace_partial" {
+            assert_eq!(delays(&agent), [250]);
+            assert_eq!(
+                fs::read_to_string(host.dir.join("performed")).unwrap(),
+                "once\n"
+            );
+            let mut deltas = String::new();
+            for e in events.iter().take_while(|e| e["kind"] != "assistant") {
+                if e["kind"] == "delta" {
+                    deltas.push_str(e["body"].as_str().unwrap());
+                }
+            }
+            assert_eq!(deltas, "visible");
+            let page = host.request(&json!({"op":"transcript","agent":agent}));
+            let replies = page["ok"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == "assistant")
+                .map(|e| e["body"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(replies, ["replacement", "complete"]);
+        }
         assert_eq!(
             events
                 .iter()
