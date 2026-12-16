@@ -422,6 +422,19 @@ impl Preview {
             // Legacy hosts can fall back on the next live poll.
             || (poll == Poll::Live && !children.is_empty() && self.children.refresh_due())
             || self.panel.as_ref().is_some_and(|p| p.page.directory());
+        let (children_only, parent) = match self.panel.as_ref().map(|m| m.page) {
+            Some(Page::SessionUsage) => (
+                true,
+                Some(self.panes[&self.tabs[self.current].focus].agent.as_str()),
+            ),
+            Some(Page::Subagents) => (
+                true,
+                self.panel
+                    .as_ref()
+                    .and_then(|m| m.session_parent.as_deref()),
+            ),
+            _ => (false, None),
+        };
         if let Some(launch) = &mut self.startup {
             launch.mark("snapshot_queued");
         }
@@ -429,7 +442,9 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                views::capabilities(json!({"op":"desktop","commands":true,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,"defer_usage":poll != Poll::Live})),
+                views::capabilities(json!({"op":"desktop","commands":true,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
+                    "directory_children":children_only,"directory_parent":parent,
+                    "defer_usage":poll != Poll::Live || self.initial})),
             ))
             .ok().map(|_| poll);
     }

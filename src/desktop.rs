@@ -251,6 +251,10 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
             reply["children"][parent] = json!({"count":count,"running":running});
         }
     }
+    // Keep every open pane live, but only fold historical usage for directory
+    // entries the current menu can show. Legacy clients request all entries.
+    let children_only = req["directory_children"] == true;
+    let parent = req["directory_parent"].as_str();
     reply["sessions"] = rows(
         &tx,
         "SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.updated,
@@ -281,9 +285,10 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
                  AND t.agent=i.agent AND t.kind='delivery' AND t.seq>i.seq AND json_extract(t.data,'$.seq')=i.seq
              ORDER BY t.seq LIMIT 1
          ) END
-         WHERE a.id IN (SELECT key FROM json_each(?1) UNION SELECT id FROM agents WHERE ?2 AND source IS NULL)
+         WHERE a.id IN (SELECT key FROM json_each(?1) UNION SELECT id FROM agents
+             WHERE ?2 AND source IS NULL AND (NOT ?4 OR (parent IS NOT NULL AND (?5 IS NULL OR parent=?5))))
          ORDER BY a.updated DESC",
-        (&ids, directory, crate::now()),
+        (&ids, directory, crate::now(), children_only, parent),
     )?;
     if directory {
         reply["crons"] = crate::schedule::list(&tx, None)?;
@@ -393,6 +398,40 @@ fn inline_media(events: &mut [Value], budget: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::{Client, Connection, json, notice, snapshot};
+
+    #[test]
+    fn directory_scope_keeps_open_chats_and_matching_child_totals() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            "INSERT INTO agents(id,title,cwd,model,effort,created,updated,parent) VALUES
+            ('open','','','','',1,5,NULL),('other','','','','',1,4,NULL),
+            ('child','','','','',1,3,'open'),('sibling','','','','',1,2,'other'),
+            ('nested','','','','',1,1,'child');",
+        )
+        .unwrap();
+        let mut client = Client::default();
+        let mut req = json!({"opened":{"open":0},"directory":true,"directory_children":true,"directory_parent":"open"});
+        for expected in [
+            vec!["open", "child"],
+            vec!["open", "child", "sibling", "nested"],
+            vec!["open", "other", "child", "sibling", "nested"],
+        ] {
+            let data = snapshot(&db, &req, &mut client).unwrap();
+            for (field, key) in [("sessions", "id"), ("usage", "agent")] {
+                let ids = data[field]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r[key].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(ids, expected);
+            }
+            if req["directory_parent"].take().is_null() {
+                req.as_object_mut().unwrap().remove("directory_children");
+            }
+        }
+    }
 
     #[test]
     fn restore_defers_usage_without_losing_replies_or_totals() {
