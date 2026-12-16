@@ -714,7 +714,7 @@ impl Preview {
                     }
                 }
             }
-            self.poll();
+            self.poll_workspace();
         } else if self.workspace.quitting {
             self.save_workspace(cx);
         }

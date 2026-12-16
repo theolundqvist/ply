@@ -2,6 +2,41 @@ use super::*;
 use extensions::Field;
 use remote::Update;
 use std::time::Duration;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Poll {
+    Visible,
+    Restore,
+    Live,
+}
+
+impl Tab {
+    // The restored tab hasn't rendered yet, so rects still describes the
+    // placeholder. Use the layout, including zoom, to choose the first batch.
+    fn visible(&self, id: usize) -> bool {
+        if self.zoom {
+            self.focus == id
+        } else {
+            self.tree.contains(id)
+        }
+    }
+
+    fn restore_poll(&self, chats: impl Iterator<Item = usize>) -> Poll {
+        let mut visible = false;
+        let mut hidden = false;
+        for id in chats {
+            if self.visible(id) {
+                visible = true;
+            } else {
+                hidden = true;
+            }
+            if visible && hidden {
+                return Poll::Visible;
+            }
+        }
+        Poll::Restore
+    }
+}
+
 pub const COMMAND_RESULT: usize = usize::MAX - 13;
 pub(super) const SNAPSHOT: usize = usize::MAX;
 pub const FORK: usize = usize::MAX - 1;
@@ -310,13 +345,36 @@ impl Preview {
         })
         .detach();
     }
+    pub(super) fn poll_workspace(&mut self) {
+        // A fresh workspace still needs a directory to choose a recent session.
+        if self.initial {
+            self.poll();
+            return;
+        }
+        let chats = self
+            .panes
+            .iter()
+            .filter_map(|(&id, p)| (!p.agent.is_empty()).then_some(id));
+        let poll = self.tabs[self.current].restore_poll(chats);
+        self.poll_snapshot(poll);
+    }
+
     pub fn poll(&mut self) {
+        self.poll_snapshot(Poll::Live);
+    }
+
+    fn poll_snapshot(&mut self, poll: Poll) {
+        // Lifetime tracking always includes hidden agents, even on a partial read.
         self.sync_agents();
-        if !self.online || self.polling || !self.workspace.loaded {
+        if !self.online || self.polling.is_some() || !self.workspace.loaded {
             return;
         }
         let mut opened = json!({});
-        for p in self.panes.values_mut().filter(|p| !p.agent.is_empty()) {
+        for (&id, p) in &mut self.panes {
+            if p.agent.is_empty() || (poll == Poll::Visible && !self.tabs[self.current].visible(id))
+            {
+                continue;
+            }
             p.history.polled = p.cursor;
             opened[&p.agent] = json!(p.cursor);
         }
@@ -356,7 +414,9 @@ impl Preview {
             }
         }
         let directory = self.initial
-            || (!children.is_empty() && self.children.refresh_due())
+            // Current hosts include child counts without a full directory.
+            // Legacy hosts can fall back on the next live poll.
+            || (poll == Poll::Live && !children.is_empty() && self.children.refresh_due())
             || self.panel.as_ref().is_some_and(|p| p.page.directory());
         if let Some(launch) = &mut self.startup {
             launch.mark("snapshot_queued");
@@ -365,9 +425,9 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                views::capabilities(json!({"op":"desktop","commands":true,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory})),
+                views::capabilities(json!({"op":"desktop","commands":true,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory,"defer_usage":poll != Poll::Live})),
             ))
-            .is_ok();
+            .ok().map(|_| poll);
     }
     fn update_live(&mut self, u: Update, cx: &mut Context<Self>) {
         match u {
@@ -438,14 +498,19 @@ impl Preview {
                     } else if id == workspace::LOAD {
                         launch.mark("workspace_received");
                     } else if let Some(timing) = timing {
-                        launch.mark("snapshot_received");
-                        launch.snapshot = Some(timing);
-                        launch.events = reply["ok"]["events"]
+                        if launch.snapshot.is_none() {
+                            launch.mark("snapshot_received");
+                            launch.snapshot = Some(timing);
+                        } else {
+                            launch.mark("background_received");
+                            launch.background = Some(timing);
+                        }
+                        launch.events += reply["ok"]["events"]
                             .as_object()
                             .into_iter()
                             .flat_map(|map| map.values())
                             .map(|batch| rows(batch).len())
-                            .sum();
+                            .sum::<usize>();
                     }
                 }
                 if let Some(p) = self.panes.get_mut(&id)
@@ -491,9 +556,7 @@ impl Preview {
                     }
                     return;
                 }
-                if id == SNAPSHOT {
-                    self.polling = false;
-                }
+                let visible_batch = id == SNAPSHOT && self.polling.take() == Some(Poll::Visible);
                 if let Some(err) = reply["error"].as_str() {
                     self.error = Some(if err == "unknown operation: compact" {
                         "Compaction needs a newer server. Use Update daemon in the command palette."
@@ -704,7 +767,12 @@ impl Preview {
                 if let Some(launch) = &mut self.startup {
                     launch.mark("snapshot_applied");
                 }
-                if self.apply_placements(rows(&data["placements"]), cx)
+                let placed = self.apply_placements(rows(&data["placements"]), cx);
+                if visible_batch {
+                    // Use the newly applied cursors for visible chats and zero
+                    // for the rest. No idle polling delay or duplicate history.
+                    self.poll_snapshot(Poll::Restore);
+                } else if placed
                     || first
                     || data["events"]
                         .as_object()
@@ -859,13 +927,15 @@ impl Preview {
             self.shown(Field::Effort) && (!model || remaining >= 400. || p.effort == "auto");
         let context = self.shown(Field::Context);
         let spend = self.shown(Field::Spend);
-        let metrics =
-            if (context || spend) && remaining >= if context && spend { 470. } else { 350. } {
-                let (used, price) = usage_parts(&self.usage, &p.agent, false);
-                pair(&used, &price, context, spend)
-            } else {
-                None
-            };
+        let metrics = if self.usage.is_array()
+            && (context || spend)
+            && remaining >= if context && spend { 470. } else { 350. }
+        {
+            let (used, price) = usage_parts(&self.usage, &p.agent, false);
+            pair(&used, &price, context, spend)
+        } else {
+            None
+        };
         details
             .when_some(pair(label, &effort, model, show_effort), |d, text| {
                 d.child(
@@ -958,5 +1028,24 @@ impl Preview {
             self.poll();
         }
         self.refocus(w, cx);
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::{Layout, Poll, Tab};
+
+    #[test]
+    fn visible_first_only_when_both_batches_have_chats() {
+        let mut tab = Tab::new("Workspace", 2, String::new());
+        tab.tree = Layout::pair(Layout::Pane(1), Layout::Pane(2), true, 0.5);
+        assert_eq!(tab.restore_poll([1, 2, 3].into_iter()), Poll::Visible);
+        assert_eq!(tab.restore_poll([1, 2].into_iter()), Poll::Restore);
+        assert_eq!(tab.restore_poll([3, 4].into_iter()), Poll::Restore);
+        assert_eq!(tab.restore_poll([].into_iter()), Poll::Restore);
+        tab.zoom = true;
+        assert_eq!(tab.restore_poll([1, 2].into_iter()), Poll::Visible);
+        assert!(tab.visible(2));
+        assert!(!tab.visible(1));
     }
 }

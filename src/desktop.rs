@@ -205,6 +205,7 @@ pub(crate) fn preview(db: &Connection, id: &str, req: &Value) -> Result<Value> {
 #[derive(Default)]
 pub(crate) struct Client {
     usage: usage::Usage,
+    usage_deferred: bool,
     pub panes: crate::panes::Capabilities,
 }
 
@@ -328,11 +329,17 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
             reply["events"][id] = events;
         }
     }
-    if let Some(rows) =
-        client
-            .usage
-            .rows(&tx, reply["sessions"].as_array().unwrap(), refresh_usage)?
-    {
+    // Restoring panes only needs recent transcript windows. The first usage
+    // rollup reads historical replies, so let it run on the next live poll.
+    // Remember skipped refreshes even if that poll has no new events.
+    if req["defer_usage"] == true {
+        client.usage_deferred = true;
+    } else if let Some(rows) = client.usage.rows(
+        &tx,
+        reply["sessions"].as_array().unwrap(),
+        refresh_usage || client.usage_deferred,
+    )? {
+        client.usage_deferred = false;
         reply["usage"] = rows;
     }
     tx.commit()?;
@@ -374,7 +381,47 @@ fn inline_media(events: &mut [Value], budget: &mut usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Connection, notice};
+    use super::{Client, Connection, json, notice, snapshot};
+
+    #[test]
+    fn restore_defers_usage_without_losing_replies_or_totals() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','','',1,1);
+        INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','assistant','First',1,'{"usage":{"input":10}}');"#).unwrap();
+        let mut client = Client::default();
+        let mut req = json!({"opened":{"a":0},"windowed":true,"defer_usage":true});
+        let page = snapshot(&db, &req, &mut client).unwrap();
+        assert_eq!(page["events"]["a"][0]["body"], "First");
+        assert!(page.get("usage").is_none());
+        req["opened"] = page["head"].clone();
+        req.as_object_mut().unwrap().remove("defer_usage");
+        let next = snapshot(&db, &req, &mut client).unwrap();
+        assert_eq!(next["events"], json!({}));
+        assert_eq!(next["usage"][0]["input"], 10);
+        db.execute_batch(
+            r#"INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','assistant','Second',2,'{"usage":{"input":3}}');"#,
+        )
+        .unwrap();
+        req["defer_usage"] = true.into();
+        let second = snapshot(&db, &req, &mut client).unwrap();
+        assert_eq!(second["events"]["a"][0]["body"], "Second");
+        assert!(second.get("usage").is_none());
+        req["opened"]["a"] = second["events"]["a"][0]["seq"].clone();
+        req["defer_usage"] = false.into();
+        assert_eq!(
+            snapshot(&db, &req, &mut client).unwrap()["usage"][0]["input"],
+            13
+        );
+        assert!(
+            snapshot(&db, &req, &mut client)
+                .unwrap()
+                .get("usage")
+                .is_none()
+        );
+    }
 
     #[test]
     fn only_visible_turn_results_advance_notices() {

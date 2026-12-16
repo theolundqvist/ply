@@ -474,8 +474,9 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                         });
                     }
                     let (pane, request) = pending.as_ref().unwrap();
-                    let mut timing =
-                        (first_snapshot && *pane == crate::live::SNAPSHOT).then(Transfer::default);
+                    let mut timing = (*pane == crate::live::SNAPSHOT
+                        && (first_snapshot || request["defer_usage"] == true))
+                        .then(Transfer::default);
                     let result = if request["error"].is_string() {
                         Ok(json!({"error":request["error"]}))
                     } else {
