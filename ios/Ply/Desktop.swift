@@ -12,10 +12,12 @@ struct Desktop: Decodable {
     struct Pane: Decodable {
         let agent, cwd: String
         let project: Bool?
-        let job, dashboard, file, import_source: String?
+        let model, effort, pane_cwd, job, dashboard, file, import_source: String?
         var source: PluginSource? = nil
-        private enum CodingKeys: String, CodingKey { case agent, cwd, project, job, dashboard, file, import_source, plugin }
-        private let plugin: Presence?
+        private enum CodingKeys: String, CodingKey {
+            case agent, cwd, project, model, effort, pane_cwd, job, dashboard, file, import_source, plugin, instructions
+        }
+        private let plugin, instructions: Presence?
         private struct Presence: Decodable { init(from decoder: Decoder) {} }
 
         var unavailable: String? {
@@ -23,9 +25,11 @@ struct Desktop: Decodable {
             if dashboard != nil { return "Dashboard" }
             if job != nil { return "Terminal" }
             if import_source != nil { return "Import" }
-            if agent.isEmpty { return plugin == nil ? "Empty pane" : "Plugin" }
+            if instructions != nil { return "Instructions" }
+            if agent.isEmpty && plugin != nil { return "Plugin" }
             return nil
         }
+        var blank: Bool { agent.isEmpty && unavailable == nil }
     }
 
     struct Tab: Decodable, Identifiable {
@@ -135,7 +139,7 @@ struct Desktop: Decodable {
     var opened: [String: Int64] {
         // Metadata only: no transcript reads, placements or desktop commands.
         var opened: [String: Int64] = [:]
-        for pane in panes.values where pane.unavailable == nil { opened[pane.agent] = .max }
+        for pane in panes.values where !pane.agent.isEmpty && pane.unavailable == nil { opened[pane.agent] = .max }
         return opened
     }
 
@@ -148,7 +152,7 @@ struct Desktop: Decodable {
 extension SSHBridge {
     func desktop() async throws -> Desktop? {
         struct Reply: Decodable { let ok, error: String? }
-        let reply = try JSONDecoder().decode(Reply.self, from: await request(Data("{\"op\":\"workspace\"}\n".utf8)))
+        let reply = try JSONDecoder().decode(Reply.self, from: await request(Data("{\"op\":\"workspace\",\"mobile\":true}\n".utf8)))
         if let error = reply.error { throw Problem(error) }
         guard let text = reply.ok else { return nil }
         var layout = try Desktop.decode(text)

@@ -153,7 +153,7 @@ struct RichText: View, Equatable {
     @ViewBuilder private func content(_ block: MarkdownBlock) -> some View {
         switch block.kind {
         case .paragraph:
-            Text(block.text).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+            MediaText(text: block.text).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
         case .heading(let level):
             Text(block.text).font(level == 1 ? .title2 : level == 2 ? .title3 : .headline)
                 .fontWeight(.semibold).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
@@ -178,7 +178,7 @@ struct RichText: View, Equatable {
             .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
         case .table(let alignments):
             MessageTable(rows: block.rows.count, columns: alignments.count, alignments: alignments) { row, column in
-                Text(block.rows[row][column])
+                MediaText(text: block.rows[row][column])
             }
         }
     }

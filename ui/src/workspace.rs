@@ -499,6 +499,24 @@ impl Preview {
             let caller = data["caller"].as_str();
             let anchor = caller.and_then(|agent| self.agent_pane(agent));
             let title = data["tab"].as_str();
+            if let Some(target) = data.get("mobile_tab")
+                && let [Value::String(agent)] = live::rows(&data["agents"])
+            {
+                if self.agent_pane(agent).is_some() {
+                    self.workspace.placement = seq;
+                    continue;
+                }
+                if let Some(id) = target.as_u64().map(|n| n as usize)
+                    && let Some(tab) = self.tabs.iter().find(|t| t.tree.contains(id))
+                    && let Some(pane) = self.panes.get_mut(&id)
+                    && pane.blank(cx)
+                    && pane.working_directory(tab) == live::s(&data["cwd"])
+                {
+                    pane.agent.clone_from(agent);
+                    self.workspace.placement = seq;
+                    continue;
+                }
+            }
             if caller.is_none()
                 && title.is_none()
                 && data["direction"].is_null()
@@ -535,6 +553,9 @@ impl Preview {
                     .and_then(|id| self.tabs.iter().find(|t| t.tree.contains(id)))
                     .map(|t| t.sibling("New tab", ids[0]))
                     .unwrap_or_else(|| Tab::new("New tab", ids[0], live::s(&data["cwd"]).into()));
+                if data["project"] == true && self.settings.projects.contains_key(tab.directory()) {
+                    tab.project = true;
+                }
                 if let Some(name) = title.filter(|&name| name != "New tab") {
                     tab.rename(name.to_owned().into());
                 }

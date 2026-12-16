@@ -96,6 +96,56 @@ impl Drop for Host {
 }
 
 #[test]
+fn phone_chats_survive_retries_and_wait_for_desktop_save_without_replacing_drafts() {
+    let host = Host::new("phone-chats");
+    let phone = || {
+        let reply = host.request(&json!({"op":"workspace","mobile":true}));
+        serde_json::from_str::<Value>(reply["ok"].as_str().expect("mobile workspace")).unwrap()
+    };
+    host.request(&json!({"op":"agent-panes","opened":[]}));
+    let spawn = |key: &str, target: Value| {
+        let request = json!({"op":"spawn","key":key,"mobile_tab":target,"mobile_project":true,
+                             "cwd":host.dir,"args":["--title",key]});
+        let reply = host.request(&request);
+        assert_eq!(host.request(&request), reply);
+        reply["ok"]["id"].as_str().unwrap().to_string()
+    };
+    let first = spawn("Phone", json!("new"));
+    let layout = phone();
+    assert_eq!(layout["tabs"][0][0], "Phone");
+    assert_eq!(layout["panes"]["-1"]["agent"], first);
+    assert_eq!(layout["panes"]["-1"]["project"], true);
+    assert!(host.request(&json!({"op":"workspace"}))["ok"].is_null());
+    let saved = json!({"current":0,"tabs":[["Work",{"Pane":4},4,false],["Draft",{"Pane":5},5,false]],
+        "panes":{"4":{"agent":"","cwd":host.dir},"5":{"agent":"","cwd":host.dir,"draft":"unsent"}}});
+    host.request(&json!({"op":"workspace","state":saved.to_string()}));
+    let second = spawn("Blank", json!(4));
+    let third = spawn("Draft", json!(5));
+    let layout = phone();
+    assert_eq!(layout["tabs"].as_array().unwrap().len(), 4);
+    assert_eq!(layout["panes"]["4"]["agent"], second);
+    assert_eq!(layout["panes"]["5"], saved["panes"]["5"]);
+    assert_eq!(layout["panes"]["-3"]["agent"], third);
+    let pending =
+        host.request(&json!({"op":"desktop","opened":{},"placement_after":0}))["ok"]["placements"]
+            .take();
+    assert_eq!(pending.as_array().unwrap().len(), 3);
+    assert_eq!(pending[1]["data"]["mobile_tab"], 4);
+    assert_eq!(pending[1]["data"]["agents"], json!([second]));
+    assert_eq!(
+        host.db()
+            .query_row("SELECT count(*) FROM background_roots", [], |r| r
+                .get::<_, usize>(0))
+            .unwrap(),
+        3
+    );
+    host.request(
+        &json!({"op":"workspace","state":saved.to_string(),"placement_ack":pending[2]["seq"]}),
+    );
+    assert_eq!(phone(), saved);
+}
+
+#[test]
 fn tmux_commands_move_only_named_agents_in_order() {
     let host = Host::new("tmux-panes");
     let root = host.root();

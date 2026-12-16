@@ -1,0 +1,73 @@
+import XCTest
+@testable import Ply
+
+final class ToolViewTests: XCTestCase {
+    private let turn = [
+        #"{"seq":1,"kind":"user","body":"Ship it","data":[{"path":"/m/spec.png"}]}"#,
+        #"{"seq":2,"kind":"assistant","body":"Checking","calls":1}"#,
+        #"{"seq":3,"kind":"shell","body":"ls","tool_id":"s"}"#,
+        #"{"seq":4,"kind":"media","body":"chart.png","data":{"path":"/m/chart.png"}}"#,
+        #"{"seq":5,"kind":"tool_call","body":"read","tool_id":"r"}"#,
+        #"{"seq":6,"kind":"user","body":"done","sender":"Job"}"#,
+        #"{"seq":7,"kind":"assistant","body":"Halfway","calls":1,"previous_reply":2}"#,
+        #"{"seq":8,"kind":"shell","body":"make","tool_id":"m"}"#,
+        #"{"seq":9,"kind":"assistant","body":"Shipped","previous_reply":7}"#,
+        #"{"seq":10,"kind":"end","body":"","previous_reply":9}"#,
+        #"{"seq":11,"kind":"error","body":"Late failure"}"#,
+    ]
+
+    private func apply(_ events: some Sequence<String>, to transcript: inout Transcript) throws {
+        let json = #"{"sessions":[],"events":{"a":["# + events.joined(separator: ",") + "]}}"
+        transcript.apply(try JSONDecoder().decode(Snapshot.self, from: Data(json.utf8)), for: "a")
+    }
+
+    private func shape(_ rows: [Transcript.Row]) -> [[Int64]] {
+        rows.map { $0.work.isEmpty ? [$0.event.seq] : $0.work.map(\.seq) }
+    }
+
+    func testEachLevelFoldsOnlyItsOwnWork() throws {
+        var t = Transcript()
+        try apply(turn, to: &t)
+        for view in [ToolView.full, .inputs, .calls] {
+            XCTAssertEqual(shape(t.rows(view, running: false)), [[1], [2], [3], [4], [5], [6], [7], [8], [9], [11]])
+        }
+        XCTAssertEqual(shape(t.rows(.grouped, running: false)), [[1], [2], [3, 5], [4], [6], [7], [8], [9], [11]])
+        XCTAssertEqual(shape(t.rows(.quiet, running: false)), [[1], [2], [3], [4], [5, 6], [7], [8], [9], [11]])
+        let answers = t.rows(.answers, running: false)
+        XCTAssertEqual(shape(answers), [[1], [2, 3, 5, 6, 7, 8], [4], [9], [11]])
+        XCTAssertEqual(answers[1].summary, "3 tool calls · 2 updates · 1 job wake")
+    }
+
+    func testQuietFoldsAgentMessagesWithToolCalls() throws {
+        var t = Transcript()
+        try apply(turn.prefix(5) + [#"{"seq":6,"kind":"user","body":"Review done","sender":"Build review"}"#], to: &t)
+        let rows = t.rows(.quiet, running: false)
+        XCTAssertEqual(shape(rows), [[1], [2], [3], [4], [5, 6]])
+        XCTAssertEqual(rows[4].summary, "1 tool call · 1 agent message")
+    }
+
+    func testLatestUpdateStaysVisibleWhileWorkingWithoutText() throws {
+        var t = Transcript()
+        try apply(turn.prefix(8), to: &t)
+        XCTAssertEqual(shape(t.rows(.answers, running: true)), [[1], [2, 3, 5, 6], [4], [7], [8]])
+        XCTAssertEqual(shape(t.rows(.answers, running: false)), [[1], [2, 3, 5, 6, 7, 8], [4]])
+        try apply([#"{"seq":9,"kind":"delta","body":"Ship"}"#], to: &t)
+        XCTAssertEqual(shape(t.rows(.answers, running: true)), [[1], [2, 3, 5, 6, 7, 8], [4]])
+    }
+
+    func testLevelsPersistAsDefaultAndPerChatOverride() throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let tools = ToolVisibility(store: store)
+        XCTAssertEqual(tools.level(for: "a"), .quiet)
+        tools.defaultLevel = .answers
+        tools.chats["a"] = .full
+        let restored = ToolVisibility(store: store)
+        XCTAssertEqual(restored.level(for: "a"), .full)
+        XCTAssertEqual(restored.level(for: "b"), .answers)
+        XCTAssertEqual(restored.level(for: nil), .answers)
+        restored.chats["a"] = nil
+        XCTAssertEqual(ToolVisibility(store: store).level(for: "a"), .answers)
+    }
+}

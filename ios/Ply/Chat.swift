@@ -4,6 +4,7 @@ import QuickLook
 
 struct Chat: View {
     let session: Session?
+    var pane: Int? = nil
     @Environment(Workspace.self) private var workspace
     @Environment(\.scenePhase) private var phase
     @State private var current: Session?
@@ -15,6 +16,7 @@ struct Chat: View {
     @State private var usage: Snapshot.Usage?
     @State private var text = ""
     @State private var cwd = ""
+    @State private var chosenProject: String?
     @State private var model = ""
     @State private var effort = "high"
     @State private var steer = true
@@ -40,9 +42,10 @@ struct Chat: View {
     @FocusState private var focused: Bool
 
     private var bridge: SSHBridge { workspace.bridge }
-    private var storage: String { "draft:\(bridge.server.address):\(bridge.server.hostKey):\(agent ?? "new")" }
+    private var storage: String { "draft:\(bridge.server.address):\(bridge.server.hostKey):\(agent ?? pane.map { "pane:\($0)" } ?? "new")" }
     private var running: Bool { current?.running == true }
-    private var active: Bool { phase == .active && initialized && workspace.path.last == .chat(session) }
+    private var level: ToolView { workspace.tools.level(for: agent) }
+    private var active: Bool { phase == .active && initialized && workspace.path.last == (pane.map(Route.blank) ?? .chat(session)) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -64,6 +67,11 @@ struct Chat: View {
                 Menu {
                     Button("Model and effort", systemImage: "slider.horizontal.3") { editing = true }
                     if let agent {
+                        Picker("Tool visibility", systemImage: "eye", selection: Binding(
+                            get: { workspace.tools.chats[agent] }, set: { workspace.tools.chats[agent] = $0 })) {
+                            ForEach(ToolView.allCases) { Text($0.label).tag(Optional($0)) }
+                            Text("Use default (level \(workspace.tools.defaultLevel.rawValue))").tag(ToolView?.none)
+                        }.pickerStyle(.menu)
                         Button("Subagents (\(children))", systemImage: "person.2") { workspace.path.append(.children(agent)) }
                         if let tokens = usage?.tokens { Text("\(tokens) context tokens") }
                         if let usd = usage?.usd { Text(usd, format: .currency(code: "USD")) }
@@ -88,9 +96,11 @@ struct Chat: View {
         .onAppear {
             guard !initialized else { return }
             current = session; agent = session?.id
-            model = session?.model ?? workspace.hello?.models.default ?? "astra"
-            effort = session?.effort ?? "high"
-            cwd = session?.cwd ?? workspace.projectFilter ?? workspace.hello?.cwd ?? ""
+            let saved = pane.flatMap { workspace.desktop?.panes[$0] }
+            model = session?.model ?? saved?.model ?? workspace.hello?.models.default ?? "astra"
+            effort = session?.effort ?? saved?.effort ?? "high"
+            cwd = session?.cwd ?? saved?.pane_cwd ?? saved?.cwd ?? workspace.projectFilter ?? workspace.hello?.cwd ?? ""
+            chosenProject = workspace.projectFilter
             text = UserDefaults.standard.string(forKey: storage) ?? ""
             if let data = UserDefaults.standard.data(forKey: storage + ":pending"),
                let delivery = try? JSONDecoder().decode(Delivery.self, from: data) {
@@ -142,7 +152,7 @@ struct Chat: View {
                     if let catalog = workspace.desktop?.catalog, !catalog.isEmpty {
                         Section("Projects") {
                             ForEach(catalog.keys.sorted(), id: \.self) { path in
-                                Button(catalog[path]?.name ?? path) { cwd = path }
+                                Button(catalog[path]?.name ?? path) { cwd = path; chosenProject = path }
                             }
                         }
                     }
@@ -156,9 +166,9 @@ struct Chat: View {
     private var history: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 15) {
-                ForEach(transcript.rows) { row in
+                ForEach(transcript.rows(level, running: running)) { row in
                     readingRow(row.id) {
-                        TranscriptRow(row: row, agent: agent ?? "", bridge: bridge) { file in
+                        TranscriptRow(row: row, view: level, agent: agent ?? "", bridge: bridge) { file in
                             Task {
                                 do { preview = try await bridge.download(file) }
                                 catch { self.error = error.localizedDescription }
@@ -365,7 +375,8 @@ struct Chat: View {
     }
 
     private func send() {
-        let delivery = pending ?? Delivery(key: UUID().uuidString, agent: agent, text: text, cwd: cwd,
+        let project = chosenProject == cwd && pane == nil
+        let delivery = pending ?? Delivery(key: UUID().uuidString, agent: agent, pane: pane, project: project, text: text, cwd: cwd,
                                           model: model, effort: effort, steer: steer, attachments: files)
         pending = delivery
         busy = true

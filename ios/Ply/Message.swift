@@ -2,10 +2,11 @@ import SwiftUI
 
 struct Message: View {
     let event: Event
+    let view: ToolView
     let agent: String
     let bridge: SSHBridge
     let open: (FileRef) -> Void
-    @State private var expanded = false
+    @State private var expanded: Bool
     @State private var output: String?
     @State private var showVersions = false
     @State private var versions: [Version] = []
@@ -16,22 +17,28 @@ struct Message: View {
     }
     private struct Versions: Decodable { let versions: [Version] }
 
+    init(event: Event, view: ToolView, agent: String, bridge: SSHBridge, open: @escaping (FileRef) -> Void) {
+        self.event = event; self.view = view; self.agent = agent; self.bridge = bridge; self.open = open
+        _expanded = State(initialValue: view == .full)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if event.tool {
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(event.body).foregroundStyle(Color(rgb: 0x00ff88))
+                        if view != .inputs { Text(event.body).foregroundStyle(Color(rgb: 0x00ff88)) }
                         Text(output ?? "Loading output…")
                     }.font(.caption.monospaced()).textSelection(.enabled)
                 } label: {
                     HStack {
                         Image(systemName: "terminal")
-                        Text(event.body.prefix(120)).lineLimit(1)
+                        if view == .inputs { Text(event.body) } else { Text(event.body.prefix(120)).lineLimit(1) }
                         Spacer()
                         if let ms = event.tool_ms { Text("\(ms)ms") }
                     }.font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
+                .onChange(of: view) { _, level in expanded = level == .full }
                 .task(id: "\(expanded)-\(event.tool_ms ?? -1)") {
                     guard expanded else { return }
                     do {
@@ -171,30 +178,31 @@ struct ModelPicker: View {
 
 struct TranscriptRow: View {
     let row: Transcript.Row
+    let view: ToolView
     let agent: String
     let bridge: SSHBridge
     let open: (FileRef) -> Void
     @State private var expanded = false
 
     var body: some View {
-        if row.tools.isEmpty {
-            Message(event: row.event, agent: agent, bridge: bridge, open: open)
+        if row.work.isEmpty {
+            Message(event: row.event, view: view, agent: agent, bridge: bridge, open: open)
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 Button { expanded.toggle() } label: {
                     HStack(spacing: 8) {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2)
-                        Text(row.tools.count == 1 ? "1 tool call" : "\(row.tools.count) tool calls")
+                        Text(row.summary)
                         Spacer()
                     }.font(.subheadline.monospaced()).foregroundStyle(Color.dim)
                         .frame(minHeight: 32).contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 if expanded {
-                    ForEach(row.tools) { tool in
-                        Message(event: tool, agent: agent, bridge: bridge, open: open)
+                    ForEach(row.work) { event in
+                        Message(event: event, view: .calls, agent: agent, bridge: bridge, open: open)
                     }.padding(.leading, 14)
                 }
-            }
+            }.onChange(of: view) { expanded = false }
         }
     }
 }

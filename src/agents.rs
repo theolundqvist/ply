@@ -657,7 +657,21 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             let (model, effort) = selection(c, &a, caller.is_some())?;
             let root = caller.is_none() || a.has("root") || a.has("detach");
             let id = create(c, caller, cwd, &model, &effort, a.get("title"), root)?;
-            if req["desktop_pane"] == true {
+            if let Some(target) = req.get("mobile_tab") {
+                if caller.is_some()
+                    || a.has("pane")
+                    || direction.is_some()
+                    || req.get("desktop_pane").is_some()
+                    || !(target == "new" || target.is_u64())
+                {
+                    return Err("invalid mobile tab".into());
+                }
+                enqueue_placement(
+                    c,
+                    json!({"mobile_tab":target,"agents":[id],"tab":"New tab",
+                    "cwd":cwd,"project":req["mobile_project"] == true}),
+                )?;
+            } else if req["desktop_pane"] == true {
                 crate::lifetime::spawning(c, &id)?;
             }
             if a.has("pane") || direction.is_some() {
@@ -670,7 +684,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                     direction,
                     None,
                 )?;
-            } else if root && req["desktop_pane"] == false {
+            } else if root && (req["desktop_pane"] == false || req.get("mobile_tab").is_some()) {
                 c.execute("INSERT INTO background_roots VALUES(?)", [&id])?;
             }
             if a.has("notify") {

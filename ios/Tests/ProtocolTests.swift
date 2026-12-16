@@ -102,6 +102,21 @@ extension ProtocolTests {
         XCTAssertThrowsError(try Desktop.decode(text.replacingOccurrences(of: "\"Pane\":7", with: "\"Pane\":3")))
     }
 
+    func testPhonePlacementSurvivesRetryAndExcludesNonChatPanes() throws {
+        let desktop = try Desktop.decode(#"""
+        {"current":0,"tabs":[["Blank",{"Pane":0},0,false],["Work",{"Split":{"first":{"Pane":9},"second":{"Pane":7}}},7,false]],
+        "panes":{"0":{"agent":"","cwd":"/tmp"},"9":{"agent":"","cwd":"/tmp","instructions":{}},"7":{"agent":"","cwd":"/tmp","job":"shell"}}}
+        """#)
+        XCTAssertEqual(desktop.panes.filter { $0.value.blank }.map(\.key), [0])
+        XCTAssertTrue(desktop.opened.isEmpty)
+        var spawn = Delivery(key: "stable", agent: nil, text: "hello", cwd: "/tmp", model: "astra", effort: "high", steer: false, attachments: [])
+        XCTAssertEqual(spawn.request["mobile_tab"] as? String, "new")
+        spawn.pane = 0
+        let retry = try JSONDecoder().decode(Delivery.self, from: JSONEncoder().encode(spawn))
+        XCTAssertEqual(retry.request["mobile_tab"] as? Int, 0)
+        XCTAssertEqual(retry.request["op"] as? String, "spawn")
+    }
+
     func testToolGroups() throws {
         var transcript = Transcript()
         let initial = #"{"sessions":[],"events":{"a":[{"seq":2,"kind":"tool_call","body":"test"},{"seq":3,"kind":"assistant","body":"done"},{"seq":4,"kind":"shell","body":"ls"}]}}"#
@@ -110,8 +125,9 @@ extension ProtocolTests {
         transcript.apply(try JSONDecoder().decode(Snapshot.self, from: Data(initial.utf8)), for: "a")
         transcript.prepend(try JSONDecoder().decode(History.self, from: Data(older.utf8)))
         transcript.apply(try JSONDecoder().decode(Snapshot.self, from: Data(live.utf8)), for: "a")
-        XCTAssertEqual(transcript.rows.map(\.id), [1, 3, 4, 5])
-        XCTAssertEqual(transcript.rows.map { $0.tools.map(\.seq) }, [[1, 2], [], [4, 6], []])
+        let rows = transcript.rows(.grouped, running: false)
+        XCTAssertEqual(rows.map(\.id), [1, 3, 4, 5])
+        XCTAssertEqual(rows.map { $0.work.map(\.seq) }, [[1, 2], [], [4, 6], []])
     }
 }
 
@@ -132,5 +148,36 @@ extension ProtocolTests {
         XCTAssertThrowsError(try decode(#"{"kind":"text","link":"https://example.com","action":"tap"}"#))
         let deep = (0..<10).reduce(#"{"kind":"text"}"#) { child, _ in #"{"kind":"row","children":[\#(child)]}"# }
         XCTAssertThrowsError(try decode(deep))
+    }
+
+    func testCockpitMediaMarkdown() throws {
+        let body = """
+        <p align="center"><img width="400" alt="x" src="https://github.com/user-attachments/assets/aa-11"></p>
+
+        | Before | After |
+        | --- | --- |
+        | ![](https://private-user-images.githubusercontent.com/1/a.png?jwt=t) | <img src='https://raw.githubusercontent.com/o/r/main/b.png'> |
+
+          https://github.com/user-attachments/assets/0f-9e
+
+        ```html
+        <img src="https://github.com/user-attachments/assets/cc">
+        ```
+        ![badge](https://img.shields.io/badge/x)
+        """
+        let blocks = MarkdownBlock.parse(CockpitMedia.markdown(body))
+        let urls = blocks.flatMap { [$0.text] + $0.rows.flatMap { $0 } }.flatMap { text in text.runs.compactMap { $0.imageURL } }
+        XCTAssertEqual(urls.map(\.absoluteString), [
+            "https://github.com/user-attachments/assets/aa-11",
+            "https://private-user-images.githubusercontent.com/1/a.png?jwt=t",
+            "https://raw.githubusercontent.com/o/r/main/b.png",
+            "https://github.com/user-attachments/assets/0f-9e",
+            "https://img.shields.io/badge/x",
+        ])
+        XCTAssertEqual(urls.map(CockpitMedia.supports), [true, true, true, true, false])
+        XCTAssertTrue(blocks.contains { block in
+            if case .code = block.kind { return String(block.text.characters).contains("<img src=") }
+            return false
+        })
     }
 }

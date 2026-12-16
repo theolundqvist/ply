@@ -103,6 +103,67 @@ pub fn normalize(args: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
+    let tx = c.transaction()?;
+    let saved: Option<String> = tx
+        .query_row("SELECT state FROM workspace WHERE id=1", [], |r| r.get(0))
+        .optional()?;
+    if !mobile {
+        return Ok(saved.into());
+    }
+    let mut stmt = tx.prepare_cached("SELECT p.seq, p.data, a.title FROM placements p JOIN agents a
+        ON a.id=json_extract(p.data,'$.agents[0]') WHERE json_type(p.data,'$.mobile_tab') IS NOT NULL ORDER BY p.seq")?;
+    let mut pending = stmt.query([])?;
+    let mut layout = None;
+    // The Mac saves the real pane IDs and acknowledges placements in one transaction.
+    while let Some(row) = pending.next()? {
+        if layout.is_none() {
+            layout = Some(match &saved {
+                Some(text) => serde_json::from_str(text)?,
+                None => serde_json::json!({"tabs":[],"panes":{},"current":0}),
+            });
+        }
+        let state = layout.as_mut().unwrap();
+        let data: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        let agent = &data["agents"][0];
+        if let Some(id) = data["mobile_tab"].as_u64()
+            && let Some(pane) = state["panes"].get_mut(id.to_string())
+            && pane["agent"] == ""
+            && pane["pane_cwd"]
+                .as_str()
+                .unwrap_or_else(|| pane["cwd"].as_str().unwrap_or_default())
+                == data["cwd"]
+            && pane["draft"].as_str().is_none_or(str::is_empty)
+            && pane["files"].as_array().is_none_or(Vec::is_empty)
+            && [
+                "job",
+                "dashboard",
+                "file",
+                "instructions",
+                "plugin",
+                "import_source",
+            ]
+            .iter()
+            .all(|key| pane[*key].is_null())
+        {
+            pane["agent"] = agent.clone();
+            continue;
+        }
+        let id = -row.get::<_, i64>(0)?;
+        let title: String = row.get(2)?;
+        state["panes"][id.to_string()] =
+            serde_json::json!({"agent":agent,"cwd":data["cwd"],"project":data["project"]});
+        state["tabs"]
+            .as_array_mut()
+            .ok_or("invalid workspace tabs")?
+            .push(serde_json::json!([title,{"Pane":id},id,false]));
+    }
+    Ok(match layout {
+        Some(state) => state.to_string().into(),
+        None => saved.into(),
+    })
+}
+
 // A v1 desktop advertises its capabilities on polls. Newer clients also
 // include them on saves, which may use a fresh bridge after reconnecting.
 #[derive(Default)]

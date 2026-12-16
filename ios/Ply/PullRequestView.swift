@@ -7,6 +7,7 @@ struct PullRequestView: View {
     @State private var saving = false
     @State private var confirm = false
     @State private var error: String?
+    @State private var media: SSHBridge?
 
     private struct Detail: Decodable {
         let title, body, state, revision: String
@@ -87,7 +88,7 @@ struct PullRequestView: View {
                         .padding(.vertical, 7).padding(.horizontal, 12).background(Color(rgb: 0x303030), in: RoundedRectangle(cornerRadius: 7))
                     Group {
                         if detail.body.isEmpty { Text("No description").foregroundStyle(.secondary) }
-                        else { RichText(source: detail.body).equatable() }
+                        else { RichText(source: CockpitMedia.markdown(detail.body)).equatable().environment(\.cockpitMedia, media) }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(14).cockpitPanel()
                 } else if error == nil { ProgressView().frame(maxWidth: .infinity) }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
@@ -109,7 +110,11 @@ struct PullRequestView: View {
             }
         }
         .refreshable { await load() }
-        .task { await load() }
+        .task {
+            if media == nil { media = SSHBridge(server: workspace.bridge.server) }
+            await load()
+        }
+        .onDisappear { media?.disconnect() }
     }
 
     private func load(changing current: Detail? = nil) async {

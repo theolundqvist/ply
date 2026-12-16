@@ -1,3 +1,5 @@
+pub(crate) mod media;
+
 use crate::{Connection, Result, daemon, enqueue, id, now};
 use curl::easy::{Easy, List};
 use rusqlite::TransactionBehavior;

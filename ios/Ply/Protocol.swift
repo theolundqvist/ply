@@ -102,6 +102,9 @@ struct Event: Decodable, Identifiable {
     var body: String
     var revision: Int64?
     var folded: Bool?
+    var reply_phase: String?
+    let calls: Int?
+    let previous_reply: Int64?
     let sender, tool_id: String?
     let tool_index: Int?
     let tool_started: Int64?
@@ -144,7 +147,7 @@ struct Transcript {
     private(set) var before: Int64?
     private(set) var events: [Event] = []
     private(set) var stream = ""
-    private var windowStart: Int64 = 0
+    private(set) var windowStart: Int64 = 0
     var older: Bool { before != nil }
 
     mutating func apply(_ snapshot: Snapshot, for id: String) {
@@ -155,6 +158,10 @@ struct Transcript {
         }
         for event in incoming where event.seq > cursor {
             cursor = event.seq
+            if let previous = event.previous_reply,
+               let i = events.lastIndex(where: { $0.seq == previous }), events[i].reply_phase == nil {
+                events[i].reply_phase = event.kind == "end" ? "final" : "progress"
+            }
             switch event.kind {
             case "delta": stream += event.body
             case "end": stream = ""
@@ -196,6 +203,8 @@ struct Transcript {
 struct Delivery: Codable {
     let key: String
     let agent: String?
+    var pane: Int?
+    var project: Bool?
     let text, cwd, model, effort: String
     let steer: Bool
     let attachments: [FileRef]
@@ -209,6 +218,8 @@ struct Delivery: Codable {
             fields["op"] = "spawn"
             fields["cwd"] = cwd
             fields["args"] = ["-m", model, "-e", effort, "--", text]
+            fields["mobile_tab"] = pane.map { $0 as Any } ?? "new"
+            if project == true { fields["mobile_project"] = true }
         }
         if !attachments.isEmpty {
             fields["attachments"] = attachments.map { ["path": $0.path, "name": $0.label, "mime": $0.mime ?? "application/octet-stream"] }
@@ -284,30 +295,38 @@ extension SSHBridge {
     }
 
     func mediaBytes(_ file: FileRef, limitMB: Int) async throws -> Data {
-        struct Chunk: Decodable { let offset, size: Int; let base64: String }
-        let limit = limitMB * 1024 * 1024
         try Task.checkCancellation()
         if let encoded = file.data {
+            let limit = limitMB * 1024 * 1024
             guard encoded.utf8.count <= (limit + 2) / 3 * 4 else { throw Problem("Preview is larger than \(limitMB) MB.") }
             guard let data = Data(base64Encoded: encoded), data.count <= limit else { throw Problem("Invalid attachment.") }
             return data
         }
-        var bytes = Data(), size: Int?
+        return try await chunks(["op": "media", "path": file.path], limitMB: limitMB).data
+    }
+
+    func chunks(_ fields: [String: Any], limitMB: Int) async throws -> (data: Data, mime: String?, kind: String?) {
+        struct Chunk: Decodable { let offset, size: Int; let base64: String; let mime, kind: String? }
+        let limit = limitMB * 1024 * 1024
+        var bytes = Data(), size: Int?, mime: String?, kind: String?
         repeat {
-            let chunk: Chunk = try await call(["op": "media", "path": file.path, "offset": bytes.count])
+            var request = fields
+            request["offset"] = bytes.count
+            let chunk: Chunk = try await call(request)
             try Task.checkCancellation()
             guard chunk.size <= limit else { throw Problem("Preview is larger than \(limitMB) MB.") }
             guard size == nil || size == chunk.size, let part = Data(base64Encoded: chunk.base64),
                   chunk.offset == bytes.count + part.count, chunk.offset <= chunk.size,
                   !part.isEmpty || chunk.offset == chunk.size else { throw Problem("Invalid download cursor.") }
             if size == nil {
-                if chunk.offset == chunk.size { return part }
+                (mime, kind) = (chunk.mime, chunk.kind)
+                if chunk.offset == chunk.size { return (part, mime, kind) }
                 bytes.reserveCapacity(chunk.size)
                 size = chunk.size
             }
             bytes.append(part)
         } while bytes.count != size
-        return bytes
+        return (bytes, mime, kind)
     }
 
     func download(_ file: FileRef) async throws -> URL {
@@ -317,31 +336,5 @@ extension SSHBridge {
         let url = directory.appending(component: file.label)
         try bytes.write(to: url, options: .completeFileProtection)
         return url
-    }
-}
-
-extension Transcript {
-    struct Row: Identifiable {
-        var id: Int64
-        let event: Event
-        var tools: [Event]
-    }
-
-    // Group after merging pages so a run spanning a page boundary stays one row.
-    var rows: [Row] {
-        var result: [Row] = []
-        var group: Int?
-        for event in events {
-            if event.tool, let group {
-                // Keep the tool nearest the initial window as the row ID as either end grows.
-                if result[group].id < windowStart { result[group].id = event.seq }
-                result[group].tools.append(event)
-                continue
-            }
-            // Media stays visible without splitting a run of commands.
-            if event.kind != "media" { group = event.tool ? result.count : nil }
-            result.append(Row(id: event.seq, event: event, tools: event.tool ? [event] : []))
-        }
-        return result
     }
 }

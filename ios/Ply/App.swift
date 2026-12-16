@@ -38,6 +38,7 @@ struct PlyApp: App {
                                     } else { Text("Plugin unavailable") }
                                 case .panes(let id): DesktopBrowser(tabID: id)
                                 case .chat(let session): Chat(session: session)
+                                case .blank(let id): Chat(session: nil, pane: id)
                                 case .children(let id): Sessions(parent: id)
                                 }
                             }
@@ -82,6 +83,7 @@ enum Route: Hashable {
     case installed(String, String? = nil)
     case panes(Int)
     case chat(Session?)
+    case blank(Int)
     case children(String)
 }
 
@@ -91,6 +93,7 @@ final class Workspace {
     var hello: Hello?
     var path: [Route] = []
     var visibleChat: String?
+    let tools = ToolVisibility()
     private var pendingPR: String?
 
     func openPR(_ key: String) {
@@ -177,6 +180,7 @@ struct Setup: View {
                 switch step {
                 case .setup:
                     if workspace.hello != nil { WaitingAlertSettings() }
+                    ToolVisibilitySettings()
                     if !advanced && workspace.bridge.server.valid {
                         Section {
                             LabeledContent("Server", value: workspace.bridge.server.address)

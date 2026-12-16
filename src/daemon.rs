@@ -438,13 +438,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
                 tx.commit()?;
                 return Ok(Value::Bool(true));
             }
-            Ok(
-                c.query_row("SELECT state FROM workspace WHERE id=1", [], |row| {
-                    row.get::<_, String>(0)
-                })
-                .optional()?
-                .into(),
-            )
+            panes::workspace(c, q["mobile"] == true)
         }
         #[cfg(feature = "plugins")]
         Some("plugin") => crate::plugins::place(c, &q, &args),
@@ -491,6 +485,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
         Some("session-prs") => crate::cockpit::session_prs(c),
         Some("pull-requests") => crate::cockpit::inbox(),
         Some("pull-request") => crate::cockpit::pull_request(&q),
+        Some("pull-request-media") => crate::cockpit::media::chunk(&q),
         Some("import") => import::request(c, &q),
         Some("services") => hub::services(&args).map_err(|_| "MCP discovery failed".into()),
         Some("catalog") => crate::catalog::discover(c),
