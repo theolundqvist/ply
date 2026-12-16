@@ -99,7 +99,9 @@ pub struct Preferences {
     #[serde(default = "default_bar_scale")]
     pub status_bar_scale: u16,
     #[serde(default)]
-    pub(super) tool_view: ToolView,
+    tool_view: ToolView,
+    #[serde(default)]
+    collapse_updates: bool,
     #[serde(default)]
     pub emphasize_final_answers: bool,
     #[serde(default)]
@@ -152,6 +154,24 @@ fn default_favorites() -> Vec<SharedString> {
         .collect()
 }
 impl Preferences {
+    // Keep the stored level readable by older desktops and daemons.
+    pub(super) fn tool_view(&self) -> ToolView {
+        if self.tool_view == ToolView::Quiet && self.collapse_updates {
+            ToolView::Answers
+        } else {
+            self.tool_view
+        }
+    }
+
+    pub(super) fn choose_tool_view(&mut self, level: ToolView) {
+        self.collapse_updates = level == ToolView::Answers;
+        self.tool_view = if self.collapse_updates {
+            ToolView::Quiet
+        } else {
+            level
+        };
+    }
+
     pub fn scale(&self) -> f32 {
         1. + f32::from(self.zoom_steps.clamp(-4, 10)) / 10.
     }
@@ -180,6 +200,7 @@ impl Default for Preferences {
             spacing: default_spacing(),
             status_bar_scale: default_bar_scale(),
             tool_view: ToolView::default(),
+            collapse_updates: false,
             emphasize_final_answers: false,
             colours: Default::default(),
             zoom_steps: 0,

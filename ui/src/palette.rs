@@ -578,10 +578,14 @@ impl Preview {
                         ToolView::Quiet,
                         "5   Group calls, agent messages and job wakes together",
                     ),
+                    (
+                        ToolView::Answers,
+                        "6   Collapse all work before the final answer",
+                    ),
                 ] {
                     out.push(Entry::new(
                         label,
-                        if level == self.settings.tool_view {
+                        if level == self.settings.tool_view() {
                             "Selected"
                         } else {
                             ""
@@ -966,7 +970,7 @@ impl Preview {
                 save = true;
             }
             Pick::Visibility(level) => {
-                self.settings.tool_view = level;
+                self.settings.choose_tool_view(level);
                 self.apply_tool_view(cx);
                 save = true;
             }

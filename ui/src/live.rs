@@ -233,7 +233,7 @@ impl Pane {
             resolved_effort: None,
             cursor: 0,
             history: Default::default(),
-            tool_view: settings.tool_view,
+            tool_view: settings.tool_view(),
             blocks: vec![],
             stream: Default::default(),
             import_source: None,

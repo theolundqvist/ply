@@ -150,8 +150,8 @@ impl Sync {
 impl Preview {
     pub(super) fn apply_tool_view(&mut self, cx: &mut Context<Self>) {
         for (&id, pane) in &mut self.panes {
-            if pane.is_chat() && pane.tool_view != self.settings.tool_view {
-                pane.set_tool_view(self.settings.tool_view, id, cx);
+            if pane.is_chat() && pane.tool_view != self.settings.tool_view() {
+                pane.set_tool_view(self.settings.tool_view(), id, cx);
             }
         }
     }
@@ -210,6 +210,20 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::{Preferences, Sync, fs, json, legacy};
+
+    #[test]
+    fn answer_visibility_round_trips_as_a_compatible_quiet_preference() {
+        use super::ToolView;
+        let mut prefs = Preferences::default();
+        prefs.choose_tool_view(ToolView::Answers);
+        let data = json!(prefs);
+        super::wire::validate(&data).unwrap();
+        assert_eq!(data["tool_view"], "Quiet");
+        let mut restored: Preferences = serde_json::from_value(data).unwrap();
+        assert!(restored.tool_view() == ToolView::Answers);
+        restored.choose_tool_view(ToolView::Quiet);
+        assert!(restored.tool_view() == ToolView::Quiet);
+    }
 
     #[test]
     fn mac_and_linux_platform_keys_follow_the_desktop() {

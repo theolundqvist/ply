@@ -48,39 +48,71 @@ fn after_work(before: &[Block]) -> bool {
         .is_some_and(|b| b.work || b.reply == chat::Reply::Progress)
 }
 
-impl Pane {
-    pub(super) fn at_bottom(&self) -> bool {
-        self.following && self.page.is_none() && !self.history.newer
+impl ToolView {
+    pub(super) fn folds(self, block: &Block) -> bool {
+        block.work
+            || block.background
+                && (self == Self::Quiet || self == Self::Answers && !block.is_output())
+            || self == Self::Answers && block.reply == chat::Reply::Progress
     }
+}
 
-    pub(super) fn visible_rows(&self) -> impl Iterator<Item = Row> + '_ {
-        let mut end = 0;
-        let mut hidden = false;
-        self.blocks.iter().enumerate().flat_map(move |(i, block)| {
-            let mut header = None;
-            let quiet = self.tool_view == ToolView::Quiet;
-            let grouped = |b: &Block| b.work || quiet && b.background;
-            if self.tool_view.grouped() && grouped(block) && i >= end {
-                end = i + 1;
-                while self
-                    .blocks
-                    .get(end)
-                    .is_some_and(|b| grouped(b) || !quiet && b.is_media())
-                {
-                    end += 1;
+fn transcript_rows<'a>(
+    blocks: &'a [Block],
+    view: ToolView,
+    expanded: &'a std::collections::BTreeSet<i64>,
+) -> impl Iterator<Item = Row> + 'a {
+    let mut end = 0;
+    let mut hidden = false;
+    blocks.iter().enumerate().flat_map(move |(i, block)| {
+        let mut header = None;
+        let folded = |b: &Block| view.folds(b);
+        let output = |b: &Block| match view {
+            ToolView::Grouped => b.is_media(),
+            ToolView::Answers => b.is_output(),
+            _ => false,
+        };
+        // Keep output rows in order even when their surrounding work is hidden.
+        if view.grouped()
+            && i >= end
+            && (folded(block) || view == ToolView::Answers && output(block))
+        {
+            end = i;
+            let mut work = false;
+            while let Some(b) = blocks.get(end) {
+                if folded(b) {
+                    work = true;
+                } else if !output(b) {
+                    break;
                 }
-                let group = block.seq..=self.blocks[end - 1].seq;
-                hidden = self.expanded.range(group).next().is_none();
+                end += 1;
+            }
+            hidden = work
+                && expanded
+                    .range(block.seq..=blocks[end - 1].seq)
+                    .next()
+                    .is_none();
+            if work {
                 header = Some(Row::Work {
                     start: i,
                     end,
                     open: !hidden,
                 });
             }
-            header
-                .into_iter()
-                .chain((!hidden || !grouped(block)).then_some(Row::Block(i)))
-        })
+        }
+        header
+            .into_iter()
+            .chain((!hidden || !folded(block)).then_some(Row::Block(i)))
+    })
+}
+
+impl Pane {
+    pub(super) fn at_bottom(&self) -> bool {
+        self.following && self.page.is_none() && !self.history.newer
+    }
+
+    pub(super) fn visible_rows(&self) -> impl Iterator<Item = Row> + '_ {
+        transcript_rows(&self.blocks, self.tool_view, &self.expanded)
     }
 
     pub(super) fn top_block(&self) -> usize {
@@ -95,10 +127,11 @@ impl Pane {
 
     pub(super) fn reset_tools(&mut self) {
         self.expanded.clear();
-        if self
-            .page
-            .is_some_and(|seq| self.blocks.iter().any(|b| b.seq == seq && b.work))
-        {
+        if self.page.is_some_and(|seq| {
+            self.blocks
+                .iter()
+                .any(|b| b.seq == seq && self.tool_view.folds(b))
+        }) {
             self.page = None;
         }
         for b in self.blocks.iter_mut().chain(&mut self.history.latest) {
@@ -112,9 +145,7 @@ impl Pane {
     }
 
     pub(super) fn reveal(&mut self, index: usize) -> usize {
-        if self.blocks[index].work
-            || self.tool_view == ToolView::Quiet && self.blocks[index].background
-        {
+        if self.tool_view.folds(&self.blocks[index]) {
             self.inspect(index);
         }
         self.visible_rows()
@@ -355,8 +386,58 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, after_work};
+    use super::{Block, Row, ToolView, after_work, chat::Reply, transcript_rows};
     use serde_json::json;
+
+    #[test]
+    fn answers_group_updates_across_outputs_but_keep_attachments_and_replies() {
+        let mut blocks = vec![
+            Block::new("user", "Check this"),
+            Block::media(&json!({"name":"input.png"}), true),
+            Block::tool(&json!({"kind":"tool_call"}), "check"),
+            Block::media(&json!({"name":"chart.png"}), false),
+            Block::new("assistant", "Checking"),
+            Block::tool(&json!({"sender":"Job"}), "done"),
+            Block::media(&json!({"table":[["result"]]}), false),
+            Block::tool(&json!({"kind":"shell"}), "report"),
+            Block::new("assistant", "Done"),
+            Block::new("user", "Next"),
+            Block::new("error", "Failed"),
+        ];
+        for (i, b) in blocks.iter_mut().enumerate() {
+            b.seq = i as i64 + 1;
+        }
+        blocks[4].reply = Reply::Progress;
+        blocks[5].background = true;
+        blocks[8].reply = Reply::Final;
+        let rows = |view, expanded| transcript_rows(&blocks, view, &expanded).collect::<Vec<_>>();
+        let closed = rows(ToolView::Answers, Default::default());
+        assert!(matches!(
+            closed.as_slice(),
+            [
+                Row::Block(0),
+                Row::Block(1),
+                Row::Work {
+                    start: 2,
+                    end: 8,
+                    open: false
+                },
+                Row::Block(3),
+                Row::Block(6),
+                Row::Block(8),
+                Row::Block(9),
+                Row::Block(10)
+            ]
+        ));
+        let open = rows(ToolView::Answers, [blocks[4].seq].into());
+        assert_eq!(open.len(), blocks.len() + 1);
+        assert!(matches!(open[2], Row::Work { open: true, .. }));
+        assert!(
+            rows(ToolView::Quiet, Default::default())
+                .iter()
+                .any(|r| matches!(r, Row::Block(4)))
+        );
+    }
 
     #[test]
     fn divider_skips_notices_but_never_crosses_a_prompt_or_answer() {

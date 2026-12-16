@@ -96,7 +96,10 @@ impl Pane {
             Row::Block(j) => i == j,
             Row::Work {
                 start, end, open, ..
-            } => (a.header || !open) && (start..end).contains(&i),
+            } => {
+                (start..end).contains(&i)
+                    && (a.header || !open && self.tool_view.folds(&self.blocks[i]))
+            }
         });
         if let Some(row) = row {
             self.history.anchor.set(Some((row, px(a.offset))));

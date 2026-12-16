@@ -60,6 +60,9 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
         || data
             .get("notification_minutes")
             .is_some_and(|v| !matches!(v.as_u64(), Some(0 | 1 | 2 | 5 | 10 | 255)))
+        || data
+            .get("collapse_updates")
+            .is_some_and(|v| !v.is_boolean())
         || !data["reopen"].is_boolean()
         || !data["metrics"].is_boolean()
         || data.get("favorites").is_some_and(|v| {

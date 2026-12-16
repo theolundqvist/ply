@@ -75,6 +75,8 @@ If the gateway refuses a connection or Codex is temporarily at capacity, Ply sho
 
 ## Reading and revising the pane
 
+**Choose tool visibility → 6** collapses tool calls, progress updates, agent messages and job wakes into one expandable row. Images, files and tables stay visible below it, before the final answer. This works independently of answer emphasis.
+
 On desktop, **Settings → Emphasize final answers** dims progress updates and adds a thin divider before a completed answer after tool use. Direct replies look the same. The setting is off by default.
 
 Ply commands do one job and write to standard output. Use shell pipelines for filtering and formatting. From the agent’s Bash session, `ply view` prints the region (`before`, `visible`, `after`), sequence number, role, text and links separated by tabs. It includes half a screen above and below. For example, `ply view | grep -F 'sample/routes'` finds links without scrolling. Hidden panes and busy windows report unavailable.

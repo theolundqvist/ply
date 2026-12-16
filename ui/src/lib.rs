@@ -147,11 +147,13 @@ enum ToolView {
     #[default]
     Grouped,
     Quiet,
+    #[serde(skip)]
+    Answers,
 }
 
 impl ToolView {
     fn grouped(self) -> bool {
-        matches!(self, Self::Grouped | Self::Quiet)
+        matches!(self, Self::Grouped | Self::Quiet | Self::Answers)
     }
 }
 

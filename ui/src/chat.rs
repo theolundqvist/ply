@@ -1231,6 +1231,10 @@ impl Block {
         let mut label = String::new();
         for (n, name) in [
             (calls, "tool call"),
+            (
+                group.iter().filter(|b| b.reply == Reply::Progress).count(),
+                "update",
+            ),
             (messages, "agent message"),
             (wakes, "job wake"),
         ] {
@@ -1265,6 +1269,12 @@ impl Block {
 
     pub fn is_tool(&self) -> bool {
         self.work && matches!(self.body, Body::Tool(_))
+    }
+
+    pub(super) fn is_output(&self) -> bool {
+        matches!(self.body, Body::Media(_, false))
+            || !self.prose
+                && matches!(&self.body, Body::Message(s) if matches!(s.as_slice(), [Section::Table(_)]))
     }
 
     pub fn is_media(&self) -> bool {
