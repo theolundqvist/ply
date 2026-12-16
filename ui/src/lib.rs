@@ -371,6 +371,8 @@ struct Tab {
     project: bool,
     cwd: String,
     title: SharedString,
+    // Follow the original session across focus changes and delayed auto-naming.
+    title_pane: Option<usize>,
     tree: Layout,
     focus: usize,
     zoom: bool,
@@ -378,6 +380,15 @@ struct Tab {
 impl Tab {
     fn directory(&self) -> &std::path::Path {
         std::path::Path::new(&self.cwd)
+    }
+    fn rename(&mut self, title: SharedString) {
+        self.title_pane = None;
+        self.title = title;
+    }
+    fn session_title(&mut self, id: usize, title: &SharedString) {
+        if self.title_pane == Some(id) && !title.is_empty() && self.tree.contains(id) {
+            self.title = title.clone();
+        }
     }
     fn sibling(&self, title: &'static str, focus: usize) -> Self {
         Self {
@@ -393,6 +404,8 @@ impl Tab {
             project: false,
             cwd,
             title: title.into(),
+            title_pane: matches!(title, "New session" | "New tab" | "Workspace" | "Fork")
+                .then_some(focus),
             tree: Layout::Pane(focus),
             focus,
             zoom: false,
@@ -550,7 +563,7 @@ impl Preview {
         if let Some(edit) = self.rename.take() {
             let name = edit.read(cx).value().trim();
             if !name.is_empty() {
-                self.tabs[self.current].title = name.to_owned().into();
+                self.tabs[self.current].rename(name.to_owned().into());
             }
         }
     }

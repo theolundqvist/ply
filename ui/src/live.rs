@@ -644,6 +644,15 @@ impl Preview {
                     }
                     p.snapshot(id, data, cx);
                 }
+                for tab in &mut self.tabs {
+                    if let Some(id) = tab.title_pane
+                        && let Some(p) = self.panes.get(&id)
+                        && !p.agent.is_empty()
+                        && p.title != "New agent"
+                    {
+                        tab.session_title(id, &p.title);
+                    }
+                }
                 if data["events"].as_object().is_some_and(|events| {
                     events.values().any(|batch| {
                         rows(batch)
@@ -893,11 +902,8 @@ impl Preview {
             };
             self.panes.get_mut(&id).unwrap().agent = agent.into();
             let t = &mut self.tabs[self.current];
-            if matches!(t.tree, Layout::Pane(_))
-                && t.title == "New session"
-                && let Some(title) = title
-            {
-                t.title = title.into();
+            if let Some(title) = title {
+                t.session_title(id, &title.into());
             }
             self.poll();
         }
