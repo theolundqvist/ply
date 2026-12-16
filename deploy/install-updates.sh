@@ -20,7 +20,7 @@ command -v rustup >/dev/null || { echo 'Install Rust from https://rustup.rs and 
 rustup run 1.100.1 cargo --version >/dev/null 2>&1 || rustup toolchain install 1.100.1 --profile minimal
 remote=(ssh -T -oBatchMode=yes -oConnectTimeout=6 "$host")
 root=$(cd "$(dirname "$0")/.." && pwd)
-git -C "$root" archive HEAD Cargo.toml Cargo.lock plugin-sdk shared src deploy |
+git -C "$root" archive HEAD Cargo.toml Cargo.lock examples plugin-sdk shared src deploy |
     "${remote[@]}" "bash -c 'set -eu; d=\$(mktemp -d); trap \"rm -rf -- \\\"\$d\\\"\" EXIT; tar -xf - -C \"\$d\"; bash \"\$d/deploy/install-linux.sh\"'"
 "${remote[@]}" '~/.local/bin/ply bridge' <<<'{"op":"hello"}' | grep -q '"protocol":1'
 printf '%s\n' "$host" >"$config/mac-host"

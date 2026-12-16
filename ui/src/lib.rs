@@ -53,11 +53,11 @@ const ACCENT: u32 = 0x95dc99;
 const ROW: f32 = 21.;
 const BASE_REM: f32 = 16.;
 
-fn spinner(id: (&'static str, usize), size: f32) -> impl IntoElement {
+fn spinner(id: (&'static str, usize), size: f32, ink: u32) -> impl IntoElement {
     div().size(unit(size)).flex_none().with_animation(
         id,
         Animation::new(std::time::Duration::from_millis(950)).repeat(),
-        |d, phase| {
+        move |d, phase| {
             d.child(
                 canvas(
                     |_, _, _| (),
@@ -73,7 +73,7 @@ fn spinner(id: (&'static str, usize), size: f32) -> impl IntoElement {
                         for j in 1..=24 {
                             arc.line_to(at(j));
                         }
-                        w.paint_path(arc.build().unwrap(), rgb(ACCENT));
+                        w.paint_path(arc.build().unwrap(), rgb(ink));
                     },
                 )
                 .size_full(),
@@ -244,6 +244,7 @@ impl Pane {
                 MouseButton::Left,
                 cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
             );
+        let indicator = view.pane_indicator(self);
         let title = view
             .with_extensions(
                 title,
@@ -258,7 +259,7 @@ impl Pane {
                 extensions::Session {
                     agent: &self.agent,
                     index: id,
-                    indicator: view.pane_indicator(self),
+                    indicator,
                     row: None,
                 },
                 cx,
@@ -295,7 +296,7 @@ impl Pane {
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
                 v.scroll_chat(id, event, w, cx);
             }));
-        let output = self.transcript(output, id, cx);
+        let output = self.transcript(output, id, view.extensions.styled(indicator), cx);
         let input = div()
             .flex()
             .flex_none()
@@ -843,10 +844,10 @@ impl Preview {
                     .whitespace_nowrap()
                     .px(unit(8.))
                     .cursor_pointer()
+                    .border_b_1()
+                    .border_color(rgba(0))
                     .when(active, |d| {
-                        d.text_color(rgb(accent))
-                            .border_b_1()
-                            .border_color(rgb(accent))
+                        d.border_color(rgb(accent)).text_color(rgb(accent))
                     })
                     .when(!active, |d| {
                         d.when(self.moving.is_some(), |d| {
@@ -868,8 +869,14 @@ impl Preview {
                     .gap(unit(if mixed { 5. } else { 10. }))
                     .child(shortcuts::tab_label(position))
                     .when(
-                        self.jev_status && self.shown(extensions::Field::State),
-                        |d| d.child(self.tab_indicator(t).dot(("tab-dot", i))),
+                        self.jev_status && self.shown(extensions::Field::TabDots),
+                        |d| {
+                            d.child(
+                                self.extensions
+                                    .styled(self.tab_indicator(t))
+                                    .dot(("tab-dot", i)),
+                            )
+                        },
                     )
                     .when(mixed && t.project, |d| {
                         d.child(self.settings.project_tile(&t.cwd, 16.))

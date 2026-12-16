@@ -26,6 +26,7 @@ pub(super) struct Layout {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Field {
+    TabDots,
     State,
     Subagents,
     Model,
@@ -36,8 +37,9 @@ pub(super) enum Field {
 }
 
 impl Field {
-    pub const ALL: [(Self, &'static str); 7] = [
-        (Self::State, "State"),
+    pub const ALL: [(Self, &'static str); 8] = [
+        (Self::TabDots, "Tab dots"),
+        (Self::State, "Pane dots"),
         (Self::Subagents, "Subagents"),
         (Self::Model, "Model"),
         (Self::Effort, "Effort"),
@@ -76,7 +78,7 @@ impl Layout {
             .get(&field)
             .copied()
             .unwrap_or_else(|| match field {
-                Field::State => self.has_state(),
+                Field::TabDots | Field::State => self.has_state(),
                 Field::Subagents => self.has_subagents(),
                 Field::Context | Field::Spend => settings.metrics,
                 _ => true,
@@ -400,7 +402,7 @@ mod tests {
             |prefs: &Preferences| Field::ALL.map(|(field, _)| layout.visible(prefs, field));
         assert_eq!(
             snapshot(&settings),
-            [true, false, true, true, false, false, true]
+            [true, true, false, true, true, false, false, true]
         );
         for field in [Field::State, Field::Subagents, Field::Spend, Field::Model] {
             layout.toggle(&mut settings, field);
@@ -408,7 +410,7 @@ mod tests {
         let mut loaded = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(
             snapshot(&loaded),
-            [false, true, false, true, false, true, true]
+            [true, false, true, false, true, false, true, true]
         );
         layout.toggle(&mut loaded, Field::State);
         assert!(!loaded.status_bar.contains_key(&Field::State));

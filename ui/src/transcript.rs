@@ -124,21 +124,26 @@ impl Pane {
             .unwrap()
     }
 
-    fn progress(&self) -> Option<(String, bool)> {
+    fn progress(&self, status: Indicator) -> Option<(String, bool)> {
         if self.state != "running" {
             return if self.pending() {
                 Some(("Sending…".into(), false))
+            } else if self.activity == "Queued" {
+                Some(("Queued".into(), false))
             } else {
-                (self.activity == "Queued").then(|| ("Queued".into(), false))
+                (!self.agent.is_empty() && !self.blocks.is_empty())
+                    .then(|| (status.label.into(), false))
             };
         }
-        let (label, thinking) = match self.activity.as_str() {
-            "Running tool" | "Background tool" => ("Working", false),
-            "" | "Queued" | "Thinking" => ("Thinking", true),
-            other => (other, false),
+        let label = match (status.state, self.activity.as_str()) {
+            ("waiting_user" | "waiting_other", _) => status.label,
+            (_, "Running tool" | "Background tool") => "Working",
+            (_, "" | "Queued" | "Thinking") => "Thinking",
+            (_, other) => other,
         };
+        let animate = status.state == "working";
         let Some(start) = self.started else {
-            return Some((format!("{label}…"), thinking));
+            return Some((format!("{label}…"), animate));
         };
         let now = std::time::UNIX_EPOCH
             .elapsed()
@@ -147,7 +152,7 @@ impl Pane {
         let seconds = now.saturating_sub(start) / 1000;
         Some((
             format!("{label}…  {}:{:02}", seconds / 60, seconds % 60),
-            thinking,
+            animate,
         ))
     }
 
@@ -155,10 +160,13 @@ impl Pane {
         &self,
         output: Stateful<Div>,
         id: usize,
+        status: Indicator,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         let rows: Vec<_> = self.visible_rows().collect();
-        let progress = (!self.history.newer).then(|| self.progress()).flatten();
+        let progress = (!self.history.newer && id != import::PREVIEW)
+            .then(|| self.progress(status))
+            .flatten();
         let quiet = self.history.automated
             && history::SILENT_REPLIES
                 .iter()
@@ -197,7 +205,7 @@ impl Pane {
                             .draw(pane.blocks.len(), id, None, cx)
                             .into_any_element();
                     }
-                    let (label, thinking) = progress.clone().unwrap();
+                    let (label, animate) = progress.clone().unwrap();
                     div()
                         .flex()
                         .items_center()
@@ -205,10 +213,12 @@ impl Pane {
                         .h(unit(26.))
                         .px(unit(6.))
                         .py(unit(2.))
-                        .text_size(unit(if thinking { 16. } else { 14. }))
+                        .text_size(unit(16.))
                         .line_height(unit(22.))
-                        .text_color(rgb(if thinking { ACCENT } else { DIM }))
-                        .when(thinking, |d| d.child(spinner(("thinking", id), 14.)))
+                        .text_color(rgb(status.color))
+                        .when(animate, |d| {
+                            d.child(spinner(("thinking", id), 14., status.color))
+                        })
                         .child(div().truncate().child(label))
                         .into_any_element()
                 }),

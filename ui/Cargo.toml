@@ -47,5 +47,8 @@ opt-level = 2
 [profile.dev.package.gpui]
 opt-level = 2
 
+[profile.dev.package.gpui_platform_apple]
+opt-level = 2
+
 [profile.dev.package.tiny-skia]
 opt-level = 3

@@ -14,8 +14,8 @@ impl Indicator {
     pub fn new(runtime: &str, inferred: &str) -> Self {
         let (state, label, color) = match (runtime, inferred) {
             ("interrupted" | "killed" | "killing", _) => ("stopped", "Stopped", 0x9299a4),
-            ("error", _) | (_, "erroring") => ("erroring", "Erroring", 0xff8078),
-            (_, "waiting_user") => ("waiting_user", "Waiting for you", 0xffc15c),
+            ("error", _) | (_, "erroring") => ("erroring", "Errored", 0xff8078),
+            (_, "waiting_user") => ("waiting_user", "Waiting on you", 0xffa64d),
             (_, "waiting_other") => ("waiting_other", "Waiting on something else", 0xc39aff),
             ("running", _) | (_, "working") => ("working", "Working", 0x64b5ff),
             _ => ("done", "Idle", 0x9299a4),
@@ -76,7 +76,7 @@ impl Indicator {
                     .rounded_full()
                     .bg(rgb(self.color))
                     .when(self.unread && self.state != "done", |d| {
-                        d.size(unit(10.)).border_1().border_color(rgb(0xfafafa))
+                        d.border_1().border_color(rgb(0xfafafa))
                     }),
             )
             .tooltip(move |_, cx| cx.new(|_| quota::Tip(tooltip.clone())).into())
@@ -178,7 +178,7 @@ mod tests {
             5
         );
         assert_eq!(Indicator::new("running", "").hint(), "Working");
-        assert_eq!(Indicator::new("error", "").hint(), "Erroring");
+        assert_eq!(Indicator::new("error", "").hint(), "Errored");
         assert_eq!(Indicator::new("running", "waiting_other").hint(), "Waiting");
         assert_eq!(Indicator::new("interrupted", "").hint(), "Stopped");
     }

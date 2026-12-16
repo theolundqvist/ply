@@ -836,7 +836,7 @@ impl Preview {
                         })),
                 );
         }
-        body.child(crate::spinner(("import-spinner", id), 24.))
+        body.child(crate::spinner(("import-spinner", id), 24., ACCENT))
             .child(div().w_full().max_w(unit(540.)).child(if self.online {
                 i.progress().to_owned()
             } else {
@@ -926,7 +926,7 @@ impl Preview {
                         .child(error.clone()),
                 )
             })
-            .child(p.transcript(output, PREVIEW, cx))
+            .child(p.transcript(output, PREVIEW, p.indicator, cx))
     }
     pub(crate) fn import_panel(
         &self,
