@@ -38,6 +38,7 @@ impl Page {
             ProjectName => "Project name",
             ProjectRename => "Rename project",
             ProjectIcon => "Project icon (optional)",
+            FontFamily => "Font",
             Font => "Font size",
             LineSpacing => "Line spacing",
             PreferredContext => "Preferred max context",
@@ -96,6 +97,8 @@ pub struct Preferences {
     pub projects: BTreeMap<PathBuf, palette::projects::Project>,
     #[serde(default)]
     pub filters: BTreeMap<String, String>,
+    #[serde(default)]
+    pub font_family: SharedString,
     pub font: u16,
     #[serde(default = "default_spacing")]
     pub spacing: u16,
@@ -208,6 +211,7 @@ impl Default for Preferences {
             folder: String::new(),
             projects: BTreeMap::new(),
             filters: Default::default(),
+            font_family: SharedString::default(),
             font: 18,
             spacing: default_spacing(),
             status_bar_scale: default_bar_scale(),

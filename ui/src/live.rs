@@ -527,7 +527,11 @@ impl Preview {
                 }
             }
             Update::Reply(id, reply, _)
-                if self.panes.get(&id).and_then(Pane::instruction_input).is_some() =>
+                if self
+                    .panes
+                    .get(&id)
+                    .and_then(Pane::instruction_input)
+                    .is_some() =>
             {
                 self.instruction_reply(id, reply, cx)
             }
@@ -948,8 +952,9 @@ impl Preview {
         let scale = self.bar_scale(cx);
         let compact = width < 320.;
         let override_level = self.settings.chat_visibility.get(&p.agent);
-        let reserve =
-            if running { 45. } else { 0. } + if override_level.is_some() { 80. } else { 0. };
+        let model = self.shown(Field::Model);
+        let padding = if model { 45. } else { 0. };
+        let reserve = padding + if override_level.is_some() { 80. } else { 0. };
         let remaining = width - reserve;
         let mut details = div()
             .flex()
@@ -970,22 +975,6 @@ impl Preview {
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.panes.get_mut(&id).unwrap().latest(id, cx);
                         cx.notify();
-                    })),
-            );
-        }
-        if running {
-            details = details.child(
-                div()
-                    .id(("cancel", id))
-                    .flex_none()
-                    .cursor_pointer()
-                    .text_color(rgb(FG))
-                    .hover(|d| d.text_color(rgb(0xff9285)))
-                    .child("Stop")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |v, _, _, _| {
-                        let _ =
-                            v.tx.send((id, json!({"op":"stop","args":[v.panes[&id].agent]})));
                     })),
             );
         }
@@ -1015,7 +1004,6 @@ impl Preview {
             ("auto", Some(level)) => format!("{level} (auto)"),
             _ => p.effort.clone(),
         };
-        let model = self.shown(Field::Model);
         let show_effort =
             self.shown(Field::Effort) && (!model || remaining >= 400. || p.effort == "auto");
         let context = self.shown(Field::Context);
@@ -1034,6 +1022,7 @@ impl Preview {
                 d.child(
                     div()
                         .id(("model", id))
+                        .ml(unit(padding * scale))
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()

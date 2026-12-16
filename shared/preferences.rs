@@ -42,6 +42,9 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
         || !data["model"].is_string()
         || !data["effort"].is_string()
         || !data["folder"].is_string()
+        || data
+            .get("font_family")
+            .is_some_and(|v| !v.as_str().is_some_and(|s| s.len() <= 256))
         || !data["font"]
             .as_u64()
             .is_some_and(|n| (1..=256).contains(&n))

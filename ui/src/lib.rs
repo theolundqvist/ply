@@ -309,8 +309,10 @@ impl Pane {
         if let Some(content) = &self.view {
             return pane.child(content.draw(id, view.online, cx));
         }
+        let family = &view.settings.font_family;
         let output = div()
             .id(("output", id))
+            .when(!family.is_empty(), |d| d.font_family(family.clone()))
             .flex_1()
             .min_h_0()
             .px(unit(14.))
@@ -324,6 +326,7 @@ impl Pane {
         let input = div()
             .flex()
             .flex_none()
+            .when(!family.is_empty(), |d| d.font_family(family.clone()))
             .text_size(unit(16.))
             .line_height(unit(22.))
             .w_full()
@@ -367,62 +370,59 @@ impl Pane {
                     .inset_0(),
                 )
             })
-            .when(!self.queued.is_empty(), |d| {
-                d.child(
-                    div()
-                        .id(("queued", id))
-                        .flex_none()
-                        .max_h(unit(116.))
-                        .overflow_y_scroll()
-                        .px(unit(14.))
-                        .py(unit(4.))
-                        .text_size(unit(14.))
-                        .text_color(rgb(FG))
-                        .opacity(0.65)
-                        .children(self.queued.iter().enumerate().map(|(i, message)| {
-                            let (label, preview) = message
-                                .preview
-                                .split_once(" · ")
-                                .unwrap_or(("", &message.preview));
-                            let text = message
-                                .body
-                                .clone()
-                                .unwrap_or_else(|| SharedString::from(preview.to_owned()));
-                            let key = [id, usize::MAX, 1, message.seq.map_or(i, |n| n as usize), 0];
-                            let mut run = TextRun {
-                                len: text.len(),
-                                font: font(UI),
-                                color: rgb(FG).into(),
-                                ..Default::default()
-                            };
-                            Theme::current(cx).paint(std::slice::from_mut(&mut run));
-                            let body = selection::styled(key, text.clone(), vec![run], cx);
-                            div().flex().justify_end().child(
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap(unit(5.))
-                                    .max_w(relative(0.85))
-                                    .rounded(unit(8.))
-                                    .bg(rgb(0x343434))
-                                    .px(unit(10.))
-                                    .py(unit(3.))
-                                    .mb(unit(3.))
-                                    .when(!label.is_empty(), |d| {
-                                        d.child(div().flex_none().child(format!("{label} ·")))
-                                    })
-                                    .child(selection::selectable(
-                                        key,
-                                        text,
-                                        body.layout().clone(),
-                                        body,
-                                    )),
-                            )
-                        })),
-                )
-            })
             .children(self.outbox.status(id, cx))
             .child(input)
+    }
+}
+
+impl Queued {
+    fn draw(&self, id: usize, i: usize, cx: &mut Context<Preview>) -> Div {
+        let (label, preview) = self
+            .preview
+            .split_once(" · ")
+            .unwrap_or(("", &self.preview));
+        let text = self
+            .body
+            .clone()
+            .unwrap_or_else(|| SharedString::from(preview.to_owned()));
+        let key = [id, usize::MAX, 1, self.seq.map_or(i, |n| n as usize), 0];
+        let mut run = TextRun {
+            len: text.len(),
+            font: font(UI),
+            color: rgb(FG).into(),
+            ..Default::default()
+        };
+        Theme::current(cx).paint(std::slice::from_mut(&mut run));
+        let body = selection::styled(key, text.clone(), vec![run], cx);
+        div()
+            .w_full()
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(unit(5.))
+                    .max_w(relative(0.85))
+                    .rounded(unit(8.))
+                    .bg(rgb(0x343434))
+                    .px(unit(10.))
+                    .py(unit(3.))
+                    .mb(unit(3.))
+                    .when(!label.is_empty(), |d| {
+                        d.child(div().flex_none().child(format!("{label} ·")))
+                    })
+                    .child(selection::selectable(
+                        key,
+                        text,
+                        body.layout().clone(),
+                        body,
+                    )),
+            )
+            .text_size(unit(14.))
+            .line_height(unit(21.))
+            .text_color(rgb(FG))
+            .opacity(0.65)
     }
 }
 fn at(r: Rect) -> Div {
@@ -1184,6 +1184,9 @@ impl Render for Preview {
             tab.tree.arrange(area, &mut self.rects, &mut self.handles);
         }
         let (font_size, line_height) = self.chat_type(cx);
+        if cx.global::<chat::Typeface>().0 != self.settings.font_family {
+            cx.set_global(chat::Typeface(self.settings.font_family.clone()));
+        }
         let colours = self.preview_colours(cx);
         if Theme::current(cx) != colours {
             cx.set_global(colours);
@@ -1361,6 +1364,7 @@ pub fn run() {
             .expect("JetBrains Mono");
         input::bind(cx);
         cx.set_global(Selection::default());
+        cx.set_global(chat::Typeface(SharedString::default()));
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()

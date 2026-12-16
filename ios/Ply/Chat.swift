@@ -173,6 +173,7 @@ struct Chat: View {
                     HStack { ProgressView().controlSize(.small); Text(current?.activity ?? "Working") }
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                queuedMessages
                 Color.clear.frame(height: 1)
             }
             .scrollTargetLayout()
@@ -227,6 +228,7 @@ struct Chat: View {
             if phase == .interacting { follow = false }
         }
         .onChange(of: transcript.cursor) { _, _ in if follow { position.scrollTo(edge: .bottom) } }
+        .onChange(of: queued) { _, _ in if follow { position.scrollTo(edge: .bottom) } }
         .onChange(of: focused) { _, value in if value && follow { position.scrollTo(edge: .bottom) } }
         .overlay(alignment: .bottomTrailing) {
             if !follow {
@@ -256,24 +258,29 @@ struct Chat: View {
             .id(id)
     }
 
-    private var composer: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            ForEach(queued.indices, id: \.self) { i in
-                HStack {
-                    Text(verbatim: queued[i]).lineLimit(1).font(.caption)
-                    Spacer(minLength: 0)
-                    if let agent, queueSeqs.indices.contains(i), let seq = queueSeqs[i] {
-                        Button("Copy message", systemImage: "doc.on.doc") {
-                            Task {
-                                do {
-                                    let text: String = try await bridge.call(["op": "transcript", "agent": agent, "message": seq])
-                                    UIPasteboard.general.string = text
-                                } catch { self.error = error.localizedDescription }
-                            }
-                        }.labelStyle(.iconOnly)
-                    }
+    private var queuedMessages: some View {
+        ForEach(queued.indices, id: \.self) { i in
+            HStack(alignment: .top) {
+                Text(verbatim: queued[i]).font(.subheadline)
+                if let agent, queueSeqs.indices.contains(i), let seq = queueSeqs[i] {
+                    Button("Copy message", systemImage: "doc.on.doc") {
+                        Task {
+                            do {
+                                let text: String = try await bridge.call(["op": "transcript", "agent": agent, "message": seq])
+                                UIPasteboard.general.string = text
+                            } catch { self.error = error.localizedDescription }
+                        }
+                    }.labelStyle(.iconOnly)
                 }
             }
+            .foregroundStyle(.secondary)
+            .padding(10).background(Color.surface, in: RoundedRectangle(cornerRadius: 12))
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 9) {
             if let error {
                 Button { self.error = nil } label: { Text(error).font(.footnote).foregroundStyle(.orange) }
             }

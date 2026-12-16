@@ -215,6 +215,8 @@ On macOS, select **Settings → Mac notifications · Agent pings** to cycle thro
 
 Press **⌘K** to find any command, setting or project, or type `/` in an empty composer. With the command field empty, press **↑** to recall previous inputs and **↓** to move forward. Recall does not execute a command. History stays in memory until you quit.
 
+Use **⌘K → Font** or `/font` to choose an installed chat and composer font. Code and terminal panes keep their fixed-width font. **Font size** and **Line spacing** are separate settings.
+
 The daemon saves your keyboard shortcuts, projects and icons, saved filters, model and effort defaults, favorites, working directory, appearance, status bar and session groups. Connect another desktop to the same daemon to load them, even if you’ve turned off reopening tabs.
 
 When upgrading, run **Update daemon** and restart Ply on your usual laptop first. If the daemon has no preferences yet, Ply imports that laptop’s `settings.json` and custom `extensions.json` once. The original files stay untouched. Changes made offline wait in memory until you reconnect.

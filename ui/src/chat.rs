@@ -12,6 +12,8 @@ mod syntax;
 // Use the bundled face on every platform. Missing system fonts fall back to
 // proportional text, breaking column alignment in code and box drawings.
 pub const MONO: &str = "JetBrains Mono";
+pub(super) struct Typeface(pub SharedString);
+impl Global for Typeface {}
 pub const UI: &str = if cfg!(target_os = "macos") {
     ".SystemUIFont"
 } else {

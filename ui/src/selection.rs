@@ -96,6 +96,14 @@ pub(super) fn shade(runs: &mut Vec<TextRun>, range: Range<usize>, color: Hsla) {
 }
 
 pub fn styled(key: Key, text: SharedString, mut runs: Vec<TextRun>, cx: &App) -> StyledText {
+    let family = &cx.global::<chat::Typeface>().0;
+    if !family.is_empty() {
+        for run in &mut runs {
+            if run.font.family.as_ref() == UI {
+                run.font.family = family.clone();
+            }
+        }
+    }
     if let Some(range) = cx.global::<Selection>().range(key, &text) {
         shade(&mut runs, range, rgba(0x519bf578).into());
     }

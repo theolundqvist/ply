@@ -238,11 +238,11 @@ impl Pane {
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         let rows: Vec<_> = self.visible_rows().collect();
-        let progress = (!self.history.newer && id != import::PREVIEW)
-            .then(|| self.progress(status))
-            .flatten();
+        let latest = !self.history.newer && id != import::PREVIEW;
+        let progress = latest.then(|| self.progress(status)).flatten();
         let stream = self.streaming_text();
-        let count = rows.len() + usize::from(stream) + usize::from(progress.is_some());
+        let queue_start = rows.len() + usize::from(stream) + usize::from(progress.is_some());
+        let count = queue_start + if latest { self.queued.len() } else { 0 };
         let old = self.scroll.item_count();
         if let Some((row, offset)) = self.history.anchor.take() {
             self.scroll.reset(count);
@@ -281,6 +281,10 @@ impl Pane {
                             .unwrap()
                             .draw(pane.blocks.len(), id, None, cx)
                             .into_any_element();
+                    }
+                    if position >= queue_start {
+                        let i = position - queue_start;
+                        return pane.queued[i].draw(id, i, cx).into_any_element();
                     }
                     let (label, animate) = progress.clone().unwrap();
                     div()

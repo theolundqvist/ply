@@ -65,6 +65,7 @@ pub struct Palette {
     session: sessions::SessionState,
     pub(super) session_parent: Option<String>,
     models: Option<models::List>,
+    fonts: Vec<String>,
     mcp: mcp::Browser,
     pub(super) reading: Option<Box<import::Reading>>,
     _watch: Subscription,
@@ -311,6 +312,17 @@ impl Preview {
             session: Default::default(),
             session_parent: session_parent.clone(),
             models: matches!(page, Model | DefaultModel).then(models::List::default),
+            fonts: if page == FontFamily {
+                let mut fonts = cx.text_system().all_font_names();
+                fonts.sort_by_key(|s| match s.as_str() {
+                    "0xProto Nerd Font Mono" => 0,
+                    chat::MONO => 1,
+                    _ => 2,
+                });
+                fonts
+            } else {
+                Vec::new()
+            },
             mcp: Default::default(),
             reading: None,
             _watch: watch,
@@ -527,6 +539,15 @@ impl Preview {
                         format!("{}k tokens", self.hard_context),
                         HardContext,
                     ),
+                    (
+                        FontFamily.title(),
+                        if pref.font_family.is_empty() {
+                            "Default".into()
+                        } else {
+                            pref.font_family.to_string()
+                        },
+                        FontFamily,
+                    ),
                     (Font.title(), format!("{} px", pref.font), Font),
                     (StatusBar.title(), "Customise".into(), StatusBar),
                     (Colours.title(), "Customise".into(), Colours),
@@ -604,6 +625,21 @@ impl Preview {
             }
             Grid | Model | DefaultModel | Font | StatusBarScale | LineSpacing
             | PreferredContext | HardContext | Colour(_) => {}
+            FontFamily => {
+                for family in std::iter::once("").chain(menu.fonts.iter().map(String::as_str)) {
+                    let hint = match (family, family == pref.font_family.as_ref()) {
+                        ("0xProto Nerd Font Mono", true) => "OMP · Selected",
+                        ("0xProto Nerd Font Mono", false) => "OMP",
+                        (_, true) => "Selected",
+                        _ => "",
+                    };
+                    out.push(Entry::new(
+                        if family.is_empty() { "Default" } else { family },
+                        hint,
+                        Pick::Choose(family.into()),
+                    ));
+                }
+            }
             Colours => {
                 for (i, &name) in colours::NAMES.iter().enumerate() {
                     out.push(Entry::new(
@@ -1172,6 +1208,10 @@ impl Preview {
             Pick::Choose(value) => {
                 let p = self.panes.get_mut(&id).unwrap();
                 match menu.page {
+                    FontFamily => {
+                        self.settings.font_family = value.into();
+                        save = true;
+                    }
                     Model | Effort => {
                         let (model, effort) = if menu.page == Model {
                             (value, p.effort.clone())
@@ -1590,6 +1630,10 @@ impl Preview {
             let mut label = div()
                 .flex_1()
                 .min_w_0()
+                .when(
+                    page == FontFamily && selected && e.title != "Default",
+                    |d| d.font_family(e.title.clone()),
+                )
                 .child(div().truncate().child(e.title));
             if shortcut || !e.detail.is_empty() {
                 if shortcut {
@@ -1609,8 +1653,16 @@ impl Preview {
                 }
             }
             #[cfg(feature = "plugins")]
-            if let Pick::Install(plugin) = &e.pick && !plugin.description.is_empty() {
-                label = label.child(div().mt(unit(6.)).text_size(unit(14.)).line_height(unit(19.)).child(plugin.description.clone()));
+            if let Pick::Install(plugin) = &e.pick
+                && !plugin.description.is_empty()
+            {
+                label = label.child(
+                    div()
+                        .mt(unit(6.))
+                        .text_size(unit(14.))
+                        .line_height(unit(19.))
+                        .child(plugin.description.clone()),
+                );
             }
             if page == Colours
                 && let Pick::Run(Action::Show(Colour(slot))) = &e.pick
