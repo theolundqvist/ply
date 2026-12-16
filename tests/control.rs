@@ -146,6 +146,58 @@ fn phone_chats_survive_retries_and_wait_for_desktop_save_without_replacing_draft
 }
 
 #[test]
+fn mobile_split_stays_in_the_selected_tab_even_before_desktop_ack() {
+    let host = Host::new("phone-split");
+    let agent = host.root();
+    let saved = json!({"current":0,"tabs":[["Active",{"Pane":0},0,false],["Work",{"Pane":1},1,true]],
+        "panes":{"0":{"agent":"","cwd":host.dir,"draft":"leave alone"},"1":{"agent":agent,"cwd":host.dir}}});
+    host.request(&json!({"op":"workspace","state":saved.to_string()}));
+    let split = |key: &str, target: Value| {
+        let request = json!({"op":"spawn","key":key,"mobile_tab":{"split":target},
+                             "cwd":host.dir,"args":["--title",key]});
+        let reply = host.request(&request);
+        assert_eq!(host.request(&request), reply);
+        reply
+    };
+    let first = split("First", json!(agent))["ok"]["id"].clone();
+    assert!(first.is_string());
+    assert!(split("First", json!(0))["error"].is_string());
+    let second = split("Second", first.clone())["ok"]["id"].clone();
+    let by_id = split("By id", json!(0))["ok"]["id"].clone();
+    let closed = split("Closed", json!(999))["ok"]["id"].clone();
+    assert!(split("Invalid", json!(-1))["error"].is_string());
+    let reply = host.request(&json!({"op":"workspace","mobile":true}));
+    let phone: Value = serde_json::from_str(reply["ok"].as_str().unwrap()).unwrap();
+    assert_eq!(phone["current"], 0);
+    assert_eq!(phone["tabs"].as_array().unwrap().len(), 3);
+    assert_eq!(phone["tabs"][1][0], "Work");
+    assert_eq!(phone["tabs"][1][2], 1);
+    assert_eq!(phone["tabs"][1][3], false);
+    let tree = &phone["tabs"][1][1]["Split"];
+    assert_eq!(tree["first"]["Pane"], 1);
+    assert_eq!(tree["second"]["Split"]["first"]["Pane"], -1);
+    assert_eq!(tree["second"]["Split"]["second"]["Pane"], -2);
+    assert_eq!(phone["panes"]["-1"]["agent"], first);
+    assert_eq!(phone["panes"]["-2"]["agent"], second);
+    assert_eq!(phone["panes"]["0"], saved["panes"]["0"]);
+    assert_eq!(phone["tabs"][0][1]["Split"]["second"]["Pane"], -3);
+    assert_eq!(phone["panes"]["-3"]["agent"], by_id);
+    assert_eq!(phone["panes"]["-4"]["agent"], closed);
+    let placements =
+        host.request(&json!({"op":"desktop","opened":{},"placement_after":0}))["ok"]["placements"]
+            .take();
+    assert_eq!(placements.as_array().unwrap().len(), 4);
+    assert_eq!(placements[0]["data"]["caller"], agent);
+    assert_eq!(placements[0]["data"]["direction"], "right");
+    assert!(placements[0]["data"]["tab"].is_null());
+    assert_eq!(placements[1]["data"]["mobile_tab"]["split"], first);
+    assert_eq!(
+        host.request(&json!({"op":"workspace"}))["ok"],
+        saved.to_string()
+    );
+}
+
+#[test]
 fn tmux_commands_move_only_named_agents_in_order() {
     let host = Host::new("tmux-panes");
     let root = host.root();

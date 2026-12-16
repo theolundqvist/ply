@@ -2,6 +2,37 @@ import XCTest
 @testable import Ply
 
 final class ProtocolTests: XCTestCase {
+    func testNewPaneKeepsItsTabThroughRetryAndDesktopSave() throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let layout = try Desktop.decode(#"""
+        {"current":0,"tabs":[["Work",{"Pane":0},0,false],["Work",{"Pane":-1},-1,false]],
+         "panes":{"0":{"agent":"","cwd":"/tmp"},"-1":{"agent":"abc12345","cwd":"/tmp"}}}
+        """#)
+        func draft(_ split: PaneSplit? = nil, pane: Int? = nil) -> ChatDraft {
+            ChatDraft(server: Server(), agent: nil, pane: pane, split: split, cwd: "/tmp", project: nil, store: store)
+        }
+        let split = draft(layout.splitTarget(layout.tabs[1]))
+        split.input = "Start here"
+        let first = try split.begin(model: "astra", effort: "high", steer: false)
+        XCTAssertEqual(first.request["mobile_tab"] as? [String: String], ["split": "abc12345"])
+        XCTAssertTrue(draft().input.isEmpty)
+        let blank = draft(layout.splitTarget(layout.tabs[0]))
+        blank.input = "Split, don't fill"
+        let next = try blank.begin(model: "astra", effort: "high", steer: false)
+        XCTAssertEqual(next.request["mobile_tab"] as? [String: Int], ["split": 0])
+        XCTAssertNil(draft(pane: 0).pending)
+        let saved = try Desktop.decode(#"""
+        {"current":0,"tabs":[["Renamed",{"Split":{"first":{"Pane":7},"second":{"Pane":8}}},8,false]],
+         "panes":{"7":{"agent":"abc12345","cwd":"/tmp"},"8":{"agent":"def67890","cwd":"/tmp"}}}
+        """#)
+        let tab = try XCTUnwrap(saved.successor(of: layout.tabs[1], in: layout))
+        XCTAssertEqual(tab.name, "Renamed")
+        let retry = try draft(saved.splitTarget(tab)).begin(model: "sol", effort: "low", steer: true)
+        XCTAssertEqual(retry.request as NSDictionary, first.request as NSDictionary)
+    }
+
     func testTypingThroughFirstSendAndRetryKeepsSeparateDrafts() throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))

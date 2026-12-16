@@ -613,7 +613,12 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let mut signature = String::new();
     if stored {
         let key = key.ok_or("mutation requires a stable key")?;
-        signature = json!([op, caller, raw, cwd, req["attachments"]]).to_string();
+        signature = if op == "spawn" && req["mobile_tab"].is_object() {
+            json!([op, caller, raw, cwd, req["attachments"], req["mobile_tab"]])
+        } else {
+            json!([op, caller, raw, cwd, req["attachments"]])
+        }
+        .to_string();
         if let Some(response) = receipt(c, key, &signature)? {
             return Ok(response);
         }
@@ -685,19 +690,30 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             let root = caller.is_none() || a.has("root") || a.has("detach");
             let id = create(c, caller, cwd, &model, &effort, a.get("title"), root)?;
             if let Some(target) = req.get("mobile_tab") {
+                let split = &target["split"];
+                let valid_split = target.as_object().is_some_and(|o| o.len() == 1)
+                    && (split.is_u64()
+                        || split.as_str().is_some_and(|s| {
+                            matches!(s.len(), 8 | 32) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        }));
                 if caller.is_some()
                     || a.has("pane")
                     || direction.is_some()
                     || req.get("desktop_pane").is_some()
-                    || !(target == "new" || target.is_u64())
+                    || !(target == "new" || target.is_u64() || valid_split)
                 {
                     return Err("invalid mobile tab".into());
                 }
-                enqueue_placement(
-                    c,
-                    json!({"mobile_tab":target,"agents":[id],"tab":"New tab",
-                    "cwd":cwd,"project":req["mobile_project"] == true}),
-                )?;
+                let mut placement = json!({"mobile_tab":target,"agents":[id],"tab":"New tab",
+                    "cwd":cwd,"project":req["mobile_project"] == true});
+                // Older desktops already support directional placement by agent. This is
+                // a layout anchor only: the new chat remains an independent root.
+                if split.is_string() {
+                    placement["caller"] = split.clone();
+                    placement["direction"] = "right".into();
+                    placement["tab"] = Value::Null;
+                }
+                enqueue_placement(c, placement)?;
             } else if req["desktop_pane"] == true {
                 crate::lifetime::spawning(c, &id)?;
             }

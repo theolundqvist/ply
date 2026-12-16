@@ -208,10 +208,20 @@ struct Transcript {
     }
 }
 
+// Prefer the session ID: phone-only panes have temporary negative IDs until
+// the desktop saves the layout. Non-chat tabs have a real pane ID instead.
+struct PaneSplit: Codable, Hashable {
+    let pane: Int
+    let agent: String?
+    var draftSlot: String { agent.map { "split:agent:\($0)" } ?? "split:pane:\(pane)" }
+    var target: [String: Any] { ["split": agent.map { $0 as Any } ?? pane] }
+}
+
 struct Delivery: Codable {
     let key: String
     let agent: String?
     var pane: Int?
+    var split: PaneSplit?
     var project: Bool?
     let text, cwd, model, effort: String
     let steer: Bool
@@ -226,7 +236,8 @@ struct Delivery: Codable {
             fields["op"] = "spawn"
             fields["cwd"] = cwd
             fields["args"] = ["-m", model, "-e", effort, "--", text]
-            fields["mobile_tab"] = pane.map { $0 as Any } ?? "new"
+            if let split { fields["mobile_tab"] = split.target }
+            else { fields["mobile_tab"] = pane.map { $0 as Any } ?? "new" }
             if project == true { fields["mobile_project"] = true }
         }
         if !attachments.isEmpty {

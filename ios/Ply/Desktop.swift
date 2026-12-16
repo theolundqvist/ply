@@ -117,6 +117,28 @@ struct Desktop: Decodable {
         return pane.cwd
     }
 
+    // Tabs have no persistent ID. A desktop save also replaces temporary
+    // phone pane IDs, so match those by session when following the open tab.
+    func successor(of tab: Tab, in previous: Desktop) -> Tab? {
+        let old = Set(tab.ids)
+        let pending = Set(tab.ids.filter { $0 < 0 }.compactMap { previous.panes[$0]?.agent })
+        let matches = tabs.map { candidate in
+            let count = candidate.ids.filter { id in
+                old.contains(id) || pending.contains(panes[id]?.agent ?? "")
+            }.count
+            return (candidate, count)
+        }
+        guard let best = matches.max(by: { $0.1 < $1.1 }), best.1 > 0 else { return nil }
+        return best.0
+    }
+
+    func splitTarget(_ tab: Tab) -> PaneSplit {
+        for id in tab.ids {
+            if let agent = panes[id]?.agent, !agent.isEmpty { return PaneSplit(pane: id, agent: agent) }
+        }
+        return PaneSplit(pane: tab.id, agent: nil)
+    }
+
     func session(_ id: Int) -> Session? {
         guard let pane = panes[id], pane.unavailable == nil else { return nil }
         return sessions[pane.agent]

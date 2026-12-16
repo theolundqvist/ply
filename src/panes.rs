@@ -103,6 +103,46 @@ pub fn normalize(args: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+// Project a pending split into the phone-only snapshot. An agent anchor also
+// works while its own pane still has a temporary (negative) placement ID.
+fn split_mobile(state: &mut Value, target: &Value, id: i64) -> bool {
+    fn insert(tree: &mut Value, anchor: i64, id: i64) -> bool {
+        if tree["Pane"] == anchor {
+            *tree = serde_json::json!({"Split":{"horizontal":true,"ratio":0.5,
+                "first":{"Pane":anchor},"second":{"Pane":id}}});
+            return true;
+        }
+        let Some(split) = tree.get_mut("Split") else {
+            return false;
+        };
+        ["first", "second"].iter().any(|key| {
+            split
+                .get_mut(*key)
+                .is_some_and(|child| insert(child, anchor, id))
+        })
+    }
+    let anchor = target.as_i64().or_else(|| {
+        let agent = target.as_str()?;
+        state["panes"]
+            .as_object()?
+            .iter()
+            .find(|(_, pane)| pane["agent"] == agent)?
+            .0
+            .parse()
+            .ok()
+    });
+    let (Some(anchor), Some(tabs)) = (anchor, state["tabs"].as_array_mut()) else {
+        return false;
+    };
+    for tab in tabs {
+        if tab.get_mut(1).is_some_and(|tree| insert(tree, anchor, id)) {
+            tab[3] = false.into();
+            return true;
+        }
+    }
+    false
+}
+
 pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
     let tx = c.transaction()?;
     let saved: Option<String> = tx
@@ -153,6 +193,11 @@ pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
         let title: String = row.get(2)?;
         state["panes"][id.to_string()] =
             serde_json::json!({"agent":agent,"cwd":data["cwd"],"project":data["project"]});
+        if let Some(split) = data["mobile_tab"].get("split")
+            && split_mobile(state, split, id)
+        {
+            continue;
+        }
         state["tabs"]
             .as_array_mut()
             .ok_or("invalid workspace tabs")?

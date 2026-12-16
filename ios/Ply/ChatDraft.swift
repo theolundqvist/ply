@@ -13,6 +13,7 @@ import Observation
     private let followUpKey: String
     private let agent: String?
     private let pane: Int?
+    private let split: PaneSplit?
     private(set) var pending: Delivery?
     // Keep the text field editable without changing the saved request on retry.
     private var followUp = ""
@@ -35,10 +36,12 @@ import Observation
         }
     }
 
-    init(server: Server, agent: String?, pane: Int?, cwd: String, project: String?, store: UserDefaults = .standard) {
+    init(server: Server, agent: String?, pane: Int?, split: PaneSplit? = nil,
+         cwd: String, project: String?, store: UserDefaults = .standard) {
         let root = "draft:\(server.address):\(server.hostKey):"
         let slot: String
         if let agent { slot = agent }
+        else if let split { slot = split.draftSlot }
         else if let pane { slot = "pane:\(pane)" }
         else if let project { slot = "new:project:\(Data(project.utf8).base64EncodedString())" }
         else { slot = "new" }
@@ -48,9 +51,10 @@ import Observation
         followUpKey = key + ":followUp"
         self.agent = agent
         self.pane = pane
+        self.split = split
 
         // An older unscoped spawn can be attributed to a project only by its pending request.
-        if agent == nil, pane == nil, let project, let data = store.data(forKey: root + "new:pending"),
+        if agent == nil, pane == nil, split == nil, let project, let data = store.data(forKey: root + "new:pending"),
            let old = try? JSONDecoder().decode(Delivery.self, from: data), old.project == true, old.cwd == project,
            store.object(forKey: key) == nil, store.object(forKey: key + ":details") == nil, store.object(forKey: key + ":pending") == nil {
             store.set(data, forKey: key + ":pending")
@@ -92,7 +96,7 @@ import Observation
 
     func begin(model: String, effort: String, steer: Bool) throws -> Delivery {
         if let pending { return pending }
-        let delivery = Delivery(key: UUID().uuidString, agent: agent, pane: pane, project: chosenProject == cwd,
+        let delivery = Delivery(key: UUID().uuidString, agent: agent, pane: pane, split: split, project: chosenProject == cwd,
                                 text: text, cwd: cwd, model: model, effort: effort, steer: steer, attachments: files)
         store.set(try JSONEncoder().encode(delivery), forKey: key + ":pending")
         pending = delivery

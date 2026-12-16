@@ -106,7 +106,13 @@ struct DesktopBrowser: View {
                     }
                 }
                 Button("All sessions", systemImage: "magnifyingglass") { workspace.path.append(.sessions) }
-                Button("New session", systemImage: "plus") { workspace.path.append(.chat(nil)) }
+                if tabID == nil {
+                    Button("New session", systemImage: "plus") { workspace.path.append(.chat(nil)) }
+                } else if let desktop = workspace.desktop, let selected {
+                    Button("New pane in this tab", systemImage: "plus") {
+                        workspace.path.append(.split(desktop.splitTarget(selected)))
+                    }
+                }
             }
         }
         .refreshable { await load() }
@@ -125,12 +131,8 @@ struct DesktopBrowser: View {
         do {
             let layout = try await workspace.bridge.desktop(previous: workspace.desktop)
             guard active, !Task.isCancelled, token == request else { return }
-            if let previous = selected, let layout {
-                // A tab has no persistent ID. Keep following it across splits,
-                // renames and reorders by matching its surviving pane IDs.
-                let old = Set(previous.ids)
-                let matches = layout.tabs.map { ($0, old.intersection($0.ids).count) }
-                if let best = matches.max(by: { $0.1 < $1.1 }), best.1 > 0 { anchor = best.0.id }
+            if let previous = selected, let desktop = workspace.desktop, let layout {
+                anchor = layout.successor(of: previous, in: desktop)?.id
             }
             workspace.desktop = layout
             if let filter = workspace.projectFilter, layout?.catalog[filter] == nil { workspace.projectFilter = nil }
@@ -171,6 +173,11 @@ struct DesktopBrowser: View {
                             if tab.ids.count > 1 { Text("\(tab.ids.count) panes").font(.caption).foregroundStyle(Color.dim) }
                         }
                     }.buttonStyle(.plain)
+                    .contextMenu {
+                        Button("New pane in this tab", systemImage: "rectangle.split.2x1") {
+                            workspace.path.append(.split(desktop.splitTarget(tab)))
+                        }
+                    }
                 }
                 if visible.isEmpty {
                     ContentUnavailableView("No open tabs", systemImage: "rectangle.split.2x1", description: Text("Start a session with + or open a tab on your Mac."))

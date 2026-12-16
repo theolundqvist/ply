@@ -39,6 +39,7 @@ struct PlyApp: App {
                                 case .panes(let id): DesktopBrowser(tabID: id)
                                 case .chat(let session): Chat(session: session)
                                 case .blank(let id): Chat(session: nil, pane: id)
+                                case .split(let target): Chat(session: nil, split: target)
                                 case .children(let id): Sessions(parent: id)
                                 }
                             }
@@ -84,6 +85,7 @@ enum Route: Hashable {
     case panes(Int)
     case chat(Session?)
     case blank(Int)
+    case split(PaneSplit)
     case children(String)
 }
 

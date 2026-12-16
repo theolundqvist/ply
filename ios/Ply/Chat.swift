@@ -5,6 +5,7 @@ import QuickLook
 struct Chat: View {
     let session: Session?
     var pane: Int? = nil
+    var split: PaneSplit? = nil
     @Environment(Workspace.self) private var workspace
     @Environment(\.scenePhase) private var phase
     @State private var current: Session?
@@ -40,7 +41,14 @@ struct Chat: View {
     private var bridge: SSHBridge { workspace.bridge }
     private var running: Bool { current?.running == true }
     private var level: ToolView { workspace.tools.level(for: agent) }
-    private var active: Bool { phase == .active && initialized && workspace.path.last == (pane.map(Route.blank) ?? .chat(session)) }
+    private var route: Route { split.map(Route.split) ?? pane.map(Route.blank) ?? .chat(session) }
+    private var active: Bool { phase == .active && initialized && workspace.path.last == route }
+    private var tab: Desktop.Tab? {
+        guard let desktop = workspace.desktop else { return nil }
+        if let agent { return desktop.tabs.first { tab in tab.ids.contains { desktop.panes[$0]?.agent == agent } } }
+        guard let id = split?.pane ?? pane else { return nil }
+        return desktop.tabs.first { $0.ids.contains(id) }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -63,12 +71,17 @@ struct Chat: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 2) {
-                    Text(current?.title ?? "New session").font(.headline).lineLimit(1)
+                    Text(current?.title ?? (split == nil ? "New session" : "New pane")).font(.headline).lineLimit(1)
                     Text(workspace.desktop?.catalog[draft?.cwd ?? ""]?.name ?? current?.project ?? "Ply").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    if split == nil || agent != nil, let desktop = workspace.desktop, let tab {
+                        Button("New pane in this tab", systemImage: "rectangle.split.2x1") {
+                            workspace.path.append(.split(desktop.splitTarget(tab)))
+                        }
+                    }
                     Button("Model and effort", systemImage: "slider.horizontal.3") { editing = true }
                     if let agent {
                         Picker("Tool visibility", systemImage: "eye", selection: Binding(
@@ -103,8 +116,10 @@ struct Chat: View {
             let saved = pane.flatMap { workspace.desktop?.panes[$0] }
             model = session?.model ?? saved?.model ?? workspace.hello?.models.default ?? "astra"
             effort = session?.effort ?? saved?.effort ?? "high"
-            let cwd = session?.cwd ?? saved?.pane_cwd ?? saved?.cwd ?? workspace.projectFilter ?? workspace.hello?.cwd ?? ""
-            openDraft(session?.id, cwd: cwd, project: workspace.projectFilter)
+            let target = split.flatMap { workspace.desktop?.panes[$0.pane] }
+            let directory = target?.cwd ?? workspace.projectFilter ?? workspace.hello?.cwd ?? ""
+            let cwd = session?.cwd ?? saved?.pane_cwd ?? saved?.cwd ?? directory
+            openDraft(session?.id, cwd: cwd, project: target?.project == true ? target?.cwd : workspace.projectFilter)
             initialized = true
         }
         .onChange(of: active ? agent : nil, initial: true) { previous, current in
@@ -137,13 +152,13 @@ struct Chat: View {
     }
 
     private func openDraft(_ id: String?, cwd: String, project: String?) {
-        let next = ChatDraft(server: bridge.server, agent: id, pane: pane, cwd: cwd, project: project)
+        let next = ChatDraft(server: bridge.server, agent: id, pane: pane, split: id == nil ? split : nil, cwd: cwd, project: project)
         if let delivery = next.pending { model = delivery.model; effort = delivery.effort }
         agent = id; draft = next; error = nil
     }
 
     private func choose(_ path: String, project: String?, in draft: ChatDraft) {
-        if pane == nil && project != draft.chosenProject {
+        if pane == nil && split == nil && project != draft.chosenProject {
             openDraft(nil, cwd: path, project: project)
         } else {
             draft.cwd = path; draft.chosenProject = project
@@ -152,6 +167,9 @@ struct Chat: View {
 
     private func newSession(_ draft: ChatDraft) -> some View {
         VStack(alignment: .leading, spacing: 16) {
+            if split != nil, let tab {
+                Label(tab.name, systemImage: "rectangle.split.2x1").font(.headline).lineLimit(1)
+            }
             Label("Working directory", systemImage: "folder").foregroundStyle(.secondary)
             HStack {
                 TextField("Absolute path on server", text: Bindable(draft).cwd, axis: .vertical)
@@ -396,7 +414,7 @@ struct Chat: View {
             defer { busy = false }
             do {
                 let id = try delivery.validate(await bridge.call(delivery.request))
-                if delivery.agent == nil && workspace.projectFilter != nil && delivery.cwd != workspace.projectFilter {
+                if delivery.agent == nil && delivery.split == nil && workspace.projectFilter != nil && delivery.cwd != workspace.projectFilter {
                     workspace.projectFilter = delivery.project == true ? delivery.cwd : nil
                 }
                 if delivery.agent == nil { openDraft(id, cwd: delivery.cwd, project: nil) }

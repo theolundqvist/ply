@@ -497,8 +497,8 @@ impl Preview {
             let data = &request["data"];
             let active = self.tabs[self.current].focus;
             let caller = data["caller"].as_str();
-            let anchor = caller.and_then(|agent| self.agent_pane(agent));
-            let title = data["tab"].as_str();
+            let (anchor, title, direction) =
+                placement_target(data, &self.tabs, |agent| self.agent_pane(agent));
             if let Some(target) = data.get("mobile_tab")
                 && let [Value::String(agent)] = live::rows(&data["agents"])
             {
@@ -519,7 +519,7 @@ impl Preview {
             }
             if caller.is_none()
                 && title.is_none()
-                && data["direction"].is_null()
+                && direction.is_none()
                 && data["layout"].is_null()
                 && let [Value::String(agent)] = live::rows(&data["agents"])
                 && self.panes[&active].blank(cx)
@@ -566,9 +566,8 @@ impl Preview {
                     .and_then(|id| self.tabs.iter().position(|t| t.tree.contains(id)))
                     .unwrap_or(self.current)
             };
-            let split = data["direction"]
-                .as_str()
-                .map(|direction| (anchor.unwrap_or(self.tabs[target].focus), direction));
+            let split =
+                direction.map(|direction| (anchor.unwrap_or(self.tabs[target].focus), direction));
             tile_agents(&mut self.tabs, target, &ids, split, &data["layout"]);
             self.current = self
                 .tabs
@@ -936,6 +935,30 @@ fn remove_from_tab(tabs: &mut Vec<Tab>, index: usize, id: usize, ids: &[usize]) 
         }
     }
 }
+// Phone splits name a pane, never the active desktop tab. If its tab closed
+// in the meantime, keep just the new chat rather than reopening the old one.
+fn placement_target<'a>(
+    data: &'a Value,
+    tabs: &[Tab],
+    agent_pane: impl Fn(&str) -> Option<usize>,
+) -> (Option<usize>, Option<&'a str>, Option<&'a str>) {
+    if let Some(target) = data["mobile_tab"].get("split") {
+        let id = target
+            .as_str()
+            .and_then(agent_pane)
+            .or_else(|| target.as_u64().map(|n| n as usize));
+        return match id.filter(|&id| tabs.iter().any(|tab| tab.tree.contains(id))) {
+            Some(id) => (Some(id), None, Some("right")),
+            None => (None, Some("New tab"), None),
+        };
+    }
+    (
+        data["caller"].as_str().and_then(agent_pane),
+        data["tab"].as_str(),
+        data["direction"].as_str(),
+    )
+}
+
 fn tile_agents(
     tabs: &mut Vec<Tab>,
     target: usize,
@@ -998,7 +1021,37 @@ fn tile_agents(
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{Layout, Tab, Value, json, tile_agents};
+    use super::{Layout, Tab, Value, json, placement_target, tile_agents};
+
+    #[test]
+    fn phone_splits_only_the_requested_tab_and_never_uses_an_unrelated_blank() {
+        let mut tabs = vec![
+            Tab::new("Active", 0, "/".into()),
+            Tab::new("Work", 7, "/work".into()),
+        ];
+        tabs[1].tree.split(7, 9, false);
+        tabs[1].zoom = true;
+        let request =
+            json!({"mobile_tab":{"split":"abc12345"},"caller":"abc12345","direction":"right"});
+        let (anchor, title, direction) =
+            placement_target(&request, &tabs, |id| (id == "abc12345").then_some(9));
+        assert_eq!((anchor, title, direction), (Some(9), None, Some("right")));
+        tile_agents(&mut tabs, 1, &[10], anchor.zip(direction), &Value::Null);
+        assert!(tabs[0].tree == Layout::Pane(0));
+        assert!(
+            tabs[1].tree == Layout::pair(Layout::Pane(7), Layout::grid(&[9, 10], 2), false, 0.5)
+        );
+        assert_eq!(tabs[1].focus, 7);
+        assert!(!tabs[1].zoom);
+        assert_eq!(
+            placement_target(&request, &tabs, |_| None),
+            (None, Some("New tab"), None)
+        );
+        assert_eq!(
+            placement_target(&json!({"mobile_tab":{"split":0}}), &tabs, |_| None),
+            (Some(0), None, Some("right"))
+        );
+    }
     #[test]
     fn tab_follows_first_session_until_manually_named() {
         let mut tab = Tab::new("New session", 7, "/".into());
