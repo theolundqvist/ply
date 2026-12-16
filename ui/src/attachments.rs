@@ -25,6 +25,8 @@ pub struct Attachment {
 
 #[derive(Clone)]
 enum Source {
+    // The draft came from another desktop. Never upload local files until Send.
+    Missing,
     File(PathBuf),
     Bytes(Arc<Vec<u8>>),
     Raster(Arc<Vec<u8>>),
@@ -94,9 +96,7 @@ impl Attachment {
         } else if local.is_file() {
             Source::File(local)
         } else {
-            return Err(io::Error::other(format!(
-                "Missing draft attachment: {name}"
-            )));
+            Source::Missing
         };
         Ok(Self {
             name,
@@ -106,7 +106,13 @@ impl Attachment {
             preview: Arc::default(),
         })
     }
+    pub(super) fn missing(&self) -> bool {
+        matches!(self.source, Source::Missing)
+    }
     pub fn persist(&self) -> io::Result<()> {
+        if self.missing() {
+            return Ok(());
+        }
         use std::{fs, os::unix::fs::DirBuilderExt};
         let dir = Self::cache_dir();
         fs::DirBuilder::new()
@@ -178,6 +184,9 @@ impl Attachment {
             .flex()
             .items_center()
             .justify_center();
+        if self.missing() {
+            return frame.child(div().text_size(unit(9.)).child("Missing"));
+        }
         if let Some(image) = self.preview.get() {
             return frame.child(img(image.clone()).size_full().rounded(unit(3.)));
         }
@@ -207,6 +216,7 @@ impl Attachment {
         send: impl FnOnce(&mut dyn Read, u64) -> io::Result<T>,
     ) -> io::Result<T> {
         match &self.source {
+            Source::Missing => Err(io::Error::other("Reattach the missing draft file")),
             Source::File(path) => {
                 let metadata = path.metadata()?;
                 if !metadata.is_file() {
@@ -231,6 +241,7 @@ impl Attachment {
 impl Source {
     fn preview(&self, svg: Option<SvgRenderer>) -> Option<Arc<RenderImage>> {
         match self {
+            Self::Missing => None,
             Self::File(path) => {
                 let metadata = path.metadata().ok()?;
                 if !metadata.is_file() {

@@ -266,7 +266,7 @@ impl Preview {
     }
 
     fn save_groups(&mut self, cx: &mut Context<Self>) {
-        if let Err(e) = self.settings.save() {
+        if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
             self.error = Some(e.to_string().into());
         }
         cx.notify();

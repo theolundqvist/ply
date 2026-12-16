@@ -169,7 +169,7 @@ pub(super) fn color(value: &str) -> Option<u32> {
 }
 
 impl Extensions {
-    fn parse(bytes: &[u8]) -> serde_json::Result<Self> {
+    pub(super) fn parse(bytes: &[u8]) -> serde_json::Result<Self> {
         let mut config: Value = serde_json::from_slice(bytes)?;
         let defaults: Value = serde_json::from_str(DEFAULTS)?;
         for surface in ["status_bar", "session_list"] {
@@ -200,16 +200,7 @@ impl Extensions {
         Ok(result)
     }
 
-    pub fn load() -> Self {
-        let path = Preferences::path().with_file_name("extensions.json");
-        match std::fs::read(&path) {
-            Ok(bytes) => match Self::parse(&bytes) {
-                Ok(config) => return config,
-                Err(e) => eprintln!("{}: {e}; using defaults", path.display()),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => eprintln!("{}: {e}", path.display()),
-        }
+    pub fn default() -> Self {
         serde_json::from_str(DEFAULTS).expect("bundled extension layout")
     }
 

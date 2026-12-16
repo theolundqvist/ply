@@ -1,5 +1,5 @@
 use super::*;
-use std::{fs, io, path::PathBuf};
+use std::path::PathBuf;
 
 pub use crate::registry::{Action, COMMANDS, Command, Page};
 use Action::*;
@@ -79,6 +79,8 @@ impl Page {
 pub struct Preferences {
     #[serde(default)]
     pub shortcuts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub extensions: Value,
     #[serde(deserialize_with = "read_model")]
     pub model: String,
     #[serde(default = "default_favorites", deserialize_with = "read_favorites")]
@@ -149,35 +151,27 @@ impl Preferences {
             })
             .join("settings.json")
     }
-    pub fn load() -> io::Result<Self> {
-        match fs::read(Self::path()) {
-            Ok(data) => Ok(serde_json::from_slice(&data)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
-                shortcuts: Default::default(),
-                model: "astra".into(),
-                favorites: default_favorites(),
-                effort: "high".into(),
-                folder: String::new(),
-                projects: BTreeMap::new(),
-                filters: Default::default(),
-                font: 18,
-                spacing: default_spacing(),
-                colours: Default::default(),
-                zoom_steps: 0,
-                reopen: true,
-                metrics: true,
-                status_bar: BTreeMap::new(),
-                session_groups: Default::default(),
-            }),
-            Err(e) => Err(e),
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            extensions: Value::Null,
+            shortcuts: Default::default(),
+            model: "astra".into(),
+            favorites: default_favorites(),
+            effort: "high".into(),
+            folder: String::new(),
+            projects: BTreeMap::new(),
+            filters: Default::default(),
+            font: 18,
+            spacing: default_spacing(),
+            colours: Default::default(),
+            zoom_steps: 0,
+            reopen: true,
+            metrics: true,
+            status_bar: BTreeMap::new(),
+            session_groups: Default::default(),
         }
-    }
-    pub fn save(&self) -> io::Result<()> {
-        let path = Self::path();
-        fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(tmp, path)
     }
 }
 impl Preview {
@@ -243,7 +237,7 @@ impl Preview {
                     self.settings.status_bar.remove(&Context);
                     self.settings.status_bar.remove(&Spend);
                 }
-                if let Err(e) = self.settings.save() {
+                if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
                     self.error = Some(e.to_string().into());
                 }
             }
@@ -294,7 +288,7 @@ impl Preview {
                 .clamp(-4, 10);
                 if steps != self.settings.zoom_steps {
                     self.settings.zoom_steps = steps;
-                    if let Err(e) = self.settings.save() {
+                    if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
                         self.error = Some(e.to_string().into());
                     }
                     for p in self.panes.values() {

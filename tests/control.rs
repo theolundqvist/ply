@@ -2285,3 +2285,61 @@ fn plugin_crash_memory_limit_and_bad_output_leave_host_alive() {
     let ok = render(r#"echo '{"version":1,"title":"OK","root":{"kind":"text"}}'"#);
     assert_eq!(ok["ok"]["view"]["title"], "OK");
 }
+
+#[test]
+fn desktop_preferences_migrate_once_and_survive_restarts_and_stale_clients() {
+    let mut host = Host::new("preferences");
+    let hello = json!({"op":"hello","preferences":true});
+    let projects = json!({"/repo":{"name":"Code","icon":"C"}});
+    let state = json!({"projects":projects}).to_string();
+    host.request(&json!({"op":"workspace","state":state}));
+    assert!(
+        host.request(&json!({"op":"hello"}))["ok"]
+            .get("preferences")
+            .is_none()
+    );
+    let initial = host.request(&hello);
+    assert_eq!(initial["ok"]["preferences"]["projects"], projects);
+    assert_eq!(initial["ok"]["preferences"]["saved"], Value::Null);
+    let seed = json!({"model":"astra","effort":"high","folder":"/repo","font":18,"spacing":165,
+        "metrics":true,"reopen":false,"shortcuts":{"New":"ctrl-b b"},"projects":projects,
+        "filters":{"Work":"repo"},"status_bar":{"spend":false}});
+    assert_eq!(
+        host.request(&json!({"op":"desktop-preferences","seed":seed,"changes":{}}))["ok"],
+        seed
+    );
+    host.crash();
+    host.start();
+    assert_eq!(host.request(&hello)["ok"]["preferences"]["saved"], seed);
+    let edit = host.request(&json!({"op":"desktop-preferences","seed":{"shortcuts":{}},
+        "changes":{"shortcuts":{"Fork":"f9"},"projects":{"/two":{"name":"Other","icon":""}}}}));
+    assert_eq!(
+        edit["ok"]["shortcuts"],
+        json!({"New":"ctrl-b b","Fork":"f9"})
+    );
+    assert_eq!(edit["ok"]["projects"]["/repo"], projects["/repo"]);
+    let reset = host.request(&json!({"op":"desktop-preferences","changes":{
+        "shortcuts":{"New":null},"projects":{"/repo":null},"filters":{"Work":null},"font":22}}));
+    assert_eq!(reset["ok"]["shortcuts"], json!({"Fork":"f9"}));
+    assert_eq!(reset["ok"]["filters"], json!({}));
+    assert_eq!(reset["ok"]["font"], 22);
+    assert_eq!(
+        reset["ok"]["projects"],
+        json!({"/two":{"name":"Other","icon":""}})
+    );
+    for invalid in [
+        json!({"font":0}),
+        json!({"shortcuts":{"New":"a b c"}}),
+        json!({"projects":{"relative":{"name":"bad","icon":""}}}),
+        json!({"extensions":{"x":"x".repeat(65536)}}),
+    ] {
+        assert!(
+            host.request(&json!({"op":"desktop-preferences","changes":invalid}))["error"]
+                .is_string()
+        );
+    }
+    assert_eq!(
+        host.request(&hello)["ok"]["preferences"]["saved"],
+        reset["ok"]
+    );
+}

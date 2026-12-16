@@ -108,8 +108,8 @@ pub struct Sync {
 }
 #[derive(Serialize, Deserialize)]
 struct Workspace {
-    // Publish the desktop project catalog alongside its tab assignments. The
-    // desktop still owns preferences; never replace them on workspace restore.
+    // Mirror daemon preferences for iOS. Never restore this potentially stale
+    // copy over the preferences loaded before the workspace.
     #[serde(skip_deserializing)]
     projects: BTreeMap<std::path::PathBuf, palette::projects::Project>,
     #[serde(default)]
@@ -640,7 +640,7 @@ impl Preview {
         .unwrap();
         if state == self.workspace.last {
             self.acknowledge_moves();
-            if std::mem::take(&mut self.workspace.quitting) {
+            if !self.preferences.pending && std::mem::take(&mut self.workspace.quitting) {
                 if !std::mem::take(&mut self.workspace.restarting) {
                     cx.quit();
                 } else if let Err(err) = relaunch(cx) {
@@ -703,7 +703,9 @@ impl Preview {
                 self.workspace.reads = snap.reads;
             }
             self.workspace.loaded = true;
-            self.error = None;
+            if self.error.is_none() && !self.preferences.ready() {
+                self.error = Some("Use Update daemon to save desktop settings".into());
+            }
             if self.settings.reopen {
                 let keep = self
                     .panes
@@ -736,15 +738,15 @@ impl Preview {
         }
     }
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        if !self.workspace.loaded || !self.online || self.initial {
-            if self.panes.values().any(|p| !p.outbox.is_empty())
+        if !self.workspace.loaded || !self.online || self.initial || self.preferences.unsaved() {
+            if (self.preferences.pending || self.panes.values().any(|p| !p.outbox.is_empty()))
                 && self
                     .workspace
                     .warned_quit
                     .is_none_or(|t| t.elapsed().as_secs() >= 5)
             {
                 self.workspace.warned_quit = Some(std::time::Instant::now());
-                self.error = Some("Messages queued · quit again within 5s to abandon them".into());
+                self.error = Some("Unsaved changes · quit again within 5s to abandon them".into());
                 cx.notify();
                 return;
             }
@@ -766,8 +768,9 @@ impl Preview {
         });
     }
     pub fn restart(&mut self, cx: &mut Context<Self>) {
-        if !self.workspace.loaded || self.initial || !self.online {
-            self.error = Some("Reconnect to save your workspace before restarting".into());
+        if !self.workspace.loaded || self.initial || !self.online || self.preferences.unsaved() {
+            self.error =
+                Some("Reconnect to save your workspace and settings before restarting".into());
             return;
         }
         self.workspace.restarting = true;
@@ -1067,6 +1070,19 @@ mod restore_tests {
             assert!(round_trip.panes[&1].plugin.is_none());
             assert_eq!(round_trip.panes[&2].plugin.as_ref().unwrap().get(), invalid);
         }
+    }
+
+    #[test]
+    fn another_laptops_draft_attachment_does_not_prevent_workspace_restore() {
+        let token = crate::remote::key().unwrap();
+        let file =
+            crate::attachments::Attachment::recover(token, 0..1, "image.png".into()).unwrap();
+        assert!(file.missing());
+        file.persist().unwrap();
+        assert!(file.with_reader(|_, _| Ok(())).is_err());
+        assert!(
+            crate::attachments::Attachment::recover("../bad".into(), 0..1, "bad".into()).is_err()
+        );
     }
 
     #[test]

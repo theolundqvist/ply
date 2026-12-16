@@ -111,7 +111,7 @@ impl Preview {
         let next = update(&mut saved, self.filter.as_ref(), action)?;
         if saved != self.settings.filters {
             let old = std::mem::replace(&mut self.settings.filters, saved);
-            if let Err(e) = self.settings.save() {
+            if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
                 self.settings.filters = old;
                 return Err(e.to_string());
             }

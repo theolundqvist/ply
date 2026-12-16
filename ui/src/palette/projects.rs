@@ -560,7 +560,7 @@ impl Preview {
                         .to_string_lossy()
                         .into_owned();
                     let old = std::mem::replace(&mut self.settings.folder, path.clone());
-                    if let Err(e) = self.settings.save() {
+                    if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
                         self.settings.folder = old;
                         return Err(e.to_string());
                     }
@@ -577,7 +577,7 @@ impl Preview {
         }
         let previous = self.settings.projects.clone();
         let result = self.settings.edit_project(q)?;
-        if let Err(e) = self.settings.save() {
+        if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
             self.settings.projects = previous;
             return Err(e.to_string());
         }

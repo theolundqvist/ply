@@ -1,5 +1,6 @@
 use crate::*;
 mod compaction;
+mod preferences;
 use rusqlite::TransactionBehavior;
 use std::{
     collections::HashMap,
@@ -365,9 +366,14 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
     };
     match q["op"].as_str() {
         Some("prepare-update") => Ok(prepare_update()),
-        Some("hello") => Ok(
-            json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"hard_context":runtime::hard_context(c)?,"jev_status":states::enabled(c),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
-        ),
+        Some("hello") => {
+            let mut info = json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"hard_context":runtime::hard_context(c)?,"jev_status":states::enabled(c),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?});
+            if q["preferences"] == true {
+                info["preferences"] = preferences::load(c)?;
+            }
+            Ok(info)
+        }
+        Some("desktop-preferences") => preferences::save(c, q),
         Some("jev-status") => {
             let enabled = q["enabled"].as_bool().ok_or("Expected enabled")?;
             c.execute(

@@ -378,18 +378,11 @@ impl Preview {
         match u {
             Update::Connected(mut info) => {
                 self.online = true;
-                if self.settings.folder.is_empty()
-                    && let Some(cwd) = info["cwd"].as_str()
-                {
-                    self.settings.folder = cwd.to_owned();
-                    for tab in &mut self.tabs {
-                        if tab.cwd.is_empty() {
-                            tab.cwd = cwd.to_owned();
-                        }
-                    }
-                }
                 self.workspace.agents = None;
                 self.error = None;
+                if let Err(e) = self.load_preferences(&mut info) {
+                    self.error = Some(format!("Could not load preferences: {e}").into());
+                }
                 self.jev_status = info["jev_status"] == true;
                 if let Some(n) = info["hard_context"].as_u64() {
                     self.hard_context = n as u16;
@@ -408,6 +401,7 @@ impl Preview {
             }
             Update::Offline(e) => {
                 self.online = false;
+                self.preferences.offline();
                 for dashboard in self.panes.values_mut().filter_map(Pane::dashboard_mut) {
                     dashboard.offline();
                 }
@@ -438,6 +432,14 @@ impl Preview {
                 if id == CATALOG {
                     self.models.receive(reply);
                     self.filter_models(cx);
+                    return;
+                }
+                if id == preferences::SAVE {
+                    if let Err(e) = self.preferences_reply(reply) {
+                        self.error = Some(format!("Could not save preferences: {e}").into());
+                    } else {
+                        self.save_workspace(cx);
+                    }
                     return;
                 }
                 if id == workspace::AGENTS {
@@ -676,6 +678,16 @@ impl Preview {
         let draft = p.input.read(cx);
         let message = draft.value();
         if message.trim().is_empty() {
+            return;
+        }
+        if let Some(file) = draft.files.iter().find(|f| f.missing()) {
+            self.error = Some(
+                format!(
+                    "{} isn’t on this device. Remove it or attach it again before sending.",
+                    file.name
+                )
+                .into(),
+            );
             return;
         }
         let key = match remote::key() {

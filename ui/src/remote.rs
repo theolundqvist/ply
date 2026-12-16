@@ -413,7 +413,7 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
         while !send.is_closed() {
             let result = (|| -> io::Result<()> {
                 let mut bridge = Bridge::connect()?;
-                let mut hello = bridge.call(&json!({"op":"hello"}))?;
+                let mut hello = bridge.call(&json!({"op":"hello","preferences":true}))?;
                 if send
                     .send_blocking(Update::Connected(hello["ok"].take()))
                     .is_err()

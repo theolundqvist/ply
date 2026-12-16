@@ -22,6 +22,7 @@ mod indicator;
 mod live;
 use indicator::Indicator;
 mod outbox;
+mod preferences;
 mod quota;
 mod remote;
 mod selection;
@@ -418,6 +419,7 @@ struct Preview {
     viewer: Option<viewer::Viewer>,
     table_drag: Option<chat::TableDrag>,
     settings: Preferences,
+    preferences: preferences::Sync,
     jobs: Value,
     pr_states: Value,
     pr_refresh: Option<std::time::Instant>,
@@ -439,7 +441,7 @@ impl Preview {
         if running_revision.is_some() {
             Self::watch_updates(cx);
         }
-        let settings = Preferences::load().expect("Read Ply settings");
+        let settings = Preferences::default();
         let primary = Pane::new(&settings, cx);
         let view = Self {
             tx,
@@ -458,7 +460,7 @@ impl Preview {
             session_results: Value::Null,
             recent_sessions: Value::Null,
             background_search: None,
-            extensions: extensions::Extensions::load(),
+            extensions: extensions::Extensions::default(),
             indicators: Value::Null,
             children: Default::default(),
             visible_sessions: Vec::new(),
@@ -482,6 +484,7 @@ impl Preview {
             next: 1,
             filter: None,
             tabs: vec![Tab::new("Workspace", 0, settings.folder.clone())],
+            preferences: preferences::Sync::new(&settings),
             settings,
             current: 0,
             leader: None,

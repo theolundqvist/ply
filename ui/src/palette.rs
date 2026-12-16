@@ -1024,7 +1024,7 @@ impl Preview {
                 }
             }
         }
-        if save && let Err(e) = self.settings.save() {
+        if save && let Err(e) = self.preferences.save(&self.settings, &self.tx) {
             self.error = Some(e.to_string().into());
         }
         self.refocus(w, cx);
@@ -1100,7 +1100,11 @@ impl Preview {
             let result = self
                 .settings
                 .rebind(capture.command, capture.prefix.as_ref(), stroke)
-                .and_then(|_| self.settings.save().map_err(|e| e.to_string()));
+                .and_then(|_| {
+                    self.preferences
+                        .save(&self.settings, &self.tx)
+                        .map_err(|e| e.to_string())
+                });
             if let Err(error) = result {
                 self.settings.shortcuts = previous;
                 capture.error = Some(error);

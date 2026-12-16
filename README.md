@@ -175,6 +175,12 @@ Each row has `state` (`working`, `done`, `waiting_user`, `waiting_other` or `err
 
 Press **⌘K** to find any command, setting or project, or type `/` in an empty composer.
 
+The daemon saves your keyboard shortcuts, projects and icons, saved filters, model and effort defaults, favorites, working directory, appearance, status bar and session groups. Connect another desktop to the same daemon to load them, even if you’ve turned off reopening tabs.
+
+When upgrading, run **Update daemon** and restart Ply on your usual laptop first. If the daemon has no preferences yet, Ply imports that laptop’s `settings.json` and custom `extensions.json` once. The original files stay untouched. Changes made offline wait in memory until you reconnect.
+
+The SSH host, updater and unsent attachment files stay on the laptop. Draft text follows the workspace. On another laptop, remove or reattach missing files before sending.
+
 `agent commands [QUERY]` searches host commands. `agent usage [ID]` returns session token counts and API-equivalent costs as JSON without touching the desktop. In ⌘K, type a full host command such as `agent logs ID --limit 5` to run it in a terminal tab using the originating pane’s directory and agent identity.
 
 `ui commands [QUERY]` lists desktop actions. `ui session-usage` opens the usage panel; `ui balance` rearranges panes. Actions target the caller’s open pane, or the focused pane outside an agent. Use `ui --agent ID NAME` to target another pane. Sensitive actions such as sending a draft, using the clipboard or quitting require desktop confirmation. These actions require a connected desktop and never replay after reconnecting.
