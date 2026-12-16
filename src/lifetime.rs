@@ -84,6 +84,19 @@ pub fn spawning(c: &Connection, agent: &str) -> Result<()> {
     Ok(())
 }
 
+// Check before delivery, inside the send transaction. Once a message is in
+// the inbox, ready() would treat it like user or scheduled work and open a tab.
+pub fn dormant_root(c: &Connection, agent: &str) -> Result<bool> {
+    Ok(c.prepare_cached(
+        "SELECT 1 FROM agents WHERE id=?1 AND parent IS NULL
+         AND state IN ('idle','interrupted','error')
+         AND (source IS NOT NULL OR EXISTS (SELECT 1 FROM settings WHERE key='pane_lifetime'))
+         AND NOT EXISTS (SELECT 1 FROM agent_panes WHERE agent=?1 AND deadline IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=?1 AND state IN ('running','pending'))
+         AND NOT EXISTS (SELECT 1 FROM placements p,json_each(p.data,'$.agents') j WHERE j.value=?1)"
+    )?.exists([agent])?)
+}
+
 // Once a workspace manages lifetimes, CLI and scheduled roots must get a
 // pane before running. Don't move a pane that was explicitly requested.
 pub fn ready(c: &Connection, agent: &str) -> Result<bool> {

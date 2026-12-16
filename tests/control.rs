@@ -506,6 +506,92 @@ fn typed_search_and_dedup_across_reconnect() {
 }
 
 #[test]
+fn peer_send_cannot_reactivate_dormant_history() {
+    let h = Host::new("peer-history");
+    let peer = h.root();
+    let history = h.root();
+    let native = h.root();
+    let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&peer));
+    let db = h.db();
+    db.execute(
+        "UPDATE agents SET source='omp',external_id='archive' WHERE id=?",
+        [&history],
+    )
+    .unwrap();
+    assert_eq!(
+        h.request(&json!({"op":"agent-panes","opened":[peer]}))["ok"],
+        true
+    );
+    // Keep accepted controls queued without contacting a provider.
+    h.request(&json!({"op":"prepare-update"}));
+    let send = |id: &str, mode: &str| {
+        let mut args = vec![id];
+        if !mode.is_empty() {
+            args.push(mode);
+        }
+        args.extend(["--", "overlap?"]);
+        json!({"op":"send","caller":peer,"key":format!("{id}:{mode}"),"args":args})
+    };
+    for id in [&history, &native] {
+        for mode in ["", "--queue", "--interrupt", "--steer"] {
+            let response = h.request(&send(id, mode));
+            assert!(
+                response["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("dormant")),
+                "{response}"
+            );
+        }
+    }
+    for table in ["inbox", "placements", "events WHERE kind='user'"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    let scheduled = h.root();
+    h.call(
+        &[
+            "schedule",
+            "--at",
+            "1",
+            "--agent",
+            &scheduled,
+            "scheduled work",
+        ],
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !db
+        .prepare("SELECT 1 FROM inbox WHERE agent=? AND state='pending'")
+        .unwrap()
+        .exists([&scheduled])
+        .unwrap()
+    {
+        assert!(Instant::now() < deadline, "scheduled delivery missing");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        h.request(&send(child["id"].as_str().unwrap(), "--queue"))["ok"]["accepted"],
+        true
+    );
+    assert_eq!(
+        h.request(&json!({"op":"send","key":"user","args":[native,"resume"]}))["ok"]["accepted"],
+        true
+    );
+    assert_eq!(
+        h.request(&json!({"op":"agent-panes","opened":[peer,history]}))["ok"],
+        true
+    );
+    assert_eq!(
+        h.request(&send(&history, "--queue"))["ok"]["accepted"],
+        true
+    );
+}
+
+#[test]
 fn only_a_new_user_send_resumes_a_killed_session() {
     let h = Host::new("resume-on-send");
     let root = h.root();

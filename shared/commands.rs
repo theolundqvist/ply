@@ -341,7 +341,7 @@ host! {
     "ply logs" => "ID [--after SEQ|--before SEQ] [--limit N]",
     "ply wait" => "ID",
     "ply watch" => "ID",
-    "ply send" => "ID TEXT [--steer|--interrupt|--queue] [--key KEY] [--image FILE]",
+    "ply send" => "ID TEXT [--steer|--interrupt|--queue] [--key KEY] [--image FILE]  Peer messages cannot wake dormant sessions; use ply logs to read history",
     "ply stop" => "ID",
     "ply kill" => "ID",
     "ply resume" => "ID",

@@ -709,6 +709,8 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             // after receipt lookup and in the same transaction as delivery.
             if caller.is_none() {
                 resume(c, &id)?;
+            } else if lifetime::dormant_root(c, &id)? {
+                return Err("Cannot message a dormant session. Read its history with ply logs or ask the user to reopen it.".into());
             }
             if a.has("interrupt") {
                 interrupt = Some(id.clone());
