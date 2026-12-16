@@ -29,8 +29,8 @@ struct PlyApp: App {
                                 switch route {
                                 case .sessions: Sessions(parent: nil)
                                 case .pullRequest(let key): PullRequestView(key: key).id(key)
-                                case .installed(let name):
-                                    PluginPane(source: PluginSource(installed: name), server: workspace.bridge.server)
+                                case .installed(let name, let resource):
+                                    PluginPane(source: PluginSource(installed: name, resource: resource), server: workspace.bridge.server).id(route)
                                 case .plugin(let id):
                                     if let source = workspace.desktop?.panes[id]?.source {
                                         PluginPane(source: source, server: workspace.bridge.server)
@@ -55,6 +55,10 @@ struct PlyApp: App {
                 if open { notifications.alerts.refresh() }
             }
             .environment(\.openURL, OpenURLAction { url in
+                if let (name, resource) = PluginSource.link(url) {
+                    workspace.path.append(.installed(name, resource))
+                    return .handled
+                }
                 guard let key = PullRequestView.key(from: url) else { return .systemAction }
                 workspace.openPR(key)
                 return .handled
@@ -76,7 +80,7 @@ enum Route: Hashable {
     case pullRequest(String)
     case sessions
     case plugin(Int)
-    case installed(String)
+    case installed(String, String? = nil)
     case panes(Int)
     case chat(Session?)
     case children(String)

@@ -20,6 +20,14 @@ struct PluginPane: View {
     private var active: Bool { phase == .active && !workspace.settings && failures < 3 }
 
     var body: some View {
+        if source.name == "pr-cockpit" {
+            CockpitQueue()
+        } else {
+            genericPane
+        }
+    }
+
+    private var genericPane: some View {
         VStack(spacing: 0) {
             if let error {
                 HStack {

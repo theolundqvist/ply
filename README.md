@@ -83,6 +83,10 @@ On desktop, click a Markdown file link like `[Plan](docs/plan.md)` to open a rea
 
 ## Plugin panes
 
+Link to a resource from a chat with `[Open report](ply://plugin/reports/weekly-7)`. Clicking opens the installed `reports` plugin with `state.resource` set to `weekly-7` and no action. Use one resource identifier (letters, digits, `.`, `_`, `~`, `-`, up to 1,024 bytes). Treat identifiers as untrusted data and keep initial renders read-only. Links never install plugins.
+
+With `scape-staging` configured in MCP, `[Review draft](ply://plugin/scape-draft/DRAFT_ID)` reads the existing Scape draft and its delivery status on demand. **Refresh** checks again. The viewer cannot create, edit or send mail.
+
 The PR Cockpit plugin reads the local Cockpit inbox. Run `cargo build --release --example pr-cockpit`, then `install -Dm700 target/release/examples/pr-cockpit "${PLY_HOME:-$HOME/.ply}/plugins/pr-cockpit"` with the private plugin directory described below. Open `ply plugin pr-cockpit` on desktop or choose PR Cockpit from Tabs on iPhone. A row opens the native reader; only a separate confirmation changes safe-merge approval.
 
 `ply plugin pr-triage --right` opens an installed plugin beside the calling agent. `ply split-window -v -t ID --plugin pr-triage` puts it below another agent. Both the daemon and the desktop must support plugin panes. Older desktops leave these requests queued without blocking ordinary tabs or splits.

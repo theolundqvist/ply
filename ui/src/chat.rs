@@ -22,9 +22,21 @@ pub(super) const LINK: u32 = 0x09b3ff;
 
 pub(super) type Links = Vec<(Range<usize>, String)>;
 
+fn plugin_link(url: &str) -> bool {
+    #[cfg(feature = "plugins")]
+    {
+        super::views::plugin_target(url).is_some()
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        let _ = url;
+        false
+    }
+}
+
 fn bare_prs(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
     text.match_indices("://").filter_map(move |(colon, _)| {
-        let scheme = ["prcockpit", "https", "http", "pr"]
+        let scheme = ["prcockpit", "https", "http", "pr", "ply"]
             .into_iter()
             .find(|s| text[..colon].ends_with(s))?;
         let start = colon - scheme.len();
@@ -32,7 +44,9 @@ fn bare_prs(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
             .split(|c: char| c.is_whitespace() || "<>\"'`|[](){}\\".contains(c))
             .next()?
             .trim_end_matches(['.', ',', ':', ';', '!', '?', '*']);
-        normalize(url).map(|target| (start..start + url.len(), target))
+        normalize(url)
+            .or_else(|| plugin_link(url).then(|| url.to_owned()))
+            .map(|target| (start..start + url.len(), target))
     })
 }
 
@@ -184,6 +198,13 @@ impl Rich {
             move |i, window, cx| {
                 cx.stop_propagation();
                 let url = &links[i].1;
+                #[cfg(feature = "plugins")]
+                if let Some(plugin) = super::views::linked_plugin(url) {
+                    if let Some(view) = window.root::<Preview>().flatten() {
+                        view.update(cx, |v, cx| v.open_adjacent(key[0], plugin, window, cx));
+                    }
+                    return;
+                }
                 if let Some(path) = super::views::file_link(url) {
                     if let Some(view) = window.root::<Preview>().flatten() {
                         view.update(cx, |v, cx| v.open_file(key[0], path, window, cx));
@@ -349,6 +370,7 @@ impl<'a> Markdown<'a> {
             ["https://", "http://", "prcockpit://", "pr://"]
                 .iter()
                 .any(|prefix| url.starts_with(prefix))
+                || plugin_link(url)
                 || super::views::file_link(url).is_some()
         });
         let start = self.draft.text.len();
@@ -601,7 +623,7 @@ impl Table {
                         return cell
                             .items_center()
                             .justify_center()
-                            .child(file.draw(false, cx))
+                            .child(file.draw(pane, false, cx))
                             .into_any_element();
                     }
                     let label = div()
@@ -1321,7 +1343,7 @@ impl Block {
                 Body::Media(..) => (),
                 Body::Tool(tool) => {
                     for (_, url) in bare_prs(&tool.body) {
-                        if !prs.contains(&url) {
+                        if url.starts_with("prcockpit://") && !prs.contains(&url) {
                             prs.push(url);
                         }
                     }
@@ -1378,7 +1400,7 @@ impl Block {
         let bubble = match &self.body {
             Body::Media(artifact, sent) => bubble
                 .when(*sent, |d| d.flex().justify_end())
-                .child(artifact.draw(*sent, cx)),
+                .child(artifact.draw(pane, *sent, cx)),
             Body::Tool(tool) => bubble.child(tool.draw(index, pane, turn_start, cx)),
             Body::Message(sections) => bubble
                 .flex()

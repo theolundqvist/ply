@@ -224,7 +224,7 @@ fn request(http: &mut Easy, port: u16, path: &str, post: Option<&[u8]>) -> Resul
     http.proxy("")?;
     http.url(&format!("http://127.0.0.1:{port}{path}"))?;
     let detail = path.starts_with("/api/pr/") && post.is_none();
-    let limit = if detail {
+    let limit = if detail || path == "/api/inbox" {
         16 * 1024 * 1024
     } else {
         1024 * 1024
@@ -258,6 +258,49 @@ fn port() -> Result<u16> {
     Ok(env::var("COCKPIT_PORT").map_or(Ok(4820), |s| s.parse::<u16>())?)
 }
 
+pub(crate) fn inbox() -> Result<Value> {
+    let bytes = request(&mut Easy::new(), port()?, "/api/inbox", None)?;
+    let mut inbox: Value = serde_json::from_slice(&bytes)?;
+    let viewer = inbox["viewerLogin"].take();
+    let mut prs = inbox["prs"].take();
+    for row in prs.as_array_mut().ok_or("Missing Cockpit inbox")? {
+        let fields = row.as_object_mut().ok_or("Invalid Cockpit row")?;
+        fields.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "repo"
+                    | "number"
+                    | "title"
+                    | "baseRef"
+                    | "headRef"
+                    | "updatedAt"
+                    | "author"
+                    | "state"
+                    | "isDraft"
+                    | "mergeable"
+                    | "mergeStateStatus"
+                    | "reviewDecision"
+                    | "viewerReviewRequested"
+                    | "viewerIsAuthor"
+                    | "ciStatus"
+                    | "unresolvedCount"
+                    | "reviewScore"
+                    | "reviewScoreStale"
+                    | "approvedForSafeMerge"
+                    | "autoMergeEnabled"
+                    | "fixerAgentState"
+                    | "fixerAgentExitReason"
+                    | "markedMerging"
+                    | "readyForReview"
+            )
+        });
+        if viewer.is_string() && row["author"] == viewer {
+            row["viewerIsAuthor"] = true.into();
+        }
+    }
+    Ok(prs)
+}
+
 pub(crate) fn pull_request(q: &Value) -> Result<Value> {
     use sha2::{Digest, Sha256};
     let (repo, number) = q["key"]
@@ -285,6 +328,49 @@ pub(crate) fn pull_request(q: &Value) -> Result<Value> {
         state: String,
         head_ref_oid: Option<String>,
         approved_for_safe_merge: bool,
+        author: Option<Author>,
+        base_ref_name: Option<String>,
+        head_ref_name: Option<String>,
+        updated_at: Option<String>,
+        additions: Option<u64>,
+        deletions: Option<u64>,
+        changed_files: Option<u64>,
+        commit_count: Option<Count>,
+        is_draft: Option<bool>,
+        #[serde(default)]
+        reviewer_scores: HashMap<String, Score>,
+        last_commit: Option<LastCommit>,
+    }
+    #[derive(Deserialize)]
+    struct Author {
+        login: String,
+    }
+    #[derive(Deserialize)]
+    struct Count {
+        #[serde(rename = "totalCount")]
+        total: u64,
+    }
+    #[derive(Deserialize)]
+    struct Score {
+        score: Option<f64>,
+        stale: bool,
+    }
+    #[derive(Deserialize)]
+    struct LastCommit {
+        nodes: Vec<CommitNode>,
+    }
+    #[derive(Deserialize)]
+    struct CommitNode {
+        commit: Commit,
+    }
+    #[derive(Deserialize)]
+    struct Commit {
+        #[serde(rename = "statusCheckRollup")]
+        checks: Option<Checks>,
+    }
+    #[derive(Deserialize)]
+    struct Checks {
+        state: Option<String>,
     }
     let data = request(&mut http, port, &format!("{path}{query}"), None)?;
     let detail: Detail = serde_json::from_slice(&data)?;
@@ -329,8 +415,24 @@ pub(crate) fn pull_request(q: &Value) -> Result<Value> {
         }
         approved = next;
     }
+    let ci = detail
+        .last_commit
+        .and_then(|c| c.nodes.into_iter().next()?.commit.checks?.state);
+    let score = detail
+        .reviewer_scores
+        .values()
+        .filter_map(|s| s.score)
+        .reduce(f64::min);
+    let stale = detail
+        .reviewer_scores
+        .values()
+        .any(|s| s.stale && s.score == score);
     Ok(
         json!({"title":detail.title,"body":body,"state":detail.state,"revision":revision,
+        "author":detail.author.map(|a|a.login),"baseRef":detail.base_ref_name,"headRef":detail.head_ref_name,
+        "updatedAt":detail.updated_at,"additions":detail.additions,"deletions":detail.deletions,
+        "changedFiles":detail.changed_files,"commits":detail.commit_count.map(|c|c.total),
+        "ciStatus":ci,"isDraft":detail.is_draft,"reviewScore":score,"reviewScoreStale":stale,
         "canApprove":can_approve,"approved":approved}),
     )
 }

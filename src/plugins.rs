@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod scape;
+
 const MAX_OUTPUT: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -272,7 +274,10 @@ pub(crate) fn render(mut q: Value) -> Result<Value> {
         })
         .map_err(|_| "plugin workers are busy")?;
     let _slot = Slot;
-    let path = resolve(q["plugin"].as_str().ok_or("missing plugin name")?)?;
+    let name = q["plugin"]
+        .as_str()
+        .ok_or("missing plugin name")?
+        .to_owned();
     let input = Request {
         version: VERSION,
         viewport: serde_json::from_value::<Option<ply_plugin::Viewport>>(q["viewport"].take())?
@@ -281,7 +286,14 @@ pub(crate) fn render(mut q: Value) -> Result<Value> {
         action: serde_json::from_value(q["action"].take())?,
     };
     validate_input(&input.state, input.action.as_deref())?;
-    let bytes = invoke(&path, input)?;
+    let bytes = if name == "scape-draft" {
+        if q["revision"].is_string() && input.action.is_none() {
+            return Ok(Value::Null);
+        }
+        serde_json::to_vec(&scape::draft(input)?)?
+    } else {
+        invoke(&resolve(&name)?, input)?
+    };
     let revision = format!("{:x}", Sha256::digest(&bytes));
     let view: Value = serde_json::from_slice(&bytes)?;
     if let Some(error) = view["error"].as_str() {

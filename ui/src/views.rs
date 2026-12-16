@@ -18,6 +18,31 @@ pub(super) enum View {
     Unavailable(Box<RawValue>),
 }
 
+#[cfg(feature = "plugins")]
+pub(super) fn plugin_target(url: &str) -> Option<(&str, &str)> {
+    let (name, resource) = url.strip_prefix("ply://plugin/")?.split_once('/')?;
+    ply_plugin::validate_name(name).ok()?;
+    if resource.is_empty()
+        || resource.len() > 1024
+        || !resource
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.~".contains(&c))
+        || matches!(resource, "." | "..")
+    {
+        return None;
+    }
+    Some((name, resource))
+}
+
+#[cfg(feature = "plugins")]
+pub(super) fn linked_plugin(url: &str) -> Option<View> {
+    let (name, resource) = plugin_target(url)?;
+    Some(View::Plugin(plugin::Plugin::new(plugin::Source {
+        name: name.into(),
+        state: json!({"resource":resource}),
+    })))
+}
+
 pub(super) fn capabilities(mut req: Value) -> Value {
     req["dashboard_version"] = 1.into();
     #[cfg(feature = "plugins")]
@@ -129,6 +154,20 @@ impl Preview {
         }
         #[cfg(feature = "plugins")]
         plugin::park_hidden(hidden);
+    }
+
+    pub(super) fn open_adjacent(
+        &mut self,
+        source: usize,
+        view: View,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tabs[self.current].focus = source;
+        let id = self.split_pane(true, cx);
+        self.panes.get_mut(&id).unwrap().open_view(view);
+        self.focus_pane(id, window, cx);
+        self.save_workspace(cx);
     }
 
     pub(super) fn place_view(&mut self, data: &Value, cx: &mut App) -> Option<usize> {

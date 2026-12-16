@@ -22,9 +22,17 @@ struct PluginSource {
     let name: String
     let state: Any
 
-    init(installed name: String) {
+    static func link(_ url: URL) -> (String,String)? {
+        let raw = url.absoluteString
+        guard let match = raw.wholeMatch(of: #/ply:\/\/plugin\/([a-z0-9][a-z0-9_-]{0,63})\/([a-zA-Z0-9._~-]{1,1024})/#),
+              match.2 != ".", match.2 != ".." else { return nil }
+        return (String(match.1),String(match.2))
+    }
+
+    init(installed name: String, resource: String? = nil) {
         self.name = name
-        state = NSNull()
+        if let resource { state = ["resource":resource] }
+        else { state = NSNull() }
     }
 
     init(_ raw: Any?) throws {

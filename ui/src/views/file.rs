@@ -80,11 +80,7 @@ impl Preview {
             base.join(path)
         };
         let path = path.to_string_lossy().into_owned();
-        tab.focus = source;
-        let id = self.split_pane(true, cx);
-        self.panes.get_mut(&id).unwrap().open_view(View::file(path));
-        self.focus_pane(id, window, cx);
-        self.save_workspace(cx);
+        self.open_adjacent(source, View::file(path), window, cx);
     }
 }
 

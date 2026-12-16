@@ -100,6 +100,7 @@ enum State {
 pub struct Artifact {
     name: SharedString,
     media: Option<Arc<Media>>,
+    document: Option<SharedString>,
     state: Rc<RefCell<State>>,
 }
 
@@ -126,6 +127,18 @@ impl Artifact {
             _ => "Media".into(),
         };
         Self {
+            document: path
+                .filter(|path| {
+                    Path::new(path)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| {
+                            ["md", "markdown", "mdx"]
+                                .iter()
+                                .any(|e| ext.eq_ignore_ascii_case(e))
+                        })
+                })
+                .map(|p| p.to_owned().into()),
             name: name.into(),
             media,
             state: Rc::new(RefCell::new(State::Idle)),
@@ -155,7 +168,12 @@ impl Artifact {
         .detach();
     }
 
-    pub fn draw(&self, sent: bool, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
+    pub fn draw(
+        &self,
+        pane: usize,
+        sent: bool,
+        cx: &mut Context<Preview>,
+    ) -> impl IntoElement + use<> {
         let id = Rc::as_ptr(&self.state) as usize;
         let mut card = div()
             .id(("artifact", id))
@@ -180,6 +198,15 @@ impl Artifact {
             .py(unit(5.))
             .text_color(rgb(DIM))
             .child(div().min_w_0().truncate().child(self.name.clone()));
+        if let Some(path) = self.document.clone() {
+            return card
+                .child(header.child("Open Markdown"))
+                .cursor_pointer()
+                .hover(|d| d.border_color(rgb(ACCENT)))
+                .on_click(cx.listener(move |view, _, w, cx| {
+                    view.open_file(pane, Path::new(path.as_ref()).to_owned(), w, cx)
+                }));
+        }
         let Some(media) = &self.media else {
             return card.child(header.child("Preview unavailable"));
         };
