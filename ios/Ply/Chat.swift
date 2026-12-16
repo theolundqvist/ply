@@ -152,7 +152,7 @@ struct Chat: View {
                             }
                         }
                     }
-                    if !transcript.stream.isEmpty { Text(transcript.stream).textSelection(.enabled) }
+                    if !transcript.stream.isEmpty { RichText(source: transcript.stream).equatable() }
                     if running {
                         HStack { ProgressView().controlSize(.small); Text(current?.activity ?? "Working") }
                             .font(.footnote).foregroundStyle(.secondary)

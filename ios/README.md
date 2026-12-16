@@ -15,8 +15,10 @@ open Ply.xcodeproj
 The optional argument is an already trusted SSH alias. The script reads the user, host, port and **public** Ed25519 host key and writes `Ply/Server.json` (ignored by Git). This file goes in the app bundle, so remove it and rerun `python3 configure.py` before sharing a generic build. Without a preset, enter these fields in the app. The phone must reach that host directly; SSH jump hosts and the Mac's SSH config are not used at runtime.
 
 1. Select the Ply scheme, a signing team you control and your device (iOS 18+). Change the bundle identifier if needed. Run in Xcode.
-2. Tap **Copy device public key**. Append that single line to `~/.ssh/authorized_keys` on the host using your trusted connection. For development installs you can also retrieve `Documents/ply.pub` from the app container using Xcode. The private key stays in the device's Keychain. Each phone and simulator needs its own pairing.
-3. Tap **Connect**. The first attempt with a preset will be refused until step 2 is complete. If entering the host key manually, get the full public key from `/etc/ssh/ssh_host_ed25519_key.pub` via your trusted connection.
+2. On the Mac, open `/connect-phone`. Scan the QR code in Ply on the phone and tap **Copy pairing code**. On the Mac, click **Paste pairing code**. If Universal Clipboard is unavailable, use **Share pairing code** and copy the shared text on the Mac.
+3. Compare the fingerprints on both screens before approving. Tap **Connect to server** on the phone. Sign in to Twingate first if your server requires it. The Mac doesn't accept incoming connections.
+
+Each device keeps its own private key in Keychain. For manual setup, use **Advanced** and verify `/etc/ssh/ssh_host_ed25519_key.pub` over an already trusted connection. Append the **Copy device public key** line to `~/.ssh/authorized_keys` on the host.
 
 The key line restricts SSH to `ply bridge`. **This still grants access to sessions, files and arbitrary commands through agents.** Only authorize devices you trust. Remove the corresponding line on the server to revoke future connections.
 

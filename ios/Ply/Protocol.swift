@@ -47,14 +47,15 @@ enum MediaCell: Decodable {
     }
 }
 
-struct Media: Decodable {
-    let rows: [[MediaCell]]
+enum Media: Decodable {
+    case files([FileRef]), table([[MediaCell]])
+
     init(from decoder: Decoder) throws {
         struct Table: Decodable { let table: [[MediaCell]] }
         let value = try decoder.singleValueContainer()
-        if let files = try? value.decode([FileRef].self) { rows = files.map { [.file($0)] } }
-        else if let file = try? value.decode(FileRef.self) { rows = [[.file(file)]] }
-        else { rows = (try? value.decode(Table.self).table) ?? [] }
+        if let files = try? value.decode([FileRef].self) { self = .files(files) }
+        else if let file = try? value.decode(FileRef.self) { self = .files([file]) }
+        else { self = .table((try? value.decode(Table.self).table) ?? []) }
     }
 }
 

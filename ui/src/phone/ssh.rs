@@ -6,7 +6,7 @@ use std::{
 };
 
 #[derive(serde::Serialize)]
-pub(super) struct Server {
+pub(crate) struct Server {
     #[serde(skip)]
     alias: String,
     host: String,

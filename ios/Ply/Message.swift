@@ -32,35 +32,66 @@ struct Message: View {
                         output = body.isEmpty ? "No output" : body
                     } catch { output = error.localizedDescription }
                 }
+            } else if let sender = event.sender {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("IPC · \(sender)", systemImage: "arrow.triangle.branch")
+                        .font(.caption.weight(.semibold)).foregroundStyle(Color.dim)
+                    contents
+                }
+                .padding(11).background(Color.surface, in: RoundedRectangle(cornerRadius: 10))
             } else if event.kind == "user" {
-                if let sender = event.sender { Text(sender).font(.caption).foregroundStyle(.secondary) }
-                Text(event.body).textSelection(.enabled).foregroundStyle(Color.ink)
-                    .padding(.horizontal, 11).padding(.vertical, 6)
-                    .background(Color(rgb: 0x303030), in: RoundedRectangle(cornerRadius: 9))
+                contents
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Color(rgb: 0x303030), in: RoundedRectangle(cornerRadius: 12))
                     .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in width * 0.84 }
                     .frame(maxWidth: .infinity, alignment: .trailing)
-            } else if !event.body.isEmpty {
-                Text((try? AttributedString(markdown: event.body, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(event.body))
-                    .foregroundStyle(event.kind == "error" ? Color(rgb: 0xff9285) : Color.ink)
-                    .textSelection(.enabled).lineSpacing(3)
+            } else {
+                contents
             }
-            if let rows = event.data?.rows, !rows.isEmpty {
-                ScrollView(.horizontal) {
-                    Grid(alignment: .leading) {
-                        ForEach(rows.indices, id: \.self) { i in
-                            GridRow {
-                                ForEach(rows[i].indices, id: \.self) { j in
-                                    switch rows[i][j] {
-                                    case .text(let s): Text(s).bold(i == 0)
-                                    case .file(let f): Button(f.label, systemImage: "paperclip") { open(f) }
-                                    }
-                                }
+        }.contextMenu {
+            if !event.body.isEmpty {
+                Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = event.body }
+            }
+        }
+    }
+
+    private var contents: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if event.kind == "error" {
+                Text(verbatim: event.body).font(.subheadline.monospaced())
+                    .foregroundStyle(Color(rgb: 0xff9285)).textSelection(.enabled)
+            } else if !event.body.isEmpty {
+                RichText(source: event.body).equatable()
+            }
+            switch event.data {
+            case .files(let files):
+                ForEach(files.indices, id: \.self) { index in
+                    attachment(files[index])
+                        .padding(.horizontal, 12)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                }
+            case .table(let rows):
+                if let columns = rows.lazy.map(\.count).max(), columns > 0 {
+                    MessageTable(rows: rows.count, columns: columns) { row, column in
+                        if rows[row].indices.contains(column) {
+                            switch rows[row][column] {
+                            case .text(let text): Text(verbatim: text).textSelection(.enabled)
+                            case .file(let file): attachment(file)
                             }
                         }
-                    }.font(.subheadline)
+                    }
                 }
+            case nil: EmptyView()
             }
-        }.contextMenu { Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = event.body } }
+        }
+    }
+
+    private func attachment(_ file: FileRef) -> some View {
+        Button { open(file) } label: {
+            Label(file.label, systemImage: "paperclip")
+                .font(.subheadline.weight(.medium)).foregroundStyle(Color.messageLink)
+                .frame(minHeight: 40, alignment: .leading).contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
 }
 

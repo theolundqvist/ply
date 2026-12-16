@@ -297,7 +297,7 @@ On macOS, use a trusted SSH alias or `user@host`. With rustup on the Mac and Rus
 
 This installs Ply at `~/Applications/Ply.app` and builds updates from `main`. Choose **Restart Ply** from ⌘K to switch to the latest build.
 
-To pair an iPhone, open `/connect-phone` and scan the QR code in Ply on the same Wi-Fi. Compare the codes before approving on your Mac. If your server uses Twingate, sign in on the phone first. The phone keeps its own key and can run agents on the host.
+Open `/connect-phone` and scan the QR in Ply on your iPhone. Copy the phone’s public pairing code, paste it in Ply on the Mac and compare the fingerprints before approving. The phone connects directly to the Linux host over SSH. Your Mac never listens for connections. If your server uses Twingate, sign in on the phone first.
 
 **⌘K → Update daemon** builds `main` on the host while you work. If the binary is unchanged, it skips the restart. Otherwise it waits for imports to finish, queues new turns and gives active turns up to 90 seconds to finish or pause between tool batches. If the updater disconnects while waiting, the pause expires after 10 seconds. The first update from an older daemon can only wait for a quiet moment.
 

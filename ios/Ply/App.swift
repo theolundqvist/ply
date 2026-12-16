@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension Color {
     init(rgb: Int) {
@@ -99,6 +100,14 @@ struct Setup: View {
         case setup
         case approval(Pairing)
         case ssh(Server)
+
+        var target: Server? {
+            switch self {
+            case .setup: nil
+            case .approval(let pairing): pairing.server
+            case .ssh(let server): server
+            }
+        }
     }
 
     @Environment(Workspace.self) private var workspace
@@ -128,18 +137,18 @@ struct Setup: View {
                         Section {
                             LabeledContent("Server", value: workspace.bridge.server.address)
                             if workspace.hello == nil {
-                                Button("Connect") { connect(workspace.bridge.server) }.disabled(identity == nil)
+                                Button("Connect") { connect(.ssh(workspace.bridge.server)) }.disabled(identity == nil)
                             }
                         }
                     }
                     setup
                 case .approval(let pairing):
-                    approval(pairing)
+                    if let identity { approval(pairing, identity: identity) }
                 case .ssh(let target):
                     Section {
                         Text(target.address).font(.body.monospaced())
                         if operation != nil { ProgressView("Connecting over SSH…") }
-                        else { Button("Retry SSH") { connect(target) } }
+                        else { Button("Retry SSH") { connect(step) } }
                         Button("Cancel", role: .cancel) { reset() }
                     }
                     if operation == nil { setup } else { twingate }
@@ -172,24 +181,25 @@ struct Setup: View {
                     let key = try await Identity.prepare()
                     guard !Task.isCancelled else { return }
                     identity = key
-                    if workspace.hello == nil && server.valid { connect(server) }
+                    if workspace.hello == nil && server.valid { connect(.ssh(server)) }
                 } catch { self.error = error.localizedDescription }
+            }
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .seconds(2))
+                if !Task.isCancelled { copied = false }
             }
             .onDisappear { operation?.cancel() }
             .onChange(of: phase) { _, phase in
                 if phase == .background {
                     scanning = false
-                    if case .ssh = step {
-                        operation?.cancel()
-                        operation = nil
-                        retryOnReturn = true
-                    } else if operation != nil {
-                        reset()
-                        error = "Pairing stopped. Scan a new code and keep Ply open until your Mac approves."
-                    }
+                    if operation != nil { retryOnReturn = true }
+                    if case .ssh = step { retryOnReturn = true }
+                    operation?.cancel()
+                    operation = nil
                 } else if phase == .active && retryOnReturn {
                     retryOnReturn = false
-                    if case .ssh(let target) = step { connect(target) }
+                    connect(step)
                 }
             }
         }
@@ -204,7 +214,7 @@ struct Setup: View {
                 else { error = PairingScanner.unavailable.message }
             }.font(.headline).disabled(identity == nil)
         } footer: {
-            Text("Join the same Wi-Fi as your Mac. In Ply on your Mac, run /connect-phone and scan the code here.")
+            Text("In Ply on your Mac, run /connect-phone and scan the QR code here. This phone connects directly to your server over SSH.")
         }
         twingate
         Button {
@@ -230,26 +240,38 @@ struct Setup: View {
         }
     }
 
-    @ViewBuilder private func approval(_ pairing: Pairing) -> some View {
-        Section("Confirm server") {
+    @ViewBuilder private func approval(_ pairing: Pairing, identity: Identity) -> some View {
+        let payload = "ply-phone:" + identity.publicKey
+        Section {
             Text(pairing.server.address).font(.body.monospaced())
-            Text("Only pair with your own Mac. Ply will send it this device’s public key and trust the SSH host key in this code.")
-                .font(.callout).foregroundStyle(.secondary)
             replacementWarning(pairing.server)
+        } header: { Text("Confirm server") } footer: {
+            Text("Continue only if you scanned your own Mac. Ply trusts the server’s SSH host key from this QR code.")
         }
         Section {
-            LabeledContent("Pairing code") {
-                Text(identity?.pairingCode ?? "").font(.title2.monospaced().bold()).foregroundStyle(Color.ply)
+            LabeledContent("Phone fingerprint") {
+                Text(identity.pairingCode).font(.title2.monospaced().bold()).foregroundStyle(Color.ply)
             }
-            if operation == nil {
-                Button("Pair with this server") { connect(pairing.server, after: pairing) }
-            } else {
-                ProgressView("Waiting for your Mac…")
+            Button {
+                UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: payload]], options: [
+                    .localOnly: false, .expirationDate: Date().addingTimeInterval(120)
+                ])
+                copied = true
+            } label: {
+                Label(copied ? "Pairing code copied" : "Copy pairing code", systemImage: copied ? "checkmark" : "doc.on.doc")
             }
+            ShareLink(item: payload) { Label("Share pairing code", systemImage: "square.and.arrow.up") }
         } footer: {
-            Text("Approve on your Mac only if the codes match. Approval grants this device access to your files and agents.")
+            Text("Paste the code in Ply on your Mac within 2 minutes. If Universal Clipboard isn’t available, share the code instead. Approve access to your files and agents only if the fingerprints match.")
+        }
+        Section {
+            if operation != nil { ProgressView("Connecting over SSH…") }
+            else { Button(error == nil ? "Connect to server" : "Retry connection") { connect(step) } }
+        } footer: {
+            Text("If this phone is already approved, skip copying and connect directly.")
         }
         Button("Cancel pairing", role: .cancel) { reset() }
+        twingate
     }
 
     @ViewBuilder private var manual: some View {
@@ -280,7 +302,7 @@ struct Setup: View {
         }
         Section {
             replacementWarning(server)
-            Button("Connect") { connect(server) }.disabled(!server.valid || identity == nil)
+            Button("Connect") { connect(.ssh(server)) }.disabled(!server.valid || identity == nil)
         }
     }
 
@@ -296,26 +318,20 @@ struct Setup: View {
         operation?.cancel()
         operation = nil
         retryOnReturn = false
+        copied = false
         step = .setup
         error = nil
     }
 
-    private func connect(_ target: Server, after pairing: Pairing? = nil) {
-        guard let identity, operation == nil else { return }
+    private func connect(_ next: Step) {
+        guard let target = next.target, identity != nil, operation == nil else { return }
         advanced = false
         error = nil
-        if pairing == nil { step = .ssh(target) }
+        step = next
         operation = Task {
-            do {
-                if let pairing {
-                    try await pairing.requestApproval(for: identity)
-                    try Task.checkCancellation()
-                    step = .ssh(target)
-                }
-                try await workspace.connect(target)
-            } catch {
+            do { try await workspace.connect(target) }
+            catch {
                 guard !Task.isCancelled else { return }
-                if case .approval = step { step = .setup }
                 self.error = error.localizedDescription
             }
             operation = nil
