@@ -73,6 +73,7 @@ pub fn bind(cx: &mut App) {
 type Revision = (SharedString, Range<usize>, bool);
 #[derive(Default)]
 struct Edits {
+    expanded: bool,
     undo: std::collections::VecDeque<Revision>,
     redo: Vec<Revision>,
     typing: Option<(usize, std::time::Instant)>,
@@ -190,6 +191,17 @@ impl TextInput {
             edits: Some(Default::default()),
             ..Self::composer(cx)
         }
+    }
+
+    pub fn expand_editor(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if let Some(edits) = &mut self.edits {
+            edits.expanded = expanded;
+            cx.notify();
+        }
+    }
+
+    fn expanded(&self) -> bool {
+        self.edits.as_ref().is_some_and(|e| e.expanded)
     }
 
     pub fn undo_edit(&mut self, redo: bool, w: &Window, cx: &mut Context<Self>) {
@@ -1109,6 +1121,10 @@ impl Element for TextElement {
         let cache = Rc::new(RefCell::new(Vec::<WrappedLine>::new()));
         let input = self.input.read(cx);
         let height = window.line_height();
+        if input.expanded() {
+            style.size.height = relative(1.).into();
+            return (window.request_layout(style, [], cx), cache);
+        }
         if !input.multiline {
             style.size.height = height.into();
             return (window.request_layout(style, [], cx), cache);
@@ -1304,6 +1320,7 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .overflow_hidden()
+            .when(self.expanded(), |d| d.h_full())
             .child(TextElement { input: cx.entity() });
         let field = div()
             .min_w_0()
@@ -1316,6 +1333,9 @@ impl Render for TextInput {
                     .border_color(rgb(super::RULE))
             })
             .child(field);
+        if self.expanded() {
+            return field.h_full();
+        }
         self.with_previews(field, cx)
     }
 }

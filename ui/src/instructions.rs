@@ -19,6 +19,8 @@ pub(super) struct Editor {
     header: SharedString,
     tail: SharedString,
     files: Vec<Document>,
+    expanded: Option<usize>,
+    scroll: ScrollHandle,
     debounce: Option<Task<()>>,
     saving: Option<(usize, String)>,
     error: Option<String>,
@@ -33,7 +35,7 @@ impl Editor {
     }
     pub fn focus(&self, w: &mut Window, cx: &mut App) {
         if self.focused(w, cx).is_none()
-            && let Some(doc) = self.files.first()
+            && let Some(doc) = self.files.get(self.expanded.unwrap_or(0))
         {
             w.focus(&doc.input.focus_handle(cx), cx);
         }
@@ -44,17 +46,10 @@ impl Editor {
         self.close = false;
         self.quit = false;
     }
-    pub fn draw(&self, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
-        let dirty = self.files.iter().any(|doc| doc.dirty(cx));
-        let status = if self.files.is_empty() {
-            "Loading…"
-        } else if self.saving.is_some() || dirty {
-            "Saving…"
-        } else {
-            "Saved"
-        };
+    fn overview(&self, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
         let mut content = div()
             .id("instructions-scroll")
+            .track_scroll(&self.scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -70,7 +65,7 @@ impl Editor {
                 )
                 .child(div().text_color(rgb(0xbdbdbd)).child(self.header.clone()));
         }
-        for doc in &self.files {
+        for (index, doc) in self.files.iter().enumerate() {
             let label = if doc.saved.is_none() {
                 format!("{}  ·  Type to create", doc.path)
             } else {
@@ -81,8 +76,21 @@ impl Editor {
                     div()
                         .mt(unit(20.))
                         .mb(unit(8.))
-                        .text_color(rgb(ACCENT))
-                        .child(label),
+                        .flex()
+                        .items_center()
+                        .gap(unit(12.))
+                        .child(div().flex_1().text_color(rgb(ACCENT)).child(label))
+                        .child(
+                            div()
+                                .id(("expand-instructions", index))
+                                .cursor_pointer()
+                                .text_color(rgb(DIM))
+                                .hover(|d| d.text_color(rgb(FG)))
+                                .child("Full screen")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.expand_instructions(Some(index), w, cx)
+                                })),
+                        ),
                 )
                 .child(div().font_family(chat::MONO).child(doc.input.clone()));
         }
@@ -94,6 +102,29 @@ impl Editor {
                     .child(self.tail.clone()),
             );
         }
+        content
+    }
+
+    pub fn draw(&self, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
+        let dirty = self.files.iter().any(|doc| doc.dirty(cx));
+        let status = if self.files.is_empty() {
+            "Loading…"
+        } else if self.saving.is_some() || dirty {
+            "Saving…"
+        } else {
+            "Saved"
+        };
+        let expanded = self.expanded.map(|index| &self.files[index]);
+        let content = if let Some(doc) = expanded {
+            div()
+                .flex_1()
+                .min_h_0()
+                .font_family(chat::MONO)
+                .child(doc.input.clone())
+                .into_any_element()
+        } else {
+            self.overview(cx).into_any_element()
+        };
         div()
             .size_full()
             .flex()
@@ -109,7 +140,9 @@ impl Editor {
                     .py(unit(12.))
                     .border_b_1()
                     .border_color(rgb(RULE))
-                    .child("AGENTS.md")
+                    .child(div().min_w_0().truncate().child(
+                        expanded.map_or_else(|| "AGENTS.md".to_owned(), |doc| doc.path.clone()),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -140,8 +173,12 @@ impl Editor {
                             .id("close-instructions")
                             .cursor_pointer()
                             .text_color(rgb(DIM))
-                            .child("Esc  ×")
-                            .on_click(cx.listener(|v, _, _, cx| v.close_instructions(false, cx))),
+                            .child(if expanded.is_some() {
+                                "Exit full screen  ·  Esc"
+                            } else {
+                                "Esc  ×"
+                            })
+                            .on_click(cx.listener(|v, _, w, cx| v.escape_instructions(w, cx))),
                     ),
             )
             .child(content)
@@ -149,6 +186,37 @@ impl Editor {
 }
 
 impl Preview {
+    fn expand_instructions(
+        &mut self,
+        index: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = &mut self.instructions else {
+            return;
+        };
+        let Some(target) = index.or(editor.expanded) else {
+            return;
+        };
+        let input = &editor.files[target].input;
+        editor.expanded = index;
+        input.update(cx, |field, cx| field.expand_editor(index.is_some(), cx));
+        w.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn escape_instructions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .instructions
+            .as_ref()
+            .is_some_and(|e| e.expanded.is_some())
+        {
+            self.expand_instructions(None, w, cx);
+        } else {
+            self.close_instructions(false, cx);
+        }
+    }
+
     pub fn open_instructions(&mut self, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.current];
         let pane = &self.panes[&tab.focus];
@@ -264,7 +332,11 @@ impl Preview {
         let m = stroke.modifiers;
         let cmd = shortcuts::primary(m);
         let key = stroke.key.as_str();
-        if key == "escape" || cmd && matches!(key, "w" | "q") {
+        if key == "escape" {
+            self.escape_instructions(w, cx);
+            return true;
+        }
+        if cmd && matches!(key, "w" | "q") {
             self.close_instructions(key == "q", cx);
             return true;
         }
