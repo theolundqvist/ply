@@ -329,7 +329,9 @@ On iPhone, **Settings → Notifications → Waiting for you** can send a push wh
 
 Ply replaces `~/Library/Application Support/Ply/startup.json` on macOS (`~/.config/ply/startup.json` on Linux) after each launch. `at_ms` gives milestones in milliseconds since the app entered `run()`. `elapsed_ms` ends at the frame after the restored panes are drawn, or at a 30-second timeout. Hidden chats and terminal replay count toward readiness. Hidden dashboards and plugins load when shown and count as `deferred_views` instead.
 
-For the first snapshot, `first_byte_ms` includes the server wait and round trip. Subtract it from `request_ms` to estimate the remaining transfer time. `decode_ms` is separate. The report contains timings and counts, not session IDs, paths or content. When Sentry is configured, launches taking at least two seconds also report **Slow desktop startup**.
+For the first snapshot, `first_byte_ms` includes the server wait and round trip. Subtract it from `request_ms` to estimate the remaining transfer time. `decode_ms` is separate. The report contains timings and counts, not session IDs, paths or content. The local report works without Sentry.
+
+To keep launch history in Sentry, configure the desktop with the Ply project’s public DSN in `~/.local/state/ply/sentry-dsn` (or `PLY_SENTRY_DSN`, which takes precedence) and restart. In Sentry Trace Explorer, filter by `transaction:desktop.startup`. Each completed or timed-out launch submits one transaction with the aggregate report in `extra.timing`. The child spans measure time from launch to each milestone, including `visible_ready` and `panes_ready`; they overlap, so don’t add them together. Timeouts have `deadline_exceeded` status. Launches taking at least two seconds or timing out also report **Slow desktop startup** as a warning.
 
 ### Updating the host
 

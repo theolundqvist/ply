@@ -4,7 +4,7 @@ use super::{BTreeMap, Context, Preferences, Preview, Value, Window, json, teleme
 use serde::Serialize;
 use std::{
     io::Write,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -86,6 +86,53 @@ impl Startup {
             .or_insert_with(|| self.start.elapsed().as_millis());
     }
 
+    fn report(&self, end: SystemTime, elapsed: Duration, timed_out: bool) -> Value {
+        let mut stats = json!(self);
+        stats["timed_out"] = timed_out.into();
+        stats["elapsed_ms"] = json!(elapsed.as_millis());
+        sentry::Hub::with_active(|_| {
+            // Reconstruct from the monotonic milestones. Neither executor queue
+            // time nor a wall clock adjustment should inflate startup duration.
+            let start = end - elapsed;
+            let tx = sentry::start_transaction_with_timestamp(
+                sentry::TransactionContext::new("desktop.startup", "app.startup"),
+                start,
+            );
+            tx.set_tag("component", "desktop");
+            tx.set_status(if timed_out {
+                sentry::protocol::SpanStatus::DeadlineExceeded
+            } else {
+                sentry::protocol::SpanStatus::Ok
+            });
+            tx.set_extra("timing", stats.clone());
+            tx.set_data("panes.total", self.panes.total.into());
+            tx.set_data("tabs", self.tabs.into());
+            // These are overlapping time-to-ready milestones, not additive stages.
+            for key in [
+                "first_frame",
+                "connected",
+                "visible_ready",
+                "chats_ready",
+                "panes_ready",
+            ] {
+                if let Some(&ms) = self.at_ms.get(key) {
+                    tx.start_child_with_details(
+                        "app.startup.milestone",
+                        key,
+                        Default::default(),
+                        start,
+                    )
+                    .finish_with_timestamp(start + Duration::from_millis(ms as u64));
+                }
+            }
+            tx.finish_with_timestamp(end);
+            if timed_out || elapsed >= SLOW {
+                telemetry::slow("Slow desktop startup", stats.clone());
+            }
+        });
+        stats
+    }
+
     fn observe(&mut self, tabs: usize, panes: Panes) -> bool {
         self.tabs = tabs;
         self.panes = panes;
@@ -162,14 +209,10 @@ impl Preview {
             return;
         };
         let elapsed = launch.start.elapsed();
+        let end = SystemTime::now();
         cx.background_executor()
             .spawn(async move {
-                let mut stats = json!(launch);
-                stats["timed_out"] = timed_out.into();
-                stats["elapsed_ms"] = json!(elapsed.as_millis());
-                if timed_out || elapsed >= SLOW {
-                    telemetry::slow("Slow desktop startup", stats.clone());
-                }
+                let stats = launch.report(end, elapsed, timed_out);
                 let path = Preferences::path().with_file_name("startup.json");
                 if let Err(e) = save(&path, &stats) {
                     eprintln!("Could not save startup timings: {e}");
@@ -189,6 +232,53 @@ fn save(path: &std::path::Path, stats: &Value) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_trace_matches_local_report_and_warns_only_for_slow_or_timed_out_launches() {
+        use sentry::protocol::EnvelopeItem;
+        for (ms, timed_out, warnings) in [(635, false, 0), (2000, false, 1), (30000, true, 1)] {
+            let mut launch = Startup::begin(Instant::now());
+            launch.at_ms.insert("first_frame", 150);
+            if !timed_out {
+                launch.at_ms.insert("visible_ready", 490);
+            }
+            let elapsed = Duration::from_millis(ms);
+            let end = SystemTime::now();
+            let mut local = Value::Null;
+            let envelopes = sentry::test::with_captured_envelopes_options(
+                || {
+                    local = launch.report(end, elapsed, timed_out);
+                },
+                telemetry::options("desktop"),
+            );
+            let mut traces = 0;
+            let mut alerts = 0;
+            for item in envelopes.iter().flat_map(|e| e.items()) {
+                match item {
+                    EnvelopeItem::Transaction(tx) => {
+                        traces += 1;
+                        assert_eq!(tx.name.as_deref(), Some("desktop.startup"));
+                        assert_eq!(tx.start_timestamp, end - elapsed);
+                        assert_eq!(tx.timestamp, Some(end));
+                        assert_eq!(tx.tags["component"], "desktop");
+                        assert_eq!(tx.extra["timing"], local);
+                        assert_eq!(tx.spans.len(), if timed_out { 1 } else { 2 });
+                        assert_eq!(
+                            tx.spans[0].timestamp,
+                            Some(end - elapsed + Duration::from_millis(150))
+                        );
+                    }
+                    EnvelopeItem::Event(event) => {
+                        alerts += 1;
+                        assert_eq!(event.message.as_deref(), Some("Slow desktop startup"));
+                        assert_eq!(event.extra["timing"], local);
+                    }
+                    _ => (),
+                }
+            }
+            assert_eq!((traces, alerts), (1, warnings));
+        }
+    }
 
     #[test]
     fn waits_for_snapshot_even_without_saved_chats() {

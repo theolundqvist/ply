@@ -54,6 +54,9 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSEvent", "NSPasteboard", "NSPasteboardItem"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL", "NSEnumerator"] }
 
+[dev-dependencies]
+sentry = { version = "=0.49.6", default-features = false, features = ["test"] }
+
 [profile.dev]
 debug = 0
 

@@ -20,6 +20,15 @@ pub(crate) fn init(
         .parse()
         .map_err(|_| eprintln!("Invalid Ply Sentry DSN"))
         .ok()?;
+    let mut options = options(component);
+    options.dsn = Some(dsn);
+    options.release = revision
+        .map(|rev| format!("ply@{}", rev.trim()).into())
+        .or_else(|| sentry::release_name!());
+    Some(sentry::init(options))
+}
+
+pub(crate) fn options(component: &'static str) -> sentry::ClientOptions {
     let mut options = sentry::ClientOptions::new().before_send(move |mut event| {
         event.server_name = None;
         event.tags.insert("component".into(), component.into());
@@ -39,13 +48,19 @@ pub(crate) fn init(
         }
         Some(event)
     });
-    options.dsn = Some(dsn);
-    options.release = revision
-        .map(|rev| format!("ply@{}", rev.trim()).into())
-        .or_else(|| sentry::release_name!());
+    if component == "desktop" {
+        // Sample all launches, without enabling unrelated SDK transactions.
+        options = options.traces_sampler(|ctx| {
+            if ctx.operation() == "app.startup" {
+                1.0
+            } else {
+                0.0
+            }
+        });
+    }
     options.send_default_pii = false;
     options.attach_stacktrace = false;
-    Some(sentry::init(options))
+    options
 }
 
 pub(crate) fn slow(name: &'static str, stats: Value) {
