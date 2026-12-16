@@ -33,6 +33,7 @@ pub(super) struct History {
     pub older: bool,
     pub newer: bool,
     pub polled: i64,
+    pub received: bool,
     pub result_seq: i64,
     pub automated: bool,
     pub loading: Option<Task<()>>,
@@ -341,6 +342,7 @@ impl Pane {
         let Some(cursor) = data["head"][&self.agent].as_i64().or(last) else {
             return;
         };
+        self.history.received = true; // An empty transcript can have a zero cursor.
         self.cursor = cursor;
         self.remember_reply(events);
         if !initial
@@ -469,6 +471,12 @@ impl Pane {
         self.history.loading = Some(cx.spawn(async move |view, cx| {
             let page = remote::metadata(q).await;
             let _ = view.update(cx, |v, cx| {
+                if id != import::PREVIEW
+                    && let Some(launch) = &mut v.startup
+                {
+                    launch.pages += 1;
+                    launch.errors += usize::from(page.is_err());
+                }
                 let Some(p) = v.chat_pane(id) else { return };
                 p.history.loading = None;
                 match page {

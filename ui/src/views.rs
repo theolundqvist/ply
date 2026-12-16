@@ -71,6 +71,15 @@ impl View {
         }
     }
 
+    pub fn waiting_for_content(&self) -> bool {
+        match self {
+            Self::Dashboard(d) => d.waiting_for_content(),
+            #[cfg(feature = "plugins")]
+            Self::Plugin(p) => p.waiting_for_content(),
+            Self::Unavailable(_) => false,
+        }
+    }
+
     pub fn unload(&mut self) {
         #[cfg(feature = "plugins")]
         if let Self::Plugin(p) = self {
