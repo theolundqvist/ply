@@ -775,6 +775,27 @@ impl Preview {
     }
 
     pub fn watch_updates(cx: &mut Context<Self>) {
+        // Pre-icon LaunchAgents package newer executables using an old local script.
+        // Only migrate stock copies when running from the managed Ply.app.
+        #[cfg(target_os = "macos")]
+        if !legacy_bundle()
+            && std::env::current_exe()
+                .ok()
+                .is_some_and(|exe| installed_exe().is_ok_and(|installed| exe == installed))
+        {
+            cx.background_executor()
+                .spawn(async {
+                    let _ = std::process::Command::new("/bin/bash")
+                        .args([
+                            "-c",
+                            include_str!("../../deploy/refresh-mac-updater.sh"),
+                            "refresh-mac-updater",
+                            include_str!("../../deploy/update-mac.sh"),
+                        ])
+                        .status();
+                })
+                .detach();
+        }
         cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor()
