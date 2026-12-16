@@ -89,6 +89,12 @@ impl Drop for DisplayFile {
 }
 
 const QUIET: &str = "NO_REPLY";
+const STOP: &str = "[STOP]";
+const STOP_CHECK: &str = "You ended your response without explicitly stopping. Is there unfinished work you can advance now? Continue if so. Otherwise reply with [STOP] alone.";
+
+fn without_stop(text: &str) -> Option<&str> {
+    text.trim_end().strip_suffix(STOP).map(str::trim_end)
+}
 
 struct Stream<'a> {
     db: &'a Connection,
@@ -100,10 +106,21 @@ struct Stream<'a> {
 }
 
 impl Stream<'_> {
-    fn flush(&mut self) -> Result<()> {
-        if !self.buffer.is_empty() {
-            emit(self.db, self.agent, "delta", &self.buffer, None)?;
-            self.buffer.clear();
+    fn flush(&mut self, finished: bool) -> Result<()> {
+        // Hold only a possible split marker until the next chunk settles it.
+        let text = self.buffer.trim_end();
+        let end = if finished {
+            self.buffer.len()
+        } else if let Some((head, tail)) = text.rsplit_once('[')
+            && STOP[1..].starts_with(tail)
+        {
+            head.trim_end().len()
+        } else {
+            text.len()
+        };
+        if end > 0 {
+            emit(self.db, self.agent, "delta", &self.buffer[..end], None)?;
+            self.buffer.drain(..end);
             self.flushed = Instant::now();
         }
         Ok(())
@@ -113,13 +130,18 @@ impl Stream<'_> {
         if kind == "delta" {
             self.buffer.push_str(body);
             if self.quiet {
-                if QUIET.starts_with(self.buffer.trim()) {
+                let text = self.buffer.trim();
+                if QUIET.starts_with(text)
+                    || text
+                        .strip_prefix(QUIET)
+                        .is_some_and(|tail| STOP.starts_with(tail.trim()))
+                {
                     return Ok(());
                 }
                 self.quiet = false;
             }
             if self.buffer.len() >= 8192 || self.flushed.elapsed() >= Duration::from_millis(50) {
-                self.flush()?;
+                self.flush(false)?;
             }
             return Ok(());
         }
@@ -128,7 +150,7 @@ impl Stream<'_> {
             return Ok(());
         }
         if !self.quiet {
-            self.flush()?;
+            self.flush(false)?;
         }
         emit(self.db, self.agent, kind, body, data)?;
         Ok(())
@@ -152,6 +174,12 @@ fn infer(
         flushed: Instant::now(),
         usage: None,
     };
+    let checking = req["stop_check"] == true;
+    if checking {
+        history
+            .messages
+            .push(json!({"role":"user","content":STOP_CHECK}));
+    }
     req["messages"] = Value::Array(std::mem::take(&mut history.messages));
     let started = Instant::now();
     let mut response = provider::turn(
@@ -162,19 +190,30 @@ fn infer(
         &mut |kind, body, data| stream.push(kind, body, data),
     );
     history.messages = std::mem::take(req["messages"].as_array_mut().unwrap());
-    let elapsed = json!(started.elapsed().as_millis());
-    if req["notification"] == true
-        && let Ok(answer) = &mut response
-        && answer["content"]
-            .as_str()
-            .is_some_and(|s| s.trim() == QUIET)
-        && answer["calls"].as_array().is_none_or(Vec::is_empty)
-    {
-        stream.buffer.clear();
-        answer["content"] = "".into();
-        answer["quiet"] = true.into();
+    if checking {
+        history.messages.pop();
     }
-    stream.flush()?;
+    let elapsed = json!(started.elapsed().as_millis());
+    if let Ok(answer) = &mut response {
+        if let Some(text) = answer["content"].as_str().and_then(without_stop) {
+            answer["content"] = text.into();
+            answer["explicit_stop"] = true.into();
+            if let Some(prefix) = without_stop(&stream.buffer) {
+                stream.buffer.truncate(prefix.len());
+            }
+        }
+        if req["notification"] == true
+            && answer["content"]
+                .as_str()
+                .is_some_and(|s| s.trim() == QUIET)
+            && answer["calls"].as_array().is_none_or(Vec::is_empty)
+        {
+            stream.buffer.clear();
+            answer["content"] = "".into();
+            answer["quiet"] = true.into();
+        }
+    }
+    stream.flush(true)?;
     let mut usage = stream.usage.unwrap_or_else(|| json!({}));
     usage["model"] = req["model"].clone();
     history.meter.hard = hard_limit(db, history.meter.window)?;
@@ -335,6 +374,7 @@ fn run_loop(
     )?;
     req["tools"] = Value::Array(vec![bash::schema()]);
     let mut fresh = 1;
+    let mut checking = false;
     if notification {
         fresh += drain(&mut db, agent, Drain::Notifications, &mut notification)?;
     }
@@ -402,7 +442,8 @@ fn run_loop(
             &mut history,
             &mut req,
         )?;
-        req["new_messages"] = (fresh + usize::from(updated)).into();
+        req["stop_check"] = checking.into();
+        req["new_messages"] = (fresh + usize::from(updated) + usize::from(checking)).into();
         let display = if acp {
             let file = DisplayFile::new()?;
             req["display_file"] = json!(file.path);
@@ -423,6 +464,9 @@ fn run_loop(
             display.collect(&db, agent, &mut Vec::new())?;
         }
         let mut assistant = response?;
+        let answered = assistant["calls"].as_array().is_none_or(Vec::is_empty);
+        let stopped = assistant["explicit_stop"] == true;
+        let done = stopped || assistant["quiet"] == true || assistant["refused"] == true;
         let body = assistant["content"].take();
         let data = assistant
             .as_object_mut()
@@ -430,18 +474,23 @@ fn run_loop(
         data.remove("role");
         data.remove("content");
         data.insert("model".into(), history.model.as_str().into());
-        let group = emit(
-            &db,
-            agent,
-            "assistant",
-            body.as_str().unwrap_or_default(),
-            Some(&assistant),
-        )?;
-        let calls = assistant["calls"].as_array_mut();
-        let answered = calls.as_ref().is_none_or(|c| c.is_empty());
-        if let Some(calls) = calls.filter(|c| !c.is_empty()) {
-            history.refresh(&db, agent, false)?;
-            tools.execute(&db, calls, group, &history)?;
+        if !(answered && stopped && body == "") {
+            let group = emit(
+                &db,
+                agent,
+                "assistant",
+                body.as_str().unwrap_or_default(),
+                Some(&assistant),
+            )?;
+            if !answered {
+                history.refresh(&db, agent, false)?;
+                tools.execute(
+                    &db,
+                    assistant["calls"].as_array_mut().unwrap(),
+                    group,
+                    &history,
+                )?;
+            }
         }
         let completed = tools.collect(&db, answered)?;
         // Deliver queued updates only between tool batches, never by cancelling a running command.
@@ -452,7 +501,12 @@ fn run_loop(
         };
         fresh = drain(&mut db, agent, when, &mut notification)?;
         if answered && !completed && fresh == 0 {
-            return Ok(());
+            if done || (checking && !assistant["observed_tool_ms"].is_object()) {
+                return Ok(());
+            }
+            checking = true;
+        } else {
+            checking = false;
         }
         // Both the assistant call and all its tool results are durable. Never
         // report a safe boundary while a steered shell is still running.

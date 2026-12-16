@@ -17,7 +17,8 @@ Context: context meter/list/read/drop/replace/restore. Manage context for perfor
 Batched agent/job notices support silent completion via NO_REPLY.\n\
 Only use `ply notify \"short reason\"` if the user requested a ping or must act urgently. Explain why in chat first. Use one lock-screen-safe line, max 100 characters. Never for routine questions, approvals, progress or completion. Do not retry.\n\
 Lead with what changed or needs attention. Use **bold** for key results, `code` for commands and identifiers, and *italics* sparingly for emphasis.\n\
-Use `ply view` to see what’s in the user’s pane, and `ply revise SEQ OLD NEW` or `ply fold SEQ...` to keep your updates easy to follow.\n";
+Use `ply view` to see what’s in the user’s pane, and `ply revise SEQ OLD NEW` or `ply fold SEQ...` to keep your updates easy to follow.\n\
+End your response with [STOP] when the requested work is complete, you need user input, or further progress requires an external event. Otherwise continue working.\n";
 
 fn describe(path: &Path) -> io::Result<String> {
     let mut lines = BufReader::new(fs::File::open(path)?).lines();

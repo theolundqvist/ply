@@ -722,7 +722,7 @@ cat >/dev/null
 echo request >> "$PLY_HOME/requests"
 while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
 touch "$PLY_HOME/sent"
-echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}],"stopReason":"stop"}}'
 "#,
     )
     .unwrap();
@@ -1017,7 +1017,7 @@ case "$*" in
     cat >> "$PLY_HOME/requests"
     echo >> "$PLY_HOME/requests"
     while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
-    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}' ;;
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}],"stopReason":"stop"}}' ;;
   *) exit 1 ;;
 esac
 "#).unwrap();
@@ -1126,7 +1126,7 @@ if [ ! -f first ]; then
     echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"true","timeout":1}]}}]}}'
 else
     cat > second
-    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}'
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done [STOP]"}]}}'
 fi
 "#,
     )
@@ -1191,7 +1191,7 @@ echo >> requests
 case "$(cat scenario):$(wc -l < requests)" in
   partial:*) echo 'data: {"type":"text_delta","delta":"partial"}' ;;
   recover:1) ;;
-  recover:*) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}]}}'; exit ;;
+  recover:*) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}]}}'; exit ;;
 esac
 echo 'data: {"type":"error","error":{"errorMessage":"Input too long (code=context_length_exceeded)"}}'
 "#).unwrap();
@@ -1273,20 +1273,20 @@ case "$(cat scenario)" in
         echo 'ply-http:000:7:Failed to connect to gateway'
         exit 7
     fi
-    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"connected"}]}}' ;;
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"connected [STOP]"}]}}' ;;
   ambiguous) echo 'ply-http:000:52:Empty reply from server'; exit 52 ;;
   recover)
     if [ ! -f first ]; then
         mv latest first
         busy 500
     else
-        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"recovered"}]}}'
+        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"recovered [STOP]"}]}}'
     fi ;;
   fallback)
     case "$(wc -l < requests)" in
       1) echo 'data: {"type":"error","error":{"errorMessage":"Codex is at capacity (code=turn_rate_limit_exceeded)"}}' ;;
       2) busy invalid ;;
-      *) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}]}}' ;;
+      *) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}]}}' ;;
     esac ;;
   whitespace|whitespace_partial|whitespace_reset|whitespace_stuck)
     scenario=$(cat scenario)
@@ -1300,7 +1300,7 @@ case "$(cat scenario)" in
         fi
         echo 'data: {"type":"toolcall_delta","contentIndex":1,"delta":"   "}'
     fi
-    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"complete"}]}}' ;;
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"complete [STOP]"}]}}' ;;
   cancel) busy 26000 ;;
   partial) echo 'data: {"type":"text_delta","delta":"partial"}'; busy 500 ;;
   permanent) echo 'data: {"type":"error","error":{"errorMessage":"Input too long (code=context_length_exceeded)"}}' ;;
@@ -1414,6 +1414,117 @@ esac
 }
 
 #[test]
+fn stop_confirmation_is_private_bounded_and_rearmed_by_work() {
+    let host = Host::new("stop-check");
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat >> requests
+echo >> requests
+case "$(cat scenario):$(wc -l < requests)" in
+  marked:1)
+    echo 'data: {"type":"text_delta","delta":"Look at [STOP] here. [ST"}'
+    sleep .08
+    echo 'data: {"type":"text_delta","delta":"O"}'
+    sleep .08
+    echo 'data: {"type":"text_delta","delta":"P]  "}'
+    text="Look at [STOP] here. [STOP]  " ;;
+  check:1|work:1|cancel:1) text="First reply" ;;
+  work:2)
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo performed >> work","timeout":2}]}}]}}'
+    exit ;;
+  work:3) text="Completed the work" ;;
+  check:2|work:4) text="[STOP]" ;;
+  cancel:2) touch confirming; exec sleep 15 ;;
+  unmarked:1|unmarked:2) text="Unmarked" ;;
+  silent:1) text="NO_REPLY" ;;
+  *) exit 5 ;;
+esac
+printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$text"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let peer = host.root();
+    for (scenario, attempts) in [
+        ("marked", 1),
+        ("check", 2),
+        ("unmarked", 2),
+        ("work", 4),
+        ("silent", 1),
+        ("cancel", 2),
+    ] {
+        let agent = host.root();
+        fs::write(host.dir.join("requests"), "").unwrap();
+        fs::write(host.dir.join("scenario"), scenario).unwrap();
+        host.call(
+            &["send", &agent, "start"],
+            (scenario == "silent").then_some(&peer),
+        );
+        if scenario == "cancel" {
+            host.wait_for_file("confirming");
+            host.call(&["stop", &agent], None);
+        }
+        let state = host.call(&["wait", &agent], None);
+        assert_eq!(
+            state["state"],
+            if scenario == "cancel" {
+                "interrupted"
+            } else {
+                "idle"
+            },
+            "{scenario}"
+        );
+        let requests: Vec<Value> = fs::read_to_string(host.dir.join("requests"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(requests.len(), attempts, "{scenario}");
+        if attempts > 1 {
+            let last = requests.last().unwrap()["context"]["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap();
+            assert!(
+                last["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unfinished work")
+            );
+        }
+        let log = host.call(&["logs", &agent], None);
+        let events = log.as_array().unwrap();
+        assert_eq!(events.iter().filter(|e| e["kind"] == "user").count(), 1);
+        let bodies = |kind| {
+            events
+                .iter()
+                .filter(|e| e["kind"] == kind)
+                .map(|e| e["body"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        match scenario {
+            "marked" => {
+                assert_eq!(bodies("delta").concat(), "Look at [STOP] here.");
+                assert_eq!(bodies("assistant"), ["Look at [STOP] here."]);
+            }
+            "check" => assert_eq!(bodies("assistant"), ["First reply"]),
+            "work" => {
+                assert_eq!(
+                    fs::read_to_string(host.dir.join("work")).unwrap(),
+                    "performed\n"
+                );
+                assert_eq!(bodies("assistant").last(), Some(&"Completed the work"));
+            }
+            "silent" => {
+                assert!(bodies("delta").is_empty() && bodies("assistant").concat().is_empty())
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
 fn queued_messages_reach_the_next_model_step_without_interrupting_a_running_tool() {
     let host = Host::new("queued-at-tool");
     let agent = host.root();
@@ -1428,7 +1539,7 @@ if [ ! -f first ]; then
 else
     cat >> later
     echo >> later
-    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}'
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done [STOP]"}]}}'
 fi
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1703,7 +1814,7 @@ cd "$PLY_HOME"
 input=$(cat)
 case "$input" in
     *'server updated'*|*'queued message'*)
-        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished"}]}}' ;;
+        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished [STOP]"}]}}' ;;
     *)
         echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo running >> running; while [ ! -f release ]; do sleep .01; done; echo completed >> completed","timeout":8}]}}]}}' ;;
 esac
@@ -1805,7 +1916,7 @@ set -eu
 cd "$PLY_HOME"
 input=$(cat)
 case "$input" in
-    *'server updated'*) echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}' ;;
+    *'server updated'*) echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done [STOP]"}]}}' ;;
     *'pause here'*) touch paused; exec sleep 15 ;;
     *) touch working; exec sleep 15 ;;
 esac
@@ -1843,7 +1954,7 @@ fn abandoned_update_releases_scheduling_and_recovers_unseen_input() {
     let curl = host.dir.join("curl");
     fs::write(&curl,r#"#!/bin/sh
 cat >> "$PLY_HOME/requests"
-echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished"}]}}'
+echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished [STOP]"}]}}'
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
@@ -2558,7 +2669,7 @@ fn cli_roots_run_without_opening_a_tab_until_placed() {
     let curl = h.dir.join("curl");
     fs::write(&curl, r#"#!/bin/sh
 cat >/dev/null
-echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}'
+echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done [STOP]"}]}}'
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
     for (owner, flag) in [
@@ -2823,7 +2934,7 @@ fn instruction_changes_preserve_the_cached_prefix_and_survive_restart() {
         r#"#!/bin/sh
 set -eu
 cat > "$PLY_HOME/request.json"
-echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}],"stopReason":"stop"}}'
 "#,
     )
     .unwrap();
