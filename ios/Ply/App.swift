@@ -96,7 +96,7 @@ struct Setup: View {
                     HStack(spacing: 16) {
                         Image(systemName: "square.3.layers.3d").font(.largeTitle).foregroundStyle(Color.ply)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Ply").font(.title.bold())
+                            Text("ply").font(.title.bold())
                             Text("Connect to your agent server over SSH.").foregroundStyle(.secondary).font(.subheadline)
                         }
                     }.padding(.vertical, 8)
@@ -124,7 +124,7 @@ struct Setup: View {
                         Label(copied ? "Public key copied" : "Copy device public key", systemImage: copied ? "checkmark" : "key")
                     }.disabled(publicKey.isEmpty)
                 } footer: {
-                    Text("Add this line to ~/.ssh/authorized_keys on the server. It allows this phone to use Ply, including running agents. The private key stays in Keychain.")
+                    Text("Add this line to ~/.ssh/authorized_keys on the server. It allows this phone to use ply, including running agents. The private key stays in Keychain.")
                 }
                 if let error { Text(error).font(.callout).foregroundStyle(.orange) }
                 Button { Task { await connect() } } label: {
