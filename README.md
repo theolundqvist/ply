@@ -12,7 +12,7 @@ I run the server on Linux and connect from my Mac over SSH. I can close my lapto
 
 ## One shell
 
-Agents use `rg` to search, `git diff` to review changes and `agent` to start other agents:
+Agents use `rg` to search, `git diff` to review changes and `ply spawn` to start other agents:
 
 ```bash
 ply spawn -m astra -e high --notify 'Review the offline map changes.'
@@ -199,7 +199,7 @@ For a chord like `ctrl+b b`, press **Ctrl+B**, release it, then press **B**. Bin
 
 Projects are optional desktop shortcuts for host directories. **Projects → Create project** starts with the focused pane’s directory. Choose a name and paste a logo, type a symbol or press Enter for the initial. Custom directories and imported worktrees never create projects.
 
-With the desktop connected, `ply project` (also `ply project`) manages those same shortcuts and returns JSON. Use a unique name or an absolute host path. Creating a shortcut doesn't switch tabs.
+With the desktop connected, `ply project` manages those same shortcuts and returns JSON. Use a unique name or an absolute host path. Creating a shortcut doesn't switch tabs.
 
 ```sh
 ply project create . "My app"

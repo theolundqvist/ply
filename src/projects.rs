@@ -1,7 +1,7 @@
 use crate::{Connection, Result, Value, agents, commands, json};
 use std::path::Path;
 
-pub const HELP: &str = "Manage shortcuts on the connected desktop (ply project or ply project):
+pub const HELP: &str = "Manage shortcuts on the connected desktop:
   ply project list
   ply project create DIR [NAME]    Save a shortcut without switching tabs
   ply project rename PROJECT NAME
