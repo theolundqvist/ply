@@ -27,14 +27,17 @@ impl Drop for Bridge {
 }
 pub fn host() -> io::Result<Option<String>> {
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
-    let path =
-        std::path::PathBuf::from(home)
-            .join(".config/ply")
-            .join(if cfg!(target_os = "macos") {
-                "mac-host"
-            } else {
-                "host"
-            });
+    let path = std::path::PathBuf::from(home)
+        .join(if crate::workspace::legacy_bundle() {
+            ".config/plywake"
+        } else {
+            ".config/ply"
+        })
+        .join(if cfg!(target_os = "macos") {
+            "mac-host"
+        } else {
+            "host"
+        });
     let value = match std::env::var("PLY_HOST") {
         Ok(host) => host,
         Err(_) => match std::fs::read_to_string(path) {
@@ -74,7 +77,9 @@ fn host_command(program: &str) -> io::Result<Command> {
             "-oServerAliveInterval=5",
             "-oServerAliveCountMax=2",
             &host,
-            if program == "ply" {
+            if program == "ply" && crate::workspace::legacy_bundle() {
+                "~/.local/bin/plywake"
+            } else if program == "ply" {
                 "~/.local/bin/ply"
             } else {
                 program

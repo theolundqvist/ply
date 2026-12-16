@@ -17,7 +17,7 @@ if [[ -x "$app/Contents/MacOS/ply-mcp" && -f "$app/Contents/Resources/revision" 
 git checkout --quiet --detach "$rev"
 cd ui
 export CARGO_TARGET_DIR="$cache/target"
-nice -n 12 cargo +1.100.1 build --locked -j 3
+nice -n 12 cargo +1.100.1 build --locked --bin ply-ui -j 3
 nice -n 12 cargo +1.100.1 build --locked --manifest-path ../Cargo.toml --bin ply-mcp -j 3
 stage=$(mktemp -d "$HOME/Applications/.ply.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT

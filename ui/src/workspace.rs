@@ -6,17 +6,32 @@ use std::{fs, io, ops::Range};
 pub const AGENTS: usize = usize::MAX - 14;
 pub const LOAD: usize = usize::MAX - 4;
 pub const SAVE: usize = usize::MAX - 5;
+// The updater installed before the rename still packages a Plywake.app.
+// Keep its preferences, SSH host and restart target together until migration.
+pub(crate) fn legacy_bundle() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::current_exe().is_ok_and(|p| p.ends_with("Contents/MacOS/Plywake"))
+}
+
 #[cfg(target_os = "macos")]
 fn installed_app() -> io::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(
         std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
     )
-    .join("Applications/Ply.app"))
+    .join(if legacy_bundle() {
+        "Applications/Plywake.app"
+    } else {
+        "Applications/Ply.app"
+    }))
 }
 
 fn installed_exe() -> io::Result<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
-    return Ok(installed_app()?.join("Contents/MacOS/Ply"));
+    return Ok(installed_app()?.join(if legacy_bundle() {
+        "Contents/MacOS/Plywake"
+    } else {
+        "Contents/MacOS/Ply"
+    }));
     #[cfg(not(target_os = "macos"))]
     {
         // After an atomic install Linux appends " (deleted)" to the running executable path.
@@ -38,7 +53,7 @@ fn relaunch(cx: &mut App) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let app = installed_app()?;
-        fs::metadata(app.join("Contents/MacOS/Ply"))?;
+        fs::metadata(installed_exe()?)?;
         cx.set_restart_path(app);
         cx.set_restart_arguments(vec!["--relaunch".into()]);
         cx.restart();

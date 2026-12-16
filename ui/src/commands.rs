@@ -140,7 +140,9 @@ impl Preferences {
     }
     pub(super) fn path() -> PathBuf {
         PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-            .join(if cfg!(target_os = "macos") {
+            .join(if crate::workspace::legacy_bundle() {
+                "Library/Application Support/Plywake"
+            } else if cfg!(target_os = "macos") {
                 "Library/Application Support/Ply"
             } else {
                 ".config/ply"

@@ -28,6 +28,17 @@ class UpdateTest(unittest.TestCase):
             CREATE TABLE events(seq INTEGER PRIMARY KEY);
             INSERT INTO events VALUES(11);''')
 
+    def test_legacy_service_uses_current_cargo_artifact(self):
+        cache = updater.state
+        release = cache / 'target/release'
+        release.mkdir(parents=True)
+        (release / 'plywake').write_text('stale')
+        with patch.object(updater, 'cache', cache, create=True), patch.object(updater, 'name', 'plywake'), \
+             patch.object(updater, 'run') as build:
+            self.assertEqual(updater.build_daemon(cache), release / 'ply')
+            args = build.call_args.args
+            self.assertEqual(args[args.index('--bin') + 1], 'ply')
+
     def test_waits_until_parked(self):
         replies = [{'ok': {'busy': n}} for n in (2, 1, 0)]
         with patch.object(updater, 'request', side_effect=replies), patch.object(updater.time, 'sleep') as sleep:

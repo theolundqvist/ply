@@ -1150,7 +1150,7 @@ impl Render for Preview {
             .when_some(self.viewer.as_ref(), |d, viewer| d.child(viewer.draw(cx)))
     }
 }
-fn main() {
+pub fn run() {
     let Some(_lock) = workspace::instance().expect("Open workspace lock") else {
         return;
     };
