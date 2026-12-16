@@ -38,6 +38,8 @@ Run the Ply scheme's tests with ⌘U. The optional live read test requires a pai
 
 Open **Tabs → Settings → Notifications**, turn on **Agent pings** and allow notifications. Choose **Notify after** (1–60 minutes; default 1). The switch and delay apply only to this installation and server. Turn it off before switching servers to stop alerts from the old host.
 
+If the switch is off, tapping it checks the host again before requesting iOS permission. The App ID below the switch must match the APNs certificate topic. After a bundle migration, both apps can be named Ply and point to the same server. Open the one with the new App ID.
+
 By default, only a running top-level agent calling `ply notify` can trigger an alert. The host limits this to one ping per turn, one per chat and three total per five minutes. **Also notify for inferred waits** adds automatic alerts if a final reply appears to need your input. It uses Jev if enabled, otherwise local question/approval heuristics. Neither is perfect. A ping takes precedence over an inferred wait in the same turn. No history or subagent alerts. Turning alerts off clears pending notifications for this device.
 
 The host checks every five seconds. The delay and one minute of Mac inactivity run concurrently. Typing or moving the pointer in another app counts. Keep an updated Ply running on the Mac: a sleeping, disconnected or closed desktop stops reporting and counts as away. No keyboard events leave the Mac, just a recent-activity flag while subscriptions exist. The iPhone app suppresses foreground banners for the chat you’re viewing.

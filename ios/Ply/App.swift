@@ -49,11 +49,8 @@ struct PlyApp: App {
             }
             .environment(workspace)
             .environment(notifications.alerts)
-            .onChange(of: ObjectIdentifier(workspace.bridge), initial: true) { _, _ in
+            .onChange(of: workspace.hello == nil ? nil : ObjectIdentifier(workspace.bridge), initial: true) { _, _ in
                 notifications.alerts.attach(workspace)
-            }
-            .onChange(of: workspace.settings) { _, open in
-                if open { notifications.alerts.refresh() }
             }
             .environment(\.openURL, OpenURLAction { url in
                 if let (name, resource) = PluginSource.link(url) {

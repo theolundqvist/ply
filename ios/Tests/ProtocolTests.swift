@@ -25,6 +25,15 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(off.available)
     }
 
+    func testAgentPingsSetupDoesNotRequireAutomaticAlertsOrAnExistingSubscription() throws {
+        let topic = "com.example.ply"
+        let available = AlertSettings(available: true, minutes: nil, automatic: false)
+        XCTAssertNil(available.setupIssue(topic: topic))
+        let mismatch = AlertSettings(available: false, minutes: nil, automatic: false)
+        XCTAssertTrue(try XCTUnwrap(mismatch.setupIssue(topic: topic)).contains(topic))
+        XCTAssertNotNil(AlertSettings(available: true, minutes: nil, automatic: nil).setupIssue(topic: topic))
+    }
+
     func testWindowAndLiveTail() throws {
         let initial = #"{"sessions":[],"head":{"a":15},"older":{"a":true},"events":{"a":[{"seq":8,"kind":"user","body":"hello","data":[]},{"seq":9,"kind":"shell","body":"pwd","tool_id":"t"},{"seq":12,"kind":"delta","body":"One"}]}}"#
         let tail = #"{"sessions":[],"events":{"a":[{"seq":15,"kind":"delta","body":"duplicate"},{"seq":16,"kind":"delta","body":" two"},{"seq":18,"kind":"shell_end","body":"","tool_id":"t","tool_ms":45}]}}"#

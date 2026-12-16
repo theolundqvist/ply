@@ -6,6 +6,14 @@ struct AlertSettings: Decodable {
     let minutes: Int?
     let automatic: Bool? // absent on hosts that predate explicit pings
 
+    func setupIssue(topic: String) -> String? {
+        guard automatic != nil else { return "Update the Ply host to enable agent pings." }
+        guard available else {
+            return "The server has no push configuration for \(topic). If you have two Ply apps, open the other one."
+        }
+        return nil
+    }
+
     static func installation(for server: Server, defaults: UserDefaults = .standard) -> String {
         let key = "waitingAlerts:\(server.address):\(server.hostKey)"
         if let saved = defaults.string(forKey: key) { return saved }
@@ -53,11 +61,8 @@ final class NotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotific
 
 @MainActor @Observable
 final class WaitingAlerts {
-    #if PLY_PUSH
-    let signedForPush = true
-    #else
-    let signedForPush = false
-    #endif
+    let topic = Bundle.main.bundleIdentifier ?? ""
+    private weak var attachedBridge: SSHBridge?
     private weak var workspace: Workspace?
     private var device = ""
     private var pendingTap: (device: String, agent: String)?
@@ -70,7 +75,12 @@ final class WaitingAlerts {
 
     func attach(_ workspace: Workspace) {
         guard workspace.hello != nil else { return }
+        if attachedBridge === workspace.bridge {
+            refresh()
+            return
+        }
         self.workspace = workspace
+        attachedBridge = workspace.bridge
         device = AlertSettings.installation(for: workspace.bridge.server)
         registering?.cancel()
         registering = nil
@@ -104,12 +114,16 @@ final class WaitingAlerts {
 
     func refresh() { request("status") }
 
-    private func request(_ action: String, minutes: Int? = nil, automatic: Bool? = nil) {
-        guard let bridge = workspace?.bridge, !busy else { return }
+    private func request(_ action: String, minutes: Int? = nil, automatic: Bool? = nil, enableAfterCheck: Bool = false) {
+        guard !busy else { return }
+        guard let bridge = attachedBridge, workspace?.bridge === bridge else {
+            error = "Reconnect to the Ply server and reopen Settings."
+            return
+        }
         busy = true
         error = nil
         var fields: [String: Any] = ["op": "ios-notifications", "device": device, "action": action,
-                                     "topic": Bundle.main.bundleIdentifier ?? ""]
+                                     "topic": topic]
         if let minutes {
             fields["minutes"] = minutes
             fields["token"] = token
@@ -122,8 +136,13 @@ final class WaitingAlerts {
                 settings = result
                 if action == "disable" { token = nil; denied = false }
                 busy = false
-                if action == "status", result.available, result.minutes != nil, signedForPush {
-                    register(prompt: false)
+                guard action == "status" else { return }
+                if let issue = result.setupIssue(topic: topic) {
+                    error = issue
+                } else if enableAfterCheck || (result.minutes != nil && token == nil) {
+                    // iOS reports the actual signing/registration result through
+                    // the delegate. A compiler flag cannot verify an entitlement.
+                    register(prompt: enableAfterCheck)
                 }
             } catch {
                 guard workspace?.bridge === bridge else { return }
@@ -134,7 +153,7 @@ final class WaitingAlerts {
     }
 
     func setEnabled(_ enabled: Bool) {
-        if enabled { register(prompt: true) }
+        if enabled { request("status", enableAfterCheck: true) }
         else { request("disable") }
     }
 
@@ -189,24 +208,25 @@ final class WaitingAlerts {
 
 struct WaitingAlertSettings: View {
     @Environment(WaitingAlerts.self) private var alerts
+    @Environment(Workspace.self) private var workspace
     private var enabled: Bool { alerts.settings?.minutes != nil }
-    private var ready: Bool { alerts.signedForPush && alerts.settings?.available == true && alerts.settings?.automatic != nil }
 
     var body: some View {
         Section {
             Toggle("Agent pings", isOn: Binding(get: { enabled }, set: alerts.setEnabled))
-                .disabled(alerts.busy || (!enabled && !ready))
+                .disabled(alerts.busy)
+                .onAppear { alerts.attach(workspace) }
             if let minutes = alerts.settings?.minutes {
                 Toggle("Also notify for inferred waits", isOn: Binding(
                     get: { alerts.settings?.automatic == true }, set: alerts.setAutomatic))
-                    .disabled(alerts.busy || !ready || alerts.error != nil)
+                    .disabled(alerts.busy || alerts.error != nil)
                 Picker("Notify after", selection: Binding(get: { minutes }, set: alerts.setMinutes)) {
                     ForEach(1...60, id: \.self) { n in
                         Text(n == 1 ? "1 minute" : "\(n) minutes").tag(n)
                     }
-                }.disabled(alerts.busy || !ready || alerts.error != nil)
+                }.disabled(alerts.busy || alerts.error != nil)
             }
-            if alerts.busy { ProgressView() }
+            if alerts.busy { ProgressView("Checking notifications…") }
             if let message = alerts.error {
                 Text(message).font(.footnote).foregroundStyle(.orange)
                 if alerts.denied, let url = URL(string: UIApplication.openNotificationSettingsURLString) {
@@ -217,9 +237,7 @@ struct WaitingAlertSettings: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Only explicit agent pings by default. Inferred waits also alert when Ply thinks you need to reply.")
                 Text("Alerts wait until your Mac has been idle for a minute. Keep Ply open on your Mac to detect activity in other apps.")
-                if let settings = alerts.settings, settings.automatic == nil { Text("Update the Ply host to enable agent pings.") }
-                if !alerts.signedForPush { Text("This build needs push-enabled signing.") }
-                if alerts.settings?.available == false { Text("Set up Apple Push Notifications on your Ply server.") }
+                Text("App ID: \(alerts.topic)")
             }
         }
     }
