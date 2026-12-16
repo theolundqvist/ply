@@ -106,6 +106,19 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         "(a.parent IS NULL OR a.source IS NOT NULL)"
     };
     let phrase = format!("\"{}\"", term.replace('"', "\"\""));
+    let indexed = term.chars().nth(2).is_some() && !term.contains('\0');
+    // Sparse searches are cheapest starting at the matching event IDs. For
+    // common phrases that would read thousands of large messages just to
+    // discard them after grouping. Probe the FTS index only, not the bodies.
+    let broad = grouped
+        && limit.is_some()
+        && title.is_none()
+        && indexed
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM search WHERE search MATCH ? LIMIT 1 OFFSET 1024)",
+            [&phrase],
+            |r| r.get::<_, bool>(0),
+        )?;
     let mut sql = String::new();
     if term.is_empty() || title.is_some() {
         // In particular, opening the picker uses by_parent in activity order,
@@ -115,6 +128,21 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         if !term.is_empty() {
             sql.push_str(" AND instr(lower(a.title),lower(:term))>0");
         }
+    } else if broad {
+        // Walk recent roots until the page fills. Unary + keeps SQLite from
+        // doing a separate (agent,seq) seek for *every* hit for every root;
+        // instead test membership while walking its activity index backwards.
+        sql.push_str(
+            "WITH page AS (SELECT a.*, (
+            SELECT e.seq FROM events e INDEXED BY activity
+            WHERE e.agent=a.id AND e.kind IN ('user','assistant','shell','tool_call','error')
+            AND +e.seq IN (SELECT rowid FROM search WHERE search MATCH :phrase)
+            AND ((e.kind='user' AND json_extract(e.data,'$.sender') IS NULL)
+                OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*'))
+            ORDER BY e.seq DESC LIMIT 1) seq FROM agents a
+            WHERE a.parent IS NULL AND (instr(lower(a.title),lower(:term))>0 OR seq IS NOT NULL)",
+        );
+        args.push((":phrase", &phrase));
     } else {
         sql.push_str("WITH hits AS (SELECT a.id, NULL seq FROM agents a WHERE ");
         sql.push_str(scope);
@@ -122,7 +150,7 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
             " AND instr(lower(a.title),lower(:term))>0
             UNION ALL SELECT e.agent, max(e.seq) FROM events e ",
         );
-        if term.chars().nth(2).is_some() && !term.contains('\0') {
+        if indexed {
             sql.push_str("JOIN search ON search.rowid=e.seq WHERE search MATCH :phrase");
             args.push((":phrase", &phrase));
         } else {
@@ -398,6 +426,41 @@ fn inline_media(events: &mut [Value], budget: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::{Client, Connection, json, notice, snapshot};
+
+    #[test]
+    fn broad_session_search_matches_sparse_path_across_pages() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated,parent) VALUES
+            ('a','','','','',1,5,NULL),('b','needle','','','',1,5,NULL),
+            ('c','','','','',1,3,NULL),('child','','','','',1,8,'a'),
+            ('excluded','','','','',1,9,NULL);
+            INSERT INTO events(agent,kind,body,time,key,data) VALUES
+            ('a','user','needle old',1,NULL,NULL),('a','user','needle latest',2,NULL,NULL),
+            ('a','user','needle hidden',3,NULL,'{"sender":"server"}'),
+            ('excluded','assistant','needle native',1,NULL,NULL),
+            ('c','assistant','needle imported',1,'i:1',NULL);"#,
+        )
+        .unwrap();
+        let req = json!({"query":"needle","limit":2,"grouped":true});
+        let first = super::sessions(&db, &req).unwrap();
+        let next = json!({"query":"needle","limit":2,"grouped":true,"after":first["next"]});
+        let second = super::sessions(&db, &next).unwrap();
+        assert_eq!(first["rows"][0]["snippet"], "needle latest");
+        assert_eq!(first["rows"][1]["id"], "b");
+        assert_eq!(second["rows"][0]["snippet"], "needle imported");
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1030)
+            INSERT INTO events(agent,kind,body,time) SELECT 'child','user','needle',i FROM n;",
+        )
+        .unwrap();
+        for (request, expected) in [(req, first), (next, second)] {
+            let actual = super::sessions(&db, &request).unwrap();
+            assert_eq!(actual["rows"], expected["rows"]);
+            assert_eq!(actual["next"], expected["next"]);
+        }
+    }
 
     #[test]
     fn directory_scope_keeps_open_chats_and_matching_child_totals() {
