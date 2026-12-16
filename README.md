@@ -122,7 +122,7 @@ Replace the file atomically as the data changes. Use a regular `.json` file (no 
 
 ## Tab filters
 
-Open **⌘K → Filter tabs** or `/filter`. Type a query to preview the match count, then choose **Apply filter** or **Save filter as…**. Saved filters live in desktop settings. Pick one by name in Filter tabs. Click the active filter to edit it or **×** to show all tabs.
+Open **⌘K → Filter tabs** or `/filter`. Type `pro` and press **Tab** to complete `project:`, then use ↑/↓ and **Tab** to insert a project. You can also click suggestions. Completion works for statuses, tab names, and working directories too. Type a space after a term for **AND** or **OR**. Preview the match count, then choose **Apply filter** or **Save filter as…**. Saved filters live in desktop settings. Pick one by name in Filter tabs. Click the active filter to edit it or **×** to show all tabs.
 
 ```text
 project:work project:personal

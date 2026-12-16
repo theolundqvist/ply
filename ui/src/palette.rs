@@ -58,6 +58,7 @@ enum Pick {
     Run(Action),
     Visibility(ToolView),
     Filter(crate::filters::FilterAction),
+    CompleteFilter(std::ops::Range<usize>, String, Option<Indicator>),
     ToggleField(extensions::Field),
     Project(projects::ProjectAction),
     Session(String),
@@ -105,6 +106,14 @@ impl Entry {
     fn detail(mut self, value: impl Into<String>) -> Self {
         self.detail = value.into();
         self
+    }
+}
+fn completion_index(rows: &[Entry], selected: usize) -> Option<usize> {
+    let complete = |row: &Entry| matches!(row.pick, Pick::CompleteFilter(..));
+    if rows.get(selected).is_some_and(complete) {
+        Some(selected)
+    } else {
+        rows.iter().position(complete)
     }
 }
 fn host_entry(input: &str) -> Option<Entry> {
@@ -811,6 +820,11 @@ impl Preview {
         let mut save = false;
         match pick {
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
+            Pick::CompleteFilter(range, replacement, _) => {
+                menu.input
+                    .update(cx, |field, cx| field.complete(range, &replacement, w, cx));
+                self.panel = Some(menu);
+            }
             Pick::Filter(action) => {
                 let result = self.filter_action(action.clone()).and_then(|_| {
                     if let crate::filters::FilterAction::Save(name, _) = action {
@@ -1186,6 +1200,13 @@ impl Preview {
                     return true;
                 }
                 let list = self.entries(menu, cx);
+                if key == "tab"
+                    && menu.page == FilterTabs
+                    && let Some(i) = completion_index(&list, menu.index)
+                {
+                    self.pick(list[i].pick.clone(), w, cx);
+                    return true;
+                }
                 let len = menu.models.as_ref().map_or(list.len(), |m| m.ids.len());
                 if len == 0 {
                     return true;
@@ -1234,6 +1255,9 @@ impl Preview {
         }
         let rows = self.entries(menu, cx);
         let active = menu.index.min(rows.len().saturating_sub(1));
+        let completion = (page == FilterTabs)
+            .then(|| completion_index(&rows, active))
+            .flatten();
         let small = matches!(page, Effort | DefaultEffort);
         let height = f32::from(w.viewport_size().height);
         let max_h = (height * 0.8
@@ -1335,6 +1359,9 @@ impl Preview {
                         .bg(rgb(self.settings.colours.0[*slot])),
                 );
             }
+            if let Pick::CompleteFilter(_, _, Some(dot)) = &e.pick {
+                line = line.child(dot.dot(("filter-status", i)));
+            }
             let hint = div()
                 .text_size(unit(13.))
                 .text_color(rgb(
@@ -1351,6 +1378,18 @@ impl Preview {
                 .truncate()
                 .child(e.hint);
             line = line.child(label);
+            if completion == Some(i) {
+                line = line.child(
+                    div()
+                        .flex_none()
+                        .px(unit(6.))
+                        .rounded(unit(4.))
+                        .bg(rgba(0xffffff12))
+                        .text_size(unit(12.))
+                        .text_color(rgb(ACCENT))
+                        .child("Tab"),
+                );
+            }
             if selected
                 && page == Commands
                 && let Pick::Run(action) = e.pick
@@ -1418,7 +1457,7 @@ impl Preview {
                                 if page == Commands {
                                     "Search commands, shortcuts or projects…"
                                 } else if page == FilterTabs {
-                                    "project:work AND status:working"
+                                    "Type a filter or pick a field…"
                                 } else if page == FilterName {
                                     "Filter name…"
                                 } else if page == ProjectIcon {
