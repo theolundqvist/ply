@@ -3,6 +3,10 @@ import SwiftUI
 struct PluginGallery: View {
     private struct Listing: Decodable, Identifiable {
         let name, title, prompt: String
+        let authors, version, description: String?
+        var byline: String {
+            [authors, version.map { "v\($0)" }].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        }
         let installed: Bool
         let preview: Data
         var id: String { name }
@@ -20,15 +24,19 @@ struct PluginGallery: View {
             LazyVStack(spacing: 20) {
                 if let error { Text(error).font(.footnote).foregroundStyle(.orange) }
                 if let catalog {
-                    let results = catalog.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.name.localizedCaseInsensitiveContains(query) }
+                    let results = catalog.filter { plugin in
+                        query.isEmpty || [plugin.title, plugin.name, plugin.byline, plugin.description ?? ""]
+                            .contains { $0.localizedCaseInsensitiveContains(query) }
+                    }
                     if results.isEmpty { ContentUnavailableView.search(text: query) }
                     ForEach(results) { plugin in
-                        VStack(alignment: .leading, spacing: 10) {
-                            if let image = UIImage(data: plugin.preview) {
-                                Image(uiImage: image).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 8))
-                            }
+                        VStack(spacing: 0) {
                             HStack {
-                                Text(plugin.title).font(.headline)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(plugin.title).font(.headline)
+                                    if !plugin.byline.isEmpty { Text(plugin.byline).font(.caption).foregroundStyle(.secondary) }
+                                }
+                                .fixedSize(horizontal: false, vertical: true)
                                 Spacer()
                                 if plugin.installed {
                                     Button("Open") { workspace.path.append(.installed(plugin.name)) }
@@ -39,7 +47,21 @@ struct PluginGallery: View {
                                         .buttonStyle(.bordered).tint(.ply)
                                 }
                             }
-                        }.disabled(starting != nil)
+                            .padding(.horizontal, 12).padding(.vertical, 9)
+                            if let description = plugin.description, !description.isEmpty {
+                                Text(description).font(.subheadline)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 12).padding(.bottom, 12)
+                            }
+                            if let image = UIImage(data: plugin.preview) {
+                                Color.rule.frame(height: 1)
+                                Image(uiImage: image).resizable().scaledToFit()
+                            }
+                        }
+                        .background(Color.surface)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.rule))
+                        .disabled(starting != nil)
                     }
                 } else if error == nil { ProgressView() }
             }.padding()

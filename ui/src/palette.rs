@@ -477,7 +477,7 @@ impl Preview {
                                 },
                                 Pick::Install(plugin.clone()),
                             )
-                            .detail(&plugin.name),
+                            .detail(&plugin.byline),
                         );
                     }
                 }
@@ -943,6 +943,11 @@ impl Preview {
         if !q.is_empty() && !page.editing() && !matches!(page, Find | Tools | Sessions) {
             out.retain(|e| {
                 let mut hay = format!("{} {} {}", e.title, e.detail, e.hint).to_lowercase();
+                #[cfg(feature = "plugins")]
+                if let Pick::Install(plugin) = &e.pick {
+                    hay.push(' ');
+                    hay.push_str(&plugin.description.to_lowercase());
+                }
                 if matches!(e.pick, Pick::Run(Action::Detach)) {
                     hay.push_str(" detach from parent");
                 }
@@ -1605,6 +1610,10 @@ impl Preview {
                     );
                 }
             }
+            #[cfg(feature = "plugins")]
+            if let Pick::Install(plugin) = &e.pick && !plugin.description.is_empty() {
+                label = label.child(div().mt(unit(6.)).text_size(unit(14.)).line_height(unit(19.)).child(plugin.description.clone()));
+            }
             if page == Colours
                 && let Pick::Run(Action::Show(Colour(slot))) = &e.pick
             {
@@ -1927,7 +1936,7 @@ impl Preview {
             .w(unit(if page == Sessions {
                 850.
             } else if menu.is_plugins() {
-                680.
+                790.
             } else if nested_mcp {
                 740.
             } else if small {

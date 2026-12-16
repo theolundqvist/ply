@@ -3,8 +3,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{io::Cursor, sync::Arc};
 
 pub(super) struct Listing {
-    pub name: String,
     pub title: String,
+    pub byline: String,
+    pub description: String,
     pub prompt: String,
     pub installed: bool,
     pub image: Arc<RenderImage>,
@@ -26,9 +27,20 @@ impl Preview {
                         .ok()
                         .and_then(|bytes| attachments::raster_preview(Cursor::new(bytes), 600))
                         .ok_or_else(|| format!("Invalid preview for {name}"))?;
+                    let authors = s(&item["authors"]);
+                    let mut byline = if authors.is_empty() {
+                        name.to_owned()
+                    } else {
+                        authors.to_owned()
+                    };
+                    if let Some(version) = item["version"].as_str() {
+                        byline.push_str(" · v");
+                        byline.push_str(version);
+                    }
                     Ok(Arc::new(Listing {
-                        name: name.into(),
                         title: s(&item["title"]).into(),
+                        byline,
+                        description: s(&item["description"]).into(),
                         prompt: s(&item["prompt"]).into(),
                         installed: item["installed"] == true,
                         image,

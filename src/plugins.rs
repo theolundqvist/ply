@@ -72,9 +72,27 @@ pub(crate) fn catalog() -> Result<Value> {
         if !image.is_file() || image.is_symlink() || image.metadata()?.len() > MAX_OUTPUT as u64 {
             continue;
         }
-        if !path.join("Cargo.toml").is_file() && !path.join("main.rs").is_file() {
+        let manifest = path.join("Cargo.toml");
+        let metadata: Value = if manifest.is_file()
+            && !manifest.is_symlink()
+            && manifest.metadata()?.len() <= MAX_OUTPUT as u64
+        {
+            toml::from_str(&fs::read_to_string(manifest)?).unwrap_or_default()
+        } else if path.join("main.rs").is_file() {
+            Value::Null
+        } else {
             continue;
-        }
+        };
+        let package = &metadata["package"];
+        let authors = package["authors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|s| s.split('<').next().unwrap_or_default().trim())
+            .filter(|s| !s.is_empty() && !s.contains('@'))
+            .collect::<Vec<_>>()
+            .join(", ");
         let title = name
             .split(['-', '_'])
             .map(|word| {
@@ -90,7 +108,11 @@ pub(crate) fn catalog() -> Result<Value> {
             "Install plugin {name}, customize the code as much as needed and open it in a pane beside this one with `ply plugin {name} --right`.\n\nWork from a private copy of `{}`. See `../README.md` for installation.",
             path.display()
         );
-        plugins.push(json!({"name":name,"title":title,"prompt":prompt,"preview":STANDARD.encode(fs::read(image)?),"installed":resolve(&name).is_ok()}));
+        plugins.push(json!({
+            "name":name, "title":title, "prompt":prompt, "authors":authors,
+            "version":package["version"].as_str(), "description":package["description"].as_str(),
+            "preview":STANDARD.encode(fs::read(image)?), "installed":resolve(&name).is_ok()
+        }));
     }
     plugins.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(Value::Array(plugins))
