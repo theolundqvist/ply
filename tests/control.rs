@@ -2623,3 +2623,49 @@ for line in sys.stdin:
     let other = host.call(&["mcp", "db-2"], None);
     assert!(other.as_str().unwrap().contains("secondary"));
 }
+
+#[test]
+fn desktop_instructions_follow_session_scope_and_reject_stale_writes() {
+    let h = Host::new("instructions");
+    let agent = h.root();
+    let dir = h.dir.join("project");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(h.dir.join(".config")).unwrap();
+    let global = h.dir.join(".config/AGENTS.md");
+    let local = dir.join("AGENTS.md");
+    fs::write(&global, "global\n").unwrap();
+    std::os::unix::fs::symlink(&global, h.dir.join("AGENTS.md")).unwrap();
+    h.call(&["cwd", dir.to_str().unwrap()], Some(&agent));
+    let mut request = json!({"op":"desktop-instructions","agent":agent,"cwd":"/ignored"});
+    let reply = h.request(&request);
+    let view = &reply["ok"];
+    assert!(
+        view["header"]
+            .as_str()
+            .unwrap()
+            .contains(dir.to_str().unwrap())
+    );
+    assert!(
+        view["tail"]
+            .as_str()
+            .unwrap()
+            .contains("Preferred max context")
+    );
+    assert_eq!(
+        view["files"],
+        json!([{"path":global,"text":"global\n"},{"path":local,"text":null}])
+    );
+    assert!(!local.exists());
+    request["edit"] = json!({"path":local,"before":null,"text":"first"});
+    assert_eq!(h.request(&request)["ok"], true);
+    assert!(h.request(&request)["error"].is_string());
+    request["edit"] = json!({"path":local,"before":"first","text":"next 🦀\n"});
+    assert_eq!(h.request(&request)["ok"], true);
+    assert_eq!(fs::read_to_string(&local).unwrap(), "next 🦀\n");
+    fs::write(&local, "external").unwrap();
+    assert!(h.request(&request)["error"].is_string());
+    assert_eq!(fs::read_to_string(&local).unwrap(), "external");
+    request["edit"] = json!({"path":dir.join("other.md"),"before":null,"text":"no"});
+    assert!(h.request(&request)["error"].is_string());
+    assert_eq!(fs::read_to_string(&global).unwrap(), "global\n");
+}

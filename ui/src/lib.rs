@@ -40,6 +40,7 @@ mod workspace;
 use chat::{Block, UI};
 use serde_json::{Value, json};
 mod input;
+mod instructions;
 mod layout;
 use gpui::{prelude::*, *};
 use input::TextInput;
@@ -466,6 +467,7 @@ struct Preview {
     confirming: bool,
     refocus_needed: bool,
     panel: Option<palette::Palette>,
+    instructions: Option<instructions::Editor>,
     viewer: Option<viewer::Viewer>,
     table_drag: Option<chat::TableDrag>,
     settings: Preferences,
@@ -520,6 +522,7 @@ impl Preview {
             refocus_needed: false,
             panel: None,
             viewer: None,
+            instructions: None,
             table_drag: None,
             error: None,
             models: Default::default(),
@@ -567,6 +570,11 @@ impl Preview {
         view
     }
     fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.instructions {
+            editor.focus(window, cx);
+            cx.notify();
+            return;
+        }
         let input = self
             .panel
             .as_ref()
@@ -632,6 +640,9 @@ impl Preview {
         let key = stroke.key.as_str();
         let m = stroke.modifiers;
         let cmd = shortcuts::primary(m);
+        if self.instructions.is_some() {
+            return self.instruction_key(stroke, w, cx);
+        }
         if self.capture_shortcut(stroke, cx) {
             return true;
         }
@@ -1153,6 +1164,9 @@ impl Render for Preview {
                     this.finish_drag(cx);
                 }),
             );
+        if let Some(editor) = &self.instructions {
+            return root.child(editor.draw(cx));
+        }
         // Chart cursor frames shouldn't lay out and paint the transcripts behind the modal.
         if let Some(menu) = &self.panel
             && menu.page == Page::Analytics

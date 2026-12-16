@@ -407,6 +407,9 @@ impl Preview {
                 }
                 self.online = false;
                 self.preferences.offline();
+                if let Some(editor) = &mut self.instructions {
+                    editor.offline();
+                }
                 for dashboard in self.panes.values_mut().filter_map(Pane::dashboard_mut) {
                     dashboard.offline();
                 }
@@ -422,6 +425,11 @@ impl Preview {
                     p.outbox.pump(&self.tx, id, &p.agent);
                     self.poll();
                 }
+            }
+            Update::Reply(id, reply, _)
+                if self.instructions.as_ref().is_some_and(|e| e.id == id) =>
+            {
+                self.instruction_reply(reply, cx)
             }
             Update::Reply(id, mut reply, timing) => {
                 if let Some(launch) = &mut self.startup {

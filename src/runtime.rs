@@ -1,7 +1,7 @@
 mod bash;
 mod history;
 mod meter;
-mod prompt;
+pub(crate) mod prompt;
 mod tools;
 
 use crate::{Result, db, emit, home, id, provider};

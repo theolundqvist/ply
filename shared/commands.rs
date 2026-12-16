@@ -90,6 +90,7 @@ pub enum Action {
     Close,
     Clear,
     UndoClose,
+    Instructions,
     DetachTerminal,
     CheckUpdates,
     UpdateDaemon,
@@ -209,6 +210,7 @@ commands![
     (Close, "Close pane or tab", "close", "⌘W"),
     (Clear, "Close session and start fresh here", "clear", ""),
     (UndoClose, "Reopen closed pane", "reopen", "⌘Z"),
+    (Instructions, "View AGENTS.md", "agents.md", ""),
     (CheckUpdates, "Check for updates", "", "Update now"),
     (
         UpdateDaemon,

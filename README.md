@@ -193,6 +193,8 @@ The SSH host, updater and unsent attachment files stay on the laptop. Draft text
 
 To look up a shortcut, press **⌘K** and type `cmd+u` or `cmd+shift+t`. Ply shows the assigned command, including any custom binding.
 
+**⌘K → View AGENTS.md** shows the focused chat’s system prompt and instruction files in the order Ply loads them. Edit a file inline to autosave it on the host. **⌘Z** undoes an edit, **⌘⇧Z** redoes it, and **Esc** closes the view. Changes apply when Ply builds the next turn’s prompt.
+
 To change a shortcut, press **⌘K**, search for the command and press **⌘B** on the highlighted result. The prompt shows the current shortcut and the default. Press the new combination to save it, **Backspace** to restore the default or **Esc** to cancel. On Linux, use **Ctrl+Shift+P** then **Ctrl+B**.
 
 For a chord like `ctrl+b b`, press **Ctrl+B**, release it, then press **B**. Bind waits for a second key after any existing prefix. To start a new prefix, press **Tab** in Bind before recording both keys. You can also search Commands for `ctrl+b b` to see what it runs.

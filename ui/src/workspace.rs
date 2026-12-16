@@ -720,6 +720,10 @@ impl Preview {
         }
     }
     pub fn quit(&mut self, cx: &mut Context<Self>) {
+        if self.instructions.is_some() {
+            self.close_instructions(true, cx);
+            return;
+        }
         if !self.workspace.loaded || !self.online || self.initial || self.preferences.unsaved() {
             if (self.preferences.pending || self.panes.values().any(|p| !p.outbox.is_empty()))
                 && self

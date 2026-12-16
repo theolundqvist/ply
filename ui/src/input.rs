@@ -70,7 +70,68 @@ pub fn bind(cx: &mut App) {
     ]);
 }
 
+type Revision = (SharedString, Range<usize>, bool);
+#[derive(Default)]
+struct Edits {
+    undo: std::collections::VecDeque<Revision>,
+    redo: Vec<Revision>,
+    typing: Option<(usize, std::time::Instant)>,
+}
+
+impl Edits {
+    fn record(&mut self, current: Revision, range: &Range<usize>, text: &str) {
+        let typed = range.is_empty() && text.chars().count() == 1 && text != "\n";
+        let continuation = typed
+            && self
+                .typing
+                .is_some_and(|(at, time)| at == range.start && time.elapsed().as_millis() < 750);
+        if !continuation {
+            self.undo.push_back(current);
+            while self.undo.len() > 1
+                && (self.undo.len() > 100
+                    || self.undo.iter().map(|r| r.0.len()).sum::<usize>() > 8 * 1024 * 1024)
+            {
+                self.undo.pop_front();
+            }
+        }
+        self.typing = typed.then(|| (range.start + text.len(), std::time::Instant::now()));
+        self.redo.clear();
+    }
+
+    fn step(&mut self, current: Revision, redo: bool) -> Option<Revision> {
+        self.typing = None;
+        if redo {
+            let next = self.redo.pop()?;
+            self.undo.push_back(current);
+            Some(next)
+        } else {
+            let next = self.undo.pop_back()?;
+            self.redo.push(current);
+            Some(next)
+        }
+    }
+}
+
+#[test]
+fn editor_undo_groups_typing_and_restores_selection() {
+    let mut edits = Edits::default();
+    let revision = |s: &'static str| (SharedString::from(s), s.len()..s.len(), false);
+    edits.record(revision(""), &(0..0), "a");
+    edits.record(revision("a"), &(1..1), "é");
+    assert_eq!(edits.step(revision("aé"), false), Some(revision("")));
+    assert_eq!(edits.step(revision(""), true), Some(revision("aé")));
+    let selected = (SharedString::from("aé"), 0..3, true);
+    edits.record(selected.clone(), &(0..3), "replacement");
+    assert_eq!(
+        edits.step(revision("replacement"), false),
+        Some(selected.clone())
+    );
+    edits.record(selected, &(0..3), "other");
+    assert!(edits.step(revision("other"), true).is_none());
+}
+
 pub struct TextInput {
+    edits: Option<Box<Edits>>,
     focus_handle: FocusHandle,
     content: SharedString,
     pub files: Vec<Attachment>,
@@ -98,6 +159,7 @@ impl TextInput {
             content
         };
         Self {
+            edits: None,
             focus_handle: cx.focus_handle(),
             selected_range: 0..content.len(),
             content,
@@ -120,6 +182,30 @@ impl TextInput {
             multiline: true,
             ..Self::new(SharedString::default(), cx)
         }
+    }
+
+    pub fn editor(content: SharedString, cx: &mut Context<Self>) -> Self {
+        Self {
+            content,
+            edits: Some(Default::default()),
+            ..Self::composer(cx)
+        }
+    }
+
+    pub fn undo_edit(&mut self, redo: bool, w: &Window, cx: &mut Context<Self>) {
+        let Some(history) = &mut self.edits else {
+            return;
+        };
+        let current = (
+            self.content.clone(),
+            self.selected_range.clone(),
+            self.selection_reversed,
+        );
+        let Some(next) = history.step(current, redo) else {
+            return;
+        };
+        (self.content, self.selected_range, self.selection_reversed) = next;
+        self.text_changed(w, cx);
     }
 
     pub fn value(&self) -> &str {
@@ -244,6 +330,19 @@ impl TextInput {
     fn replace_with_selection(&mut self, range: Range<usize>, text: &str, selection: Range<usize>) {
         let old_count = self.files.len();
         if !range.is_empty() || !text.is_empty() {
+            if let Some(history) = &mut self.edits
+                && self.marked_range.is_none()
+            {
+                history.record(
+                    (
+                        self.content.clone(),
+                        self.selected_range.clone(),
+                        self.selection_reversed,
+                    ),
+                    &range,
+                    text,
+                );
+            }
             self.files.retain_mut(|file| {
                 if file.span.end <= range.start {
                     return true;
@@ -1018,6 +1117,7 @@ impl Element for TextElement {
         let runs = input.runs(window);
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
         let caret = unit(2.).to_pixels(window.rem_size());
+        let editor = input.edits.is_some();
         let measured = cache.clone();
         let id = window.request_measured_layout(style, move |known, available, window, _| {
             let width = known.width.or(match available.width {
@@ -1040,7 +1140,15 @@ impl Element for TextElement {
             let width = width.unwrap_or_else(|| {
                 lines.iter().map(|l| l.width()).fold(px(0.), Pixels::max) + caret
             });
-            size(width, height * rows.min(MAX_ROWS))
+            size(
+                width,
+                height
+                    * if editor {
+                        rows.clamp(3, 18)
+                    } else {
+                        rows.min(MAX_ROWS)
+                    },
+            )
         });
         (id, cache)
     }

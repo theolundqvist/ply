@@ -189,6 +189,7 @@ impl Preview {
         let p = &self.panes[&t.focus];
         let split = matches!(t.tree, Layout::Split { .. });
         match a {
+            Instructions => self.online && p.is_chat(),
             Show(Files) => !p.input.read(cx).files.is_empty(),
             Show(Tools) => {
                 p.history.older || p.history.newer || p.blocks.iter().any(Block::is_tool)
@@ -226,6 +227,7 @@ impl Preview {
     pub fn run_action(&mut self, a: Action, w: &mut Window, cx: &mut Context<Self>) {
         let focus = self.tabs[self.current].focus;
         match a {
+            Instructions => self.open_instructions(cx),
             Show(page) => self.show(page, cx),
             CurrentSubagents => {
                 self.show_scoped(Sessions, Some(self.panes[&focus].agent.clone()), cx)
@@ -430,6 +432,7 @@ impl Preview {
     pub(crate) fn check_remote_ready(&self) -> Result<(), &'static str> {
         if self.panel.is_some()
             || self.rename.is_some()
+            || self.instructions.is_some()
             || self.viewer.is_some()
             || self.moving.is_some()
             || self.drag.is_some()

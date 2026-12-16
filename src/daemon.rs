@@ -373,6 +373,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
             }
             Ok(info)
         }
+        Some("desktop-instructions") => runtime::prompt::desktop(c, &q),
         Some("desktop-preferences") => preferences::save(c, q),
         Some("jev-status") => {
             let enabled = q["enabled"].as_bool().ok_or("Expected enabled")?;
