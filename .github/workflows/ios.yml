@@ -1,0 +1,26 @@
+name: iOS tests
+on:
+  push:
+    branches: [main]
+    paths: ['ios/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - working-directory: ios
+        run: |
+          brew install xcodegen
+          python3 configure.py
+          phone=$(xcrun simctl list devices available -j | jq -er '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          xcodebuild -quiet -project Ply.xcodeproj -scheme Ply -disableAutomaticPackageResolution \
+            -destination "platform=iOS Simulator,id=$phone" -parallel-testing-enabled NO test
