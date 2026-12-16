@@ -135,6 +135,7 @@ struct DesktopBrowser: View {
                     let single = tab.ids.count == 1 ? desktop.session(tab.id) : nil
                     Button {
                         if let single { workspace.path.append(.chat(single)) }
+                        else if tab.ids.count == 1, desktop.panes[tab.id]?.source != nil { workspace.path.append(.plugin(tab.id)) }
                         else { workspace.path.append(.panes(tab.id)) }
                     } label: {
                         line(index + 1, signal, index == desktop.current) {
@@ -172,18 +173,22 @@ struct DesktopBrowser: View {
                     let id = tab.ids[index]
                     let session = desktop.session(id)
                     let signal = Signal(desktop.state(id), unread: desktop.unread(id, seen: workspace.seen))
-                    Button { if let session { workspace.path.append(.chat(session)) } } label: {
+                    let plugin = desktop.panes[id]?.source
+                    Button {
+                        if let session { workspace.path.append(.chat(session)) }
+                        else if plugin != nil { workspace.path.append(.plugin(id)) }
+                    } label: {
                         line(index + 1, signal, id == tab.focus) {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text(session?.title ?? desktop.panes[id]?.unavailable ?? "Unavailable session").lineLimit(2)
+                                Text(session?.title ?? plugin?.name ?? desktop.panes[id]?.unavailable ?? "Unavailable session").lineLimit(2)
                                 if let session {
                                     Text([session.model, session.effort, session.activity ?? signal.label].compactMap { $0 }.joined(separator: " · "))
                                         .font(.caption.monospaced()).foregroundStyle(Color.dim)
-                                } else { Text("Desktop only").font(.caption).foregroundStyle(Color.dim) }
+                                } else { Text(plugin == nil ? "Desktop only" : "Plugin").font(.caption).foregroundStyle(Color.dim) }
                             }
                             Spacer()
                         }
-                    }.buttonStyle(.plain).disabled(session == nil)
+                    }.buttonStyle(.plain).disabled(session == nil && plugin == nil)
                 }
             }
         }

@@ -1,7 +1,7 @@
 import Foundation
 
 // Mirror ui/src/workspace.rs. Decode only navigation metadata, never drafts,
-// attachment buffers, plugin payloads or the desktop's scroll position.
+// attachment buffers or the desktop's scroll position.
 struct Desktop: Decodable {
     struct Project: Decodable {
         let name: String
@@ -13,6 +13,8 @@ struct Desktop: Decodable {
         let agent, cwd: String
         let project: Bool?
         let job, dashboard, import_source: String?
+        var source: PluginSource? = nil
+        private enum CodingKeys: String, CodingKey { case agent, cwd, project, job, dashboard, import_source, plugin }
         private let plugin: Presence?
         private struct Presence: Decodable { init(from decoder: Decoder) {} }
 
@@ -60,7 +62,7 @@ struct Desktop: Decodable {
     }
 
     let tabs: [Tab]
-    let panes: [Int: Pane]
+    private(set) var panes: [Int: Pane]
     let current: Int
     private let projects: [String: Project]?
     private struct Reads: Decodable { let baseline: Int64?; let seen: [String: Int64]? }
@@ -80,10 +82,19 @@ struct Desktop: Decodable {
     }
 
     static func decode(_ text: String) throws -> Desktop {
-        let result = try JSONDecoder().decode(Self.self, from: Data(text.utf8))
+        let data = Data(text.utf8)
+        var result = try JSONDecoder().decode(Self.self, from: data)
         let ids = result.tabs.flatMap(\.ids)
         guard ids.count == result.panes.count, Set(ids) == Set(result.panes.keys), ids.count <= 1024 else {
             throw Problem("Invalid workspace panes.")
+        }
+        // Preserve arbitrary JSON state without converting integers to Double.
+        let plugins = ids.filter { result.panes[$0]?.unavailable == "Plugin" }
+        if !plugins.isEmpty, let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let panes = raw["panes"] as? [String: [String: Any]] {
+            for id in plugins {
+                result.panes[id]?.source = try? PluginSource(panes[String(id)]?["plugin"])
+            }
         }
         return result
     }

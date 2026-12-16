@@ -27,6 +27,10 @@ struct PlyApp: App {
                             .navigationDestination(for: Route.self) { route in
                                 switch route {
                                 case .sessions: Sessions(parent: nil)
+                                case .plugin(let id):
+                                    if let source = workspace.desktop?.panes[id]?.source {
+                                        PluginPane(source: source, server: workspace.bridge.server)
+                                    } else { Text("Plugin unavailable") }
                                 case .panes(let id): DesktopBrowser(tabID: id)
                                 case .chat(let session): Chat(session: session)
                                 case .children(let id): Sessions(parent: id)
@@ -50,6 +54,7 @@ struct PlyApp: App {
 
 enum Route: Hashable {
     case sessions
+    case plugin(Int)
     case panes(Int)
     case chat(Session?)
     case children(String)

@@ -82,3 +82,23 @@ extension ProtocolTests {
         XCTAssertEqual(transcript.rows.map { $0.tools.map(\.seq) }, [[1, 2], [], [4, 6], []])
     }
 }
+
+extension ProtocolTests {
+    func testPluginSourceAndReplies() throws {
+        let layout = try Desktop.decode(#"{"tabs":[["P",{"Pane":1},1,false]],"current":0,"panes":{"1":{"agent":"","cwd":"/","plugin":{"name":"sessions","state":null}}}}"#)
+        XCTAssertEqual(layout.panes[1]?.source?.name, "sessions")
+        XCTAssertTrue(layout.opened.isEmpty)
+        XCTAssertThrowsError(try PluginSource(["name":"../bad", "state":0] as [String: Any]))
+        XCTAssertNil(try PluginRender.decode(Data(#"{"ok":null}"#.utf8)))
+        func decode(_ node: String) throws -> PluginRender? {
+            try PluginRender.decode(Data(#"{"ok":{"revision":"a","view":{"version":1,"title":"Test","root":\#(node),"state":42}}}"#.utf8))
+        }
+        let view = try decode(#"{"kind":"column","children":[{"kind":"text","action":"toggle"}]}"#)
+        XCTAssertEqual(view?.root.children?.first?.action, "toggle")
+        XCTAssertEqual(view?.state as? Int, 42)
+        XCTAssertNil(try decode(#"{"kind":"text","link":"file:///tmp"}"#)?.root.url)
+        XCTAssertThrowsError(try decode(#"{"kind":"text","link":"https://example.com","action":"tap"}"#))
+        let deep = (0..<10).reduce(#"{"kind":"text"}"#) { child, _ in #"{"kind":"row","children":[\#(child)]}"# }
+        XCTAssertThrowsError(try decode(deep))
+    }
+}
