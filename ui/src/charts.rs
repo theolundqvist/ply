@@ -130,6 +130,32 @@ impl Chart {
         }
         .domain(start, end)
     }
+    pub fn cumulative_cost(&self) -> Self {
+        let mut parts = [0.; 6];
+        let mut missing = false;
+        let totals = self
+            .samples
+            .iter()
+            .map(|sample| {
+                for (sum, value) in parts.iter_mut().zip(sample.parts) {
+                    *sum += value;
+                }
+                missing |= sample.missing;
+                Sample {
+                    time: sample.time,
+                    parts,
+                    missing,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        Self::new(totals, self.keys, true, false, false).domain(self.start, self.end)
+    }
+
+    fn running_cost(&self) -> bool {
+        self.dollars && !self.bars && !self.daily
+    }
+
     pub fn domain(mut self, start: i64, end: i64) -> Self {
         self.zoom(start, end);
         self
@@ -139,6 +165,15 @@ impl Chart {
         self.end = end;
         self.range = self.samples.partition_point(|s| s.time < start)
             ..self.samples.partition_point(|s| s.time <= end);
+        if self.running_cost()
+            && self.range.start > 0
+            && self
+                .samples
+                .get(self.range.start)
+                .is_none_or(|s| s.time > start)
+        {
+            self.range.start -= 1;
+        }
         let mut peak = 0.0_f64;
         self.present = [false; 6];
         for s in &self.samples[self.range.clone()] {
@@ -230,6 +265,9 @@ impl Chart {
     }
     fn nearest(&self, t: i64) -> Option<&Sample> {
         let visible = &self.samples[self.range.clone()];
+        if self.running_cost() {
+            return visible[..visible.partition_point(|p| p.time <= t)].last();
+        }
         let i = visible.partition_point(|p| p.time < t);
         visible[i.saturating_sub(1)..]
             .iter()
@@ -257,6 +295,8 @@ impl Chart {
                     .child(space())
                     .child(bold(if s.missing && s.total() == 0. {
                         "—".to_owned()
+                    } else if self.running_cost() && s.missing {
+                        format!("≥{}", amount(s.total(), true))
                     } else {
                         amount(s.total(), self.dollars)
                     })),
@@ -308,7 +348,9 @@ impl Chart {
             .max(1.) as usize;
         for (i, s) in samples.iter().enumerate() {
             let center = x(s);
-            let (left, right) = if self.bars || samples.len() == 1 {
+            let (left, right) = if self.running_cost() {
+                (center, samples.get(i + 1).map_or(width, x))
+            } else if self.bars || samples.len() == 1 {
                 (
                     center.saturating_sub(bar / 2),
                     (center + bar.div_ceil(2)).min(width),
@@ -692,5 +734,48 @@ impl Spend {
             );
         }
         panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Chart, Sample};
+
+    #[test]
+    fn cumulative_spend_keeps_prior_charges_in_zoom_and_never_uses_future_costs() {
+        let sample = |time, parts, missing| Sample {
+            time,
+            parts,
+            missing,
+            ..Default::default()
+        };
+        let mut chart = Chart::new(
+            vec![
+                sample(40, [0., 0., 4., 0., 0., 0.], false),
+                sample(10, [1., 0., 0., 0., 0., 0.], false),
+                sample(20, [0., 2., 0., 0., 0., 0.], false),
+                sample(20, [0., 0., 0., 8., 0., 0.], false),
+                sample(30, [0.; 6], true),
+            ],
+            &[
+                ("Cached", 0),
+                ("Uncached", 1),
+                ("Output", 2),
+                ("Unsplit", 3),
+            ],
+            true,
+            true,
+            false,
+        )
+        .cumulative_cost();
+        assert_eq!(chart.nearest(19).unwrap().total(), 1.);
+        assert_eq!(chart.nearest(20).unwrap().total(), 11.);
+        chart.zoom(25, 40);
+        let prior = chart.nearest(25).unwrap();
+        assert_eq!(prior.parts, [1., 2., 0., 8., 0., 0.]);
+        assert!(!prior.missing);
+        let last = chart.nearest(40).unwrap();
+        assert_eq!(last.parts, [1., 2., 4., 8., 0., 0.]);
+        assert!(last.missing);
     }
 }

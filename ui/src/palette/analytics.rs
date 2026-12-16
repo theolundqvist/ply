@@ -25,14 +25,16 @@ pub(super) enum State {
 }
 pub(super) struct Timeline {
     context: Chart,
-    usage: [Chart; 2],
-    dollars: bool,
+    usage: [Chart; 3],
+    mode: usize,
     episodes: Vec<Episode>,
     selected: usize,
     full: (i64, i64),
     window: (i64, i64),
     brush: Rc<Brush>,
     summary: String,
+    cache_rate: SharedString,
+    cache_partial: bool,
 }
 struct Episode {
     time: i64,
@@ -153,6 +155,28 @@ fn append(note: &mut String, text: &str) {
     note.push_str(text);
 }
 impl Timeline {
+    fn cache_heading(&self) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(unit(6.))
+            .child(
+                bold(self.cache_rate.clone())
+                    .text_size(unit(26.))
+                    .line_height(unit(32.))
+                    .text_color(rgb(ACCENT)),
+            )
+            .child(small(
+                if self.cache_partial {
+                    "cached · partial"
+                } else {
+                    "cached"
+                },
+                DIM,
+            ))
+    }
+
     fn zoom(&mut self, range: (i64, i64)) {
         let (start, end) = range;
         if start >= end
@@ -213,6 +237,8 @@ impl Timeline {
         let mut costs = Vec::with_capacity(points.len());
         let mut sum = 0.;
         let mut priced = 0;
+        let (mut all_input, mut all_cached) = (0., 0.);
+        let mut cache_partial = false;
         let mut context_index = Vec::with_capacity(points.len());
         for p in points {
             let time = time(p);
@@ -245,9 +271,12 @@ impl Timeline {
             }
             let mut parts = [0.; 6];
             if let Some((i, c)) = input.zip(cached) {
+                all_input += i;
+                all_cached += c;
                 parts[0] = c;
                 parts[1] = (i - c).max(0.);
             } else {
+                cache_partial = true;
                 parts[3] = input.unwrap_or_default();
             }
             parts[2] = output.unwrap_or_default();
@@ -430,13 +459,22 @@ impl Timeline {
         } else {
             format!("{}${sum:.2}", if priced < points.len() { "≥" } else { "" })
         };
+        let costs = Chart::new(costs, USAGE, true, true, false).domain(start, end);
+        let cumulative = costs.cumulative_cost();
         Self {
             context: Chart::new(context, CONTEXT, false, false, false).domain(start, end),
             usage: [
                 Chart::new(tokens_plot, USAGE, false, true, false).domain(start, end),
-                Chart::new(costs, USAGE, true, true, false).domain(start, end),
+                costs,
+                cumulative,
             ],
-            dollars: false,
+            mode: 0,
+            cache_rate: if all_input > 0. {
+                format!("{:.1}%", 100. * all_cached / all_input).into()
+            } else {
+                "—".into()
+            },
+            cache_partial: cache_partial && all_input > 0.,
             selected: episodes.len().saturating_sub(1),
             summary: format!(
                 "{} records   ·   {} context operations   ·   {} API equivalent",
@@ -484,7 +522,10 @@ impl Preview {
                 "right" | "down" => {
                     t.selected = (t.selected + 1).min(t.episodes.len().saturating_sub(1))
                 }
-                "tab" | "space" => t.dollars = !t.dollars,
+                "tab" | "space" => t.mode = (t.mode + 1) % t.usage.len(),
+                "tokens" => t.mode = 0,
+                "usd" => t.mode = 1,
+                "cumulative" => t.mode = 2,
                 "0" => t.zoom(t.full),
                 "3" => t.zoom(((t.full.1 - 3 * 3_600_000).max(t.full.0), t.full.1)),
                 _ => return true,
@@ -523,10 +564,13 @@ impl Preview {
             .gap(unit(10.))
             .child(bold("Session analytics").text_size(unit(18.)))
             .child(space());
-        if let Some(State::Ready(t)) = menu.analytics.as_ref()
-            && inner > 790.
-        {
-            head = head.child(small(t.summary.clone(), DIM));
+        if let Some(State::Ready(t)) = menu.analytics.as_ref() {
+            if inner > 970. {
+                head = head.child(small(t.summary.clone(), DIM));
+            }
+            if inner > 540. {
+                head = head.child(t.cache_heading());
+            }
         }
         let mut body = div()
             .flex()
@@ -557,7 +601,10 @@ impl Preview {
                     / 2.)
                     .clamp(85., 217.);
                 let cursor = Rc::new(Cell::new(None));
-                if inner <= 790. {
+                if inner <= 540. {
+                    body = body.child(t.cache_heading());
+                }
+                if inner <= 970. {
                     body = body.child(small(t.summary.clone(), DIM));
                 }
                 body = body
@@ -578,21 +625,22 @@ impl Preview {
                         DIM,
                     ))
                     .child(rule());
-                let usage = &t.usage[t.dollars as usize];
+                let usage = &t.usage[t.mode];
                 body = body
                     .child(
                         row()
                             .gap(unit(9.))
                             .flex_wrap()
-                            .child(bold("Per request"))
+                            .child(bold(if t.mode == 2 {
+                                "Session cost"
+                            } else {
+                                "Per request"
+                            }))
                             .child(usage.legend())
                             .child(space())
-                            .child(button(
-                                "Tokens",
-                                if t.dollars { "tab" } else { "" },
-                                !t.dollars,
-                            ))
-                            .child(button("USD", if t.dollars { "" } else { "tab" }, t.dollars)),
+                            .child(button("Tokens", "tokens", t.mode == 0))
+                            .child(button("USD", "usd", t.mode == 1))
+                            .child(button("Cumulative USD", "cumulative", t.mode == 2)),
                     )
                     .child(t.plot(usage, inner, h, cursor, cx))
                     .child(rule());

@@ -294,7 +294,7 @@ On the host, `ply import paseo --agent ID` copies one unarchived session by its 
 
 `/usage` shows how much you have left across accounts and when each limit resets.
 
-`/analytics` plots measured input with an estimated split by role. Drag across either graph to zoom both, press **3** for the last three hours or **0** to reset. Use ←/→ to step through compactions and Tab to switch between tokens and cost. `ply analytics [ID]` returns the data without opening the desktop.
+`/analytics` plots measured input with an estimated split by role. Drag across either graph to zoom both, press **3** for the last three hours or **0** to reset. Use ←/→ to step through compactions and Tab to cycle between tokens, per-request USD and cumulative USD. The running total starts at the beginning of the session even when zoomed. Cache writes count toward uncached input; charges without a breakdown appear as Unsplit. `ply analytics [ID]` returns the data without opening the desktop.
 
 `/import` shows daily or cumulative API-equivalent spend across local histories before you import anything. It counts overlapping records once and flags missing prices and unreadable files.
 
