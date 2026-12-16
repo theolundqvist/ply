@@ -48,3 +48,37 @@ final class ProtocolTests: XCTestCase {
         }
     }
 }
+
+extension ProtocolTests {
+    func testDesktop() throws {
+        let text = #"""
+        {"current":1,"tabs":[["One",{"Pane":9},9,false],["Tools",{"Split":{"first":{"Pane":7},"second":{"Split":{"first":{"Pane":3},"second":{"Pane":2}}}}},3,true]],
+        "projects":{"/code":{"name":"Codebase","icon":"C"},"/other":{"name":"Other"}},
+        "panes":{"9":{"agent":"x","cwd":"/tmp"},"7":{"agent":"y","cwd":"/code"},"3":{"agent":"z","cwd":"/code","project":true},"2":{"agent":"","cwd":"/code","plugin":{"unknown":true}}}}
+        """#
+        var desktop = try Desktop.decode(text)
+        XCTAssertEqual(desktop.tabs.map(\.ids), [[9], [7, 3, 2]])
+        XCTAssertEqual(desktop.project(desktop.tabs[1]), "/code")
+        XCTAssertEqual(desktop.catalog["/code"]?.name, "Codebase")
+        XCTAssertEqual(desktop.catalog["/other"]?.name, "Other")
+        XCTAssertEqual(desktop.opened, ["x": .max, "y": .max, "z": .max])
+        XCTAssertEqual(desktop.panes[2]?.unavailable, "Plugin")
+        let status = #"{"sessions":[{"id":"y","title":"Running","state":"running","cwd":"/code","updated":10}]}"#
+        desktop.update(try JSONDecoder().decode(Desktop.Status.self, from: Data(status.utf8)))
+        XCTAssertEqual(desktop.session(7)?.id, "y")
+        XCTAssertNil(desktop.session(2))
+        XCTAssertThrowsError(try Desktop.decode(text.replacingOccurrences(of: "\"Pane\":7", with: "\"Pane\":3")))
+    }
+
+    func testToolGroups() throws {
+        var transcript = Transcript()
+        let initial = #"{"sessions":[],"events":{"a":[{"seq":2,"kind":"tool_call","body":"test"},{"seq":3,"kind":"assistant","body":"done"},{"seq":4,"kind":"shell","body":"ls"}]}}"#
+        let older = #"{"events":[{"seq":1,"kind":"shell","body":"pwd"}]}"#
+        let live = #"{"sessions":[],"events":{"a":[{"seq":5,"kind":"media","body":""},{"seq":6,"kind":"shell","body":"date"}]}}"#
+        transcript.apply(try JSONDecoder().decode(Snapshot.self, from: Data(initial.utf8)), for: "a")
+        transcript.prepend(try JSONDecoder().decode(History.self, from: Data(older.utf8)))
+        transcript.apply(try JSONDecoder().decode(Snapshot.self, from: Data(live.utf8)), for: "a")
+        XCTAssertEqual(transcript.rows.map(\.id), [1, 3, 4, 5])
+        XCTAssertEqual(transcript.rows.map { $0.tools.map(\.seq) }, [[1, 2], [], [4, 6], []])
+    }
+}

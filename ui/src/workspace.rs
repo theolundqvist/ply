@@ -93,6 +93,10 @@ pub struct Sync {
 }
 #[derive(Serialize, Deserialize)]
 struct Workspace {
+    // Publish the desktop project catalog alongside its tab assignments. The
+    // desktop still owns preferences; never replace them on workspace restore.
+    #[serde(skip_deserializing)]
+    projects: BTreeMap<std::path::PathBuf, palette::projects::Project>,
     #[serde(default)]
     placement: i64,
     #[serde(default)]
@@ -607,6 +611,7 @@ impl Preview {
         }
         let placement = self.workspace.placement;
         let state = serde_json::to_string(&Workspace {
+            projects: self.settings.projects.clone(),
             placement,
             reads: self.workspace.reads.clone(),
             tabs: self
@@ -1026,6 +1031,20 @@ mod restore_tests {
             assert!(round_trip.panes[&1].plugin.is_none());
             assert_eq!(round_trip.panes[&2].plugin.as_ref().unwrap().get(), invalid);
         }
+    }
+
+    #[test]
+    fn publishes_project_metadata_without_importing_remote_preferences() {
+        let mut snapshot: Workspace = serde_json::from_value(json!({
+            "tabs": [], "panes": {}, "current": 0
+        }))
+        .unwrap();
+        let catalog = json!({"/repo":{"name":"Code","icon":"C"},"/other":{"name":"Docs","icon":"","logo":"png"}});
+        snapshot.projects = serde_json::from_value(catalog.clone()).unwrap();
+        let saved = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(saved["projects"], catalog);
+        let restored: Workspace = serde_json::from_value(saved).unwrap();
+        assert!(restored.projects.is_empty());
     }
 
     #[test]

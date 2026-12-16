@@ -229,3 +229,27 @@ extension SSHBridge {
         return url
     }
 }
+
+extension Transcript {
+    struct Row: Identifiable {
+        let event: Event
+        var tools: [Event]
+        var id: Int64 { event.seq }
+    }
+
+    // Group after merging pages so a run spanning a page boundary stays one row.
+    var rows: [Row] {
+        var result: [Row] = []
+        var group: Int?
+        for event in events {
+            if event.tool, let group {
+                result[group].tools.append(event)
+                continue
+            }
+            // Media stays visible without splitting a run of commands.
+            if event.kind != "media" { group = event.tool ? result.count : nil }
+            result.append(Row(event: event, tools: event.tool ? [event] : []))
+        }
+        return result
+    }
+}

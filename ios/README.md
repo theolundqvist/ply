@@ -22,6 +22,8 @@ The key line restricts SSH to `ply bridge`. **This still grants access to sessio
 
 ## Use
 
-Search sessions, open a transcript, expand a command to fetch its output, or tap the compose icon to start an agent in a recent or custom server directory. The model menu uses the server catalog. During a turn tap **Steer** to switch to **Queue**. If the connection drops during submission, **Retry** reuses the saved request and receipt key. Files upload when selected. The native client doesn't implement desktop pane layouts, terminal or plugin views.
+The home screen shows the last workspace saved by the Mac, in desktop order. A single-session tab opens directly; split tabs show their panes first. Select a project to filter tabs and set the default directory for **+**. The desktop publishes its project names, icons and paths in the workspace snapshot. Until the updated Mac app saves once, iOS can only show projects attached to open tabs, using folder names. Viewing the layout never moves desktop focus or overwrites drafts. Sessions created on iOS are available through search, not inserted into the Mac layout.
+
+Use the magnifying glass to search all sessions. Tool calls between messages collapse into one line; expand it and tap a command to fetch its output. The model menu uses the server catalog. During a turn tap **Steer** to switch to **Queue**. If the connection drops during submission, **Retry** reuses the saved request and receipt key. Files upload when selected. The native client lists desktop-only terminal, dashboard and plugin panes but doesn't run them.
 
 Run the Ply scheme's tests with ⌘U. The optional live read test requires a paired SSH test server on `127.0.0.1` in the simulator's preset, with at least one non-empty session. It reads the directory, latest transcript, incremental updates and tool output without sending a prompt.

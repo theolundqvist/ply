@@ -1,9 +1,15 @@
 import SwiftUI
 
 extension Color {
-    static let ply = Color(red: 0.58, green: 0.86, blue: 0.60)
-    static let canvas = Color(white: 0.105)
-    static let surface = Color(white: 0.155)
+    init(rgb: Int) {
+        self.init(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+    }
+    static let ply = Color(rgb: 0x95dc99)
+    static let canvas = Color(rgb: 0x1c1c1c)
+    static let ink = Color(rgb: 0xdcdcdc)
+    static let dim = Color(rgb: 0xa3a3a3)
+    static let rule = Color(rgb: 0x404040)
+    static let surface = Color(rgb: 0x262626)
 }
 
 @main
@@ -16,9 +22,11 @@ struct PlyApp: App {
             Group {
                 if workspace.hello != nil {
                     NavigationStack(path: $workspace.path) {
-                        Sessions(parent: nil)
+                        DesktopBrowser(tabID: nil)
                             .navigationDestination(for: Route.self) { route in
                                 switch route {
+                                case .sessions: Sessions(parent: nil)
+                                case .panes(let id): DesktopBrowser(tabID: id)
                                 case .chat(let session): Chat(session: session)
                                 case .children(let id): Sessions(parent: id)
                                 }
@@ -40,6 +48,8 @@ struct PlyApp: App {
 }
 
 enum Route: Hashable {
+    case sessions
+    case panes(Int)
     case chat(Session?)
     case children(String)
 }
@@ -50,6 +60,8 @@ final class Workspace {
     var hello: Hello?
     var path: [Route] = []
     var settings = false
+    var desktop: Desktop?
+    var projectFilter: String?
     var directories: [String] = []
     var seen: [String: Int64] = [:]
     private var seenKey: String { "seen:" + bridge.server.address }
@@ -66,6 +78,8 @@ final class Workspace {
         bridge.disconnect()
         bridge = candidate
         path = []
+        desktop = nil
+        projectFilter = nil
         directories = [info.cwd]
         hello = info
         settings = false

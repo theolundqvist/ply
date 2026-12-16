@@ -11,7 +11,7 @@ struct Sessions: View {
     @State private var loading = true
     @State private var request = UUID()
     private var active: Bool {
-        phase == .active && !workspace.settings && (parent.map { workspace.path.last == .children($0) } ?? workspace.path.isEmpty)
+        phase == .active && !workspace.settings && (parent.map { workspace.path.last == .children($0) } ?? (workspace.path.last == .sessions))
     }
 
     var body: some View {
@@ -41,9 +41,6 @@ struct Sessions: View {
         }
         .toolbar {
             if parent == nil {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Server", systemImage: "server.rack") { workspace.settings = true }
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("New session", systemImage: "square.and.pencil") { workspace.path.append(.chat(nil)) }
                 }
