@@ -8,6 +8,7 @@ agent new-window [-n NAME] [ID] | agent split-window [-h|-v] [-b] [-t ID] [ID]  
 agent tab [--title TITLE] [ID...] | agent pane ID...  Tile selected agents in a new or current tab
 agent spawn -m MODEL -e EFFORT [--pane | --right | --down] [--from ID] PROMPT
 
+Spawn placement never changes parentage. See agent spawn --help.
 Find IDs with agent tree, agent list --all or agent search QUERY. Unique ID prefixes work.
 -s source and -t target default to the caller. -h puts the source to the right, -v below (default).
 -b reverses the order: -bh left, -bv above. Commands queue in order and preserve existing chats.

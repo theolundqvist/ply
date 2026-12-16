@@ -7,9 +7,29 @@ use std::{
     time::Duration,
 };
 
-pub const UI_HELP: &str = "ui commands [QUERY]   List desktop actions without opening anything
-ui [--agent ID] NAME  Run an action on the user’s desktop
-Example: ui session-usage opens a panel. For usage data only, use agent usage [ID].";
+pub const SPAWN_HELP: &str =
+    "agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify]
+            [--pane | --right | --down] [--from ID] [PROMPT]
+
+Spawn returns immediately. From an agent, the default is a background subagent
+in the caller’s tree. Killing the parent also kills its subagents.
+  --notify  Notify the calling agent when the work finishes.
+  --root    Create an independent root with no parent. The caller remains its creator.
+            The legacy --detach alias also means --root, not background execution.
+Outside an agent, spawn creates a root by default and -m and -e are optional.
+
+Desktop placement is separate from parentage. By default no pane is requested.
+  --pane             Request a desktop pane for the agent.
+  --right | --down   Split beside or below the caller’s pane.
+  --from ID          Anchor that split to another pane without changing the parent.
+
+Example: agent spawn -m astra -e high --notify 'Review the changes.'";
+
+pub const UI_HELP: &str =
+    "agent ui commands [QUERY]   List desktop actions without opening anything
+agent ui [--agent ID] NAME  Run an action on the user’s screen (connected desktop required)
+Target the caller’s pane, or the focused pane outside an agent. --agent selects another pane.
+Example: agent ui session-usage opens a panel. For usage data only, use agent usage [ID].";
 
 pub fn help() -> Value {
     let mut lines: Vec<_> = HOST
@@ -18,11 +38,10 @@ pub fn help() -> Value {
         .collect();
     lines.push("Models: neon astra sol fable opus. Effort: auto low medium high xhigh. Use -- before literal arguments.".into());
     lines.push("Board: vb read CHANNEL | vb post CHANNEL TEXT | vb reply THREAD TEXT".into());
-    lines.push("Desktop actions affect the user’s screen: ui --help".into());
     lines.join("\n").into()
 }
 
-pub fn list(query: &[String], desktop: bool) -> Value {
+pub fn list(query: &[String], desktop: Option<&str>) -> Value {
     let query = query.join(" ").to_lowercase();
     let matches = |s: &str| {
         if query.is_empty() {
@@ -31,11 +50,14 @@ pub fn list(query: &[String], desktop: bool) -> Value {
         let text = s.to_lowercase();
         query.split_whitespace().all(|word| text.contains(word))
     };
-    if desktop {
+    if let Some(prefix) = desktop {
         COMMANDS
             .iter()
             .filter_map(|c| {
-                let command = format!("ui {}", c.name());
+                // `help` alone prints CLI usage rather than opening the command palette.
+                let name = c.name();
+                let name = if name == "help" { "-- help" } else { &name };
+                let command = format!("{prefix} {name}");
                 matches(&format!("{command} {}", c.label)).then(
                     || json!({"command":command,"label":c.label,"confirmation":c.confirm_remote()}),
                 )
@@ -64,8 +86,8 @@ pub fn run(db: &Connection, caller: Option<&str>, args: &[String]) -> Result<Val
         return Err(UI_HELP.into());
     }
     let name = args.words.join(" ");
-    let command =
-        Command::find(&name).ok_or("unknown desktop action; search with ui commands QUERY")?;
+    let command = Command::find(&name)
+        .ok_or("unknown desktop action; search with agent ui commands QUERY")?;
     let target = args
         .get("agent")
         .or(caller)

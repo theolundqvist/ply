@@ -21,7 +21,9 @@ agent tree
 
 Use `-m neon`, `-m astra`, `-m fable`, `-m opus` or `-m sol` for both agents and subagents. Ply stores the alias and resolves it through the [model catalog](src/catalog.rs) at request time, so a model upgrade does not require changing spawn commands.
 
-The parent keeps working and gets notified when the review is done. You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for the current batch of tools to finish and joins the next model request without interrupting those tools. If the agent finishes its reply first, the message starts a new turn. Scheduled prompts and compaction requests always get their own turn.
+`agent spawn` returns immediately. From an agent, it starts a background subagent by default. `--notify` tells the caller when the review finishes. Killing the parent also kills its subagents. Use `--root` only for an independent agent with no parent. The old `--detach` spelling means `--root`, not “run in the background.” Outside an agent, spawn creates a root by default. See `agent spawn --help`.
+
+You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for the current batch of tools to finish and joins the next model request without interrupting those tools. If the agent finishes its reply first, the message starts a new turn. Scheduled prompts and compaction requests always get their own turn.
 
 Ply supports a subset of tmux pane commands. Use `agent` instead of `tmux` and agent IDs instead of pane numbers. `self` means the calling agent. Find sessions with `agent tree`, `agent list --all` or `agent search`.
 
@@ -47,7 +49,7 @@ agent join-pane -bh -s C  -t M2
 agent join-pane -v  -s D  -t C
 ```
 
-`agent tab ID1 ID2` tiles selected agents in a new tab. `agent spawn` accepts `--right` or `--down` to split as it starts a worker.
+`agent tab ID1 ID2` tiles selected agents in a new tab. `agent spawn` requests no pane by default. Use `--pane` to show the worker, or `--right` or `--down` to split beside a pane. `--from ID` chooses the split target, not the parent.
 
 The desktop keeps your focused pane and moves open panes with their drafts intact. Requests wait for the desktop if it’s offline. Moving a session doesn't restart it or change its parent.
 
@@ -187,7 +189,7 @@ The SSH host, updater and unsent attachment files stay on the laptop. Draft text
 
 `agent commands [QUERY]` searches host commands. `agent usage [ID]` returns session token counts and API-equivalent costs as JSON without touching the desktop. In ⌘K, type a full host command such as `agent logs ID --limit 5` to run it in a terminal tab using the originating pane’s directory and agent identity.
 
-`ui commands [QUERY]` lists desktop actions. `ui session-usage` opens the usage panel; `ui balance` rearranges panes. Actions target the caller’s open pane, or the focused pane outside an agent. Use `ui --agent ID NAME` to target another pane. Sensitive actions such as sending a draft, using the clipboard or quitting require desktop confirmation. These actions require a connected desktop and never replay after reconnecting.
+`agent ui commands [QUERY]` lists desktop actions without running them. `agent ui session-usage` opens the usage panel; `agent ui balance` rearranges panes. Actions target the caller’s open pane, or the focused pane outside an agent. Use `agent ui --agent ID NAME` to target another pane. The standalone `ui` alias still works. Sensitive actions such as sending a draft, using the clipboard or quitting require desktop confirmation. These actions require a connected desktop and never replay after reconnecting.
 
 To look up a shortcut, press **⌘K** and type `cmd+u` or `cmd+shift+t`. Ply shows the assigned command, including any custom binding.
 

@@ -311,11 +311,12 @@ macro_rules! host {
 }
 // Executed by the same CLI binary whether launched from a terminal or the palette.
 host! {
-    "agent help" => "[layout]  Desktop tabs, panes and tmux-style splits",
+    "agent help" => "[TOPIC]  Show command help (try layout for tabs and panes)",
     "agent commands" => "[QUERY]  Search host commands",
+    "agent ui" => "commands [QUERY] | [--agent ID] NAME  List or run desktop actions on the user’s screen. See agent ui --help",
     "agent analytics" => "[ID]  Session timeline, token usage and compactions",
     "agent usage" => "[ID]  Read session token counts and API-equivalent costs without opening a panel",
-    "agent spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]",
+    "agent spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]  From an agent: background subagent by default; --root creates an independent root. Pane placement does not change parentage. See agent spawn --help",
     #[cfg(feature = "plugins")]
     "agent plugin" => "NAME [--right|--down] [--from ID]",
     "agent dashboard" => "/absolute/path.json",
@@ -411,7 +412,7 @@ mod tests {
             for key in [action.name().as_str(), action.id, action.label] {
                 assert_eq!(Command::find(key).unwrap().id, action.id, "{key}");
             }
-            let invocation = format!("ui {}", action.name());
+            let invocation = format!("agent ui {}", action.name());
             assert!(names.insert(invocation.clone()), "{invocation}");
         }
         for name in [

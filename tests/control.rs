@@ -138,6 +138,78 @@ fn tmux_commands_move_only_named_agents_in_order() {
 }
 
 #[test]
+fn spawn_help_and_discovery_explain_parentage_without_spawning() {
+    let host = Host::new("spawn-help");
+    let help = host.call(&["agent", "spawn", "--help"], None);
+    assert_eq!(help, host.call(&["agent", "help", "spawn"], None));
+    assert_eq!(help, host.call(&["agent", "spawn", "-h"], None));
+    assert_eq!(help, host.call(&["agent", "spawn", "help"], None));
+    let rows = host.call(&["agent", "commands", "spawn"], None);
+    let spawn = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["command"] == "agent spawn")
+        .unwrap();
+    let usage = spawn["usage"].as_str().unwrap();
+    for term in [
+        "background subagent",
+        "--root",
+        "independent root",
+        "--pane",
+        "parentage",
+    ] {
+        assert!(usage.contains(term), "{term}");
+        assert!(help.as_str().unwrap().contains(term), "{term}");
+    }
+    assert!(!usage.contains("--detach"));
+    assert_eq!(host.call(&["list", "--all"], None), json!([]));
+}
+
+#[test]
+fn spawn_root_is_independent_of_notifications_and_pane_placement() {
+    let host = Host::new("spawn-root");
+    let caller = host.root();
+    let spawn = |flags: &[&str]| {
+        let mut args = vec!["agent", "spawn", "-m", "astra", "-e", "high"];
+        args.extend_from_slice(flags);
+        let spawned = host.call(&args, Some(&caller));
+        let agent = host.call(&["show", spawned["id"].as_str().unwrap()], None);
+        assert_eq!(agent["creator"], caller);
+        agent
+    };
+    let child = spawn(&["--notify"]);
+    assert_eq!(child["parent"], caller);
+    let root = spawn(&["--root", "--notify", "--down"]);
+    assert!(root["parent"].is_null());
+    assert!(spawn(&["--detach"])["parent"].is_null());
+    let subscriptions: i64 = host
+        .db()
+        .query_row(
+            "SELECT count(*) FROM subscriptions WHERE owner=? AND target IN (?,?)",
+            [
+                &caller,
+                child["id"].as_str().unwrap(),
+                root["id"].as_str().unwrap(),
+            ],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(subscriptions, 2);
+    let placements =
+        host.request(&json!({"op":"desktop","opened":{},"placement_after":0}))["ok"]["placements"]
+            .take();
+    assert_eq!(placements.as_array().unwrap().len(), 1);
+    assert_eq!(placements[0]["data"]["agents"], json!([root["id"]]));
+    assert_eq!(placements[0]["data"]["direction"], "down");
+    host.call(&["kill", &caller], None);
+    let state =
+        |agent: &Value| host.call(&["show", agent["id"].as_str().unwrap()], None)["state"].take();
+    assert_eq!(state(&child), "killed");
+    assert_eq!(state(&root), "idle");
+}
+
+#[test]
 fn directional_panes_and_main_chat_layouts_keep_ownership() {
     let host = Host::new("splits");
     let root = host.root();
@@ -1781,6 +1853,20 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     let rows = host.call(&["commands", "pane"], None);
     let rows = rows.as_array().unwrap();
     assert!(rows.iter().any(|r| r["command"] == "agent join-pane"));
+    let rows = host.call(&["agent", "commands", "ui"], None);
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["command"] == "agent ui")
+    );
+    let help = host.call(&["agent", "ui", "--help"], None);
+    assert_eq!(help, host.call(&["agent", "help", "ui"], None));
+    assert!(help.as_str().unwrap().contains("agent ui commands"));
+    let actions = host.call(&["agent", "ui", "commands", "session-usage"], None);
+    assert_eq!(actions[0]["command"], "agent ui session-usage");
+    let actions = host.call(&["agent", "ui", "commands", "help"], None);
+    assert_eq!(actions[0]["command"], "agent ui -- help");
     let actions = host.call(&["ui", "commands", "session-usage"], None);
     assert_eq!(actions[0]["command"], "ui session-usage");
     assert!(
@@ -1797,17 +1883,39 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
         host.request(&json!({"op":"desktop","opened":{},"commands":true}))["ok"]["command"].take()
     };
     assert!(poll().is_null());
-    for (name, expected, success) in [
-        ("session-usage", "Show(SessionUsage)", true),
-        ("balance", "Balance", true),
-        ("promote", "Detach", true),
-        ("detach", "Detach", true),
-        ("Split down", "Split(false)", false),
+    let other = host.root();
+    for (args, expected, target, success) in [
+        (
+            &["agent", "ui", "session-usage"][..],
+            "Show(SessionUsage)",
+            &agent,
+            true,
+        ),
+        (
+            &["agent", "ui", "--agent", &other, "balance"],
+            "Balance",
+            &other,
+            true,
+        ),
+        (
+            &["agent", "ui", "--", "help"],
+            "Show(Commands)",
+            &agent,
+            true,
+        ),
+        (&["agent", "ui", "promote"], "Detach", &agent, true),
+        (&["ui", "detach"], "Detach", &agent, true),
+        (
+            &["agent", "ui", "Split down"],
+            "Split(false)",
+            &agent,
+            false,
+        ),
     ] {
         let child = host
             .cmd()
             .env("PLY_AGENT", &agent)
-            .args(["ui", name])
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1822,7 +1930,7 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(request["command"], expected);
-        assert_eq!(request["target"], agent);
+        assert_eq!(request["target"], *target);
         assert!(poll().is_null());
         let mut response = json!({"op":"command-result","id":request["id"]});
         if success {

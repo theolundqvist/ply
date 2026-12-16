@@ -25,10 +25,9 @@ impl Args {
                 }
             };
             let v = match flag {
-                "steer" | "interrupt" | "queue" | "detach" | "attention" | "all" | "auto"
-                | "left" | "up" | "right" | "down" | "pane" | "notify" | "mine" | "unread" => {
-                    String::new()
-                }
+                "steer" | "interrupt" | "queue" | "root" | "detach" | "attention" | "all"
+                | "auto" | "left" | "up" | "right" | "down" | "pane" | "notify" | "mine"
+                | "unread" => String::new(),
                 "key" | "title" | "by" | "agent" | "cron" | "every" | "at" | "kind" | "model"
                 | "effort" | "cwd" | "after" | "before" | "limit" | "offset" | "image"
                 | "enable" | "default" | "cursor" | "from" | "layout" => iter
@@ -282,7 +281,7 @@ fn models(c: &Connection, a: &Args) -> Result<Value> {
 }
 pub fn selection(c: &Connection, a: &Args, explicit: bool) -> Result<(String, String)> {
     if explicit && (!a.has("model") || !a.has("effort")) {
-        return Err("specify both -m MODEL and -e EFFORT for every subagent".into());
+        return Err("specify both -m MODEL and -e EFFORT".into());
     }
     let model = match a.get("model") {
         Some(m) => registry::model_id(m).into_owned(),
@@ -319,7 +318,7 @@ pub fn create(
     model: &str,
     effort: &str,
     title: Option<&str>,
-    detached: bool,
+    independent: bool,
 ) -> Result<String> {
     if !std::path::Path::new(cwd).is_dir() {
         return Err(format!("not a working directory: {cwd}").into());
@@ -337,7 +336,7 @@ pub fn create(
     if label.is_empty() {
         return Err("empty title".into());
     }
-    c.execute("INSERT INTO agents(id,title,title_source,cwd,model,effort,parent,creator,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",params![key,if title.is_none(){label.to_uppercase()}else{label.into()},if title.is_none(){"auto"}else{"manual"},cwd,model,effort,creator.filter(|_|!detached),creator,t,t])?;
+    c.execute("INSERT INTO agents(id,title,title_source,cwd,model,effort,parent,creator,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",params![key,if title.is_none(){label.to_uppercase()}else{label.into()},if title.is_none(){"auto"}else{"manual"},cwd,model,effort,creator.filter(|_|!independent),creator,t,t])?;
     Ok(key)
 }
 pub(crate) fn alive(c: &Connection, agent: &str) -> Result<()> {
@@ -506,6 +505,9 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let op = req["op"].as_str().ok_or("missing operation")?;
     let a = Args::parse(raw)?;
     let caller = req["caller"].as_str();
+    if a.has("root") && op != "spawn" {
+        return Err("--root requires agent spawn".into());
+    }
     let layout = a.get("layout");
     if layout.is_some() && op != "tab" {
         return Err("--layout requires agent tab".into());
@@ -646,6 +648,9 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             place(c, anchor, cwd, tab, &ids, direction, layout)?
         }
         "spawn" => {
+            if a.has("root") && a.has("detach") {
+                return Err("--detach is an alias for --root; specify only --root".into());
+            }
             let (model, effort) = selection(c, &a, caller.is_some())?;
             let id = create(
                 c,
@@ -654,7 +659,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                 &model,
                 &effort,
                 a.get("title"),
-                a.has("detach"),
+                a.has("root") || a.has("detach"),
             )?;
             if req["desktop_pane"] == true {
                 crate::lifetime::spawning(c, &id)?;
@@ -671,7 +676,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                 )?;
             }
             if a.has("notify") {
-                subscribe(c, caller.ok_or("--notify requires a parent")?, &id)?;
+                subscribe(c, caller.ok_or("--notify requires a calling agent")?, &id)?;
             }
             if a.words.is_empty() {
                 json!({"id":id})

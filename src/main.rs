@@ -408,7 +408,8 @@ fn run() -> Result<Value> {
     {
         args.insert(0, name.into());
     }
-    if args.first().is_some_and(|s| s == "agent") {
+    let via_agent = args.first().is_some_and(|s| s == "agent");
+    if via_agent {
         args.remove(0);
     }
     panes::normalize(&mut args)?;
@@ -424,12 +425,17 @@ fn run() -> Result<Value> {
     let Some((op, rest)) = args.split_first() else {
         return Ok(commands::help());
     };
+    let wants_help = matches!(
+        rest.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    );
     match op.as_str() {
         "help" | "--help" | "-h" => match rest.first().map(String::as_str) {
             Some(
                 "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
                 | "split-window" | "new-window" | "join-pane" | "break-pane",
             ) => Ok(panes::help().into()),
+            Some("spawn") => Ok(commands::SPAWN_HELP.into()),
             Some("ui") => Ok(commands::UI_HELP.into()),
             Some("display") => Ok(DISPLAY_HELP.into()),
             Some("inspect") => Ok(INSPECT_HELP.into()),
@@ -437,32 +443,15 @@ fn run() -> Result<Value> {
             Some("project" | "projects") => Ok(projects::HELP.into()),
             _ => Ok(commands::help()),
         },
-        "project" | "projects"
-            if matches!(
-                rest.first().map(String::as_str),
-                Some("help" | "--help" | "-h")
-            ) =>
-        {
-            Ok(projects::HELP.into())
+        "project" | "projects" if wants_help => Ok(projects::HELP.into()),
+        "filter" | "filters" if wants_help => Ok(filters::HELP.into()),
+        "spawn" if wants_help => Ok(commands::SPAWN_HELP.into()),
+        "commands" => Ok(commands::list(rest, None)),
+        "ui" if rest.is_empty() || wants_help => Ok(commands::UI_HELP.into()),
+        "ui" if rest[0] == "commands" => {
+            let prefix = if via_agent { "agent ui" } else { "ui" };
+            Ok(commands::list(&rest[1..], Some(prefix)))
         }
-        "filter" | "filters"
-            if matches!(
-                rest.first().map(String::as_str),
-                Some("help" | "--help" | "-h")
-            ) =>
-        {
-            Ok(filters::HELP.into())
-        }
-        "commands" => Ok(commands::list(rest, false)),
-        "ui" if rest.is_empty()
-            || matches!(
-                rest.first().map(String::as_str),
-                Some("help" | "--help" | "-h")
-            ) =>
-        {
-            Ok(commands::UI_HELP.into())
-        }
-        "ui" if rest[0] == "commands" => Ok(commands::list(&rest[1..], true)),
         "init" => {
             init()?;
             Ok(json!({"home":home(),"bin":home().join("bin")}))
