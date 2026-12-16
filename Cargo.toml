@@ -11,7 +11,7 @@ plugins = ["dep:ply-plugin"]
 
 [dependencies]
 base64 = "0.22"
-curl = { version = "0.4.51", default-features = false }
+curl = "0.4.51"
 url = "2.5"
 jsonc-parser = { version = "0.34", features = ["serde"] }
 libc = "0.2"
