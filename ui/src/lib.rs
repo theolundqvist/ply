@@ -513,6 +513,7 @@ struct Preview {
     jev_status: bool,
     report_activity: bool,
     alerts: notifications::Alerts,
+    authorization: notifications::Authorization,
     polling: Option<live::Poll>,
     initial: bool,
     startup: Option<startup::Startup>,
@@ -557,6 +558,7 @@ impl Preview {
             jev_status: false,
             report_activity: false,
             alerts: Default::default(),
+            authorization: Default::default(),
             polling: None,
             initial: true,
             startup,
@@ -609,6 +611,12 @@ impl Preview {
         let weak = cx.weak_entity();
         let handle = window.window_handle();
         notifications::listen(handle, cx);
+        cx.observe_window_activation(window, |v, w, cx| {
+            if w.is_window_active() && v.panel.as_ref().is_some_and(|m| m.page == Page::Settings) {
+                v.authorization.check(false, cx);
+            }
+        })
+        .detach();
         cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle() != handle {
                 return;

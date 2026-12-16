@@ -51,8 +51,10 @@ tempfile = "3"
 [target.'cfg(target_os = "macos")'.dependencies]
 curl = { version = "0.4.51", default-features = false, features = ["force-system-lib-on-osx"] }
 objc2 = "0.6"
+block2 = "0.6"
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotificationSettings", "UNUserNotificationCenter"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSEvent", "NSPasteboard", "NSPasteboardItem"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL", "NSEnumerator"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL", "NSEnumerator", "NSBundle", "NSError"] }
 
 [dev-dependencies]
 sentry = { version = "=0.49.6", default-features = false, features = ["test"] }

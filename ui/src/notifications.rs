@@ -3,8 +3,51 @@
 use super::*;
 #[path = "../../shared/ping.rs"]
 mod message;
+mod permission;
 #[path = "../../shared/waiting.rs"]
 mod waiting;
+pub(super) use permission::Permission;
+
+#[derive(Default)]
+pub(super) struct Authorization {
+    pub status: Permission,
+    #[cfg(target_os = "macos")]
+    request: Option<Task<()>>,
+}
+impl Authorization {
+    pub fn test(&mut self, cx: &mut Context<Preview>) {
+        self.refresh(true, true, cx);
+    }
+    pub fn check(&mut self, prompt: bool, cx: &mut Context<Preview>) {
+        self.refresh(prompt, false, cx);
+    }
+    #[cfg(target_os = "macos")]
+    fn refresh(&mut self, prompt: bool, test: bool, cx: &mut Context<Preview>) {
+        if !prompt && self.status == Permission::Checking {
+            return;
+        }
+        self.status = Permission::Checking;
+        let rx = permission::check(prompt);
+        // Replacing this task cancels a stale check when the user asks to enable.
+        self.request = Some(cx.spawn(async move |view, cx| {
+            let status = rx.recv().await.unwrap_or(Permission::Unavailable);
+            let _ = view.update(cx, |v, cx| {
+                v.authorization.status = status;
+                if test && status == Permission::Allowed && enabled(&v.settings) {
+                    cx.show_system_notification(SystemNotification {
+                        tag: "ply-test".into(),
+                        title: "Ply".into(),
+                        body: "Test notification — Mac banners are working.".into(),
+                        actions: vec![],
+                    });
+                }
+                cx.notify();
+            });
+        }));
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn refresh(&mut self, _: bool, _: bool, _: &mut Context<Preview>) {}
+}
 
 // Keep the original preferences wire format (any nonzero delay now means immediate).
 pub(super) const IMMEDIATE: u8 = u8::MAX;
