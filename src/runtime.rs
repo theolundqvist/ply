@@ -464,7 +464,7 @@ extern "C" fn interrupt(_: libc::c_int) {
 
 pub fn shell(args: &[String]) -> Result<Value> {
     let [json] = args else {
-        return Err("plywake shell JSON|-".into());
+        return Err("ply shell JSON|-".into());
     };
     if matches!(json.as_str(), "help" | "-h" | "--help") {
         return Ok(bash::schema());
@@ -475,7 +475,7 @@ pub fn shell(args: &[String]) -> Result<Value> {
         serde_json::from_str(json)?
     };
     let db = db()?;
-    let agent = env::var("PLYWAKE_AGENT")?;
+    let agent = env::var("PLY_AGENT")?;
     let id = id();
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         unsafe {

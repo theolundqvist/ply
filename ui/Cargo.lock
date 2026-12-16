@@ -3674,7 +3674,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "plywake-plugin"
+name = "ply-plugin"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -3682,7 +3682,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "plywake-ui"
+name = "ply-ui"
 version = "0.1.0"
 dependencies = [
  "async-channel",
@@ -3695,7 +3695,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
- "plywake-plugin",
+ "ply-plugin",
  "serde",
  "serde_json",
  "shlex",

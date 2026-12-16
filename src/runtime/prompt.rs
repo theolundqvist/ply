@@ -123,7 +123,7 @@ pub(super) fn system(
             ".agents/skills",
             ".omp/skills",
             ".claude/skills",
-            ".plywake/skills",
+            ".ply/skills",
         ] {
             discover(&dir.join(root), &mut skills)?;
         }

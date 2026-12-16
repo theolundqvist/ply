@@ -1,4 +1,4 @@
-name: Plywake
+name: Ply
 options:
   deploymentTarget:
     iOS: '18.0'
@@ -17,16 +17,16 @@ settings:
     MARKETING_VERSION: 1.0
     CURRENT_PROJECT_VERSION: 1
 targets:
-  Plywake:
+  Ply:
     type: application
     platform: iOS
-    sources: [Plywake]
+    sources: [Ply]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.ludvig.plywake
+        PRODUCT_BUNDLE_IDENTIFIER: com.ludvig.ply
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your Plywake server over SSH.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your Ply server over SSH.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     dependencies:
       - package: swift-nio-ssh
@@ -35,19 +35,19 @@ targets:
         product: NIOCore
       - package: swift-nio
         product: NIOPosix
-  PlywakeTests:
+  PlyTests:
     type: bundle.unit-test
     platform: iOS
     sources: [Tests]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.ludvig.plywake.tests
+        PRODUCT_BUNDLE_IDENTIFIER: com.ludvig.ply.tests
     dependencies:
-      - target: Plywake
+      - target: Ply
 schemes:
-  Plywake:
+  Ply:
     build:
       targets:
-        Plywake: all
+        Ply: all
     test:
-      targets: [PlywakeTests]
+      targets: [PlyTests]

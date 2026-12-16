@@ -26,9 +26,9 @@ pub(super) fn entries(data: &Value, out: &mut Vec<Entry>, page: Page, id: &str, 
     }
     if page == AddAccount {
         for (name, cmd) in [
-            ("Antigravity", "plywake login agy"),
-            ("Claude", "plywake login claude"),
-            ("Codex", "plywake login codex"),
+            ("Antigravity", "ply login agy"),
+            ("Claude", "ply login claude"),
+            ("Codex", "ply login codex"),
         ] {
             out.push(Entry::new(
                 format!("Sign in to {name}"),

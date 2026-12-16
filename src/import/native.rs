@@ -219,7 +219,7 @@ pub(super) fn replacement(summary: &str, history: &Value, data: &mut Value) {
         if !has_summary {
             body.push_str(summary);
         }
-        data["plywakeReplacement"] = body.into();
+        data["plyReplacement"] = body.into();
     }
 }
 
@@ -375,7 +375,7 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
                         &format!("{key}:boundary"),
                         "reset_boundary",
                         "",
-                        &json!({"source":source,"plywakeAfter":after}),
+                        &json!({"source":source,"plyAfter":after}),
                         time,
                     )?;
                 }

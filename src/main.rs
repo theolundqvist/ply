@@ -6,7 +6,7 @@ mod costs;
 mod daemon;
 mod desktop;
 mod filters;
-use plywake::{Result, hub, id};
+use ply::{Result, hub, id};
 mod import;
 mod jobs;
 mod lifetime;
@@ -41,10 +41,10 @@ use std::{
 
 fn home() -> PathBuf {
     static HOME: LazyLock<PathBuf> = LazyLock::new(|| {
-        env::var_os("PLYWAKE_HOME")
+        env::var_os("PLY_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                PathBuf::from(env::var_os("HOME").expect("HOME missing")).join(".plywake")
+                PathBuf::from(env::var_os("HOME").expect("HOME missing")).join(".ply")
             })
     });
     HOME.clone()
@@ -73,7 +73,7 @@ fn init_home() -> Result<()> {
         .create(&bin)?;
     let exe = env::current_exe()?;
     for name in [
-        "ply", "plywake", "agent", "ui", "context", "job", "display", "inspect", "mcp",
+        "ply", "agent", "ui", "context", "job", "display", "inspect", "mcp",
     ] {
         let link = bin.join(name);
         if fs::read_link(&link).ok().as_ref() != Some(&exe) {
@@ -228,7 +228,7 @@ fn connect_bridge() -> io::Result<UnixStream> {
         )
     };
     match UnixStream::connect(&path) {
-        Err(e) if unavailable(&e) && env::var_os("PLYWAKE_HOME").is_none() => {}
+        Err(e) if unavailable(&e) && env::var_os("PLY_HOME").is_none() => {}
         result => return result,
     }
 
@@ -244,12 +244,12 @@ fn connect_bridge() -> io::Result<UnixStream> {
         }
     }
     let status = ctl
-        .args(["--no-block", "--job-mode=fail", "start", "plywake.service"])
+        .args(["--no-block", "--job-mode=fail", "start", "ply.service"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .status()?;
     if !status.success() {
-        return Err(io::Error::other("Could not start plywake.service"));
+        return Err(io::Error::other("Could not start ply.service"));
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -287,10 +287,10 @@ fn snapshot(path: &std::path::Path, mime: &str) -> Result<Value> {
     Ok(json!({"path":dest,"source":path,"mime":mime}))
 }
 fn publish_media(item: &Value) -> Result<()> {
-    if let Some(out) = env::var_os("PLYWAKE_DISPLAY_FILE") {
+    if let Some(out) = env::var_os("PLY_DISPLAY_FILE") {
         let mut file = fs::OpenOptions::new().append(true).create(true).open(out)?;
         file.write_all(format!("{item}\n").as_bytes())?;
-    } else if let Ok(agent) = env::var("PLYWAKE_AGENT") {
+    } else if let Ok(agent) = env::var("PLY_AGENT") {
         emit(&db()?, &agent, "media", "", Some(item))?;
     }
     Ok(())
@@ -318,7 +318,7 @@ fn inspect_images(args: &[String]) -> Result<Value> {
     if args.is_empty() {
         return Err(INSPECT_HELP.into());
     }
-    let out = env::var_os("PLYWAKE_INSPECT_FILE").ok_or(
+    let out = env::var_os("PLY_INSPECT_FILE").ok_or(
         "inspect requires a Ply Bash tool call. In Antigravity, use the native image reader.",
     )?;
     let paths = args
@@ -474,7 +474,7 @@ fn run() -> Result<Value> {
             // Before the first worker starts, give every descendant the same CLI and absolute state directory.
             unsafe {
                 env::set_var("PATH", path);
-                env::set_var("PLYWAKE_HOME", fs::canonicalize(home())?);
+                env::set_var("PLY_HOME", fs::canonicalize(home())?);
             }
             daemon::serve()?;
             Ok(Value::Null)
@@ -552,7 +552,7 @@ fn run() -> Result<Value> {
             Ok(answer)
         }
         _ => {
-            let mut q = json!({"op":op,"args":rest,"caller":env::var("PLYWAKE_AGENT").ok(),"cwd":env::current_dir()?});
+            let mut q = json!({"op":op,"args":rest,"caller":env::var("PLY_AGENT").ok(),"cwd":env::current_dir()?});
             if matches!(
                 op.as_str(),
                 "spawn"

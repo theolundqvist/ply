@@ -165,13 +165,13 @@ extension SSHBridge {
         let reply = try await request(data)
         let envelope = try JSONDecoder().decode(Envelope<T>.self, from: reply)
         if let error = envelope.error { throw Problem(error) }
-        guard let value = envelope.ok else { throw Problem("Invalid response from Plywake.") }
+        guard let value = envelope.ok else { throw Problem("Invalid response from Ply.") }
         return value
     }
 
     func hello() async throws -> Hello {
         let info: Hello = try await call(["op": "hello"])
-        guard info.protocol == 1 else { throw Problem("Unsupported Plywake protocol.") }
+        guard info.protocol == 1 else { throw Problem("Unsupported Ply protocol.") }
         return info
     }
 

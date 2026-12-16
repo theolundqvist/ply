@@ -11,12 +11,12 @@ fn installed_app() -> io::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(
         std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
     )
-    .join("Applications/Plywake.app"))
+    .join("Applications/Ply.app"))
 }
 
 fn installed_exe() -> io::Result<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
-    return Ok(installed_app()?.join("Contents/MacOS/Plywake"));
+    return Ok(installed_app()?.join("Contents/MacOS/Ply"));
     #[cfg(not(target_os = "macos"))]
     {
         // After an atomic install Linux appends " (deleted)" to the running executable path.
@@ -38,7 +38,7 @@ fn relaunch(cx: &mut App) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let app = installed_app()?;
-        fs::metadata(app.join("Contents/MacOS/Plywake"))?;
+        fs::metadata(app.join("Contents/MacOS/Ply"))?;
         cx.set_restart_path(app);
         cx.set_restart_arguments(vec!["--relaunch".into()]);
         cx.restart();
@@ -798,7 +798,7 @@ impl Preview {
                 fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(std::path::PathBuf::from(h).join("Library/Logs/Plywake-update.log"))
+                    .open(std::path::PathBuf::from(h).join("Library/Logs/Ply-update.log"))
                     .ok()
             });
             let mut cmd = std::process::Command::new(script);
@@ -815,7 +815,7 @@ impl Preview {
                         "Ply is up to date"
                     }
                 }
-                _ => "Update failed · check Plywake-update.log",
+                _ => "Update failed · check Ply-update.log",
             })
         });
         cx.spawn(async move |view, cx| {

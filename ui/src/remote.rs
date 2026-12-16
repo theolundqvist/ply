@@ -29,13 +29,13 @@ pub fn host() -> io::Result<Option<String>> {
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
     let path =
         std::path::PathBuf::from(home)
-            .join(".config/plywake")
+            .join(".config/ply")
             .join(if cfg!(target_os = "macos") {
                 "mac-host"
             } else {
                 "host"
             });
-    let value = match std::env::var("PLYWAKE_HOST") {
+    let value = match std::env::var("PLY_HOST") {
         Ok(host) => host,
         Err(_) => match std::fs::read_to_string(path) {
             Ok(host) => host,
@@ -74,8 +74,8 @@ fn host_command(program: &str) -> io::Result<Command> {
             "-oServerAliveInterval=5",
             "-oServerAliveCountMax=2",
             &host,
-            if program == "plywake" {
-                "~/.local/bin/plywake"
+            if program == "ply" {
+                "~/.local/bin/ply"
             } else {
                 program
             },
@@ -150,7 +150,7 @@ impl crate::Preview {
 
 impl Bridge {
     pub(super) fn connect() -> io::Result<Self> {
-        let mut child = host_command("plywake")?
+        let mut child = host_command("ply")?
             .arg("bridge")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

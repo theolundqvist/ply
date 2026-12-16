@@ -1,13 +1,13 @@
 [package]
-name = "plywake"
-default-run = "plywake"
+name = "ply"
+default-run = "ply"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 [features]
 default = ["plugins"]
-plugins = ["dep:plywake-plugin"]
+plugins = ["dep:ply-plugin"]
 
 [dependencies]
 base64 = "0.22"
@@ -15,7 +15,7 @@ curl = { version = "0.4.51", default-features = false }
 url = "2.5"
 jsonc-parser = { version = "0.34", features = ["serde"] }
 libc = "0.2"
-plywake-plugin = { path = "plugin-sdk", optional = true }
+ply-plugin = { path = "plugin-sdk", optional = true }
 rusqlite = { version = "0.37", default-features = false, features = ["modern_sqlite", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

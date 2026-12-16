@@ -140,9 +140,9 @@ impl Preferences {
     pub(super) fn path() -> PathBuf {
         PathBuf::from(std::env::var_os("HOME").expect("HOME"))
             .join(if cfg!(target_os = "macos") {
-                "Library/Application Support/Plywake"
+                "Library/Application Support/Ply"
             } else {
-                ".config/plywake"
+                ".config/ply"
             })
             .join("settings.json")
     }

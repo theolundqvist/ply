@@ -35,7 +35,7 @@ enum Identity {
     // One device-local key. The server only needs the public half; no laptop keys are copied.
     static func load() throws -> NIOSSHPrivateKey {
         let query: [CFString: Any] = [kSecClass: kSecClassGenericPassword,
-                                     kSecAttrService: "Plywake SSH", kSecAttrAccount: "device"]
+                                     kSecAttrService: "Ply SSH", kSecAttrAccount: "device"]
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query.merging([kSecReturnData: true]) { $1 } as CFDictionary, &result)
         if status == errSecSuccess, let bytes = result as? Data {
@@ -52,7 +52,7 @@ enum Identity {
 
     static func publicLine() throws -> String {
         let key = String(openSSHPublicKey: try load().publicKey)
-        return "restrict,command=\"plywake bridge\" \(key) plywake-ios"
+        return "restrict,command=\"ply bridge\" \(key) ply-ios"
     }
 }
 
@@ -95,7 +95,7 @@ private final class CloseOnError: ChannelInboundHandler {
     func errorCaught(context: ChannelHandlerContext, error: Error) { context.close(promise: nil) }
 }
 
-// `plywake bridge` is one JSON line in, one JSON line out. Never decode partial UTF-8
+// `ply bridge` is one JSON line in, one JSON line out. Never decode partial UTF-8
 // or let a late response from a timed-out operation satisfy a later request.
 private final class Replies: ChannelInboundHandler {
     typealias InboundIn = SSHChannelData
@@ -127,7 +127,7 @@ private final class Replies: ChannelInboundHandler {
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
-        pending?.fail(Problem("SSH disconnected. Check that plywake bridge is installed."))
+        pending?.fail(Problem("SSH disconnected. Check that ply bridge is installed."))
         pending = nil
     }
 }
@@ -169,7 +169,7 @@ private final class Connection {
             }.wait()
             session = channel
             try channel.triggerUserOutboundEvent(
-                SSHChannelRequestEvent.ExecRequest(command: "plywake bridge", wantReply: false)
+                SSHChannelRequestEvent.ExecRequest(command: "ply bridge", wantReply: false)
             ).wait()
         } catch {
             socket.close(promise: nil)
@@ -194,7 +194,7 @@ private final class Connection {
 // queue (never the main thread or NIO loop), including connection establishment.
 final class SSHBridge: @unchecked Sendable {
     let server: Server
-    private let queue = DispatchQueue(label: "Plywake.bridge")
+    private let queue = DispatchQueue(label: "Ply.bridge")
     private var connection: Connection?
 
     init(server: Server) { self.server = server }

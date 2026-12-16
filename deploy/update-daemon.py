@@ -15,7 +15,7 @@ import traceback
 
 
 home = Path.home()
-cache = home / '.cache/plywake/daemon'
+cache = home / '.cache/ply/daemon'
 service = ['systemctl'] + (['--user'] if os.getuid() else [])
 repo = 'https://github.com/theolundqvist/plywake.git'
 
@@ -25,19 +25,19 @@ def run(*args, timeout=30):
 
 
 def property_of_service(name):
-    return run(*service, 'show', 'plywake.service', '-p', name, '--value')
+    return run(*service, 'show', 'ply.service', '-p', name, '--value')
 
 
 def service_binary(pid):
     # Atomic replacement leaves the old process running with a " (deleted)" exe link.
     link = os.readlink(f'/proc/{pid}/exe')
     binary = Path(link.removesuffix(' (deleted)'))
-    if binary not in (home / '.local/bin/plywake', Path('/usr/local/bin/plywake')):
+    if binary not in (home / '.local/bin/ply', Path('/usr/local/bin/ply')):
         raise SystemExit('Unsupported daemon install path: ' + str(binary))
     if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
         raise SystemExit('Missing or invalid daemon binary: ' + str(binary))
     if link != str(binary) and f'path={binary} ;' not in property_of_service('ExecStart'):
-        raise SystemExit('Daemon install path does not match plywake.service')
+        raise SystemExit('Daemon install path does not match ply.service')
     return binary
 
 
@@ -111,10 +111,10 @@ def mark_upgrade(db):
 def install(binary, built, pid, original):
     admin = []
     if not os.access(binary.parent, os.W_OK):
-        if binary != Path('/usr/local/bin/plywake'):
-            raise SystemExit('Plywake install directory is not writable')
+        if binary != Path('/usr/local/bin/ply'):
+            raise SystemExit('Ply install directory is not writable')
         admin = ['sudo', '-n']
-    stage = Path(run(*admin, 'mktemp', '-d', binary.parent / '.plywake.XXXXXXXX'))
+    stage = Path(run(*admin, 'mktemp', '-d', binary.parent / '.ply.XXXXXXXX'))
     try:
         run(*admin, 'install', '-m755', built, stage / 'new')
         with (state / 'import.lock').open('a') as lock, sqlite3.connect(state / 'sessions.db') as db:
@@ -138,7 +138,7 @@ def install(binary, built, pid, original):
                 run(*admin, 'mv', '-T', stage / 'previous', binary)
                 raise
             try:
-                run(*service, 'restart', 'plywake.service', timeout=120)
+                run(*service, 'restart', 'ply.service', timeout=120)
                 current = int(property_of_service('MainPID'))
                 wait_for_daemon(current)
                 if not os.path.samefile(f'/proc/{current}/exe', binary):
@@ -149,7 +149,7 @@ def install(binary, built, pid, original):
                 # Preserve the old marker if startup failed before recovery.
                 # If recovery already ran, mark the rollback as a fresh restart.
                 mark_upgrade(db)
-                run(*service, 'restart', 'plywake.service', timeout=120)
+                run(*service, 'restart', 'ply.service', timeout=120)
                 restored = int(property_of_service('MainPID'))
                 wait_for_daemon(restored)
                 if not os.path.samefile(f'/proc/{restored}/exe', binary):
@@ -163,18 +163,18 @@ def install(binary, built, pid, original):
 def update():
     pid = int(property_of_service('MainPID'))
     if property_of_service('KillMode') != 'process':
-        raise SystemExit('Requires plywake.service with KillMode=process')
-    if pid < 1 and state == home / '.plywake':
+        raise SystemExit('Requires ply.service with KillMode=process')
+    if pid < 1 and state == home / '.ply':
         print('Starting daemon…')
-        run(*service, '--job-mode=fail', 'start', 'plywake.service')
+        run(*service, '--job-mode=fail', 'start', 'ply.service')
         pid = int(property_of_service('MainPID'))
         wait_for_daemon(pid)
     if pid < 1:
-        raise SystemExit('Requires a running plywake.service for a custom home')
+        raise SystemExit('Requires a running ply.service for a custom home')
     binary = service_binary(pid)
     original = binary.stat()
     if not connected(pid):
-        raise SystemExit('Plywake service does not match the connected daemon')
+        raise SystemExit('Ply service does not match the connected daemon')
     os.environ.update(GIT_TERMINAL_PROMPT='0', PATH=str(home / '.cargo/bin') + ':' + os.environ['PATH'])
     print('Fetching daemon from main…')
     with tempfile.TemporaryDirectory(dir=cache) as source:
@@ -188,7 +188,7 @@ def update():
         print('Building daemon · ' + rev[:7])
         run('nice', '-n', '12', 'cargo', 'build', '--locked', '--release', '-j', '3',
             '--manifest-path', Path(source) / 'Cargo.toml', '--target-dir', cache / 'target', timeout=1200)
-        built = cache / 'target/release/plywake'
+        built = cache / 'target/release/ply'
         if (os.path.samefile(f'/proc/{pid}/exe', binary)
                 and hashlib.sha256(built.read_bytes()).digest() == hashlib.sha256(binary.read_bytes()).digest()):
             receipt.write_text(rev + ':' + hashlib.sha256(binary.read_bytes()).hexdigest())
@@ -201,7 +201,7 @@ def update():
 
 if __name__ == '__main__':
     os.umask(0o077)
-    state = Path(os.environ.get('PLYWAKE_HOME', home / '.plywake'))
+    state = Path(os.environ.get('PLY_HOME', home / '.ply'))
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / 'lock').open('a') as guard:
         try:
@@ -218,5 +218,5 @@ if __name__ == '__main__':
                 raise SystemExit(2)
             except Exception:
                 traceback.print_exc()
-                print('Daemon update failed · see ~/.cache/plywake/daemon/update.log on host')
+                print('Daemon update failed · see ~/.cache/ply/daemon/update.log on host')
                 raise SystemExit(2)

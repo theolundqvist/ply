@@ -625,7 +625,7 @@ pub(super) fn journal(
                     };
                     let first = keep(&tree, parent.as_deref(), target, remote.is_array());
                     if remote.is_array() || first != target {
-                        data["plywakeKeep"] = first.into();
+                        data["plyKeep"] = first.into();
                     }
                 }
                 recorded = matches!(typ, "custom_message" | "branch_summary");
@@ -646,7 +646,7 @@ pub(super) fn journal(
     // but only replay the final leaf's ancestry, stopping at the last /clear.
     if branched {
         let mut cursor = prev;
-        let mut mark=db.prepare_cached("UPDATE events SET data=json_set(data,'$.plywakeInactive',json(?)) WHERE key=? AND coalesce(json_extract(data,'$.plywakeInactive'),0)<>?")?;
+        let mut mark=db.prepare_cached("UPDATE events SET data=json_set(data,'$.plyInactive',json(?)) WHERE key=? AND coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0)<>?")?;
         for node in tree.into_iter().rev() {
             let inactive = cursor.as_ref() != Some(&node.id);
             if !inactive {

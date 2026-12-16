@@ -46,7 +46,7 @@ impl Auth {
             .filter(|p| p.is_absolute())
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
             .ok_or("HOME missing")?
-            .join("plywake/mcp/auth");
+            .join("ply/mcp/auth");
         let path = if trusted {
             root.join(format!("{service}.json"))
         } else {

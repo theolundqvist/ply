@@ -98,7 +98,7 @@ fn messages(req: &Value) -> Result<&[Value]> {
 fn previous_request(message: &Value) -> Option<Value> {
     message
         .get("previous_request")
-        .map(|usage| json!({"type":"text","text":format!("[Plywake previous request: {usage}]")}))
+        .map(|usage| json!({"type":"text","text":format!("[Ply previous request: {usage}]")}))
 }
 
 fn count(v: &Value) -> u64 {
@@ -125,7 +125,7 @@ fn media(item: &Value, acp: bool, cancel: &AtomicBool) -> Result<Value> {
         encode_file(field(item, "path")?, cancel)?
     };
     if kind == "resource" {
-        let uri = format!("plywake://attachments/{}", crate::id());
+        let uri = format!("ply://attachments/{}", crate::id());
         let mut block = json!({"type":"resource", "resource":{"uri":uri,"mimeType":mime}});
         block["resource"]["blob"] = Value::String(data);
         Ok(block)

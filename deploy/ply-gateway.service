@@ -1,5 +1,5 @@
 [Unit]
-Description=Plywake OMP provider gateway
+Description=Ply OMP provider gateway
 Wants=network-online.target
 After=network-online.target
 

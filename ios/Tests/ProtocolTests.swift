@@ -1,5 +1,5 @@
 import XCTest
-@testable import Plywake
+@testable import Ply
 
 final class ProtocolTests: XCTestCase {
     func testWindowAndLiveTail() throws {

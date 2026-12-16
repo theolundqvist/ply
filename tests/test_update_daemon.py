@@ -18,7 +18,7 @@ class UpdateTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         updater.state = root = Path(tmp.name)
-        self.binary = root / 'plywake'
+        self.binary = root / 'ply'
         self.binary.write_text('old')
         self.built = root / 'new'
         self.built.write_text('new')
@@ -68,7 +68,7 @@ class UpdateTest(unittest.TestCase):
             if args[0] != 'fake-service':
                 self.assertIn(args[0], ('mktemp', 'install', 'ln', 'mv', 'rm', 'rmdir'))
                 return run(*args, **kwargs)
-            self.assertEqual(args[1:], ('restart', 'plywake.service'))
+            self.assertEqual(args[1:], ('restart', 'ply.service'))
             marker, = self.db.execute("SELECT value FROM settings WHERE key='update_after'").fetchone()
             restarts.append((self.binary.read_text(), marker))
             if len(restarts) == 1:

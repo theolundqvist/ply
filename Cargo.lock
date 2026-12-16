@@ -361,14 +361,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "plywake"
+name = "ply"
 version = "0.1.0"
 dependencies = [
  "base64",
  "curl",
  "jsonc-parser",
  "libc",
- "plywake-plugin",
+ "ply-plugin",
  "rusqlite",
  "serde",
  "serde_json",
@@ -378,7 +378,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "plywake-plugin"
+name = "ply-plugin"
 version = "0.1.0"
 dependencies = [
  "serde",

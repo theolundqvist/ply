@@ -43,7 +43,7 @@ pub fn run(args: &[String]) -> Result<Value> {
         && flag == "--agent"
     {
         let [id] = rest else {
-            return Err("usage: plywake import paseo --agent ID".into());
+            return Err("usage: ply import paseo --agent ID".into());
         };
         return paseo::import_agent(id);
     }

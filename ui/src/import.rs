@@ -500,7 +500,7 @@ impl Preview {
             let message = item
                 .message
                 .as_deref()
-                .unwrap_or("Moved to Plywake, continue.");
+                .unwrap_or("Moved to Ply, continue.");
             let q = json!({"op":"send","key":item.key,"args":[p.agent,"--",message]});
             match remote::send(&self.tx, CONTINUE, q, &[]) {
                 Ok(()) => {

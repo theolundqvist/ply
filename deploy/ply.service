@@ -1,13 +1,13 @@
 [Unit]
-Description=Plywake session server
-Wants=plywake-gateway.service
-After=plywake-gateway.service
+Description=Ply session server
+Wants=ply-gateway.service
+After=ply-gateway.service
 
 [Service]
 WorkingDirectory=%h
 Environment=PATH=%h/.local/bin:%h/.cargo/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
-Environment=PLYWAKE_GATEWAY_URL=http://127.0.0.1:46387
-ExecStart=%h/.local/bin/plywake serve
+Environment=PLY_GATEWAY_URL=http://127.0.0.1:46387
+ExecStart=%h/.local/bin/ply serve
 Restart=always
 RestartSec=5s
 # Detached terminal supervisors reattach after a daemon restart.

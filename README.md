@@ -81,7 +81,7 @@ Build and install the [example](examples/sessions-plugin.rs) on the host from th
 
 ```bash
 cargo build --locked --release --example sessions-plugin
-dir="${PLYWAKE_HOME:-$HOME/.plywake}/plugins"
+dir="${PLY_HOME:-$HOME/.ply}/plugins"
 install -d -m700 "$dir"
 install -m700 target/release/examples/sessions-plugin "$dir/.sessions.new"
 mv "$dir/.sessions.new" "$dir/sessions"
@@ -149,7 +149,7 @@ agent filter clear
 agent filter delete urgent
 ```
 
-`save` replaces a query with the same name. `use` activates a saved filter; `apply` runs a one-off query. `plywake filter` works too.
+`save` replaces a query with the same name. `use` activates a saved filter; `apply` runs a one-off query. `ply filter` works too.
 
 ## Session state
 
@@ -185,17 +185,17 @@ For a chord like `ctrl+b b`, press **Ctrl+B**, release it, then press **B**. Bin
 
 Projects are optional desktop shortcuts for host directories. **Projects → Create project** starts with the focused pane’s directory. Choose a name and paste a logo, type a symbol or press Enter for the initial. Custom directories and imported worktrees never create projects.
 
-With the desktop connected, `plywake project` (also `agent project`) manages those same shortcuts and returns JSON. Use a unique name or an absolute host path. Creating a shortcut doesn't switch tabs.
+With the desktop connected, `ply project` (also `agent project`) manages those same shortcuts and returns JSON. Use a unique name or an absolute host path. Creating a shortcut doesn't switch tabs.
 
 ```sh
-plywake project create . "My app"
-plywake project list
-plywake project icon "My app" 🚀
-plywake project select "My app"
-plywake project current
-plywake project rename "My app" App
-plywake project clear
-plywake project forget App
+ply project create . "My app"
+ply project list
+ply project icon "My app" 🚀
+ply project select "My app"
+ply project current
+ply project rename "My app" App
+ply project clear
+ply project forget App
 ```
 
 `select`, `current` and `clear` use the calling agent’s tab or, from a terminal outside an agent, the focused tab. Pass `--agent ID` to target another open tab. Clearing keeps the tab’s directory. Forgetting removes only the shortcut, never files or sessions.
@@ -232,13 +232,13 @@ Ply archives the original Paseo agents after saving their history. Only main age
 
 Use `/effort` or click the model label while a chat is running to change reasoning effort. The next model request uses the new setting without interrupting the current request. For Antigravity, that means the next turn.
 
-On the host, `plywake import paseo --agent ID` copies one unarchived session by its full Paseo ID, including closed child agents. It waits for any current import and prints the destination `id` and whether it was newly `imported`. It does not stop or start either agent, send a handoff, or import other sessions. Parent links resolve when both sessions are present. Repeating the command returns the same ID without refreshing an existing conversation.
+On the host, `ply import paseo --agent ID` copies one unarchived session by its full Paseo ID, including closed child agents. It waits for any current import and prints the destination `id` and whether it was newly `imported`. It does not stop or start either agent, send a handoff, or import other sessions. Parent links resolve when both sessions are present. Repeating the command returns the same ID without refreshing an existing conversation.
 
 `/usage` shows how much you have left across accounts and when each limit resets.
 
 **Auxiliary costs** in `/usage` separates Jev API spend from subscriptions. `ply costs` reports the last 24 hours, seven days and all recorded calls by purpose and model. Status checks and Auto effort use Jev ($0.042 per million reported input tokens, free output). Cache hits and local checks make no request. Missing usage, including timeouts, is flagged as unpriced rather than assumed free. Titles are generated within the main turn, with no separate inference. Compaction is shown at API-equivalent prices; successful summaries already count toward session costs.
 
-Tracking starts with the updated host. `~/.plywake/costs.db` stores timestamps, purpose, model, token counts, estimated USD and failure flags, never prompts or replies.
+Tracking starts with the updated host. `~/.ply/costs.db` stores timestamps, purpose, model, token counts, estimated USD and failure flags, never prompts or replies.
 
 ![Claude, Codex and Antigravity usage history](docs/images/usage.png)
 
@@ -248,22 +248,22 @@ The session host runs Linux. Install current stable Rust, Git, Bash, curl, pkg-c
 
 ```sh
 sudo apt install build-essential git curl pkg-config sqlite3 libsqlite3-dev libcurl4-openssl-dev
-git clone https://github.com/theolundqvist/plywake.git
-cd plywake
+git clone https://github.com/theolundqvist/plywake.git ply
+cd ply
 ./deploy/install-linux.sh
 ```
 
-Use **⌘K → Add account** or `ply login claude`, `ply login codex`, `ply login agy` on the host. Claude and Codex use the [OMP auth gateway](deploy/plywake-gateway.service) (`omp`); Antigravity uses the official `agy` CLI. Install the CLI for the providers you want. New Neon sessions pick an account with at least 20% quota left when possible, then stick to it until exhausted.
+Use **⌘K → Add account** or `ply login claude`, `ply login codex`, `ply login agy` on the host. Claude and Codex use the [OMP auth gateway](deploy/ply-gateway.service) (`omp`); Antigravity uses the official `agy` CLI. Install the CLI for the providers you want. New Neon sessions pick an account with at least 20% quota left when possible, then stick to it until exhausted.
 
-`ply mcp` lists services. `ply mcp SERVICE TOOL --help` shows arguments. Ply includes its own Rust hub for stdio and Streamable HTTP. Add servers under `mcpServers` in `~/.config/plywake/mcp.json`. `ply-mcp` exposes the same hub to other MCP clients over stdio. Individual tools can have their own dependencies. Agents and configured commands run as your host user without a sandbox.
+`ply mcp` lists services. `ply mcp SERVICE TOOL --help` shows arguments. Ply includes its own Rust hub for stdio and Streamable HTTP. Add servers under `mcpServers` in `~/.config/ply/mcp.json`. `ply-mcp` exposes the same hub to other MCP clients over stdio. Individual tools can have their own dependencies. Agents and configured commands run as your host user without a sandbox.
 
 `${env:NAME}` in an MCP header, argument or environment entry uses the host environment or the systemd credential `mcp-NAME`. Keep private values out of the registry.
 
-With the default `~/.plywake` home, reconnecting from the desktop asks systemd to start `plywake.service` if its socket is missing or refuses connections. It uses the user service (system service for root), never restarts a running daemon, and leaves custom `PLYWAKE_HOME` instances alone. Close the desktop before stopping the service for maintenance.
+With the default `~/.ply` home, reconnecting from the desktop asks systemd to start `ply.service` if its socket is missing or refuses connections. It uses the user service (system service for root), never restarts a running daemon, and leaves custom `PLY_HOME` instances alone. Close the desktop before stopping the service for maintenance.
 
 If an import holds SQLite’s write lock, running turns wait to save their results without rerunning tools. A staged session that takes over two minutes to publish rolls back so other writers can proceed. Retry the import when the host is less busy.
 
-For a local Linux desktop, run `cargo run --locked --manifest-path ui/Cargo.toml` in another shell with `plywake` on `PATH`.
+For a local Linux desktop, run `cargo run --locked --manifest-path ui/Cargo.toml` in another shell with `ply` on `PATH`.
 
 On macOS, install the Xcode command line tools and rustup. In a clone of this repo, replace `my-linux-host` with your own SSH alias or `user@host`. The installer checks passwordless SSH before saving the host.
 
@@ -272,10 +272,10 @@ rustup toolchain install 1.100.1 --profile minimal
 ./deploy/install-updates.sh --host my-linux-host
 ```
 
-This installs Ply at `~/Applications/Plywake.app` and builds updates from `main`. Choose **Restart Ply** from ⌘K to switch to the latest build.
+This installs Ply at `~/Applications/Ply.app` and builds updates from `main`. Choose **Restart Ply** from ⌘K to switch to the latest build.
 
 **⌘K → Update daemon** builds `main` on the host while you work. If the binary is unchanged, it skips the restart. Otherwise it waits for imports to finish, queues new turns and gives active turns up to 90 seconds to finish or pause between tool batches. If the updater disconnects while waiting, the pause expires after 10 seconds. The first update from an older daemon can only wait for a quiet moment.
 
-The desktop reconnects automatically. Sessions interrupted by the update continue from saved history, including after a rollback. Stopped sessions stay stopped. A command still running at the deadline can be interrupted after making changes, so agents are asked to check what finished before repeating work. Use `job run` for long commands that must survive a restart. If the health check fails, the updater restores and checks the previous binary. Build logs are in `~/.cache/plywake/daemon/update.log` on the host.
+The desktop reconnects automatically. Sessions interrupted by the update continue from saved history, including after a rollback. Stopped sessions stay stopped. A command still running at the deadline can be interrupted after making changes, so agents are asked to check what finished before repeating work. Use `job run` for long commands that must survive a restart. If the health check fails, the updater restores and checks the previous binary. Build logs are in `~/.cache/ply/daemon/update.log` on the host.
 
-The [daemon updater](deploy/update-daemon.py) needs Python 3, Git, Cargo, and a systemd service with `KillMode=process`. **Update daemon** can start a stopped service for the default home. It supports a user service or the system service when connected as root. The binary must be `~/.local/bin/plywake` or `/usr/local/bin/plywake` (non-interactive sudo required if the latter directory is not writable).
+The [daemon updater](deploy/update-daemon.py) needs Python 3, Git, Cargo, and a systemd service with `KillMode=process`. **Update daemon** can start a stopped service for the default home. It supports a user service or the system service when connected as root. The binary must be `~/.local/bin/ply` or `/usr/local/bin/ply` (non-interactive sudo required if the latter directory is not writable).

@@ -23,8 +23,8 @@ impl Source {
             configs: Vec::new(),
         };
         for (name, root, file) in [
-            ("Ply", &xdg, "plywake/servers.json"),
-            ("Ply", &xdg, "plywake/mcp.json"),
+            ("Ply", &xdg, "ply/servers.json"),
+            ("Ply", &xdg, "ply/mcp.json"),
             ("OMP", &xdg, "omp/agent/mcp.json"),
             ("OMP", &home, ".omp/agent/mcp.json"),
             ("Pi", &home, ".pi/agent/mcp.json"),
@@ -75,7 +75,7 @@ impl Source {
     pub fn catalog(&self) -> Result<Catalog> {
         let mut catalog = Catalog::default();
         for (source, path, _) in &self.configs {
-            if path.ends_with("plywake/servers.json") {
+            if path.ends_with("ply/servers.json") {
                 let servers: Value = serde_json::from_slice(&fs::read(path)?)
                     .map_err(|_| "Invalid Ply MCP registry")?;
                 catalog.add(source, &json!({"mcpServers": servers}), "mcpServers", false);

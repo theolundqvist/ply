@@ -152,7 +152,7 @@ fn counts(u: &Value) -> [Option<u64>; 4] {
     let mut output = u["output"].as_u64();
     let mut cached = u.get("cached").unwrap_or(&u["cacheRead"]).as_u64();
     let written = u.get("cache_write").unwrap_or(&u["cacheWrite"]).as_u64();
-    // OMP and Claude report fresh input; normalized Plywake and Codex input includes both caches.
+    // OMP and Claude report fresh input; normalized Ply and Codex input includes both caches.
     if u.get("cacheRead").is_some() || u.get("cacheWrite").is_some() {
         let extra = &u["orchestration"];
         cached =

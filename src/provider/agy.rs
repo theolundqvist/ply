@@ -210,12 +210,12 @@ fn command(profile: &str, req: &Value) -> Result<Command> {
     crate::process_group::attach(&mut cmd, field(req, "agent")?);
     cmd.args(["acp", "--stdio", "--dangerously-skip-permissions"])
         .current_dir(field(req, "cwd")?)
-        .env("PLYWAKE_AGENT", field(req, "agent")?)
-        .env("PLYWAKE_HOME", home)
+        .env("PLY_AGENT", field(req, "agent")?)
+        .env("PLY_HOME", home)
         .env("PATH", bin)
-        .env_remove("PLYWAKE_DISPLAY_FILE");
+        .env_remove("PLY_DISPLAY_FILE");
     if let Some(path) = req["display_file"].as_str() {
-        cmd.env("PLYWAKE_DISPLAY_FILE", path);
+        cmd.env("PLY_DISPLAY_FILE", path);
     }
     Ok(cmd)
 }
@@ -450,7 +450,7 @@ fn run(
         steered: false,
         attempt,
     };
-    let init = client.call("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"plywake","version":env!("CARGO_PKG_VERSION")}}), |_| Ok(()))?;
+    let init = client.call("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"ply","version":env!("CARGO_PKG_VERSION")}}), |_| Ok(()))?;
     client.attempt.unavailable = false;
     let caps = &init["agentCapabilities"];
     if init["protocolVersion"] != 1

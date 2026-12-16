@@ -1,7 +1,7 @@
 //! The host owns the plugin and its behavior. Only data crosses the bridge;
 //! no executable, filesystem access or arbitrary desktop commands live here.
 use super::*;
-use plywake_plugin::{Kind, Node, View};
+use ply_plugin::{Kind, Node, View};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -70,8 +70,8 @@ impl Pane {
 impl Plugin {
     pub(super) fn restore(raw: &str) -> Option<Self> {
         let source: Source = serde_json::from_str(raw).ok()?;
-        plywake_plugin::validate_name(&source.name).ok()?;
-        plywake_plugin::validate_input(&source.state, None).ok()?;
+        ply_plugin::validate_name(&source.name).ok()?;
+        ply_plugin::validate_input(&source.state, None).ok()?;
         Some(Self::new(source))
     }
 
@@ -454,7 +454,7 @@ fn pool() -> async_channel::Sender<PluginCall> {
 mod tests {
     use super::{Plugin, Source, Theme, color, decode, entries, json};
     use gpui::{ListOffset, px};
-    use plywake_plugin::{View, column, row, text};
+    use ply_plugin::{View, column, row, text};
 
     fn demo() -> Plugin {
         Plugin::new(Source {

@@ -441,7 +441,7 @@ impl Preview {
 
 impl Preview {
     // Pass an argument vector, never a shell string. The job supervisor sets the
-    // same PLYWAKE_AGENT and cwd as a command run by the originating agent.
+    // same PLY_AGENT and cwd as a command run by the originating agent.
     pub(super) fn host_command(
         &mut self,
         command: &'static registry::HostCommand,

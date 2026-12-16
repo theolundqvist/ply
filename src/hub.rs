@@ -71,7 +71,7 @@ fn expand(value: &str) -> Result<String> {
 }
 
 fn initialize() -> Value {
-    json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"plywake","version":env!("CARGO_PKG_VERSION")}})
+    json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ply","version":env!("CARGO_PKG_VERSION")}})
 }
 
 fn protocol(info: &Value) -> Result<&str> {

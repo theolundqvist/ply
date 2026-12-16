@@ -749,7 +749,7 @@ impl Acp {
             close: false,
             buffer: Vec::new(),
         };
-        let result=client.request("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"plywake","version":env!("CARGO_PKG_VERSION")}}),|_|Ok(()))?;
+        let result=client.request("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"ply","version":env!("CARGO_PKG_VERSION")}}),|_|Ok(()))?;
         let caps = &result["agentCapabilities"];
         client.close = caps["sessionCapabilities"].get("close").is_some();
         Ok(client)

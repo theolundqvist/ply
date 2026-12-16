@@ -7,7 +7,7 @@ extension Color {
 }
 
 @main
-struct PlywakeApp: App {
+struct PlyApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var workspace = Workspace()
 
@@ -96,7 +96,7 @@ struct Setup: View {
                     HStack(spacing: 16) {
                         Image(systemName: "square.3.layers.3d").font(.largeTitle).foregroundStyle(Color.ply)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Plywake").font(.title.bold())
+                            Text("Ply").font(.title.bold())
                             Text("Connect to your agent server over SSH.").foregroundStyle(.secondary).font(.subheadline)
                         }
                     }.padding(.vertical, 8)
@@ -124,7 +124,7 @@ struct Setup: View {
                         Label(copied ? "Public key copied" : "Copy device public key", systemImage: copied ? "checkmark" : "key")
                     }.disabled(publicKey.isEmpty)
                 } footer: {
-                    Text("Add this line to ~/.ssh/authorized_keys on the server. It allows this phone to use Plywake, including running agents. The private key stays in Keychain.")
+                    Text("Add this line to ~/.ssh/authorized_keys on the server. It allows this phone to use Ply, including running agents. The private key stays in Keychain.")
                 }
                 if let error { Text(error).font(.callout).foregroundStyle(.orange) }
                 Button { Task { await connect() } } label: {
@@ -147,7 +147,7 @@ struct Setup: View {
                 do {
                     publicKey = try Identity.publicLine()
                     // Development installs can retrieve this public line with devicectl.
-                    try publicKey.write(to: URL.documentsDirectory.appending(path: "plywake.pub"), atomically: true, encoding: .utf8)
+                    try publicKey.write(to: URL.documentsDirectory.appending(path: "ply.pub"), atomically: true, encoding: .utf8)
                     if workspace.hello == nil && server.valid { await connect() }
                 } catch { self.error = error.localizedDescription }
             }

@@ -24,10 +24,10 @@ const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind)
 
 const BOUNDARY: &str = "SELECT seq,seq,kind,body,data,time,
     CASE WHEN key IS NULL THEN json_extract(data,'$.keep_from')
-         WHEN kind='reset_boundary' THEN json_extract(data,'$.plywakeAfter')
-         ELSE coalesce(json_extract(data,'$.plywakeKeep'),json_extract(data,'$.firstKeptEntryId')) END
+         WHEN kind='reset_boundary' THEN coalesce(json_extract(data,'$.plyAfter'),json_extract(data,'$.plywakeAfter'))
+         ELSE coalesce(json_extract(data,'$.plyKeep'),json_extract(data,'$.plywakeKeep'),json_extract(data,'$.firstKeptEntryId')) END
     FROM events WHERE agent=? AND kind IN ('compaction','reset_boundary','context')
-    AND kind!='context' AND NOT coalesce(json_extract(data,'$.plywakeInactive'),0)
+    AND kind!='context' AND NOT coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0)
     ORDER BY seq DESC LIMIT 1";
 
 fn replay_start(db: &Connection, agent: &str, marker: &rusqlite::Row<'_>) -> Result<i64> {
@@ -44,7 +44,7 @@ fn replay_start(db: &Connection, agent: &str, marker: &rusqlite::Row<'_>) -> Res
     };
     let lookup = |id: &str| {
         db.prepare_cached(
-            "SELECT seq,coalesce(json_extract(data,'$.plywakeInactive'),0) FROM events
+            "SELECT seq,coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0) FROM events
              WHERE agent=?1 AND seq=coalesce((SELECT seq FROM events WHERE key=?2),
                                               (SELECT seq FROM events WHERE key=?2||':1'))",
         )?
@@ -62,7 +62,7 @@ fn replay_start(db: &Connection, agent: &str, marker: &rusqlite::Row<'_>) -> Res
         && let Some(child) = db
             .prepare_cached(
                 "SELECT json_extract(data,'$.id') FROM events WHERE agent=?1 AND seq<?2
-                 AND json_extract(data,'$.parentId')=?3 AND NOT coalesce(json_extract(data,'$.plywakeInactive'),0)
+                 AND json_extract(data,'$.parentId')=?3 AND NOT coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0)
                  ORDER BY seq DESC LIMIT 1",
             )?
             .query_row((agent, end, id), |r| r.get::<_, String>(0))
@@ -335,7 +335,7 @@ impl History {
                 None => Value::Null,
             };
             if (data["compact"] == "soft" && matches!(kind, "user" | "assistant"))
-                || data["plywakeInactive"] == true
+                || data.get("plyInactive").unwrap_or(&data["plywakeInactive"]) == true
                 || (kind == "custom_message"
                     && matches!(
                         data["customType"].as_str(),
@@ -398,7 +398,12 @@ impl History {
                 None => row.get(3)?,
             };
             if kind == "compaction" && !edited {
-                if let Some(Value::String(replacement)) = data.get_mut("plywakeReplacement") {
+                let key = if data.get("plyReplacement").is_some() {
+                    "plyReplacement"
+                } else {
+                    "plywakeReplacement"
+                };
+                if let Some(Value::String(replacement)) = data.get_mut(key) {
                     body = std::mem::take(replacement);
                 }
                 if body.is_empty() && !data["attachments"].is_array() {
@@ -579,7 +584,7 @@ pub fn context(args: &[String]) -> Result<Value> {
     if matches!(op.as_str(), "help" | "--help" | "-h") {
         return Ok(HELP.into());
     }
-    let agent = env::var("PLYWAKE_AGENT")?;
+    let agent = env::var("PLY_AGENT")?;
     let conn = db()?;
     let mut history = History::new(&conn, &agent)?;
     history.refresh(&conn, &agent, true)?;

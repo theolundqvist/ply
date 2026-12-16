@@ -13,8 +13,8 @@ use std::{
 // The gateway owns provider auth and wire translation. curl expands only the gateway
 // bearer from its file: neither the request JSON nor the process arguments contain it.
 fn gateway(path: &str, accept: &str) -> Result<Command> {
-    let url = env::var("PLYWAKE_GATEWAY_URL").unwrap_or_else(|_| "http://127.0.0.1:4000".into());
-    let token = if let Some(path) = env::var_os("PLYWAKE_GATEWAY_TOKEN_FILE") {
+    let url = env::var("PLY_GATEWAY_URL").unwrap_or_else(|_| "http://127.0.0.1:4000".into());
+    let token = if let Some(path) = env::var_os("PLY_GATEWAY_TOKEN_FILE") {
         (!path.is_empty()).then(|| PathBuf::from(path))
     } else {
         let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
@@ -58,7 +58,7 @@ fn gateway(path: &str, accept: &str) -> Result<Command> {
         "--header",
         "Expect:",
         "--user-agent",
-        concat!("plywake/", env!("CARGO_PKG_VERSION")),
+        concat!("ply/", env!("CARGO_PKG_VERSION")),
     ]);
     if let Some(token) = token {
         let mut variable = OsString::from("gateway@");
@@ -315,7 +315,7 @@ pub(super) fn turn(
 fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
     let body = request(model, req, cancel)?;
     let mut cmd = gateway("/v1/pi/stream", "Accept: text/event-stream")?;
-    cmd.args(["--write-out", "\nplywake-http:%{http_code}:%{errormsg}\n"]);
+    cmd.args(["--write-out", "\nply-http:%{http_code}:%{errormsg}\n"]);
     let mut pipe = Pipe::spawn(&mut cmd, cancel)?;
     pipe.post(body);
     let mut streamed = 0;
@@ -326,7 +326,7 @@ fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -
         if line.is_empty() || line.starts_with(b":") {
             continue;
         }
-        if let Some(info) = line.strip_prefix(b"plywake-http:") {
+        if let Some(info) = line.strip_prefix(b"ply-http:") {
             let info = std::str::from_utf8(info)?;
             let (code, detail) = info.split_once(':').ok_or("invalid gateway HTTP status")?;
             if code != "200" || !detail.is_empty() {

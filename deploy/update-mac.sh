@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" GIT_TERMINAL_PROMPT=0
-cache="$HOME/Library/Caches/Plywake"
-app="$HOME/Applications/Plywake.app"
+cache="$HOME/Library/Caches/Ply"
+app="$HOME/Applications/Ply.app"
 mkdir -p "$cache" "$HOME/Applications"
 if [[ ${1:-} != --locked ]]; then
     exec /usr/bin/lockf "$cache/update.lock" "$0" --locked
@@ -19,19 +19,19 @@ cd ui
 export CARGO_TARGET_DIR="$cache/target"
 nice -n 12 cargo +1.100.1 build --locked -j 3
 nice -n 12 cargo +1.100.1 build --locked --manifest-path ../Cargo.toml --bin ply-mcp -j 3
-stage=$(mktemp -d "$HOME/Applications/.plywake.XXXXXXXX")
+stage=$(mktemp -d "$HOME/Applications/.ply.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
-bundle="$stage/Plywake.app"
+bundle="$stage/Ply.app"
 mkdir -p "$bundle/Contents/"{MacOS,Resources}
-cp "$cache/target/debug/plywake-ui" "$bundle/Contents/MacOS/Plywake"
+cp "$cache/target/debug/ply-ui" "$bundle/Contents/MacOS/Ply"
 cp "$cache/target/debug/ply-mcp" "$bundle/Contents/MacOS/ply-mcp"
 codesign -fs - "$bundle/Contents/MacOS/ply-mcp"
 cp LICENSE-GPUI "$bundle/Contents/Resources/"
 printf '%s\n' "$rev" > "$bundle/Contents/Resources/revision"
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>Plywake</string>
-<key>CFBundleIdentifier</key><string>com.theolundqvist.plywake</string>
+<key>CFBundleExecutable</key><string>Ply</string>
+<key>CFBundleIdentifier</key><string>com.theolundqvist.ply</string>
 <key>CFBundleName</key><string>Ply</string>
 <key>CFBundleDisplayName</key><string>Ply</string>
 <key>CFBundlePackageType</key><string>APPL</string>

@@ -22,14 +22,14 @@ impl Host {
         host
     }
     fn cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_plywake"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ply"));
         cmd.current_dir(&self.dir)
-            .env("PLYWAKE_HOME", &self.dir)
+            .env("PLY_HOME", &self.dir)
             .env("PASEO_HOME", self.dir.join("paseo-home"))
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.display()))
-            .env_remove("PLYWAKE_AGENT")
-            .env("PLYWAKE_GATEWAY_URL", "http://127.0.0.1:0")
-            .env("PLYWAKE_GATEWAY_TOKEN_FILE", "");
+            .env_remove("PLY_AGENT")
+            .env("PLY_GATEWAY_URL", "http://127.0.0.1:0")
+            .env("PLY_GATEWAY_TOKEN_FILE", "");
         cmd
     }
     fn start(&mut self) {
@@ -66,7 +66,7 @@ impl Host {
     fn call(&self, args: &[&str], caller: Option<&str>) -> Value {
         let mut cmd = self.cmd();
         if let Some(id) = caller {
-            cmd.env("PLYWAKE_AGENT", id);
+            cmd.env("PLY_AGENT", id);
         }
         let o = cmd.args(args).output().unwrap();
         assert!(
@@ -296,7 +296,7 @@ fn live_paseo_handoff_is_per_session_and_replay_safe() {
         &paseo,
         r#"#!/bin/sh
 set -eu
-echo "$2" >> "$PLYWAKE_HOME/notices"
+echo "$2" >> "$PLY_HOME/notices"
 exit 1
 "#,
     )
@@ -306,7 +306,7 @@ exit 1
     let second = host.root();
     let history = host.root();
     let db = host.db();
-    let message = "Moved to Plywake, continue.";
+    let message = "Moved to Ply, continue.";
     let key = "move:paseo:old-id:one";
     let other = "move:two";
     db.execute(
@@ -427,7 +427,7 @@ fn nested_ownership_and_detached_terminal() {
     let root = h.root();
     assert!(
         !h.cmd()
-            .env("PLYWAKE_AGENT", &root)
+            .env("PLY_AGENT", &root)
             .args(["spawn", "-m", "sol"])
             .output()
             .unwrap()
@@ -508,9 +508,9 @@ fn writer_contention_preserves_the_turn_and_keeps_reads_live() {
         r#"#!/bin/sh
 case "$*" in */v1/pi/stream*) ;; *) exit 1 ;; esac
 cat >/dev/null
-echo request >> "$PLYWAKE_HOME/requests"
-while [ ! -f "$PLYWAKE_HOME/release" ]; do sleep 0.01; done
-touch "$PLYWAKE_HOME/sent"
+echo request >> "$PLY_HOME/requests"
+while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
+touch "$PLY_HOME/sent"
 echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'
 "#,
     )
@@ -554,10 +554,10 @@ fn desktop_bridge_starts_a_stopped_service_only_for_the_default_home() {
     fs::set_permissions(ctl, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!host.cmd().arg("bridge").output().unwrap().status.success());
     assert!(!host.dir.join("starts").exists());
-    std::os::unix::fs::symlink(".", host.dir.join(".plywake")).unwrap();
+    std::os::unix::fs::symlink(".", host.dir.join(".ply")).unwrap();
     let mut bridge = host
         .cmd()
-        .env_remove("PLYWAKE_HOME")
+        .env_remove("PLY_HOME")
         .env("HOME", &host.dir)
         .arg("bridge")
         .stdin(Stdio::piped())
@@ -573,7 +573,7 @@ fn desktop_bridge_starts_a_stopped_service_only_for_the_default_home() {
     assert_eq!(reply["ok"]["protocol"], 1);
     let starts = fs::read_to_string(host.dir.join("starts")).unwrap();
     assert_eq!(starts.lines().count(), 1);
-    assert!(starts.ends_with(" start plywake.service\n"));
+    assert!(starts.ends_with(" start ply.service\n"));
     assert_eq!(starts.contains("--user"), unsafe { libc::geteuid() } != 0);
 }
 
@@ -799,13 +799,13 @@ fn auto_effort_persists_but_the_gateway_gets_a_concrete_level_per_turn() {
 set -eu
 case "$*" in
   */v1/systemone*)
-    cat >> "$PLYWAKE_HOME/judgments"
-    echo >> "$PLYWAKE_HOME/judgments"
-    cat "$PLYWAKE_HOME/answer" ;;
+    cat >> "$PLY_HOME/judgments"
+    echo >> "$PLY_HOME/judgments"
+    cat "$PLY_HOME/answer" ;;
   */v1/pi/stream*)
-    cat >> "$PLYWAKE_HOME/requests"
-    echo >> "$PLYWAKE_HOME/requests"
-    while [ ! -f "$PLYWAKE_HOME/release" ]; do sleep 0.01; done
+    cat >> "$PLY_HOME/requests"
+    echo >> "$PLY_HOME/requests"
+    while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
     echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}' ;;
   *) exit 1 ;;
 esac
@@ -907,7 +907,7 @@ fn running_chat_uses_new_effort_on_next_request_without_switching_models() {
         &curl,
         r#"#!/bin/sh
 set -eu
-cd "$PLYWAKE_HOME"
+cd "$PLY_HOME"
 if [ ! -f first ]; then
     cat > request
     mv request first
@@ -974,7 +974,7 @@ fn codex_capacity_retries_only_the_unanswered_request_and_stop_cancels_the_wait(
     let curl = host.dir.join("curl");
     fs::write(&curl, r#"#!/bin/sh
 set -eu
-cd "$PLYWAKE_HOME"
+cd "$PLY_HOME"
 cat > latest
 cat latest >> requests
 echo >> requests
@@ -1074,7 +1074,7 @@ fn queued_messages_reach_the_next_model_step_without_interrupting_a_running_tool
     let curl = host.dir.join("curl");
     fs::write(&curl, r#"#!/bin/sh
 set -eu
-cd "$PLYWAKE_HOME"
+cd "$PLY_HOME"
 if [ ! -f first ]; then
     cat > first
     echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"touch running; while [ ! -f release ]; do sleep .01; done; echo completed","timeout":8}]}}]}}'
@@ -1281,8 +1281,8 @@ fn desktop_indicators_are_optional_and_do_not_block_on_jev() {
     fs::write(
         &curl,
         r#"#!/bin/sh
-cat > "$PLYWAKE_HOME/asked"
-while [ ! -f "$PLYWAKE_HOME/release" ]; do sleep 0.01; done
+cat > "$PLY_HOME/asked"
+while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
 echo '{"answers":{"state":{"type":"choice","choice":"waiting_user"}}}'
 "#,
     )
@@ -1334,7 +1334,7 @@ fn update_waits_for_tools_resumes_once_and_respects_stop() {
     let curl = host.dir.join("curl");
     fs::write(&curl, r#"#!/bin/sh
 set -eu
-cd "$PLYWAKE_HOME"
+cd "$PLY_HOME"
 input=$(cat)
 case "$input" in
     *'server updated'*|*'queued message'*)
@@ -1437,7 +1437,7 @@ fn restart_only_continues_the_child_that_was_working() {
     let curl = host.dir.join("curl");
     fs::write(&curl,r#"#!/bin/sh
 set -eu
-cd "$PLYWAKE_HOME"
+cd "$PLY_HOME"
 input=$(cat)
 case "$input" in
     *'server updated'*) echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}' ;;
@@ -1477,7 +1477,7 @@ fn abandoned_update_releases_scheduling_and_recovers_unseen_input() {
     let agent = host.root();
     let curl = host.dir.join("curl");
     fs::write(&curl,r#"#!/bin/sh
-cat >> "$PLYWAKE_HOME/requests"
+cat >> "$PLY_HOME/requests"
 echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished"}]}}'
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1602,7 +1602,7 @@ fn project_cli_targets_the_callers_tab_and_returns_desktop_json() {
     let agent = host.root();
     let child = host
         .cmd()
-        .env("PLYWAKE_AGENT", &agent)
+        .env("PLY_AGENT", &agent)
         .args(["project", "select", "My app"])
         .stdout(Stdio::piped())
         .spawn()
@@ -1661,7 +1661,7 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     ] {
         let child = host
             .cmd()
-            .env("PLYWAKE_AGENT", &agent)
+            .env("PLY_AGENT", &agent)
             .args(["ui", name])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1852,7 +1852,7 @@ fn core_build_cannot_open_or_run_installed_plugins() {
     fs::create_dir(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.join("demo");
-    fs::write(&path, "#!/bin/sh\ntouch \"$PLYWAKE_HOME/ran\"\n").unwrap();
+    fs::write(&path, "#!/bin/sh\ntouch \"$PLY_HOME/ran\"\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         !host
@@ -1971,7 +1971,7 @@ fn hidden_root_waits_for_a_pane_but_child_runs_and_kill_stops_its_shell() {
     let curl = h.dir.join("curl");
     fs::write(&curl,r#"#!/bin/sh
 cat >/dev/null
-echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo $$ > $PLYWAKE_AGENT; exec sleep 60","timeout":60}]}}]}}'
+echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo $$ > $PLY_AGENT; exec sleep 60","timeout":60}]}}]}}'
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(

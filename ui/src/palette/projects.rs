@@ -440,7 +440,7 @@ impl Preferences {
         let mut matches = self.projects.iter().filter(|(_, p)| p.name == key);
         let (path, _) = matches
             .next()
-            .ok_or("unknown project; see plywake project list")?;
+            .ok_or("unknown project; see ply project list")?;
         if matches.next().is_some() {
             return Err("ambiguous project name; use its absolute path");
         }
@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn project_icons_default_to_a_single_initial_and_accept_symbols() {
         assert_eq!(symbol(basename("/code/scape/"), ""), "S");
-        assert_eq!(symbol("plywake", ""), "P");
+        assert_eq!(symbol("ply", ""), "P");
         assert_eq!(symbol("notes", "⭐"), "⭐");
         assert_eq!(symbol("👩‍💻 tools", ""), "👩‍💻");
     }

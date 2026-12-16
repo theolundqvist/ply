@@ -126,11 +126,11 @@ pub(crate) fn agy_exhausted(c: &Connection, profile: &str) -> Result<()> {
 }
 
 pub fn start() {
-    let enabled = match env::var_os("PLYWAKE_QUOTA") {
+    let enabled = match env::var_os("PLY_QUOTA") {
         Some(value) => value == "1",
         None => {
             !cfg!(test)
-                && env::var_os("HOME").is_some_and(|p| home() == PathBuf::from(p).join(".plywake"))
+                && env::var_os("HOME").is_some_and(|p| home() == PathBuf::from(p).join(".ply"))
         }
     };
     if !enabled {
