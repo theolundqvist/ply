@@ -344,27 +344,6 @@ impl Account<'_> {
                 })
                 .into()
             });
-        if pool.show_credits {
-            let compact = width < 360.;
-            let mut slot = div().flex_none().w(unit(if compact { 36. } else { 64. }));
-            if credits > 0 {
-                let text = if compact {
-                    format!("↻ {credits}")
-                } else if credits == 1 {
-                    "1 reset".into()
-                } else {
-                    format!("{credits} resets")
-                };
-                slot = slot.child(
-                    label(text, GOLD)
-                        .text_size(unit(12.))
-                        .px(unit(5.))
-                        .rounded(unit(4.))
-                        .bg(rgb(0x393126)),
-                );
-            }
-            line = line.child(slot);
-        }
         if let Some(status) = self.status {
             line = line.child(space()).child(
                 label(status, if status == "Stale" { GOLD } else { DIM }).text_size(unit(13.)),
@@ -400,7 +379,7 @@ impl Account<'_> {
             );
         }
         let soon = reset.is_some_and(|t| t > now && t <= now + DAY) && self.status.is_none();
-        line.child(
+        line = line.child(
             mono(
                 reset.map_or_else(
                     || "—".into(),
@@ -416,9 +395,20 @@ impl Account<'_> {
             )
             .w(unit(reset_width(width)))
             .text_right(),
-        )
+        );
+        if pool.show_credits {
+            let mut slot = div().flex_none().w(unit(CREDIT_WIDTH));
+            if credits > 0 {
+                slot =
+                    slot.child(mono(format!("+{credits}"), GOLD).font_weight(FontWeight::SEMIBOLD));
+            }
+            line = line.child(slot);
+        }
+        line
     }
 }
+
+const CREDIT_WIDTH: f32 = 23.;
 
 fn reset_width(width: f32) -> f32 {
     (width * 0.215).clamp(73., 102.)
@@ -597,6 +587,11 @@ impl Pool<'_> {
                     cx.notify();
                 }))
         };
+        let credit_width = if self.show_credits {
+            CREDIT_WIDTH + if width < 360. { 6. } else { 10. }
+        } else {
+            0.
+        };
         panel = panel.child(rule()).child(
             row()
                 .h(unit(34.))
@@ -606,7 +601,7 @@ impl Pool<'_> {
                 .child(sort(Sort::Remaining, "Remaining"))
                 .child(
                     sort(Sort::Reset, "Resets")
-                        .w(unit(reset_width(width) + 10.))
+                        .w(unit(reset_width(width) + credit_width + 10.))
                         .text_right(),
                 ),
         );
