@@ -542,7 +542,7 @@ impl Preview {
                     (ToolView::Grouped, "4   Group tool calls into one row"),
                     (
                         ToolView::Quiet,
-                        "5   Group tools and hide agent, job and schedule activity",
+                        "5   Group calls, agent messages and job wakes together",
                     ),
                 ] {
                     out.push(Entry::new(
@@ -1785,9 +1785,7 @@ mod host_tests {
             assert_eq!(cmd.name, command.name);
             assert_eq!(args.join(" "), command.name);
         }
-        let Pick::Host(_, args) = host_entry("ply send abc 'one | two; $HOME'")
-            .unwrap()
-            .pick
+        let Pick::Host(_, args) = host_entry("ply send abc 'one | two; $HOME'").unwrap().pick
         else {
             panic!()
         };

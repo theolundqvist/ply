@@ -260,7 +260,7 @@ Use `/import` to bring over conversations from Paseo, OMP, Claude Code, Codex an
 
 Ply archives the original Paseo agents after saving their history. Only main agents get panes. Running subagents continue; inactive ones stay closed with their history intact. Scheduled messages and other fixed routes are not redirected automatically.
 
-`/collapse` sets tool visibility across all current and future panes: full tool calls, inputs only, one line per call, or grouped calls. Level 5 also folds agent messages, job wakes and silent acknowledgements into an expandable count. Progress updates, replies, errors and your messages stay visible. Sending a message resets temporary expansions.
+`/collapse` sets tool visibility across all current and future panes: full tool calls, inputs only, one line per call, or grouped calls. Level 5 combines consecutive tool calls, agent messages and job wakes in one expandable row. It shows the oldest running call’s duration or the last completed call’s duration. The timer beside Working measures the entire turn. Progress updates, replies, errors and your messages stay visible. Sending a message resets temporary expansions.
 
 Use `/effort` or click the model label while a chat is running to change reasoning effort. The next model request uses the new setting without interrupting the current request. For Antigravity, that means the next turn.
 

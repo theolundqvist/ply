@@ -35,8 +35,6 @@ pub(super) enum Row {
     Work {
         start: usize,
         end: usize,
-        notices: bool,
-        active: bool,
         open: bool,
     },
 }
@@ -51,37 +49,28 @@ impl Pane {
         let mut hidden = false;
         self.blocks.iter().enumerate().flat_map(move |(i, block)| {
             let mut header = None;
-            let notices = self.tool_view == ToolView::Quiet && block.background;
-            if self.tool_view.grouped() && (notices || block.work) && i >= end {
-                end = i;
-                let mut running = false;
-                while let Some(b) = self.blocks.get(end).filter(|b| {
-                    if notices {
-                        b.background || b.work
-                    } else {
-                        (b.work || b.is_media())
-                            && !(self.tool_view == ToolView::Quiet && b.background)
-                    }
-                }) {
-                    running |= b.running_start(self.started).is_some();
+            let quiet = self.tool_view == ToolView::Quiet;
+            let grouped = |b: &Block| b.work || quiet && b.background;
+            if self.tool_view.grouped() && grouped(block) && i >= end {
+                end = i + 1;
+                while self
+                    .blocks
+                    .get(end)
+                    .is_some_and(|b| grouped(b) || !quiet && b.is_media())
+                {
                     end += 1;
                 }
-                let active = !self.history.newer
-                    && self.state == "running"
-                    && (running || end == self.blocks.len() && self.stream.working);
                 let group = block.seq..=self.blocks[end - 1].seq;
                 hidden = self.expanded.range(group).next().is_none();
                 header = Some(Row::Work {
                     start: i,
                     end,
-                    notices,
-                    active,
                     open: !hidden,
                 });
             }
             header
                 .into_iter()
-                .chain((!hidden || !(notices || block.work)).then_some(Row::Block(i)))
+                .chain((!hidden || !grouped(block)).then_some(Row::Block(i)))
         })
     }
 
@@ -138,6 +127,12 @@ impl Pane {
         let label = match (status.state, self.activity.as_str()) {
             ("waiting_user" | "waiting_other", _) => status.label,
             (_, "Running tool" | "Background tool") => "Working",
+            (_, "" | "Queued" | "Thinking")
+                if self.stream.working
+                    || self.blocks.last().is_some_and(|b| b.work || b.background) =>
+            {
+                "Working"
+            }
             (_, "" | "Queued" | "Thinking") => "Thinking",
             (_, other) => other,
         };
@@ -151,7 +146,7 @@ impl Pane {
             .as_millis() as u64;
         let seconds = now.saturating_sub(start) / 1000;
         Some((
-            format!("{label}…  {}:{:02}", seconds / 60, seconds % 60),
+            format!("{label}…  {}:{:02} total", seconds / 60, seconds % 60),
             animate,
         ))
     }
@@ -239,25 +234,14 @@ impl Pane {
                 .when(self.page == Some(self.blocks[i].seq), |d| {
                     d.bg(rgb(0x303030))
                 }),
-            Row::Work {
-                start,
-                end,
-                notices,
-                active,
-                open,
-            } => {
+            Row::Work { start, end, open } => {
                 let first = self.blocks[start].seq;
                 let last = self.blocks[end - 1].seq;
                 let group = &self.blocks[start..end];
-                let label = if notices {
-                    Block::notice_counts(group)
-                } else {
-                    match group.iter().filter(|b| b.is_tool()).count() {
-                        0 => "Work".into(),
-                        1 => "1 tool call".into(),
-                        n => format!("{n} tool calls"),
-                    }
-                };
+                let turn = self
+                    .started
+                    .filter(|_| self.state == "running" && !self.history.newer);
+                let label = Block::activity_label(group, turn);
                 div().child(
                     div()
                         .id(("work", start))
@@ -273,20 +257,7 @@ impl Pane {
                         .cursor_pointer()
                         .hover(|d| d.text_color(rgb(FG)))
                         .child(if open { "▾" } else { "▸" })
-                        .child(label)
-                        .when(active && !open, |d| {
-                            let running = self.blocks[start..end]
-                                .iter()
-                                .filter(|b| b.running_start(self.started).is_some())
-                                .count();
-                            d.when(running > 0, |d| {
-                                d.child(
-                                    div()
-                                        .text_color(rgb(ACCENT))
-                                        .child(format!("· {running} still running")),
-                                )
-                            })
-                        })
+                        .child(div().min_w_0().truncate().child(label))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             let p = v.transcript_pane(id);
                             p.smooth = None;

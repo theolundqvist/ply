@@ -1152,51 +1152,64 @@ impl Block {
         self.prose && self.seq > 0
     }
 
-    pub(super) fn notice_counts(group: &[Self]) -> String {
-        let (mut messages, mut wakes) = (0, 0);
+    pub(super) fn activity_label(group: &[Self], turn: Option<u64>) -> String {
+        use std::fmt::Write;
+        let (mut calls, mut messages, mut wakes) = (0, 0, 0);
+        let mut last = None;
+        let mut running = 0;
+        let mut earliest = None;
         for block in group {
-            if let Body::Tool(Tool {
-                kind: ToolKind::Notice { wake },
-                ..
-            }) = &block.body
-            {
-                if *wake {
-                    wakes += 1;
-                } else {
-                    messages += 1;
+            let Body::Tool(tool) = &block.body else {
+                continue;
+            };
+            match tool.kind {
+                ToolKind::Notice { wake: true } => wakes += 1,
+                ToolKind::Notice { wake: false } => messages += 1,
+                _ => {
+                    calls += 1;
+                    last = tool.elapsed;
+                    if let Some(start) = tool.started.filter(|&s| turn.is_some_and(|t| s >= t)) {
+                        running += 1;
+                        earliest = Some(earliest.map_or(start, |first: u64| first.min(start)));
+                    }
                 }
             }
         }
-        let mut label = match messages {
-            0 => String::new(),
-            1 => "1 agent message".into(),
-            n => format!("{n} agent messages"),
-        };
-        if wakes > 0 {
-            if messages > 0 {
+        let mut label = String::new();
+        for (n, name) in [
+            (calls, "tool call"),
+            (messages, "agent message"),
+            (wakes, "job wake"),
+        ] {
+            if n == 0 {
+                continue;
+            }
+            if !label.is_empty() {
                 label.push_str(" · ");
             }
-            use std::fmt::Write;
+            let _ = write!(label, "{n} {name}{}", if n == 1 { "" } else { "s" });
+        }
+        if let Some(start) = earliest {
+            let now = std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_millis() as u64;
             let _ = write!(
                 label,
-                "{wakes} job wake{}",
-                if wakes == 1 { "" } else { "s" }
+                " · {running} running · {:.1}s",
+                now.saturating_sub(start) as f64 / 1000.
+            );
+        } else if let Some(ms) = last {
+            let _ = write!(
+                label,
+                " · {}{:.1}s",
+                if calls > 1 { "last " } else { "" },
+                ms as f64 / 1000.
             );
         }
-        if label.is_empty() {
-            "Background activity".into()
-        } else {
-            label
-        }
+        label
     }
 
-    pub(super) fn running_start(&self, turn_start: Option<u64>) -> Option<u64> {
-        let Body::Tool(t) = &self.body else {
-            return None;
-        };
-        let turn = turn_start?;
-        t.started.filter(|&start| start >= turn)
-    }
     pub fn is_tool(&self) -> bool {
         self.work && matches!(self.body, Body::Tool(_))
     }
