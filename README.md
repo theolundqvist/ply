@@ -193,6 +193,8 @@ With the desktop connected, `ply project` (also `agent project`) manages those s
 ply project create . "My app"
 ply project list
 ply project icon "My app" 🚀
+# Or use a PNG up to 64×64 and 24 KiB:
+ply project icon "My app" "data:image/png;base64,$(base64 < icon.png | tr -d '\n')"
 ply project select "My app"
 ply project current
 ply project rename "My app" App

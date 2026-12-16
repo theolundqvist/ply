@@ -25,6 +25,30 @@ pub(super) struct Logo {
 }
 
 impl Logo {
+    fn from_png(encoded: &str) -> Option<Self> {
+        if encoded.len() > 32 * 1024 {
+            return None;
+        }
+        let bytes = STANDARD.decode(encoded).ok()?;
+        let mut reader =
+            image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(64);
+        limits.max_image_height = Some(64);
+        limits.max_alloc = Some(2 * 1024 * 1024);
+        reader.limits(limits);
+        // Store pixels only, never ancillary chunks or animation frames.
+        let image = reader.decode().ok()?.into_rgba8();
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))
+            .ok()?;
+        Some(Self {
+            png: STANDARD.encode(png),
+            cached: OnceLock::new(),
+        })
+    }
+
     fn image(&self) -> Option<Arc<RenderImage>> {
         self.cached
             .get_or_init(|| {
@@ -479,12 +503,19 @@ impl Preferences {
             "rename" => self.projects.get_mut(&path).unwrap().name = name.into(),
             "icon" => {
                 let icon = s(&q["icon"]);
-                if icon.graphemes(true).count() > 1 {
-                    return Err("use one symbol or leave blank");
-                }
                 let project = self.projects.get_mut(&path).unwrap();
-                project.icon = icon.into();
-                project.logo = None;
+                if let Some(data) = icon.strip_prefix("data:image/png;base64,") {
+                    let logo =
+                        Logo::from_png(data).ok_or("expected a PNG up to 64×64 and 24 KiB")?;
+                    project.icon.clear();
+                    project.logo = Some(logo);
+                } else {
+                    if icon.graphemes(true).count() > 1 {
+                        return Err("use one symbol, a PNG data URL or leave blank");
+                    }
+                    project.icon = icon.into();
+                    project.logo = None;
+                }
             }
             "forget" => return Ok(self.projects.remove(&path).unwrap().summary(&path)),
             _ => return Err("unknown project action"),
@@ -593,6 +624,38 @@ mod tests {
         assert_eq!(
             settings.lookup_project("Code").unwrap(),
             super::Path::new("/two")
+        );
+    }
+
+    #[test]
+    fn cli_logos_are_bounded_and_invalid_images_preserve_the_project() {
+        let mut settings: super::Preferences = serde_json::from_value(json!({
+            "model":"astra","effort":"high","folder":"/","font":18,"reopen":true,"metrics":true,
+            "projects":{"/one":{"name":"Code","icon":"X"}}
+        }))
+        .unwrap();
+        let png = |size| {
+            let mut bytes = Vec::new();
+            image::DynamicImage::new_rgba8(size, size)
+                .write_with_encoder(image::codecs::png::PngEncoder::new(&mut bytes))
+                .unwrap();
+            STANDARD.encode(bytes)
+        };
+        let edit = |data: &str| json!({"project":"icon","key":"Code","icon":format!("data:image/png;base64,{data}")});
+        for bad in [png(65), "bad".into(), "a".repeat(33000)] {
+            assert!(settings.edit_project(&edit(&bad)).is_err());
+            assert_eq!(settings.projects[super::Path::new("/one")].icon, "X");
+        }
+        let changed = settings.edit_project(&edit(&png(64))).unwrap();
+        assert_eq!(changed["has_logo"], true);
+        assert_eq!(changed["icon"], "");
+        assert!(
+            settings.projects[super::Path::new("/one")]
+                .logo
+                .as_ref()
+                .unwrap()
+                .image()
+                .is_some()
         );
     }
 
