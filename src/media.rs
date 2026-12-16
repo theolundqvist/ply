@@ -7,6 +7,42 @@ use std::{
     path::Path,
 };
 
+// Resolve on the agent host, never on the machine displaying the chat.
+pub(crate) fn read_text(req: &Value) -> Result<Value> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const LIMIT: u64 = 512 * 1024;
+    let name = req["path"]
+        .as_str()
+        .filter(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
+        .ok_or("Invalid file path")?;
+    let path = if let Some(relative) = name.strip_prefix("~/") {
+        std::path::PathBuf::from(std::env::var_os("HOME").ok_or("Missing home directory")?)
+            .join(relative)
+    } else if Path::new(name).is_absolute() {
+        name.into()
+    } else {
+        return Err("Expected an absolute host path".into());
+    };
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err("Expected a regular file".into());
+    }
+    let mut bytes = vec![];
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("File exceeds 512 KiB".into());
+    }
+    if bytes.contains(&0) {
+        return Err("Cannot preview binary files".into());
+    }
+    Ok(Value::String(
+        String::from_utf8(bytes).map_err(|_| "Expected UTF-8 text")?,
+    ))
+}
+
 pub fn mime(path: &Path) -> &'static str {
     match path
         .extension()

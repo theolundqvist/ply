@@ -2848,3 +2848,22 @@ fn ios_notification_settings_require_a_matching_provider_and_survive_restart() {
         json!({"available":true,"minutes":null})
     );
 }
+
+#[test]
+fn file_panes_read_bounded_host_text_only() {
+    let host = Host::new("file-read");
+    let read = |path: &std::path::Path| host.request(&json!({"op":"file-read","path":path}));
+    let file = host.dir.join("My Notes.md");
+    let text = "# Notes\n\n✓ Done";
+    fs::write(&file, text).unwrap();
+    assert_eq!(read(&file)["ok"], text);
+    let link = host.dir.join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(read(&link)["error"].is_string());
+    assert!(read(&host.dir)["error"].is_string());
+    assert!(read(std::path::Path::new("relative.md"))["error"].is_string());
+    for invalid in [vec![0xff], vec![0], vec![b'a'; 512 * 1024 + 1]] {
+        fs::write(&file, invalid).unwrap();
+        assert!(read(&file)["error"].is_string());
+    }
+}

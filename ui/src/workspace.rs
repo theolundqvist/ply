@@ -125,6 +125,8 @@ struct View {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dashboard: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     // Decode separately: a bad or newer extension must not break the workspace.
     plugin: Option<Box<serde_json::value::RawValue>>,
     job: Option<String>,
@@ -156,6 +158,7 @@ impl View {
             cwd: tab.cwd.clone(),
             project: tab.project,
             pane_cwd: p.agent_cwd.clone(),
+            file: p.file_path().map(str::to_owned),
             dashboard: p.dashboard_path().map(str::to_owned),
             plugin: p.view.as_ref().and_then(views::View::saved),
             job: p.term.as_ref().map(|t| t.job.clone()),
@@ -197,6 +200,8 @@ impl View {
         p.page = self.page;
         if let Some(path) = self.dashboard {
             p.open_view(views::View::Dashboard(dashboard::Dashboard::new(path)));
+        } else if let Some(path) = self.file {
+            p.open_view(views::View::file(path));
         } else if let Some(job) = self.job {
             let mut term = terminal::Terminal::new(Some(job));
             term.owned = self.owned;

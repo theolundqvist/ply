@@ -3,11 +3,14 @@
 use super::*;
 use serde_json::value::RawValue;
 
+mod file;
 #[cfg(feature = "plugins")]
 mod plugin;
+pub(super) use file::file_link;
 
 pub(super) enum View {
     Dashboard(dashboard::Dashboard),
+    File(Box<file::Document>),
     #[cfg(feature = "plugins")]
     Plugin(plugin::Plugin),
     // Never let an unavailable extension turn into a chat, prevent restore,
@@ -35,7 +38,7 @@ impl View {
 
     pub fn saved(&self) -> Option<Box<RawValue>> {
         match self {
-            Self::Dashboard(_) => None,
+            Self::Dashboard(_) | Self::File(_) => None,
             #[cfg(feature = "plugins")]
             Self::Plugin(plugin) => Some(serde_json::value::to_raw_value(&plugin.source).unwrap()),
             Self::Unavailable(raw) => Some(raw.clone()),
@@ -52,6 +55,7 @@ impl View {
     pub fn details(&self) -> Div {
         let label: String = match self {
             Self::Dashboard(d) => return d.details(),
+            Self::File(f) => f.path.clone(),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.source.name.clone(),
             Self::Unavailable(_) => "Unavailable".into(),
@@ -62,6 +66,7 @@ impl View {
     pub fn draw(&self, id: usize, _online: bool, cx: &mut Context<Preview>) -> Div {
         match self {
             Self::Dashboard(d) => d.draw(id, cx),
+            Self::File(f) => f.draw(id, cx),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.draw(id, _online, cx),
             Self::Unavailable(_) => div()
@@ -74,6 +79,7 @@ impl View {
     pub fn waiting_for_content(&self) -> bool {
         match self {
             Self::Dashboard(d) => d.waiting_for_content(),
+            Self::File(f) => f.content.is_none(),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.waiting_for_content(),
             Self::Unavailable(_) => false,
@@ -83,7 +89,8 @@ impl View {
 
 impl Pane {
     pub(super) fn open_view(&mut self, view: View) {
-        self.title = match view {
+        self.title = match &view {
+            View::File(f) => f.path.rsplit('/').next().unwrap_or("File"),
             View::Dashboard(_) => "Dashboard",
             _ => "Plugin",
         }
@@ -111,6 +118,7 @@ impl Preview {
             let Some(view) = &mut pane.view else { continue };
             let visible = self.rects.iter().any(|&(pane, _)| pane == id);
             match (view, visible) {
+                (View::File(f), true) if self.online => f.load(id, _cx),
                 (View::Dashboard(d), true) if self.online => d.request(id, &self.tx),
                 #[cfg(feature = "plugins")]
                 (View::Plugin(p), false) => hidden.push(p),

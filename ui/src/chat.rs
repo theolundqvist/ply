@@ -181,9 +181,16 @@ impl Rich {
         let watch = viewport::watch(key, &content, &layout, Some((&links, &ranges)), cx);
         let body = InteractiveText::new(("link", key[2] + key[4]), text).on_click(
             ranges,
-            move |i, _, cx| {
+            move |i, window, cx| {
                 cx.stop_propagation();
-                cx.open_url(&links[i].1);
+                let url = &links[i].1;
+                if let Some(path) = super::views::file_link(url) {
+                    if let Some(view) = window.root::<Preview>().flatten() {
+                        view.update(cx, |v, cx| v.open_file(key[0], path, window, cx));
+                    }
+                } else {
+                    cx.open_url(url);
+                }
             },
         );
         let body = selection::selectable(key, content, layout.clone(), body)
@@ -342,6 +349,7 @@ impl<'a> Markdown<'a> {
             ["https://", "http://", "prcockpit://", "pr://"]
                 .iter()
                 .any(|prefix| url.starts_with(prefix))
+                || super::views::file_link(url).is_some()
         });
         let start = self.draft.text.len();
         if target.is_some() {
@@ -622,8 +630,15 @@ impl Table {
                         .hover(|s| s.bg(rgb(0x414141)))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             let p = v.transcript_pane(pane);
-                            if let Some(block) = p.index(index as i64)
-                                && let Body::Message(sections) = &mut p.blocks[block].body
+                            let block = if let Some(super::views::View::File(file)) = &mut p.view {
+                                file.block_mut()
+                            } else {
+                                p.index(index as i64).map(|i| &mut p.blocks[i])
+                            };
+                            if let Some(Block {
+                                body: Body::Message(sections),
+                                ..
+                            }) = block
                                 && let Some(Section::Table(table)) = sections.get_mut(part)
                             {
                                 table.sort(i);
@@ -984,7 +999,11 @@ impl super::Pane {
 
 impl Block {
     pub fn new(kind: &str, body: &str) -> Self {
-        let sections = if kind != "error"
+        let sections = if kind == "text-file" {
+            let mut draft = Draft::default();
+            draft.push(body, &style(MONO, FG));
+            vec![Section::Text(draft.finish())]
+        } else if kind != "error"
             && let Ok(root) = to_mdast(body, &ParseOptions::gfm())
         {
             Markdown::parse(&root)
@@ -1410,5 +1429,29 @@ impl Block {
             .when(self.user, |d| d.justify_end())
             .py(unit(if self.is_tool() { 1. } else { 6. }))
             .child(bubble)
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::{Block, Body, Section};
+
+    #[test]
+    fn markdown_links_keep_files_clickable_but_code_and_other_schemes_inert() {
+        let block = Block::new(
+            "assistant",
+            "[**notes**](docs/plan%20A.md#top) [web](https://example.org) [skip](javascript:alert) `[code](x.md)`",
+        );
+        let Body::Message(sections) = block.body else {
+            panic!()
+        };
+        let Section::Text(text) = &sections[0] else {
+            panic!()
+        };
+        let links = text.links.as_ref().unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(&text.text[links[0].0.clone()], "notes");
+        assert_eq!(links[0].1, "docs/plan%20A.md#top");
+        assert_eq!(links[1].1, "https://example.org");
     }
 }

@@ -77,6 +77,8 @@ If the gateway refuses a connection or Codex is temporarily at capacity, Ply sho
 
 Ply commands do one job and write to standard output. Use shell pipelines for filtering and formatting. From the agent’s Bash session, `ply view` prints the region (`before`, `visible`, `after`), sequence number, role, text and links separated by tabs. It includes half a screen above and below. For example, `ply view | grep -F 'sample/routes'` finds links without scrolling. Hidden panes and busy windows report unavailable.
 
+On desktop, click a Markdown file link like `[Plan](docs/plan.md)` to open a read-only pane on the right. Paths resolve on the agent host, relative to the session working directory or the linking document. Absolute paths, `~/` and `file:///` also work. Markdown renders in the pane; other UTF-8 text opens as plain text. The viewer reads regular files up to 512 KiB, not symlinks.
+
 `ply revise SEQ` reads the displayed Markdown and its history. `ply revise SEQ OLD NEW` replaces one exact, unambiguous match. `ply fold SEQ...` collapses earlier replies; `ply unfold SEQ...` restores them. Only the agent’s own authored replies are editable. Expand **Earlier update** or choose **Show edits** to inspect changes. These commands leave the original events and model context intact.
 
 ## Plugin panes

@@ -12,13 +12,14 @@ struct Desktop: Decodable {
     struct Pane: Decodable {
         let agent, cwd: String
         let project: Bool?
-        let job, dashboard, import_source: String?
+        let job, dashboard, file, import_source: String?
         var source: PluginSource? = nil
-        private enum CodingKeys: String, CodingKey { case agent, cwd, project, job, dashboard, import_source, plugin }
+        private enum CodingKeys: String, CodingKey { case agent, cwd, project, job, dashboard, file, import_source, plugin }
         private let plugin: Presence?
         private struct Presence: Decodable { init(from decoder: Decoder) {} }
 
         var unavailable: String? {
+            if let file { return (file as NSString).lastPathComponent }
             if dashboard != nil { return "Dashboard" }
             if job != nil { return "Terminal" }
             if import_source != nil { return "Import" }

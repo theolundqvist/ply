@@ -435,6 +435,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
         Some("plugin") => crate::plugins::place(c, &q, &args),
         #[cfg(feature = "plugins")]
         Some("plugin-render") => crate::plugins::render(q),
+        Some("file-read") => media::read_text(&q),
         Some("dashboard-read") => desktop::dashboard::read(&q),
         Some("filter" | "filters") => crate::filters::run(&args),
         Some("project" | "projects") => crate::projects::run(c, &q, &args),
