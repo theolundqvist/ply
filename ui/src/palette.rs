@@ -95,6 +95,7 @@ enum Pick {
     Host(&'static registry::HostCommand, Vec<String>),
     Run(Action),
     Visibility(ToolView),
+    InheritVisibility,
     ToggleFinalAnswers,
     Filter(crate::filters::FilterAction),
     CompleteFilter(std::ops::Range<usize>, String, Option<Indicator>),
@@ -568,7 +569,13 @@ impl Preview {
                 }
                 out.push(Entry::new("Reset colours", "Defaults", Pick::ResetColours));
             }
-            Collapse => {
+            Collapse | ChatCollapse => {
+                let local = pref.chat_visibility.get(&p.agent).copied();
+                let selected = if page == ChatCollapse {
+                    local
+                } else {
+                    Some(pref.tool_view())
+                };
                 for (level, label) in [
                     (ToolView::Full, "1   Show inputs and outputs"),
                     (ToolView::Inputs, "2   Show inputs only"),
@@ -585,12 +592,28 @@ impl Preview {
                 ] {
                     out.push(Entry::new(
                         label,
-                        if level == self.settings.tool_view() {
+                        if Some(level) == selected {
                             "Selected"
                         } else {
                             ""
                         },
                         Pick::Visibility(level),
+                    ));
+                }
+                if page == ChatCollapse {
+                    out.push(Entry::new(
+                        format!("Use default (level {})", pref.tool_view().level()),
+                        if local.is_none() { "Selected" } else { "" },
+                        Pick::InheritVisibility,
+                    ));
+                } else if !p.agent.is_empty() {
+                    out.push(Entry::new(
+                        "Override for this chat",
+                        local.map_or_else(
+                            || "Use default".to_owned(),
+                            |v| format!("Level {}", v.level()),
+                        ),
+                        Pick::Run(Action::Show(ChatCollapse)),
                     ));
                 }
             }
@@ -969,8 +992,21 @@ impl Preview {
                 self.panel = Some(menu);
                 save = true;
             }
+            Pick::InheritVisibility => {
+                self.settings.chat_visibility.remove(&self.panes[&id].agent);
+                self.apply_tool_view(cx);
+                save = true;
+            }
             Pick::Visibility(level) => {
-                self.settings.choose_tool_view(level);
+                if menu.page == ChatCollapse {
+                    let agent = &self.panes[&id].agent;
+                    if agent.is_empty() {
+                        return;
+                    }
+                    self.settings.chat_visibility.insert(agent.clone(), level);
+                } else {
+                    self.settings.choose_tool_view(level);
+                }
                 self.apply_tool_view(cx);
                 save = true;
             }

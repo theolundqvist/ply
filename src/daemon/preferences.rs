@@ -15,7 +15,7 @@ fn saved(c: &Connection) -> Result<Option<Value>> {
 
 pub(super) fn load(c: &Connection) -> Result<Value> {
     let saved = saved(c)?;
-    let mut reply = json!({});
+    let mut reply = json!({"chat_visibility_patch":true});
     if saved.is_none() {
         // Pre-migration workspaces already publish the catalog for iOS.
         let projects: Option<String> = c

@@ -4,7 +4,13 @@ use serde_json::{Value, json};
 
 pub const LIMIT: usize = 4 * 1024 * 1024;
 pub const LAYOUT_LIMIT: usize = 64 * 1024;
-pub const MAPS: &[&str] = &["shortcuts", "projects", "filters", "status_bar"];
+pub const MAPS: &[&str] = &[
+    "shortcuts",
+    "projects",
+    "filters",
+    "status_bar",
+    "chat_visibility",
+];
 
 pub fn apply(target: &mut Value, changes: &Value) -> Result<(), &'static str> {
     for (field, change) in changes.as_object().ok_or("Expected preference changes")? {
@@ -92,6 +98,9 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
         return Err("Invalid or oversized desktop preferences");
     }
     for &field in MAPS {
+        if field == "chat_visibility" && data.get(field).is_none() {
+            continue;
+        }
         let map = data[field].as_object().ok_or("Invalid preference map")?;
         if map.len() > 4096
             || map.iter().any(|(key, v)| {
@@ -108,6 +117,20 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
                                     && !v["logo"].as_str().is_some_and(|s| s.len() <= 64 * 1024))
                         }
                         "status_bar" => !v.is_boolean(),
+                        "chat_visibility" => {
+                            key.is_empty()
+                                || !matches!(
+                                    v.as_str(),
+                                    Some(
+                                        "Full"
+                                            | "Inputs"
+                                            | "Calls"
+                                            | "Grouped"
+                                            | "Quiet"
+                                            | "Answers"
+                                    )
+                                )
+                        }
                         _ => !v.is_string(),
                     }
             })

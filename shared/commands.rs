@@ -63,6 +63,7 @@ pub enum Page {
     EditAccount,
     Tools,
     Collapse,
+    ChatCollapse,
     Terminals,
     Pulls,
     Files,
@@ -139,6 +140,12 @@ commands![
     (Show(Pulls), "Open PR Cockpit link", "prs", ""),
     (Show(Tools), "Inspect tool output", "tools", ""),
     (Show(Collapse), "Choose tool visibility", "collapse", ""),
+    (
+        Show(ChatCollapse),
+        "Override tool visibility for this chat",
+        "collapse-chat",
+        ""
+    ),
     (Paste, "Paste from clipboard", "paste", "⌘V"),
     (Show(Files), "Remove attachment", "files", ""),
     (Show(Model), "Change model", "model", ""),

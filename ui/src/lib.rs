@@ -147,11 +147,21 @@ enum ToolView {
     #[default]
     Grouped,
     Quiet,
-    #[serde(skip)]
     Answers,
 }
 
 impl ToolView {
+    fn level(self) -> u8 {
+        match self {
+            Self::Full => 1,
+            Self::Inputs => 2,
+            Self::Calls => 3,
+            Self::Grouped => 4,
+            Self::Quiet => 5,
+            Self::Answers => 6,
+        }
+    }
+
     fn grouped(self) -> bool {
         matches!(self, Self::Grouped | Self::Quiet | Self::Answers)
     }

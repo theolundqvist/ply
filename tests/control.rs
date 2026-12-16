@@ -2686,6 +2686,7 @@ fn desktop_preferences_migrate_once_and_survive_restarts_and_stale_clients() {
         json!({"/two":{"name":"Other","icon":""}})
     );
     for invalid in [
+        json!({"chat_visibility":{"b":"unknown"}}),
         json!({"font":0}),
         json!({"shortcuts":{"New":"a b c"}}),
         json!({"projects":{"relative":{"name":"bad","icon":""}}}),
@@ -2700,6 +2701,16 @@ fn desktop_preferences_migrate_once_and_survive_restarts_and_stale_clients() {
         host.request(&hello)["ok"]["preferences"]["saved"],
         reset["ok"]
     );
+    assert_eq!(initial["ok"]["preferences"]["chat_visibility_patch"], true);
+    for (patch, expected) in [
+        (json!({"a":"Quiet"}), json!({"a":"Quiet"})),
+        (json!({"b":"Answers"}), json!({"a":"Quiet","b":"Answers"})),
+        (json!({"a":null}), json!({"b":"Answers"})),
+    ] {
+        let edited =
+            host.request(&json!({"op":"desktop-preferences","changes":{"chat_visibility":patch}}));
+        assert_eq!(edited["ok"]["chat_visibility"], expected);
+    }
 }
 
 #[test]

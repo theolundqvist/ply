@@ -58,6 +58,7 @@ pub struct Sync {
     sent: Option<Value>,
     ready: bool,
     seeded: bool,
+    chat_visibility_patch: bool,
     pub pending: bool,
 }
 
@@ -68,6 +69,7 @@ impl Sync {
             sent: None,
             ready: false,
             seeded: false,
+            chat_visibility_patch: false,
             pending: false,
         }
     }
@@ -131,7 +133,11 @@ impl Sync {
         }
         let current = json!(prefs);
         wire::validate(&current).map_err(io::Error::other)?;
-        let patch = changes(&self.base, &current);
+        let mut patch = changes(&self.base, &current);
+        // Older daemons replace unknown fields wholesale rather than merging map entries.
+        if !self.chat_visibility_patch && patch.get("chat_visibility").is_some() {
+            patch["chat_visibility"] = current["chat_visibility"].clone();
+        }
         self.pending = migrate || patch != json!({});
         if !self.pending {
             return Ok(());
@@ -150,14 +156,16 @@ impl Sync {
 impl Preview {
     pub(super) fn apply_tool_view(&mut self, cx: &mut Context<Self>) {
         for (&id, pane) in &mut self.panes {
-            if pane.is_chat() && pane.tool_view != self.settings.tool_view() {
-                pane.set_tool_view(self.settings.tool_view(), id, cx);
+            let level = self.settings.visibility_for(&pane.agent);
+            if pane.is_chat() && pane.tool_view != level {
+                pane.set_tool_view(level, id, cx);
             }
         }
     }
 
     pub(super) fn load_preferences(&mut self, info: &mut Value) -> io::Result<()> {
         let data = info["preferences"].take();
+        self.preferences.chat_visibility_patch = data["chat_visibility_patch"] == true;
         if self.preferences.sent.is_some() {
             self.preferences.ready = data.is_object();
             return Ok(());
@@ -210,6 +218,36 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::{Preferences, Sync, fs, json, legacy};
+
+    #[test]
+    fn chat_visibility_is_pinned_until_removed_and_syncs_independently() {
+        use super::ToolView;
+        let mut prefs = Preferences::default();
+        prefs.choose_tool_view(ToolView::Answers);
+        let mut sync = Sync::new(&prefs);
+        sync.ready = true;
+        sync.chat_visibility_patch = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        prefs.chat_visibility.insert("a".into(), ToolView::Quiet);
+        assert!(prefs.visibility_for("a") == ToolView::Quiet);
+        assert!(prefs.visibility_for("b") == ToolView::Answers);
+        sync.save(&prefs, &tx).unwrap();
+        assert_eq!(
+            rx.recv().unwrap().1["changes"],
+            json!({"chat_visibility":{"a":"Quiet"}})
+        );
+        let remote = serde_json::from_value(json!(prefs)).unwrap();
+        sync.receive(&mut prefs, remote, "/home").unwrap();
+        prefs.choose_tool_view(ToolView::Full);
+        assert!(prefs.visibility_for("a") == ToolView::Quiet);
+        prefs.chat_visibility.remove("a");
+        assert!(prefs.visibility_for("a") == ToolView::Full);
+        sync.save(&prefs, &tx).unwrap();
+        assert_eq!(
+            rx.recv().unwrap().1["changes"]["chat_visibility"],
+            json!({"a":null})
+        );
+    }
 
     #[test]
     fn answer_visibility_round_trips_as_a_compatible_quiet_preference() {

@@ -9,7 +9,8 @@ impl Page {
         use Page::*;
         match self {
             Tools => "Tool output",
-            Collapse => "Tool visibility",
+            Collapse => "Tool visibility · Default",
+            ChatCollapse => "Tool visibility · This chat",
             Terminals => "Running terminals",
             Pulls => "Pull requests",
             Files => "Remove attachment",
@@ -103,6 +104,8 @@ pub struct Preferences {
     #[serde(default)]
     collapse_updates: bool,
     #[serde(default)]
+    pub(super) chat_visibility: BTreeMap<String, ToolView>,
+    #[serde(default)]
     pub emphasize_final_answers: bool,
     #[serde(default)]
     pub colours: colours::Colours,
@@ -163,6 +166,13 @@ impl Preferences {
         }
     }
 
+    pub(super) fn visibility_for(&self, agent: &str) -> ToolView {
+        self.chat_visibility
+            .get(agent)
+            .copied()
+            .unwrap_or_else(|| self.tool_view())
+    }
+
     pub(super) fn choose_tool_view(&mut self, level: ToolView) {
         self.collapse_updates = level == ToolView::Answers;
         self.tool_view = if self.collapse_updates {
@@ -201,6 +211,7 @@ impl Default for Preferences {
             status_bar_scale: default_bar_scale(),
             tool_view: ToolView::default(),
             collapse_updates: false,
+            chat_visibility: BTreeMap::new(),
             emphasize_final_answers: false,
             colours: Default::default(),
             zoom_steps: 0,
@@ -225,6 +236,7 @@ impl Preview {
                 p.history.older || p.history.newer || p.blocks.iter().any(Block::is_tool)
             }
             Show(Collapse) => p.is_chat(),
+            Show(ChatCollapse) => p.is_chat() && !p.agent.is_empty(),
             Paste if p.is_view() => false,
             Show(Model | Effort | SessionUsage) if !p.is_chat() => false,
             Show(Title | Analytics) | Fork | CurrentSubagents => !p.agent.is_empty(),

@@ -75,6 +75,8 @@ If the gateway refuses a connection or Codex is temporarily at capacity, Ply sho
 
 ## Reading and revising the pane
 
+**Choose tool visibility** sets the default for all chats. Select **Override for this chat** to pin a different level. Click **Collapse 5** (or the chosen level) in the status bar to change it or select **Use default**.
+
 **Choose tool visibility → 6** collapses tool calls, progress updates, agent messages and job wakes into one expandable row. Images, files and tables stay visible below it, before the final answer. This works independently of answer emphasis.
 
 On desktop, **Settings → Emphasize final answers** dims progress updates and adds a thin divider before a completed answer after tool use. Direct replies look the same. The setting is off by default.

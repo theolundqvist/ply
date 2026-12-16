@@ -792,6 +792,9 @@ impl Preview {
                             p.agent_cwd = row["cwd"].as_str().map(str::to_owned);
                         }
                     }
+                    if !p.history.received {
+                        p.tool_view = self.settings.visibility_for(&p.agent);
+                    }
                     p.snapshot(id, data, cx);
                     p.apply_revisions(data, cx);
                 }
@@ -938,7 +941,9 @@ impl Preview {
         let running = p.state == "running";
         let scale = self.bar_scale(cx);
         let compact = width < 320.;
-        let reserve = if running { 45. } else { 0. };
+        let override_level = self.settings.chat_visibility.get(&p.agent);
+        let reserve =
+            if running { 45. } else { 0. } + if override_level.is_some() { 80. } else { 0. };
         let remaining = width - reserve;
         let mut details = div()
             .flex()
@@ -975,6 +980,23 @@ impl Preview {
                     .on_click(cx.listener(move |v, _, _, _| {
                         let _ =
                             v.tx.send((id, json!({"op":"stop","args":[v.panes[&id].agent]})));
+                    })),
+            );
+        }
+        if let Some(level) = override_level {
+            details = details.child(
+                div()
+                    .id(("chat-visibility", id))
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(rgb(ACCENT))
+                    .hover(|d| d.text_color(rgb(FG)))
+                    .child(format!("Collapse {}", level.level()))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.tabs[v.current].focus = id;
+                        v.show(Page::ChatCollapse, cx);
+                        v.refocus_needed = true;
+                        cx.notify();
                     })),
             );
         }
