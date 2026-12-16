@@ -84,6 +84,7 @@ pub struct TextInput {
     offset: Point<Pixels>,
     reveal_cursor: bool,
     is_selecting: bool,
+    word_anchor: Option<Range<usize>>,
 }
 
 impl TextInput {
@@ -110,6 +111,7 @@ impl TextInput {
             offset: Point::default(),
             reveal_cursor: true,
             is_selecting: false,
+            word_anchor: None,
         }
     }
 
@@ -441,13 +443,32 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         self.is_selecting = true;
+        self.word_anchor = None;
         window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
 
         if let Some(layout) = &self.last_layout {
             let (index, upstream) = layout.hit(event.position);
-            self.set_caret(index, upstream, event.modifiers.shift, window, cx);
+            if event.click_count == 2 && !event.modifiers.shift {
+                let word = self.word_at(index);
+                self.word_anchor = Some(word.clone());
+                self.selected_range = word.start..word.start;
+                self.selection_reversed = false;
+                self.select_to(word.end, window, cx);
+            } else {
+                self.set_caret(index, upstream, event.modifiers.shift, window, cx);
+            }
         }
+    }
+
+    fn word_at(&self, index: usize) -> Range<usize> {
+        self.files
+            .iter()
+            .find(|f| f.span.contains(&index))
+            .map_or_else(
+                || super::selection::word_at(&self.content, index),
+                |f| f.span.clone(),
+            )
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
@@ -464,7 +485,22 @@ impl TextInput {
             && let Some(layout) = &self.last_layout
         {
             let (index, upstream) = layout.hit(event.position);
-            self.set_caret(index, upstream, true, window, cx);
+            if let Some(anchor) = &self.word_anchor {
+                let target = self.word_at(index);
+                self.selected_range = anchor.clone();
+                self.selection_reversed = index < anchor.start;
+                self.select_to(
+                    if self.selection_reversed {
+                        target.start
+                    } else {
+                        target.end
+                    },
+                    window,
+                    cx,
+                );
+            } else {
+                self.set_caret(index, upstream, true, window, cx);
+            }
         }
     }
 
