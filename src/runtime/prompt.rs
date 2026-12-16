@@ -79,7 +79,7 @@ pub(super) fn system(
     }
     if title_auto {
         text.push_str(
-            "Automatic tab title: agent title --auto 'SEARCH INDEX' (1–2 uppercase words).\n",
+            "This tab still has its automatic title. In your first reply, before other work, name it from the user's request: agent title --auto 'SEARCH INDEX' (1–2 uppercase words).\n",
         );
     }
     if crate::provider::acp_profile(model).is_some() {
