@@ -82,14 +82,14 @@ struct DesktopBrowser: View {
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if tabID == nil, let plugins = workspace.hello?.plugins, !plugins.isEmpty {
-                    if plugins == ["pr-cockpit"] {
+                if tabID == nil, let plugins = workspace.hello?.plugins {
+                    if plugins.contains("pr-cockpit") {
                         Button("PR Cockpit", systemImage: "tray.full") { workspace.path.append(.installed("pr-cockpit")) }
-                    } else {
-                        Menu("Plugins", systemImage: "puzzlepiece.extension") {
-                            ForEach(plugins, id: \.self) { name in
-                                Button(name == "pr-cockpit" ? "PR Cockpit" : name) { workspace.path.append(.installed(name)) }
-                            }
+                    }
+                    Menu("Plugins", systemImage: "puzzlepiece.extension") {
+                        Button("Browse plugins", systemImage: "square.grid.2x2") { workspace.path.append(.plugins) }
+                        ForEach(plugins, id: \.self) { name in
+                            Button(name == "pr-cockpit" ? "PR Cockpit" : name) { workspace.path.append(.installed(name)) }
                         }
                     }
                 }

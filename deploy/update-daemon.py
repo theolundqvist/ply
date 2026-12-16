@@ -5,10 +5,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import traceback
@@ -160,6 +162,32 @@ def install(binary, built, pid, original):
         run(*admin, 'rmdir', stage)
 
 
+def sync_plugins(checkout):
+    def ignore(path, names):
+        return [name for name in names if name in ('.git', 'target') or (Path(path) / name).is_symlink()]
+
+    source = cache / 'source'
+    if source.is_symlink() or (source.exists() and (
+            not (source / '.ply-snapshot').is_file() or any(source.rglob('.git')))):
+        raise SystemExit(f'Refusing to replace unmanaged plugin sources at {source}')
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        staged = Path(tmp) / 'source'
+        previous = Path(tmp) / 'previous'
+        for name in ('plugins', 'plugin-sdk'):
+            if (checkout / name).is_symlink():
+                raise SystemExit(f'Expected a source directory, not a symlink: {name}')
+            shutil.copytree(checkout / name, staged / name, ignore=ignore)
+        (staged / '.ply-snapshot').touch()
+        if source.exists():
+            source.rename(previous)
+        try:
+            staged.rename(source)
+        except OSError:
+            if previous.exists():
+                previous.rename(source)
+            raise
+
+
 def build_daemon(source):
     run('nice', '-n', '12', 'cargo', 'build', '--locked', '--release', '--bin', 'ply', '-j', '3',
         '--manifest-path', Path(source) / 'Cargo.toml', '--target-dir', cache / 'target', timeout=1200)
@@ -188,6 +216,7 @@ def update():
     with tempfile.TemporaryDirectory(dir=cache) as source:
         run('git', 'clone', '--quiet', '--depth=1', '--branch=main', repo, source, timeout=90)
         rev = run('git', '-C', source, 'rev-parse', 'HEAD')
+        sync_plugins(Path(source))
         receipt = cache / 'installed'
         if (receipt.exists() and os.path.samefile(f'/proc/{pid}/exe', binary)
                 and receipt.read_text() == rev + ':' + hashlib.sha256(binary.read_bytes()).hexdigest()):
@@ -212,6 +241,10 @@ if __name__ == '__main__':
     state = Path(os.environ.get('PLY_HOME', home / '.ply'))
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / 'lock').open('a') as guard:
+        if sys.argv[1:] == ['--sync-plugins']:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            sync_plugins(Path.cwd())
+            raise SystemExit(0)
         try:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

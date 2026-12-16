@@ -446,6 +446,8 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
         #[cfg(feature = "plugins")]
         Some("plugin") => crate::plugins::place(c, &q, &args),
         #[cfg(feature = "plugins")]
+        Some("plugin-catalog") => crate::plugins::catalog(),
+        #[cfg(feature = "plugins")]
         Some("plugin-render") => crate::plugins::render(q),
         Some("file-read") => media::read_text(&q),
         Some("dashboard-read") => desktop::dashboard::read(&q),

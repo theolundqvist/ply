@@ -89,6 +89,10 @@ On desktop, click a Markdown file link like `[Plan](docs/plan.md)` to open a rea
 
 ## Plugin panes
 
+Open `/plugins` or **⌘K → Browse plugins** to search the host's local catalog by name and preview each plugin. Select one to start an installer agent. Ply reuses an empty pane or opens a new one without touching an existing chat or draft. The agent can customize the code and open the installed plugin alongside its chat.
+
+On iPhone, choose **Tabs → Plugins → Browse plugins**. Installation affects the connected host, not just that phone. Devices using that host share its installed plugins. Pull to refresh after installation.
+
 Link to a resource from a chat with `[Open report](ply://plugin/reports/weekly-7)`. Clicking opens the installed `reports` plugin with `state.resource` set to `weekly-7` and no action. Use one resource identifier (letters, digits, `.`, `_`, `~`, `-`, up to 1,024 bytes). Treat identifiers as untrusted data and keep initial renders read-only. Links never install plugins.
 
 With `scape-staging` configured in MCP, `[Review draft](ply://plugin/scape-draft/DRAFT_ID)` reads the existing Scape draft and its delivery status on demand. **Refresh** checks again. The viewer cannot create, edit or send mail.

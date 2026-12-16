@@ -499,6 +499,18 @@ impl Preview {
             let caller = data["caller"].as_str();
             let anchor = caller.and_then(|agent| self.agent_pane(agent));
             let title = data["tab"].as_str();
+            if caller.is_none()
+                && title.is_none()
+                && data["direction"].is_null()
+                && data["layout"].is_null()
+                && let [Value::String(agent)] = live::rows(&data["agents"])
+                && self.panes[&active].blank(cx)
+                && self.agent_pane(agent).is_none()
+            {
+                self.panes.get_mut(&active).unwrap().agent.clone_from(agent);
+                self.workspace.placement = seq;
+                continue;
+            }
             let mut ids = Vec::new();
             // A hidden caller gets its own tab instead of rearranging an unrelated tab.
             if title.is_none()

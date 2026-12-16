@@ -66,6 +66,8 @@ pub enum Page {
     ChatCollapse,
     Terminals,
     Pulls,
+    #[cfg(feature = "plugins")]
+    Plugins,
     Files,
     Grid,
     Mcp,
@@ -124,8 +126,8 @@ pub struct Command {
     pub keys: &'static str,
 }
 macro_rules! commands {
-    ($(($action:expr,$label:literal,$slash:literal,$keys:literal)),*$(,)?) => {
-        pub const COMMANDS: &[Command] = &[$(Command {
+    ($($(#[$attr:meta])* ($action:expr,$label:literal,$slash:literal,$keys:literal)),*$(,)?) => {
+        pub const COMMANDS: &[Command] = &[$($(#[$attr])* Command {
             id: stringify!($action), action: $action, label: $label, slash: $slash, keys: $keys,
         }),*];
     };
@@ -138,6 +140,8 @@ commands![
     (DetachTerminal, "Detach terminal", "detach-terminal", ""),
     (Show(Terminals), "Reattach terminal", "terminals", ""),
     (Show(Pulls), "Open PR Cockpit link", "prs", ""),
+    #[cfg(feature = "plugins")]
+    (Show(Plugins), "Browse plugins", "plugins", ""),
     (Show(Tools), "Inspect tool output", "tools", ""),
     (Show(Collapse), "Choose tool visibility", "collapse", ""),
     (

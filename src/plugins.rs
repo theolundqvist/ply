@@ -49,6 +49,53 @@ fn resolve(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(crate) fn catalog() -> Result<Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let managed = PathBuf::from(std::env::var_os("HOME").ok_or("Missing HOME")?)
+        .join(".cache/ply/daemon/source");
+    let source = if managed.join(".ply-snapshot").is_file() {
+        managed
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    };
+    let mut plugins = Vec::new();
+    for dir in fs::read_dir(source.join("plugins"))? {
+        let dir = dir?;
+        let Ok(name) = dir.file_name().into_string() else {
+            continue;
+        };
+        if !dir.file_type()?.is_dir() || ply_plugin::validate_name(&name).is_err() {
+            continue;
+        }
+        let path = dir.path();
+        let image = path.join("preview.png");
+        if !image.is_file() || image.is_symlink() || image.metadata()?.len() > MAX_OUTPUT as u64 {
+            continue;
+        }
+        if !path.join("Cargo.toml").is_file() && !path.join("main.rs").is_file() {
+            continue;
+        }
+        let title = name
+            .split(['-', '_'])
+            .map(|word| {
+                if word.len() <= 2 {
+                    word.to_ascii_uppercase()
+                } else {
+                    format!("{}{}", word[..1].to_ascii_uppercase(), &word[1..])
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let prompt = format!(
+            "Install plugin {name}, customize the code as much as needed and open it in a pane beside this one with `ply plugin {name} --right`.\n\nWork from a private copy of `{}`. See `../README.md` for installation.",
+            path.display()
+        );
+        plugins.push(json!({"name":name,"title":title,"prompt":prompt,"preview":STANDARD.encode(fs::read(image)?),"installed":resolve(&name).is_ok()}));
+    }
+    plugins.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(Value::Array(plugins))
+}
+
 pub(crate) fn installed() -> Vec<String> {
     let Ok(files) = fs::read_dir(home().join("plugins")) else {
         return Vec::new();

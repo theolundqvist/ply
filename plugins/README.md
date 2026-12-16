@@ -2,7 +2,9 @@
 
 Keep each plugin in its own `plugins/<name>/` Cargo package with a lockfile and a relative dependency on `../../plugin-sdk`. Don't add it to the daemon or desktop dependencies. For a local-only plugin, add `/plugins/<name>/` to the root `.gitignore` before staging. Keep snapshots, credentials and other runtime data outside the checkout.
 
-From the repository root, build and install **one trusted plugin** on the host:
+Put a landscape `preview.png` (up to 1 MiB, synthetic data only) beside each plugin's code. The host syncs these folders and the SDK during install and daemon updates. `/plugins` searches the local catalog by name without running plugin code. Selecting a result starts an agent to install and customize it, then open it beside the installer. Keep customized sources outside the managed snapshot.
+
+To install **one trusted plugin** manually from the repository root:
 
 ```bash
 name=pr-cockpit  # or ci, pr-triage

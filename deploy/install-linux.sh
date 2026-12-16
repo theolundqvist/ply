@@ -11,17 +11,19 @@ if (( EUID == 0 )); then
 fi
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 if command -v apt-get >/dev/null && { ! command -v sqlite3 >/dev/null || ! command -v cc >/dev/null ||
-    ! command -v git >/dev/null || ! command -v curl >/dev/null || ! pkg-config --exists libcurl sqlite3 openssl; }; then
+    ! command -v git >/dev/null || ! command -v curl >/dev/null || ! command -v python3 >/dev/null ||
+    ! pkg-config --exists libcurl sqlite3 openssl; }; then
     elevate=()
     if (( EUID != 0 )); then elevate=(sudo -n); fi
     "${elevate[@]}" apt-get update
-    "${elevate[@]}" apt-get install -y build-essential git curl pkg-config sqlite3 libsqlite3-dev libcurl4-openssl-dev libssl-dev
+    "${elevate[@]}" apt-get install -y build-essential git curl python3 pkg-config sqlite3 libsqlite3-dev libcurl4-openssl-dev libssl-dev
 fi
-for tool in cargo pkg-config curl sqlite3; do
+for tool in cargo pkg-config curl python3 sqlite3; do
     command -v "$tool" >/dev/null || { echo "Install $tool first." >&2; exit 1; }
 done
 pkg-config --exists libcurl sqlite3 || { echo 'Install the SQLite and libcurl development packages.' >&2; exit 1; }
 sqlite3 :memory: "CREATE VIRTUAL TABLE probe USING fts5(body,tokenize='trigram');"
+python3 deploy/update-daemon.py --sync-plugins
 if "${manager[@]}" is-active --quiet ply.service; then
     "${manager[@]}" enable ply.service
     "$bin/ply" bridge <<<'{"op":"hello"}' | grep -q '"protocol":1'

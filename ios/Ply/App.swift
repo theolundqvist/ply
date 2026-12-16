@@ -28,6 +28,7 @@ struct PlyApp: App {
                             .navigationDestination(for: Route.self) { route in
                                 switch route {
                                 case .sessions: Sessions(parent: nil)
+                                case .plugins: PluginGallery()
                                 case .pullRequest(let key): PullRequestView(key: key).id(key)
                                 case .installed(let name, let resource):
                                     PluginPane(source: PluginSource(installed: name, resource: resource), server: workspace.bridge.server).id(route)
@@ -79,6 +80,7 @@ struct PlyApp: App {
 enum Route: Hashable {
     case pullRequest(String)
     case sessions
+    case plugins
     case plugin(Int)
     case installed(String, String? = nil)
     case panes(Int)

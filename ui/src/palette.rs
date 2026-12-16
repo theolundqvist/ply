@@ -7,6 +7,8 @@ mod analytics;
 mod filters;
 mod mcp;
 pub(super) mod models;
+#[cfg(feature = "plugins")]
+mod plugins;
 pub(super) mod projects;
 mod sessions;
 mod typography;
@@ -61,6 +63,8 @@ pub struct Palette {
     session: sessions::SessionState,
     pub(super) session_parent: Option<String>,
     models: Option<models::List>,
+    #[cfg(feature = "plugins")]
+    catalog: Option<Result<Vec<std::sync::Arc<plugins::Listing>>, String>>,
     mcp: mcp::Browser,
     pub(super) reading: Option<Box<import::Reading>>,
     _watch: Subscription,
@@ -74,6 +78,18 @@ pub struct Palette {
     analytics: Option<analytics::State>,
     pub(crate) phone: Option<phone::Pairing>,
     capture: Option<Capture>,
+}
+impl Palette {
+    fn is_plugins(&self) -> bool {
+        #[cfg(feature = "plugins")]
+        {
+            self.page == Plugins
+        }
+        #[cfg(not(feature = "plugins"))]
+        {
+            false
+        }
+    }
 }
 struct Capture {
     command: &'static commands::Command,
@@ -94,6 +110,8 @@ impl Capture {
 #[derive(Clone)]
 enum Pick {
     Host(&'static registry::HostCommand, Vec<String>),
+    #[cfg(feature = "plugins")]
+    Install(std::sync::Arc<plugins::Listing>),
     Run(Action),
     Visibility(ToolView),
     InheritVisibility,
@@ -293,6 +311,8 @@ impl Preview {
             session: Default::default(),
             session_parent: session_parent.clone(),
             models: matches!(page, Model | DefaultModel).then(models::List::default),
+            #[cfg(feature = "plugins")]
+            catalog: None,
             mcp: Default::default(),
             reading: None,
             _watch: watch,
@@ -349,6 +369,10 @@ impl Preview {
         }
         if page == Pulls {
             self.refresh_prs(cx);
+        }
+        #[cfg(feature = "plugins")]
+        if page == Plugins {
+            self.load_plugins(cx);
         }
     }
     fn find_page(&mut self, before: Option<i64>, cx: &mut Context<Self>) {
@@ -437,6 +461,27 @@ impl Preview {
         }
         let model_name = |id: &str| self.models.name(id).to_owned();
         match page {
+            #[cfg(feature = "plugins")]
+            Plugins => match &menu.catalog {
+                None => return vec![Entry::new("Loading plugins…", "", Pick::Info)],
+                Some(Err(error)) => return vec![Entry::new(error, "", Pick::Info)],
+                Some(Ok(list)) => {
+                    for plugin in list {
+                        out.push(
+                            Entry::new(
+                                &plugin.title,
+                                if plugin.installed {
+                                    "Customize with agent"
+                                } else {
+                                    "Install with agent"
+                                },
+                                Pick::Install(plugin.clone()),
+                            )
+                            .detail(&plugin.name),
+                        );
+                    }
+                }
+            },
             Commands | Slash => {
                 // Host commands are exact-input only, never fuzzy search results.
                 for c in commands::COMMANDS {
@@ -949,6 +994,8 @@ impl Preview {
         let mut save = false;
         match pick {
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
+            #[cfg(feature = "plugins")]
+            Pick::Install(plugin) => self.install_plugin(plugin.prompt.clone(), cx),
             Pick::CompleteFilter(range, replacement, _) => {
                 menu.input
                     .update(cx, |field, cx| field.complete(range, &replacement, w, cx));
@@ -1521,6 +1568,17 @@ impl Preview {
                 .when(!matches!(e.pick, Pick::Info), |d| {
                     d.hover(|h| h.bg(rgb(0x303030))).cursor_pointer()
                 });
+            #[cfg(feature = "plugins")]
+            if let Pick::Install(plugin) = &e.pick {
+                line = line.child(
+                    img(plugin.image.clone())
+                        .w(unit(245.))
+                        .h(unit(138.))
+                        .flex_none()
+                        .object_fit(ObjectFit::Contain)
+                        .rounded(unit(5.)),
+                );
+            }
             if let Pick::Project(action) = &e.pick
                 && let Some(tile) = menu.project_icon(action, &self.settings, cx)
             {
@@ -1659,6 +1717,8 @@ impl Preview {
                             d.child(div().absolute().left_0().text_color(rgb(DIM)).child(
                                 if page == Commands {
                                     "Search commands, shortcuts or projects…"
+                                } else if menu.is_plugins() {
+                                    "Search plugins…"
                                 } else if page == FilterTabs {
                                     "Type a filter or pick a field…"
                                 } else if page == FilterName {
@@ -1866,6 +1926,8 @@ impl Preview {
             .occlude()
             .w(unit(if page == Sessions {
                 850.
+            } else if menu.is_plugins() {
+                680.
             } else if nested_mcp {
                 740.
             } else if small {

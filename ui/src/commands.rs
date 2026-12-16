@@ -13,6 +13,8 @@ impl Page {
             ChatCollapse => "Tool visibility · This chat",
             Terminals => "Running terminals",
             Pulls => "Pull requests",
+            #[cfg(feature = "plugins")]
+            Plugins => "Plugins",
             Files => "Remove attachment",
             Grid => "Pane grid",
             Mcp => "MCP servers",
@@ -231,6 +233,8 @@ impl Preview {
         let split = matches!(t.tree, Layout::Split { .. });
         match a {
             Instructions => self.workspace.loaded && self.online && p.is_chat(),
+            #[cfg(feature = "plugins")]
+            Show(Plugins) => self.workspace.loaded && self.online,
             Show(Files) => !p.input.read(cx).files.is_empty(),
             Show(Tools) => {
                 p.history.older || p.history.newer || p.blocks.iter().any(Block::is_tool)
