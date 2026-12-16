@@ -70,8 +70,8 @@ struct Desktop: Decodable {
     private(set) var panes: [Int: Pane]
     let current: Int
     private let projects: [String: Project]?
-    private struct Reads: Decodable { let baseline: Int64?; let seen: [String: Int64]? }
-    private let reads: Reads?
+    struct Reads: Decodable { let baseline: Int64?; let seen: [String: Int64]? }
+    let reads: Reads?
     private var sessions: [String: Session] = [:]
     private var indicators: [String: Indicator] = [:]
     private enum CodingKeys: CodingKey { case tabs, panes, current, projects, reads }
@@ -122,18 +122,44 @@ struct Desktop: Decodable {
         return sessions[pane.agent]
     }
 
-    func unread(_ id: Int, seen: [String: Int64]) -> Bool {
-        guard let item = session(id), let notice = indicators[item.id]?.notice,
-              let desktopCursor = reads?.seen?[item.id] ?? reads?.baseline else { return false }
-        return notice > max(desktopCursor, seen[item.id] ?? 0)
+    struct Signal {
+        enum Kind: Int { case waiting, error, working, done, other, idle, stopped }
+        let kind: Kind
+        let unread: Bool
+
+        var tabPriority: Int { (kind == .stopped ? Kind.idle : kind).rawValue }
+
+        init(_ item: Session?, reads: Reads?, seen: [String: Int64], hint: Indicator? = nil) {
+            guard let item else { kind = .idle; unread = false; return }
+            let cursor = reads?.seen?[item.id] ?? reads?.baseline
+            let notice = max(item.notice ?? 0, hint?.notice ?? 0)
+            unread = notice > max(cursor ?? 0, seen[item.id] ?? cursor ?? .max)
+
+            var inferred = item.inferred
+            if let hint, hint.runtime == item.state, item.running || hint.updated == item.updated {
+                inferred = hint.state
+            }
+            switch (item.state, inferred) {
+            case ("interrupted", _), ("killed", _), ("killing", _): kind = .stopped
+            case ("error", _), (_, "erroring"): kind = .error
+            case (_, "waiting_user"): kind = .waiting
+            case (_, "waiting_other"): kind = .other
+            case ("running", _), (_, "working"): kind = .working
+            default: kind = unread ? .done : .idle
+            }
+        }
     }
 
-    func state(_ id: Int) -> String {
-        guard let item = session(id) else { return "" }
-        guard !["error", "interrupted", "killed", "killing"].contains(item.state),
-              let hint = indicators[item.id], hint.runtime == item.state,
-              item.running || hint.updated == item.updated else { return item.state }
-        return hint.state
+    func signal(_ id: Int, seen: [String: Int64]) -> Signal {
+        let item = session(id)
+        return Signal(item, reads: reads, seen: seen, hint: item.flatMap { indicators[$0.id] })
+    }
+
+    func signal(_ tab: Tab, seen: [String: Int64]) -> Signal {
+        tab.ids.dropFirst().reduce(signal(tab.id, seen: seen)) { best, id in
+            let candidate = signal(id, seen: seen)
+            return candidate.tabPriority < best.tabPriority ? candidate : best
+        }
     }
 
     var opened: [String: Int64] {
@@ -143,14 +169,22 @@ struct Desktop: Decodable {
         return opened
     }
 
-    mutating func update(_ status: Status) {
+    mutating func update(_ status: Status, previous: Desktop? = nil) {
         sessions = Dictionary(status.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         indicators = status.indicators ?? [:]
+        // The host can return a partial indicator batch while refreshing its cache.
+        if let previous {
+            for item in status.sessions where indicators[item.id] == nil {
+                if let hint = previous.indicators[item.id], hint.runtime == item.state, hint.updated == item.updated {
+                    indicators[item.id] = hint
+                }
+            }
+        }
     }
 }
 
 extension SSHBridge {
-    func desktop() async throws -> Desktop? {
+    func desktop(previous: Desktop?) async throws -> Desktop? {
         struct Reply: Decodable { let ok, error: String? }
         let reply = try JSONDecoder().decode(Reply.self, from: await request(Data("{\"op\":\"workspace\",\"mobile\":true}\n".utf8)))
         if let error = reply.error { throw Problem(error) }
@@ -159,7 +193,7 @@ extension SSHBridge {
         let opened = layout.opened
         if !opened.isEmpty {
             let status: Desktop.Status = try await call(["op": "desktop", "opened": opened, "indicators": [String]()])
-            layout.update(status)
+            layout.update(status, previous: previous)
         }
         return layout
     }

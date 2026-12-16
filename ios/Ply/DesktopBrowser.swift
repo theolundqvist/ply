@@ -1,22 +1,34 @@
 import SwiftUI
 
-private enum Signal: Int, Comparable {
-    case waiting, error, working, unread, other, idle
-    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
-    init(_ state: String, unread: Bool) {
-        switch state {
-        case "waiting_user": self = .waiting
-        case "error", "erroring": self = .error
-        case "working", "running": self = .working
-        case "waiting_other": self = .other
-        case "interrupted", "killed", "killing": self = .idle
-        default: self = unread ? .unread : .idle
+extension Desktop.Signal {
+    var color: Color {
+        switch kind {
+        case .waiting: Color(rgb: 0xffa64d)
+        case .error: Color(rgb: 0xff8078)
+        case .working: Color(rgb: 0x64b5ff)
+        case .done: Color(rgb: 0x64dc91)
+        case .other: Color(rgb: 0xc39aff)
+        case .idle, .stopped: Color(rgb: 0x9299a4)
         }
     }
-    var color: Color {
-        Color(rgb: [0xffc15c, 0xff8078, 0x64b5ff, 0x64dc91, 0xc39aff, 0x9299a4][rawValue])
+
+    var label: String {
+        switch kind {
+        case .waiting: "Waiting on you"
+        case .error: "Errored"
+        case .working: "Working"
+        case .done: "Done"
+        case .other: "Waiting on something else"
+        case .idle: "Idle"
+        case .stopped: "Stopped"
+        }
     }
-    var label: String { ["Waiting for you", "Error", "Working", "Unread", "Waiting", "Idle"][rawValue] }
+
+    @MainActor var dot: some View {
+        Circle().fill(color).frame(width: 9, height: 9)
+            .overlay { if unread && kind != .done { Circle().strokeBorder(.white, lineWidth: 1) } }
+            .accessibilityLabel(unread ? "\(label) · Unread" : label)
+    }
 }
 
 private struct ProjectTile: View {
@@ -111,7 +123,7 @@ struct DesktopBrowser: View {
         let token = UUID()
         request = token
         do {
-            let layout = try await workspace.bridge.desktop()
+            let layout = try await workspace.bridge.desktop(previous: workspace.desktop)
             guard active, !Task.isCancelled, token == request else { return }
             if let previous = selected, let layout {
                 // A tab has no persistent ID. Keep following it across splits,
@@ -142,7 +154,7 @@ struct DesktopBrowser: View {
             LazyVStack(spacing: 0) {
                 ForEach(visible, id: \.self) { index in
                     let tab = desktop.tabs[index]
-                    let signal = tab.ids.map { Signal(desktop.state($0), unread: desktop.unread($0, seen: workspace.seen)) }.min() ?? .idle
+                    let signal = desktop.signal(tab, seen: workspace.seen)
                     let single = tab.ids.count == 1 ? desktop.session(tab.id) : nil
                     Button {
                         if let single { workspace.path.append(.chat(single)) }
@@ -184,7 +196,7 @@ struct DesktopBrowser: View {
                 ForEach(tab.ids.indices, id: \.self) { index in
                     let id = tab.ids[index]
                     let session = desktop.session(id)
-                    let signal = Signal(desktop.state(id), unread: desktop.unread(id, seen: workspace.seen))
+                    let signal = desktop.signal(id, seen: workspace.seen)
                     let plugin = desktop.panes[id]?.source
                     let blank = desktop.panes[id]?.blank == true
                     Button {
@@ -196,7 +208,8 @@ struct DesktopBrowser: View {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(session?.title ?? plugin?.name ?? (blank ? "New session" : desktop.panes[id]?.unavailable) ?? "Unavailable session").lineLimit(2)
                                 if let session {
-                                    Text([session.model, session.effort, session.activity ?? signal.label].compactMap { $0 }.joined(separator: " · "))
+                                    let detail = signal.kind == .working ? session.activity ?? signal.label : signal.label
+                                    Text([session.model, session.effort, detail].compactMap { $0 }.joined(separator: " · "))
                                         .font(.caption.monospaced()).foregroundStyle(Color.dim)
                                 } else { Text(plugin != nil ? "Plugin" : blank ? "Empty chat" : "Desktop only").font(.caption).foregroundStyle(Color.dim) }
                             }
@@ -208,10 +221,10 @@ struct DesktopBrowser: View {
         }
     }
 
-    private func line<Content: View>(_ n: Int, _ signal: Signal, _ focused: Bool, @ViewBuilder content: () -> Content) -> some View {
+    private func line<Content: View>(_ n: Int, _ signal: Desktop.Signal, _ focused: Bool, @ViewBuilder content: () -> Content) -> some View {
         HStack(spacing: 11) {
             Text("\(n)").font(.caption.monospaced()).foregroundStyle(Color.dim).frame(width: 21, alignment: .trailing)
-            Circle().fill(signal.color).frame(width: 8, height: 8).accessibilityLabel(signal.label)
+            signal.dot
             content()
             Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Color.dim)
         }

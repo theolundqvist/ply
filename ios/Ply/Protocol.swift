@@ -22,6 +22,7 @@ struct Session: Decodable, Identifiable, Hashable {
     let updated: Int64
     let model, effort, resolved_effort, activity, snippet: String?
     let notice: Int64?
+    let inferred: String?
     var running: Bool { state == "running" }
     var project: String { URL(fileURLWithPath: cwd).lastPathComponent }
     var date: Date { Date(timeIntervalSince1970: Double(updated) / 1000) }
@@ -38,6 +39,12 @@ struct FileRef: Codable, Hashable {
     let source, name, mime: String?
     var data: String?
 
+    var html: Bool {
+        let type = mime?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased()
+        if type == "text/html" { return true }
+        guard type == nil || type == "application/octet-stream" else { return false }
+        return ["html", "htm"].contains(((name ?? source ?? path) as NSString).pathExtension.lowercased())
+    }
     var imageExtension: String? {
         switch mime?.split(separator: ";", maxSplits: 1).first?.lowercased() {
         case "image/png": return "png"
@@ -55,6 +62,7 @@ struct FileRef: Codable, Hashable {
     var label: String {
         let file = name ?? source ?? path
         let label = file.isEmpty ? "Attachment" : URL(fileURLWithPath: file).lastPathComponent
+        if html && !["htm", "html"].contains((label as NSString).pathExtension.lowercased()) { return "\(label).html" }
         if (label as NSString).pathExtension.isEmpty, let ext = imageExtension { return "\(label).\(ext)" }
         return label
     }
@@ -258,7 +266,9 @@ extension SSHBridge {
     }
 
     func sessions(query: String, parent: String?, after: DirectoryPage.Cursor? = nil) async throws -> DirectoryPage {
-        var request: [String: Any] = ["op": "sessions", "query": query, "limit": 50]
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let search = (1...2).contains(term.unicodeScalars.count) ? "title:\(term)" : term
+        var request: [String: Any] = ["op": "sessions", "query": search, "grouped": parent == nil, "limit": 50]
         request["parent"] = parent
         if let after { request["after"] = ["id": after.id, "updated": after.updated] as [String: Any] }
         return try await call(request)

@@ -2,6 +2,47 @@ import XCTest
 @testable import Ply
 
 final class ProtocolTests: XCTestCase {
+    func testAttachmentDraftSurvivesNavigationAndRetryButNotDelivery() throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        func draft(_ path: String, agent: String? = nil) -> ChatDraft {
+            ChatDraft(server: Server(), agent: agent, pane: nil, cwd: path, project: path, store: store)
+        }
+        let file = FileRef(path: "/media/map", source: nil, name: "atlas.html", mime: "text/html")
+        draft("/north").files = [file]
+        XCTAssertTrue(draft("/south").files.isEmpty)
+        let restored = draft("/north")
+        XCTAssertEqual(restored.files, [file])
+        restored.text = "Review"
+        let first = try restored.begin(model: "astra", effort: "high", steer: true)
+        let retry = try draft("/north").begin(model: "sol", effort: "low", steer: false)
+        XCTAssertEqual(retry.key, first.key)
+        XCTAssertEqual(retry.attachments, [file])
+        draft("/north").clearPending(delivered: false)
+        XCTAssertEqual(draft("/north").text, "Review")
+        XCTAssertEqual(draft("/north").files, [file])
+        let next = try draft("/north").begin(model: "sol", effort: "low", steer: false)
+        XCTAssertNotEqual(next.key, retry.key)
+        draft("/north", agent: "new").text = "Follow-up"
+        draft("/north").clearPending(delivered: true)
+        XCTAssertTrue(draft("/north").files.isEmpty)
+        XCTAssertTrue(draft("/north").text.isEmpty)
+        XCTAssertNil(draft("/north").pending)
+        XCTAssertEqual(draft("/north", agent: "new").text, "Follow-up")
+    }
+
+    func testSplitTabSurfacesQuestionAndPreservesUnreadUntilSeen() throws {
+        var desktop = try Desktop.decode(#"{"current":0,"tabs":[["Routes",{"Split":{"first":{"Pane":1},"second":{"Pane":2}}},1,false]],"panes":{"1":{"agent":"x","cwd":"/"},"2":{"agent":"y","cwd":"/"}},"reads":{"baseline":10}}"#)
+        let status = #"{"sessions":[{"id":"x","title":"Run","state":"running","cwd":"/","updated":4},{"id":"y","title":"Check","state":"idle","cwd":"/","updated":5,"notice":14,"inferred":"waiting_user"}]}"#
+        desktop.update(try JSONDecoder().decode(Desktop.Status.self, from: Data(status.utf8)))
+        let signal = desktop.signal(desktop.tabs[0], seen: [:])
+        XCTAssertEqual(signal.kind, .waiting)
+        XCTAssertTrue(signal.unread)
+        XCTAssertFalse(desktop.signal(2, seen: ["y":14]).unread)
+        XCTAssertEqual(desktop.signal(2, seen: ["y":14]).kind, .waiting)
+    }
+
     func testWaitingAlertSettingsAreScopedToTheTrustedServer() throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))

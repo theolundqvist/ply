@@ -28,7 +28,7 @@ struct Attachment: View {
 
     var body: some View {
         Button { open(file) } label: {
-            if let format = file.imageExtension, !failed {
+            if !failed && (file.imageExtension != nil || file.html) {
                 preview
                     .onGeometryChange(for: Bool.self) { proxy in
                         let frame = CGRect(origin: .zero, size: proxy.size)
@@ -38,7 +38,7 @@ struct Attachment: View {
                         guard visible else { image = nil; return }
                         let limits = placement.limits
                         let edge = Int(min(1600, max(limits.width, limits.height) * scale))
-                        let result = await Thumbnails.shared.load(file, bridge: bridge, svg: format == "svg", edge: edge)
+                        let result = await Thumbnails.shared.load(file, bridge: bridge, edge: edge)
                         guard !Task.isCancelled else { return }
                         guard let result else { failed = true; return }
                         dimensions = CGSize(width: result.width, height: result.height)
@@ -88,7 +88,7 @@ private actor Thumbnails {
         cache.countLimit = 64
     }
 
-    func load(_ file: FileRef, bridge: SSHBridge, svg: Bool, edge: Int) async -> CGImage? {
+    func load(_ file: FileRef, bridge: SSHBridge, edge: Int) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
         let key = "\(edge):\(file.path)" as NSString
         // The bridge serializes individual chunks, not whole files.
@@ -106,8 +106,14 @@ private actor Thumbnails {
             session = bridge
         }
         if !file.path.isEmpty, let hit = cache.object(forKey: key) { return hit }
+        let svg = file.imageExtension == "svg"
         guard let data = try? await bridge.mediaBytes(file, limitMB: svg ? 2 : 32), !Task.isCancelled else { return nil }
-        let image = svg ? await vector(data, edge: edge) : raster(data, edge: edge)
+        let image: CGImage?
+        if svg || file.html {
+            image = await quickLook(data, type: svg ? .svg : .html, edge: edge)
+        } else {
+            image = raster(data, edge: edge)
+        }
         if let image, !file.path.isEmpty {
             cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
         }
@@ -130,13 +136,13 @@ private actor Thumbnails {
         ] as CFDictionary)
     }
 
-    private func vector(_ data: Data, edge: Int) async -> CGImage? {
-        let url = URL.temporaryDirectory.appending(component: UUID().uuidString + ".svg")
+    private func quickLook(_ data: Data, type: UTType, edge: Int) async -> CGImage? {
+        let url = URL.temporaryDirectory.appending(component: UUID().uuidString).appendingPathExtension(for: type)
         defer { try? FileManager.default.removeItem(at: url) }
         guard (try? data.write(to: url, options: .completeFileProtection)) != nil else { return nil }
         let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: edge, height: edge),
                                                    scale: 1, representationTypes: .thumbnail)
-        request.contentType = .svg
+        request.contentType = type
         let result = await withTaskCancellationHandler {
             try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
         } onCancel: {

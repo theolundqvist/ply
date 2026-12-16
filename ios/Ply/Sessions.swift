@@ -19,10 +19,17 @@ struct Sessions: View {
             if let error {
                 Label(error, systemImage: "wifi.exclamationmark").font(.callout).foregroundStyle(.orange)
             }
-            ForEach(rows) { item in
-                NavigationLink(value: Route.chat(item)) {
-                    SessionRow(item: item, unread: (item.notice ?? 0) > (workspace.seen[item.id] ?? item.notice ?? 0))
+            if parent == nil {
+                let groups = Dictionary(grouping: rows.lazy.map(entry), by: \.group)
+                ForEach(SessionEntry.Group.allCases, id: \.self) { group in
+                    if let items = groups[group] {
+                        Section("\(group.rawValue) · \(items.count)") {
+                            ForEach(items) { row($0) }
+                        }
+                    }
                 }
+            } else {
+                ForEach(rows) { row(entry($0)) }
             }
             if next != nil {
                 Button("Load more sessions") { Task { await load(more: true) } }.disabled(loading)
@@ -53,11 +60,22 @@ struct Sessions: View {
                 do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
             }
             await load()
-            while !Task.isCancelled && query.isEmpty {
+            while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
                 if !loading { await load(refresh: true) }
             }
         }
+    }
+
+    private func entry(_ item: Session) -> SessionEntry {
+        SessionEntry(item: item, signal: Desktop.Signal(item, reads: workspace.desktop?.reads, seen: workspace.seen))
+    }
+
+    private func row(_ entry: SessionEntry) -> some View {
+        NavigationLink(value: Route.chat(entry.item)) {
+            SessionRow(item: entry.item, signal: entry.signal, grouped: parent == nil)
+        }
+        .listRowBackground(Color.canvas)
     }
 
     private func load(more: Bool = false, refresh: Bool = false) async {
@@ -66,37 +84,56 @@ struct Sessions: View {
         loading = true
         defer { if token == request { loading = false } }
         do {
-            let page = try await workspace.bridge.sessions(query: query, parent: parent, after: more ? next : nil)
-            guard !Task.isCancelled, token == request else { return }
-            let ids = Set(page.rows.map(\.id))
-            if refresh && rows.count > 50 {
-                rows = page.rows + rows.filter { !ids.contains($0.id) }
+            let input = query
+            let page = try await workspace.bridge.sessions(query: input, parent: parent, after: more ? next : nil)
+            guard active, !Task.isCancelled, token == request, input == query else { return }
+            if more {
+                let existing = Set(rows.map(\.id))
+                rows += page.rows.filter { !existing.contains($0.id) }
+                next = page.next
+            } else if refresh, page.next != nil, rows.count > page.rows.count {
+                let latest = Set(page.rows.map(\.id))
+                rows = page.rows + rows.filter { !latest.contains($0.id) }
             } else {
-                if more {
-                    let existing = Set(rows.map(\.id))
-                    rows += page.rows.filter { !existing.contains($0.id) }
-                } else { rows = page.rows }
+                rows = page.rows
                 next = page.next
             }
             if parent == nil && query.isEmpty {
-                for item in rows {
-                    if !workspace.directories.contains(item.cwd) { workspace.directories.append(item.cwd) }
-                    if workspace.seen[item.id] == nil { workspace.seen[item.id] = item.notice ?? 0 }
-                }
+                for item in rows where !workspace.directories.contains(item.cwd) { workspace.directories.append(item.cwd) }
             }
             error = nil
         } catch { if token == request && !Task.isCancelled { self.error = error.localizedDescription } }
     }
 }
 
+private struct SessionEntry: Identifiable {
+    let item: Session
+    let signal: Desktop.Signal
+    var id: String { item.id }
+
+    enum Group: String, CaseIterable {
+        case waiting = "Waiting on you", error = "Errored", done = "Done", working = "Working"
+        case idle = "Idle", other = "Waiting on something else"
+    }
+    var group: Group {
+        switch signal.kind {
+        case .waiting: .waiting
+        case .error: .error
+        case .working: .working
+        case .other: .other
+        case .done, .idle, .stopped: signal.unread ? .done : .idle
+        }
+    }
+
+}
+
 private struct SessionRow: View {
     let item: Session
-    let unread: Bool
+    let signal: Desktop.Signal
+    let grouped: Bool
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Circle().fill(item.running ? .blue : item.state == "error" ? .red : unread ? Color.ply : .gray.opacity(0.6))
-                .frame(width: 9, height: 9).offset(y: -2)
-                .accessibilityLabel(unread ? "Unread" : item.state)
+            signal.dot.offset(y: -2)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(item.title).font(.headline).lineLimit(2)
@@ -110,8 +147,9 @@ private struct SessionRow: View {
                 HStack(spacing: 6) {
                     Image(systemName: "folder")
                     Text(item.project).lineLimit(1)
-                    if item.running { Text("· Working").foregroundStyle(.blue) }
-                    else if item.state != "idle" { Text("· \(item.state.capitalized)") }
+                    if signal.kind == .stopped || (!grouped && signal.kind != .idle) {
+                        Text("· \(signal.kind == .done ? "Unread" : signal.label)").foregroundStyle(signal.color)
+                    }
                 }.font(.caption.monospaced()).foregroundStyle(.secondary)
             }
         }.padding(.vertical, 6)

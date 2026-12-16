@@ -14,15 +14,11 @@ struct Chat: View {
     @State private var queueSeqs: [Int64?] = []
     @State private var children = 0
     @State private var usage: Snapshot.Usage?
-    @State private var text = ""
-    @State private var cwd = ""
-    @State private var chosenProject: String?
+    @State private var draft: ChatDraft?
     @State private var model = ""
     @State private var effort = "high"
     @State private var steer = true
-    @State private var pending: Delivery?
     @State private var busy = false
-    @State private var files: [FileRef] = []
     @State private var photo: PhotosPickerItem?
     @State private var importing = false
     @State private var error: String?
@@ -42,7 +38,6 @@ struct Chat: View {
     @FocusState private var focused: Bool
 
     private var bridge: SSHBridge { workspace.bridge }
-    private var storage: String { "draft:\(bridge.server.address):\(bridge.server.hostKey):\(agent ?? pane.map { "pane:\($0)" } ?? "new")" }
     private var running: Bool { current?.running == true }
     private var level: ToolView { workspace.tools.level(for: agent) }
     private var active: Bool { phase == .active && initialized && workspace.path.last == (pane.map(Route.blank) ?? .chat(session)) }
@@ -50,8 +45,10 @@ struct Chat: View {
     var body: some View {
         VStack(spacing: 0) {
             if let offline { Text(offline).font(.caption).foregroundStyle(.orange).padding(6) }
-            if agent == nil { newSession } else { history }
-            composer
+            if let draft {
+                if agent == nil { newSession(draft) } else { history }
+                composer(draft)
+            }
         }
         .background(Color.canvas)
         .navigationBarTitleDisplayMode(.inline)
@@ -60,7 +57,7 @@ struct Chat: View {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 2) {
                     Text(current?.title ?? "New session").font(.headline).lineLimit(1)
-                    Text(workspace.desktop?.catalog[cwd]?.name ?? current?.project ?? "Ply").font(.caption.monospaced()).foregroundStyle(.secondary)
+                    Text(workspace.desktop?.catalog[draft?.cwd ?? ""]?.name ?? current?.project ?? "Ply").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -95,23 +92,13 @@ struct Chat: View {
         }
         .onAppear {
             guard !initialized else { return }
-            current = session; agent = session?.id
+            current = session
             let saved = pane.flatMap { workspace.desktop?.panes[$0] }
             model = session?.model ?? saved?.model ?? workspace.hello?.models.default ?? "astra"
             effort = session?.effort ?? saved?.effort ?? "high"
-            cwd = session?.cwd ?? saved?.pane_cwd ?? saved?.cwd ?? workspace.projectFilter ?? workspace.hello?.cwd ?? ""
-            chosenProject = workspace.projectFilter
-            text = UserDefaults.standard.string(forKey: storage) ?? ""
-            if let data = UserDefaults.standard.data(forKey: storage + ":pending"),
-               let delivery = try? JSONDecoder().decode(Delivery.self, from: data) {
-                pending = delivery; text = delivery.text; files = delivery.attachments
-                cwd = delivery.cwd; model = delivery.model; effort = delivery.effort
-            }
+            let cwd = session?.cwd ?? saved?.pane_cwd ?? saved?.cwd ?? workspace.projectFilter ?? workspace.hello?.cwd ?? ""
+            openDraft(session?.id, cwd: cwd, project: workspace.projectFilter)
             initialized = true
-        }
-        .onChange(of: text) { _, value in
-            if value.isEmpty { UserDefaults.standard.removeObject(forKey: storage) }
-            else { UserDefaults.standard.set(value, forKey: storage) }
         }
         .onChange(of: active ? agent : nil, initial: true) { previous, current in
             if let current { workspace.visibleChat = current }
@@ -142,25 +129,41 @@ struct Chat: View {
         }
     }
 
-    private var newSession: some View {
+    private func openDraft(_ id: String?, cwd: String, project: String?) {
+        let next = ChatDraft(server: bridge.server, agent: id, pane: pane, cwd: cwd, project: project)
+        if let delivery = next.pending { model = delivery.model; effort = delivery.effort }
+        agent = id; draft = next; error = nil
+    }
+
+    private func choose(_ path: String, project: String?, in draft: ChatDraft) {
+        if pane == nil && project != draft.chosenProject {
+            openDraft(nil, cwd: path, project: project)
+        } else {
+            draft.cwd = path; draft.chosenProject = project
+        }
+    }
+
+    private func newSession(_ draft: ChatDraft) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             Label("Working directory", systemImage: "folder").foregroundStyle(.secondary)
             HStack {
-                TextField("Absolute path on server", text: $cwd, axis: .vertical)
+                TextField("Absolute path on server", text: Bindable(draft).cwd, axis: .vertical)
                     .autocorrectionDisabled().textInputAutocapitalization(.never).font(.body.monospaced())
                 Menu("Projects and folders", systemImage: "chevron.down.circle") {
                     if let catalog = workspace.desktop?.catalog, !catalog.isEmpty {
                         Section("Projects") {
                             ForEach(catalog.keys.sorted(), id: \.self) { path in
-                                Button(catalog[path]?.name ?? path) { cwd = path; chosenProject = path }
+                                Button(catalog[path]?.name ?? path) { choose(path, project: path, in: draft) }
                             }
                         }
                     }
-                    ForEach(workspace.directories, id: \.self) { path in Button(path) { cwd = path } }
+                    ForEach(workspace.directories, id: \.self) { path in
+                        Button(path) { choose(path, project: nil, in: draft) }
+                    }
                 }.labelStyle(.iconOnly)
             }.padding().background(Color.surface, in: RoundedRectangle(cornerRadius: 14))
             Spacer()
-        }.padding().disabled(busy || pending != nil)
+        }.padding().disabled(busy || draft.pending != nil)
     }
 
     private var history: some View {
@@ -289,32 +292,32 @@ struct Chat: View {
         }
     }
 
-    private var composer: some View {
+    private func composer(_ draft: ChatDraft) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             if let error {
                 Button { self.error = nil } label: { Text(error).font(.footnote).foregroundStyle(.orange) }
             }
-            if pending != nil && !busy {
+            if draft.pending != nil && !busy {
                 HStack {
                     Text("Delivery unconfirmed").foregroundStyle(.orange)
                     Spacer()
-                    Button("Discard") { clearPending() }
-                    Button("Retry") { send() }
+                    Button("Discard") { draft.clearPending(delivered: false); error = nil }
+                    Button("Retry") { send(draft) }
                 }.font(.footnote)
             }
-            ForEach(files.indices, id: \.self) { i in
-                Button { files.remove(at: i) } label: { Label(files[i].label, systemImage: "xmark.circle").lineLimit(1) }
-                    .font(.footnote).disabled(busy || pending != nil)
+            ForEach(draft.files.indices, id: \.self) { i in
+                Button { draft.files.remove(at: i) } label: { Label(draft.files[i].label, systemImage: "xmark.circle").lineLimit(1) }
+                    .font(.footnote).disabled(busy || draft.pending != nil)
             }
-            TextField("Message \(model.capitalized)…", text: $text, axis: .vertical)
-                .focused($focused).lineLimit(1...7).disabled(busy || pending != nil)
+            TextField("Message \(model.capitalized)…", text: Bindable(draft).text, axis: .vertical)
+                .focused($focused).lineLimit(1...7).disabled(busy || draft.pending != nil)
                 .autocorrectionDisabled().padding(.horizontal, 4)
             HStack(spacing: 15) {
                 Menu {
                     PhotosPicker(selection: $photo, matching: .images) { Label("Photo", systemImage: "photo") }
                     Button("File", systemImage: "paperclip") { importing = true }
                 } label: { Image(systemName: "plus.circle").font(.title2) }
-                .disabled(busy || pending != nil)
+                .disabled(busy || draft.pending != nil)
                 Button("\(model) · \(effort)") { editing = true }.font(.footnote.monospaced()).lineLimit(1)
                 Spacer(minLength: 0)
                 if running, let agent {
@@ -324,16 +327,16 @@ struct Chat: View {
                 }
                 if busy { ProgressView() }
                 else {
-                    Button("Send", systemImage: "arrow.up.circle.fill") { send() }
+                    Button("Send", systemImage: "arrow.up.circle.fill") { send(draft) }
                         .font(.title).labelStyle(.iconOnly)
-                        .disabled(pending != nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || cwd.isEmpty)
+                        .disabled(draft.pending != nil || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.cwd.isEmpty)
                 }
             }
         }
         .padding(14).background(Color.canvas).overlay(alignment: .top) { Color.rule.frame(height: 1) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
             guard let url = try? result.get() else { return }
-            upload {
+            upload(draft) {
                 guard url.startAccessingSecurityScopedResource() else { throw Problem("Cannot read file.") }
                 defer { url.stopAccessingSecurityScopedResource() }
                 return (url.lastPathComponent, try Data(contentsOf: url, options: .mappedIfSafe))
@@ -342,7 +345,7 @@ struct Chat: View {
         .onChange(of: photo) { _, item in
             guard let item else { return }
             photo = nil
-            upload {
+            upload(draft) {
                 guard let data = try await item.loadTransferable(type: Data.self),
                       let jpeg = UIImage(data: data)?.jpegData(compressionQuality: 0.9) else { throw Problem("Cannot read photo.") }
                 return ("photo.jpg", jpeg)
@@ -350,14 +353,14 @@ struct Chat: View {
         }
     }
 
-    private func upload(_ read: @escaping () async throws -> (String, Data)) {
+    private func upload(_ draft: ChatDraft, _ read: @escaping () async throws -> (String, Data)) {
         busy = true
-        Task {
+        Task { [bridge] in
             defer { busy = false }
             do {
                 let (name, data) = try await read()
                 guard data.count <= 32 * 1024 * 1024 else { throw Problem("Attachments must be under 32 MB.") }
-                files.append(try await bridge.upload(name: name, bytes: data))
+                draft.files.append(try await bridge.upload(name: name, bytes: data))
             } catch { self.error = error.localizedDescription }
         }
     }
@@ -369,29 +372,22 @@ struct Chat: View {
         }
     }
 
-    private func clearPending() {
-        UserDefaults.standard.removeObject(forKey: storage + ":pending")
-        pending = nil; error = nil
-    }
-
-    private func send() {
-        let project = chosenProject == cwd
-        let delivery = pending ?? Delivery(key: UUID().uuidString, agent: agent, pane: pane, project: project, text: text, cwd: cwd,
-                                          model: model, effort: effort, steer: steer, attachments: files)
-        pending = delivery
+    private func send(_ draft: ChatDraft) {
+        let delivery: Delivery
+        do { delivery = try draft.begin(model: model, effort: effort, steer: steer) }
+        catch { self.error = error.localizedDescription; return }
         busy = true
         focused = false
-        Task {
+        Task { [bridge] in
             defer { busy = false }
             do {
-                UserDefaults.standard.set(try JSONEncoder().encode(delivery), forKey: storage + ":pending")
                 let id = try delivery.validate(await bridge.call(delivery.request))
                 if delivery.agent == nil && workspace.projectFilter != nil && delivery.cwd != workspace.projectFilter {
                     workspace.projectFilter = delivery.project == true ? delivery.cwd : nil
                 }
-                clearPending()
-                UserDefaults.standard.removeObject(forKey: storage)
-                text = ""; files = []; follow = true; agent = id; refresh = UUID()
+                draft.clearPending(delivered: true)
+                if delivery.agent == nil { openDraft(id, cwd: delivery.cwd, project: nil) }
+                error = nil; follow = true; refresh = UUID()
             } catch { self.error = error.localizedDescription }
         }
     }
