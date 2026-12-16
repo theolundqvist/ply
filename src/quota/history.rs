@@ -82,6 +82,7 @@ pub(super) fn seed(rec: &mut Recorder<'_>, now: i64, errors: &mut Vec<String>) -
 
 #[derive(Default)]
 struct Curve {
+    credits: BTreeMap<i64, u32>,
     latest: BTreeMap<i64, (i64, Reading)>,
     points: Vec<Value>,
     resets: BTreeSet<i64>,
@@ -164,7 +165,7 @@ impl Curve {
             }
             accounts.push(
                 json!({"id":active[&num],"left":r.left,"reset":r.reset,"weight":r.weight,
-                "disabled":r.disabled,"stale":time != sampled || r.stale(now)}),
+                "resetCredits":self.credits.get(&num),"disabled":r.disabled,"stale":time != sampled || r.stale(now)}),
             );
         }
         self.resets.retain(|&t| (now - WEEK..=now).contains(&t));
@@ -220,6 +221,13 @@ pub(super) fn series(
             curves[2].latest.remove(&num);
         }
         curves[kind].observe(time, num, reading);
+    }
+    let mut query = c.prepare("SELECT kind,account,available FROM quota_reset_credits")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(curve) = curves.get_mut(row.get::<_, usize>(0)?) {
+            curve.credits.insert(row.get(1)?, row.get(2)?);
+        }
     }
     let mut result = Vec::new();
     for (mut curve, window) in curves.into_iter().zip(WINDOWS) {

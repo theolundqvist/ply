@@ -307,12 +307,14 @@ struct Account<'a> {
     label: &'a str,
     remaining: Option<f64>,
     reset: Option<i64>,
+    credits: u32,
     status: Option<&'static str>,
 }
 
 impl Account<'_> {
     fn row(&self, index: usize, pool: &Pool, width: f32) -> impl IntoElement + use<> {
         let reset = self.reset;
+        let credits = self.credits;
         let now = pool.now;
         let relative_time = pool.usage.relative;
         let muted = self.status.is_some() || self.remaining == Some(0.);
@@ -329,17 +331,40 @@ impl Account<'_> {
             )
             .tooltip(move |_, cx| {
                 cx.new(|_| {
-                    Tip(match reset {
-                        Some(t) => format!(
-                            "{name}  ·  Reset {}",
-                            reset_time(t, now, relative_time, "%a %-d %b %H:%M %Z")
-                        )
-                        .into(),
-                        None => name.clone(),
-                    })
+                    let mut text = name.to_string();
+                    if credits > 0 {
+                        let noun = if credits == 1 { "credit" } else { "credits" };
+                        text.push_str(&format!("  ·  {credits} reset {noun} available"));
+                    }
+                    if let Some(t) = reset {
+                        let time = reset_time(t, now, relative_time, "%a %-d %b %H:%M %Z");
+                        text.push_str(&format!("  ·  Scheduled reset {time}"));
+                    }
+                    Tip(text.into())
                 })
                 .into()
             });
+        if pool.show_credits {
+            let compact = width < 360.;
+            let mut slot = div().flex_none().w(unit(if compact { 36. } else { 64. }));
+            if credits > 0 {
+                let text = if compact {
+                    format!("↻ {credits}")
+                } else if credits == 1 {
+                    "1 reset".into()
+                } else {
+                    format!("{credits} resets")
+                };
+                slot = slot.child(
+                    label(text, GOLD)
+                        .text_size(unit(12.))
+                        .px(unit(5.))
+                        .rounded(unit(4.))
+                        .bg(rgb(0x393126)),
+                );
+            }
+            line = line.child(slot);
+        }
         if let Some(status) = self.status {
             line = line.child(space()).child(
                 label(status, if status == "Stale" { GOLD } else { DIM }).text_size(unit(13.)),
@@ -407,6 +432,7 @@ struct Pool<'a> {
     now: i64,
     series: &'a Value,
     accounts: Vec<Account<'a>>,
+    show_credits: bool,
     capacity: f64,
     remaining: Option<f64>,
 }
@@ -460,6 +486,11 @@ impl Usage {
             accounts.push(Account {
                 label: s(&profile["label"]),
                 remaining: fraction,
+                credits: bucket["resetCredits"]
+                    .as_u64()
+                    .and_then(|n| n.try_into().ok())
+                    .filter(|_| status.is_none())
+                    .unwrap_or_default(),
                 reset: bucket["reset"].as_i64().filter(|_| !disabled),
                 status,
             });
@@ -493,6 +524,7 @@ impl Usage {
             color,
             now,
             series,
+            show_credits: accounts.iter().any(|a| a.credits > 0),
             accounts,
             capacity,
             remaining: remaining.filter(|_| capacity > 0.),

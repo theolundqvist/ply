@@ -54,6 +54,8 @@ pub(super) fn save(
     sources: Sources,
     errors: &mut Vec<String>,
 ) -> Result<()> {
+    // Credits are a snapshot, not part of the historical capacity curve.
+    recorder.c.execute("DELETE FROM quota_reset_credits", [])?;
     for (name, source) in sources {
         let reason = match source {
             Err(reason) => reason,
@@ -114,6 +116,29 @@ fn fraction(left: Option<f64>) -> Option<f64> {
     left.filter(|v| (0.0..=1.0).contains(v))
 }
 
+fn reset_credits(provider: &str, report: &Value, limit: &Value) -> u32 {
+    let credits = &report["resetCredits"];
+    if provider == "codex" {
+        return credits["availableCount"]
+            .as_u64()
+            .and_then(|n| n.try_into().ok())
+            .unwrap_or(0);
+    }
+    // Claude grants can cover Fable and 5h without clearing the weekly limit.
+    credits["credits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            c["status"] == "available"
+                && c["clears"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&limit["id"]))
+        })
+        .filter_map(|c| u32::try_from(c["remainingCount"].as_u64()?).ok())
+        .fold(0, u32::saturating_add)
+}
+
 fn omp(rec: &mut Recorder<'_>, time: i64, source: &Value) -> Result<bool> {
     let mut profiles = BTreeMap::new();
     let mut complete = source["reports"].is_array();
@@ -169,6 +194,13 @@ fn omp(rec: &mut Recorder<'_>, time: i64, source: &Value) -> Result<bool> {
                 fraction(amount["remainingFraction"].as_f64())
                     .or_else(|| fraction(amount["usedFraction"].as_f64()).map(|v| 1.0 - v))
             };
+            let available = reset_credits(provider, entry, limit);
+            if available > 0 && !disabled && left.is_some() {
+                rec.c.execute(
+                    "INSERT INTO quota_reset_credits(account,kind,available) VALUES(?,?,?)",
+                    (num, kind, available),
+                )?;
+            }
             complete &= disabled || (left.is_some() && fetched > 0);
             rec.record(
                 time,
@@ -231,4 +263,44 @@ fn agy(rec: &mut Recorder<'_>, time: i64, name: &str, source: &Value) -> Result<
         )?;
     }
     Ok(complete)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn quota_reset_credits_follow_the_latest_report_and_window() -> Result<()> {
+        let c = rusqlite::Connection::open_in_memory()?;
+        c.execute_batch(crate::quota::SCHEMA)?;
+        let mut recorder = Recorder::new(&c)?;
+        let mut report = json!({"reports":[
+            {"provider":"openai-codex","metadata":{"credentialId":1},"fetchedAt":100,
+             "limits":[{"id":"openai-codex:primary","amount":{"remainingFraction":0.0}}],
+             "resetCredits":{"availableCount":1}},
+            {"provider":"anthropic","metadata":{"credentialId":2},"fetchedAt":100,
+             "limits":[{"id":"anthropic:7d","amount":{"remainingFraction":0.5}},
+                       {"id":"anthropic:7d:fable","amount":{"remainingFraction":0.2}}],
+             "resetCredits":{"credits":[
+                {"status":"available","remainingCount":2,"clears":["anthropic:7d:fable"]},
+                {"status":"unavailable","remainingCount":1,"clears":["anthropic:7d:fable"]}]}}
+        ]});
+        for (time, expected) in [(100, vec![(1, 1), (3, 2)]), (101, vec![(3, 2)])] {
+            c.execute("INSERT INTO quota_ticks(time) VALUES(?)", [time])?;
+            save(
+                &mut recorder,
+                time,
+                vec![("omp".into(), Ok(report.clone()))],
+                &mut vec![],
+            )?;
+            let counts = c
+                .prepare("SELECT kind,available FROM quota_reset_credits ORDER BY kind")?
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(counts, expected);
+            report["reports"][0]["resetCredits"] = Value::Null;
+        }
+        Ok(())
+    }
 }
