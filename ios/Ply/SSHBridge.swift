@@ -31,11 +31,15 @@ struct Server: Codable, Equatable {
     }
 }
 
+// SSH non-interactive shells need not include the user install directory in PATH.
+private let bridgeCommand = "~/.local/bin/ply bridge"
+
 enum Identity {
     // One device-local key. The server only needs the public half; no laptop keys are copied.
     static func load() throws -> NIOSSHPrivateKey {
+        // Keep the Keychain identifier stable across the app rename.
         let query: [CFString: Any] = [kSecClass: kSecClassGenericPassword,
-                                     kSecAttrService: "Ply SSH", kSecAttrAccount: "device"]
+                                     kSecAttrService: "Plywake SSH", kSecAttrAccount: "device"]
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query.merging([kSecReturnData: true]) { $1 } as CFDictionary, &result)
         if status == errSecSuccess, let bytes = result as? Data {
@@ -52,7 +56,7 @@ enum Identity {
 
     static func publicLine() throws -> String {
         let key = String(openSSHPublicKey: try load().publicKey)
-        return "restrict,command=\"ply bridge\" \(key) ply-ios"
+        return "restrict,command=\"\(bridgeCommand)\" \(key) ply-ios"
     }
 }
 
@@ -169,7 +173,7 @@ private final class Connection {
             }.wait()
             session = channel
             try channel.triggerUserOutboundEvent(
-                SSHChannelRequestEvent.ExecRequest(command: "ply bridge", wantReply: false)
+                SSHChannelRequestEvent.ExecRequest(command: bridgeCommand, wantReply: false)
             ).wait()
         } catch {
             socket.close(promise: nil)
