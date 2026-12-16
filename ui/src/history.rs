@@ -98,7 +98,10 @@ impl Pane {
                 start, end, open, ..
             } => {
                 (start..end).contains(&i)
-                    && (a.header || !open && self.tool_view.folds(&self.blocks[i]))
+                    && (a.header
+                        || !open
+                            && self.tool_view.folds(&self.blocks[i])
+                            && self.live_update() != Some(i))
             }
         });
         if let Some(row) = row {
