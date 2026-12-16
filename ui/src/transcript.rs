@@ -124,28 +124,31 @@ impl Pane {
             .unwrap()
     }
 
-    fn progress(&self) -> Option<String> {
+    fn progress(&self) -> Option<(String, bool)> {
         if self.state != "running" {
             return if self.pending() {
-                Some("Sending…".into())
+                Some(("Sending…".into(), false))
             } else {
-                (self.activity == "Queued").then(|| "Queued".into())
+                (self.activity == "Queued").then(|| ("Queued".into(), false))
             };
         }
-        let label = match self.activity.as_str() {
-            "Running tool" | "Background tool" => "Working",
-            "" | "Queued" | "Thinking" => "Thinking",
-            other => other,
+        let (label, thinking) = match self.activity.as_str() {
+            "Running tool" | "Background tool" => ("Working", false),
+            "" | "Queued" | "Thinking" => ("Thinking", true),
+            other => (other, false),
         };
         let Some(start) = self.started else {
-            return Some(format!("{label}…"));
+            return Some((format!("{label}…"), thinking));
         };
         let now = std::time::UNIX_EPOCH
             .elapsed()
             .unwrap_or_default()
             .as_millis() as u64;
         let seconds = now.saturating_sub(start) / 1000;
-        Some(format!("{label}…  {}:{:02}", seconds / 60, seconds % 60))
+        Some((
+            format!("{label}…  {}:{:02}", seconds / 60, seconds % 60),
+            thinking,
+        ))
     }
 
     pub(super) fn transcript(
@@ -194,15 +197,19 @@ impl Pane {
                             .draw(pane.blocks.len(), id, None, cx)
                             .into_any_element();
                     }
+                    let (label, thinking) = progress.clone().unwrap();
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(unit(7.))
                         .h(unit(26.))
-                        .truncate()
                         .px(unit(6.))
                         .py(unit(2.))
-                        .text_size(unit(14.))
+                        .text_size(unit(if thinking { 16. } else { 14. }))
                         .line_height(unit(22.))
-                        .text_color(rgb(DIM))
-                        .child(progress.clone().unwrap())
+                        .text_color(rgb(if thinking { ACCENT } else { DIM }))
+                        .when(thinking, |d| d.child(spinner(("thinking", id), 14.)))
+                        .child(div().truncate().child(label))
                         .into_any_element()
                 }),
             )
