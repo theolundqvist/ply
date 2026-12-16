@@ -69,7 +69,7 @@ If the gateway rejects a request with `context_length_exceeded` before any outpu
 
 When an open chat reaches the preference and goes idle, Ply asks it to compact once before estimated cache expiry. For Astra and Sol that’s 25 minutes after the last request started. Cache reuse isn’t guaranteed. New work replaces the timer; stopping or closing the session cancels it.
 
-If Codex is temporarily at capacity before a reply starts, Ply shows a countdown and retries the same model request up to ten times. It uses `retry-after-ms` when provided, otherwise waits 1, 2, 4, 8 seconds and so on, doubling each time. Stop cancels the wait. Other errors and partial replies are surfaced instead of replayed.
+If the gateway refuses a connection or Codex is temporarily at capacity, Ply shows a countdown and retries the unanswered request up to ten times. Connection retries wait 1, 2, 4, then 8 seconds. Codex uses `retry-after-ms` or exponential backoff. Stop cancels the wait. Ply won’t replay a partial reply or a request that disconnected after reaching the gateway.
 
 ## Plugin panes
 

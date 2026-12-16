@@ -274,7 +274,7 @@ impl std::error::Error for ContextOverflow {}
 const MAX_RETRIES: u32 = 10;
 
 fn capacity_delay(detail: &str, retries: u32) -> Option<Duration> {
-    if retries >= MAX_RETRIES || !detail.contains("(code=turn_rate_limit_exceeded)") {
+    if !detail.contains("(code=turn_rate_limit_exceeded)") {
         return None;
     }
     let ms = detail
@@ -303,10 +303,22 @@ pub(super) fn turn(
         if !started && error.to_string().contains("(code=context_length_exceeded)") {
             return Err(ContextOverflow(error.to_string()).into());
         }
-        if started || !model.starts_with("openai-codex/") {
+        if started || retries >= MAX_RETRIES {
             return result;
         }
-        let Some(delay) = capacity_delay(&error.to_string(), retries) else {
+        let (reason, delay) = if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            (
+                "Gateway unavailable",
+                Duration::from_secs(1 << retries.min(3)),
+            )
+        } else if model.starts_with("openai-codex/")
+            && let Some(delay) = capacity_delay(&error.to_string(), retries)
+        {
+            ("Codex busy", delay)
+        } else {
             return result;
         };
         retries += 1;
@@ -317,7 +329,7 @@ pub(super) fn turn(
             crate::now().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
         emit(
             "activity",
-            "Codex busy",
+            reason,
             Some(&json!({"retryAt":retry_at,"retry":retries,"delayMs":delay.as_millis()})),
         )?;
         while let Some(left) = until.checked_duration_since(Instant::now()) {
@@ -331,7 +343,10 @@ pub(super) fn turn(
 fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
     let body = request(model, req, cancel)?;
     let mut cmd = gateway("/v1/pi/stream", "Accept: text/event-stream")?;
-    cmd.args(["--write-out", "\nply-http:%{http_code}:%{errormsg}\n"]);
+    cmd.args([
+        "--write-out",
+        "\nply-http:%{http_code}:%{exitcode}:%{errormsg}\n",
+    ]);
     let mut pipe = Pipe::spawn(&mut cmd, cancel)?;
     pipe.post(body);
     let mut streamed = 0;
@@ -344,8 +359,16 @@ fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -
         }
         if let Some(info) = line.strip_prefix(b"ply-http:") {
             let info = std::str::from_utf8(info)?;
-            let (code, detail) = info.split_once(':').ok_or("invalid gateway HTTP status")?;
-            if code != "200" || !detail.is_empty() {
+            let (code, rest) = info.split_once(':').ok_or("invalid gateway HTTP status")?;
+            let (exit, detail) = rest.split_once(':').ok_or("invalid gateway exit status")?;
+            if code == "000" && exit == "7" && message.is_none() && error.is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    format!("OMP auth-gateway HTTP 000: {detail}"),
+                )
+                .into());
+            }
+            if code != "200" || exit != "0" || !detail.is_empty() {
                 return Err(format!(
                     "OMP auth-gateway HTTP {code}: {}",
                     error.as_deref().unwrap_or(detail)

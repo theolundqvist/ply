@@ -257,8 +257,8 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
                     WHEN e.kind='background' THEN 'Background tool'
                     WHEN e.kind='activity' AND json_extract(e.data,'$.retryAt') IS NOT NULL THEN
                         CASE WHEN json_extract(e.data,'$.retryAt')>?3
-                            THEN printf('Codex busy · retrying in %ds', (json_extract(e.data,'$.retryAt')-?3+999)/1000)
-                            ELSE 'Retrying Codex' END
+                            THEN printf('%s · retrying in %ds', e.body, (json_extract(e.data,'$.retryAt')-?3+999)/1000)
+                            ELSE 'Retrying' END
                     WHEN e.kind='activity' AND json_extract(e.data,'$.sessionUpdate')='tool_call_update' THEN 'Running tool'
                     ELSE 'Working' END
                 FROM events e WHERE e.agent=a.id AND e.seq>=d.seq AND e.kind!='user'

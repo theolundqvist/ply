@@ -1095,6 +1095,13 @@ busy() {
     echo "data: {\"type\":\"error\",\"error\":{\"errorMessage\":\"Codex error event: Codex is at capacity, please try again later (code=turn_rate_limit_exceeded) retry-after-ms=$1\"}}"
 }
 case "$(cat scenario)" in
+  refused)
+    if [ "$(wc -l < requests)" -eq 1 ]; then
+        echo 'ply-http:000:7:Failed to connect to gateway'
+        exit 7
+    fi
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"connected"}]}}' ;;
+  ambiguous) echo 'ply-http:000:52:Empty reply from server'; exit 52 ;;
   recover)
     if [ ! -f first ]; then
         mv latest first
@@ -1152,6 +1159,17 @@ esac
             .collect::<Vec<_>>()
     };
     assert_eq!(delays(&agent), [500]);
+    let agent = submit("refused");
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert_eq!(requests(), 2);
+    assert_eq!(delays(&agent), [1000]);
+    assert!(
+        host.call(&["logs", &agent], None)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "assistant" && e["body"] == "connected")
+    );
     let agent = submit("fallback");
     assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
     assert_eq!(delays(&agent), [1000, 2000]);
@@ -1172,7 +1190,12 @@ esac
     assert_eq!(host.call(&["wait", &agent], None)["state"], "interrupted");
     assert_eq!(requests(), 1);
     assert_eq!(delays(&agent), [26000]);
-    for (scenario, attempts) in [("partial", 1), ("permanent", 1), ("limited", 11)] {
+    for (scenario, attempts) in [
+        ("partial", 1),
+        ("permanent", 1),
+        ("ambiguous", 1),
+        ("limited", 11),
+    ] {
         let agent = submit(scenario);
         assert_eq!(host.call(&["wait", &agent], None)["state"], "error");
         assert_eq!(requests(), attempts, "{scenario}");
