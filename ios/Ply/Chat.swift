@@ -46,11 +46,18 @@ struct Chat: View {
         VStack(spacing: 0) {
             if let offline { Text(offline).font(.caption).foregroundStyle(.orange).padding(6) }
             if let draft {
-                if agent == nil { newSession(draft) } else { history }
-                composer(draft)
+                if agent == nil {
+                    ScrollView { newSession(draft) }
+                        .scrollDismissesKeyboard(.interactively)
+                } else { history }
             }
         }
-        .background(Color.canvas)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let draft { composer(draft) }
+        }
+        // Paint behind the keyboard's rounded corners, not just the safe content rect.
+        .background { Color.canvas.ignoresSafeArea() }
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(busy)
         .toolbar {
@@ -148,7 +155,7 @@ struct Chat: View {
             Label("Working directory", systemImage: "folder").foregroundStyle(.secondary)
             HStack {
                 TextField("Absolute path on server", text: Bindable(draft).cwd, axis: .vertical)
-                    .autocorrectionDisabled().textInputAutocapitalization(.never).font(.body.monospaced())
+                    .lineLimit(1...4).autocorrectionDisabled().textInputAutocapitalization(.never).font(.body.monospaced())
                 Menu("Projects and folders", systemImage: "chevron.down.circle") {
                     if let catalog = workspace.desktop?.catalog, !catalog.isEmpty {
                         Section("Projects") {
@@ -162,7 +169,6 @@ struct Chat: View {
                     }
                 }.labelStyle(.iconOnly)
             }.padding().background(Color.surface, in: RoundedRectangle(cornerRadius: 14))
-            Spacer()
         }.padding().disabled(busy || draft.pending != nil)
     }
 
@@ -297,21 +303,28 @@ struct Chat: View {
             if let error {
                 Button { self.error = nil } label: { Text(error).font(.footnote).foregroundStyle(.orange) }
             }
-            if draft.pending != nil && !busy {
+            if let pending = draft.pending {
                 HStack {
-                    Text("Delivery unconfirmed").foregroundStyle(.orange)
+                    VStack(alignment: .leading) {
+                        if !busy { Text("Delivery unconfirmed").foregroundStyle(.orange) }
+                        Text(verbatim: pending.text).lineLimit(2).foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    Button("Discard") { draft.clearPending(delivered: false); error = nil }
-                    Button("Retry") { send(draft) }
+                    if !busy {
+                        Button("Edit") { draft.clearPending(delivered: false); error = nil; focused = true }
+                        Button("Retry") { send(draft) }
+                    }
                 }.font(.footnote)
             }
             ForEach(draft.files.indices, id: \.self) { i in
                 Button { draft.files.remove(at: i) } label: { Label(draft.files[i].label, systemImage: "xmark.circle").lineLimit(1) }
                     .font(.footnote).disabled(busy || draft.pending != nil)
             }
-            TextField("Message \(model.capitalized)…", text: Bindable(draft).text, axis: .vertical)
-                .focused($focused).lineLimit(1...7).disabled(busy || draft.pending != nil)
-                .autocorrectionDisabled().padding(.horizontal, 4)
+            TextField("Message \(model.capitalized)…", text: Bindable(draft).input, axis: .vertical)
+                .focused($focused).lineLimit(1...7).autocorrectionDisabled()
+                .padding(.horizontal, 4).frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle()).onTapGesture { focused = true }
+                .onAppear { if agent == nil && draft.pending == nil { focused = true } }
             HStack(spacing: 15) {
                 Menu {
                     PhotosPicker(selection: $photo, matching: .images) { Label("Photo", systemImage: "photo") }
@@ -333,7 +346,8 @@ struct Chat: View {
                 }
             }
         }
-        .padding(14).background(Color.canvas).overlay(alignment: .top) { Color.rule.frame(height: 1) }
+        .padding(.horizontal, 14).padding(.vertical, 8).background(Color.canvas)
+        .overlay(alignment: .top) { Color.rule.frame(height: 1) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
             guard let url = try? result.get() else { return }
             upload(draft) {
@@ -373,11 +387,11 @@ struct Chat: View {
     }
 
     private func send(_ draft: ChatDraft) {
+        guard !busy else { return }
         let delivery: Delivery
         do { delivery = try draft.begin(model: model, effort: effort, steer: steer) }
         catch { self.error = error.localizedDescription; return }
         busy = true
-        focused = false
         Task { [bridge] in
             defer { busy = false }
             do {
@@ -385,8 +399,8 @@ struct Chat: View {
                 if delivery.agent == nil && workspace.projectFilter != nil && delivery.cwd != workspace.projectFilter {
                     workspace.projectFilter = delivery.project == true ? delivery.cwd : nil
                 }
-                draft.clearPending(delivered: true)
                 if delivery.agent == nil { openDraft(id, cwd: delivery.cwd, project: nil) }
+                draft.clearPending(delivered: true, into: self.draft)
                 error = nil; follow = true; refresh = UUID()
             } catch { self.error = error.localizedDescription }
         }

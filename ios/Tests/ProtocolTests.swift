@@ -2,6 +2,37 @@ import XCTest
 @testable import Ply
 
 final class ProtocolTests: XCTestCase {
+    func testTypingThroughFirstSendAndRetryKeepsSeparateDrafts() throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        func draft(_ agent: String? = nil) -> ChatDraft {
+            ChatDraft(server: Server(), agent: agent, pane: nil, cwd: "/tmp", project: nil, store: store)
+        }
+        let first = draft()
+        first.input = "Start"
+        let sent = try first.begin(model: "astra", effort: "high", steer: true)
+        XCTAssertEqual(first.input, "")
+        first.input = "Next"
+        let restored = draft()
+        XCTAssertEqual(restored.input, "Next")
+        let retry = try restored.begin(model: "sol", effort: "low", steer: false)
+        XCTAssertEqual(retry.request as NSDictionary, sent.request as NSDictionary)
+        XCTAssertEqual(retry.text, "Start")
+        let session = draft("session")
+        restored.clearPending(delivered: true, into: session)
+        XCTAssertEqual(draft().input, "")
+        XCTAssertEqual(draft("session").input, "Next")
+        _ = try session.begin(model: "astra", effort: "high", steer: true)
+        session.input = "Still typing"
+        session.clearPending(delivered: false)
+        XCTAssertEqual(draft("session").input, "Next\nStill typing")
+        _ = try session.begin(model: "astra", effort: "high", steer: true)
+        session.input = "Another"
+        session.clearPending(delivered: true)
+        XCTAssertEqual(draft("session").input, "Another")
+    }
+
     func testAttachmentDraftSurvivesNavigationAndRetryButNotDelivery() throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))

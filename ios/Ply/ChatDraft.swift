@@ -10,9 +10,21 @@ import Observation
 
     private let store: UserDefaults
     private let key: String
+    private let followUpKey: String
     private let agent: String?
     private let pane: Int?
     private(set) var pending: Delivery?
+    // Keep the text field editable without changing the saved request on retry.
+    private var followUp = ""
+    var input: String {
+        get { pending == nil ? text : followUp }
+        set {
+            guard pending != nil else { text = newValue; return }
+            followUp = newValue
+            store.set(newValue, forKey: followUpKey)
+        }
+    }
+
     var cwd: String { didSet { saveDetails() } }
     var chosenProject: String? { didSet { saveDetails() } }
     var files: [FileRef] { didSet { saveDetails() } }
@@ -33,6 +45,7 @@ import Observation
         let key = root + slot
         self.store = store
         self.key = key
+        followUpKey = key + ":followUp"
         self.agent = agent
         self.pane = pane
 
@@ -41,6 +54,8 @@ import Observation
            let old = try? JSONDecoder().decode(Delivery.self, from: data), old.project == true, old.cwd == project,
            store.object(forKey: key) == nil, store.object(forKey: key + ":details") == nil, store.object(forKey: key + ":pending") == nil {
             store.set(data, forKey: key + ":pending")
+            store.set(store.string(forKey: root + "new:followUp"), forKey: followUpKey)
+            store.removeObject(forKey: root + "new:followUp")
             store.removeObject(forKey: root + "new")
             store.removeObject(forKey: root + "new:details")
             store.removeObject(forKey: root + "new:pending")
@@ -52,6 +67,7 @@ import Observation
             self.cwd = delivery.cwd
             chosenProject = delivery.project == true ? delivery.cwd : nil
             pending = delivery
+            followUp = store.string(forKey: followUpKey) ?? ""
         } else {
             let details = store.data(forKey: key + ":details").flatMap { try? JSONDecoder().decode(Details.self, from: $0) }
             text = store.string(forKey: key) ?? ""
@@ -83,15 +99,20 @@ import Observation
         return delivery
     }
 
-    func clearPending(delivered: Bool) {
+    func clearPending(delivered: Bool, into session: ChatDraft? = nil) {
+        guard pending != nil else { return }
         if delivered {
             text = ""
             files = []
-        } else {
-            saveText()
-            saveDetails()
         }
-        store.removeObject(forKey: key + ":pending")
         pending = nil
+        if !followUp.isEmpty {
+            let target = session ?? self
+            target.input = target.input.isEmpty ? followUp : target.input + "\n" + followUp
+            followUp = ""
+        }
+        if !delivered { saveText(); saveDetails() }
+        store.removeObject(forKey: key + ":pending")
+        store.removeObject(forKey: followUpKey)
     }
 }
