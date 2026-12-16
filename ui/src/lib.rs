@@ -47,7 +47,7 @@ const DIM: u32 = 0x9b9b9b;
 const RULE: u32 = 0x2a2a2a;
 const ACCENT: u32 = 0x6b8fd6;
 const ROW: f32 = 21.;
-const SIDEBAR: f32 = 200.;
+const SIDEBAR: std::ops::RangeInclusive<f32> = 140.0..=480.;
 const BASE_REM: f32 = 16.;
 fn unit(n: f32) -> Rems {
     rems(n / BASE_REM)
@@ -448,6 +448,7 @@ struct Preview {
     panel: Option<palette::Palette>,
     viewer: Option<viewer::Viewer>,
     table_drag: Option<chat::TableDrag>,
+    sidebar_drag: bool,
     settings: Preferences,
     jobs: Value,
     pr_states: Value,
@@ -498,6 +499,7 @@ impl Preview {
             panel: None,
             viewer: None,
             table_drag: None,
+            sidebar_drag: false,
             error: None,
             models: Default::default(),
             quota: Default::default(),
@@ -614,7 +616,7 @@ impl Preview {
         self.drag = None;
     }
     fn sidebar_width(&self) -> f32 {
-        SIDEBAR * self.settings.scale()
+        f32::from(self.settings.sidebar) * self.settings.scale()
     }
     fn area(&self, w: &Window) -> Rect {
         let size = w.viewport_size();
@@ -1082,6 +1084,22 @@ impl Preview {
             .child(window_grip().flex_none().h(px(top)))
             .child(list)
             .child(tools)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right(px(-3.))
+                    .w(px(6.))
+                    .h_full()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.sidebar_drag = true;
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
     }
 }
 impl Render for Preview {
@@ -1130,6 +1148,13 @@ impl Render for Preview {
                     }
                     this.table_drag = None;
                 }
+                if this.sidebar_drag && e.pressed_button == Some(MouseButton::Left) {
+                    let width = f32::from(e.position.x) / this.settings.scale();
+                    this.settings.sidebar =
+                        width.clamp(*SIDEBAR.start(), *SIDEBAR.end()).round() as u16;
+                    cx.notify();
+                    return;
+                }
                 if this.moving.is_some() {
                     this.move_drag(e, cx);
                     return;
@@ -1155,6 +1180,11 @@ impl Render for Preview {
                 cx.listener(|this, _, _, cx| {
                     this.drag = None;
                     this.table_drag = None;
+                    if std::mem::take(&mut this.sidebar_drag)
+                        && let Err(e) = this.settings.save()
+                    {
+                        this.error = Some(e.to_string().into());
+                    }
                     this.finish_drag(cx);
                 }),
             );

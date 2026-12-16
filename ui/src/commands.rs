@@ -92,6 +92,8 @@ pub struct Preferences {
     pub font: u16,
     #[serde(default = "default_spacing")]
     pub spacing: u16,
+    #[serde(default = "default_sidebar")]
+    pub sidebar: u16,
     #[serde(default)]
     pub colours: colours::Colours,
     #[serde(default)]
@@ -128,6 +130,9 @@ fn read_favorites<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SharedSt
 fn default_spacing() -> u16 {
     165
 }
+fn default_sidebar() -> u16 {
+    200
+}
 fn default_favorites() -> Vec<SharedString> {
     ["neon", "astra", "fable", "opus", "sol"]
         .into_iter()
@@ -162,6 +167,7 @@ impl Preferences {
                 filters: Default::default(),
                 font: 18,
                 spacing: default_spacing(),
+                sidebar: default_sidebar(),
                 colours: Default::default(),
                 zoom_steps: 0,
                 reopen: true,
