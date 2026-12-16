@@ -49,7 +49,7 @@ struct Chat: View {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 2) {
                     Text(current?.title ?? "New session").font(.headline).lineLimit(1)
-                    Text(workspace.desktop?.catalog[cwd]?.name ?? current?.project ?? "ply").font(.caption.monospaced()).foregroundStyle(.secondary)
+                    Text(workspace.desktop?.catalog[cwd]?.name ?? current?.project ?? "Ply").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {

@@ -1150,11 +1150,33 @@ impl Render for Preview {
             .when_some(self.viewer.as_ref(), |d, viewer| d.child(viewer.draw(cx)))
     }
 }
+
+// Older installed updaters package only the executable, without an icon resource.
+#[cfg(target_os = "macos")]
+fn install_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let png = NSData::with_bytes(include_bytes!(
+        "../../ios/Ply/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+    ));
+    if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &png) {
+        // SAFETY: AppKit requires a non-null icon and a main-thread call.
+        unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&icon)) };
+    }
+}
+
 pub fn run() {
     let Some(_lock) = workspace::instance().expect("Open workspace lock") else {
         return;
     };
     gpui_platform::application().run(move |cx| {
+        #[cfg(target_os = "macos")]
+        install_dock_icon();
         cx.text_system()
             .add_fonts(vec![Cow::Borrowed(
                 include_bytes!("../fonts/JetBrainsMono.ttf").as_slice(),
