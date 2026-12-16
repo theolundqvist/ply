@@ -101,6 +101,8 @@ The `plugins` Cargo feature is on by default. To build without plugin execution,
 
 A plugin is a **trusted executable on the host**. Its Rust code reads files, calls the same CLI as an agent, handles clicks and builds the view. GPUI draws that view on the desktop. No host code is loaded or executed on the Mac. Unlike a [dashboard](#live-dashboards), there is no prescribed data source, table layout or set of controls. Unlike an in-process extension, it cannot access the desktop's GPUI window or register new native widgets.
 
+Standalone host plugin sources live in [plugins/](plugins/). They are not built or installed with Ply.
+
 Build and install the [example](examples/sessions-plugin.rs) on the host from this checkout:
 
 ```bash
