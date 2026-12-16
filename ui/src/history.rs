@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::{cell::Cell, time::Instant};
 use transcript::Row;
 
+pub(super) const SILENT_REPLIES: [&str; 2] = ["NO_REPLY", "NO REPLY"];
+
+fn visible_reply(body: &str) -> bool {
+    let body = body.trim();
+    !body.is_empty() && !SILENT_REPLIES.contains(&body)
+}
+
 const WINDOW: usize = 240;
 const WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
@@ -280,24 +287,26 @@ impl Pane {
                         .extend(rows(&e["data"]).iter().map(|file| Block::media(file, sent)));
                 }
                 "assistant" | "error" => {
+                    let visible = if kind == "assistant" {
+                        visible_reply(body)
+                    } else {
+                        !body.trim().is_empty()
+                    };
                     let work = e["calls"].as_u64().is_some_and(|n| n > 0);
                     if tail {
-                        if self.stream.working
-                            && !body.trim().is_empty()
-                            && self.tool_view.grouped()
-                        {
+                        if self.stream.working && visible && self.tool_view.grouped() {
                             self.reset_tools();
                         }
                         self.stream.clear();
                         self.stream.working = work;
                     }
-                    if !work && !matches!(body.trim(), "" | "NO_REPLY" | "NO REPLY") {
+                    if !work && visible {
                         self.history.result_seq = self
                             .history
                             .result_seq
                             .max(e["seq"].as_i64().unwrap_or_default());
                     }
-                    if !body.trim().is_empty() {
+                    if visible {
                         self.blocks.push(Block::new(kind, body));
                     }
                 }
@@ -305,9 +314,7 @@ impl Pane {
             }
             for block in &mut self.blocks[start..] {
                 block.seq = e["seq"].as_i64().unwrap();
-                block.background = automated
-                    && (kind == "user"
-                        || (kind == "assistant" && matches!(body.trim(), "NO_REPLY" | "NO REPLY")));
+                block.background = automated && kind == "user";
                 self.history.bytes += block.bytes;
             }
         }
@@ -318,9 +325,7 @@ impl Pane {
         if let Some(e) = events.iter().rev().find(|e| {
             e["kind"] == "assistant"
                 && e["calls"].as_u64().unwrap_or(0) == 0
-                && !s(&e["body"]).trim().is_empty()
-                && !(self.tool_view == ToolView::Quiet
-                    && matches!(s(&e["body"]).trim(), "NO_REPLY" | "NO REPLY"))
+                && visible_reply(s(&e["body"]))
         }) {
             self.last_reply = Some(s(&e["body"]).to_owned());
         }

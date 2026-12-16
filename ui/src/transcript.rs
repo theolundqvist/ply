@@ -156,9 +156,8 @@ impl Pane {
     ) -> impl IntoElement + use<> {
         let rows: Vec<_> = self.visible_rows().collect();
         let progress = (!self.history.newer).then(|| self.progress()).flatten();
-        let quiet = self.tool_view == ToolView::Quiet
-            && self.history.automated
-            && ["NO_REPLY", "NO REPLY"]
+        let quiet = self.history.automated
+            && history::SILENT_REPLIES
                 .iter()
                 .any(|token| token.starts_with(self.stream.text.trim()));
         let stream = !self.history.newer && !quiet && self.stream.block().is_some();
