@@ -1,5 +1,9 @@
 use super::*;
 
+const ORANGE: u32 = 0xffa64d;
+const RED: u32 = 0xff8078;
+const GREEN: u32 = 0x64dc91;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct Indicator {
     pub state: &'static str,
@@ -14,8 +18,8 @@ impl Indicator {
     pub fn new(runtime: &str, inferred: &str) -> Self {
         let (state, label, color) = match (runtime, inferred) {
             ("interrupted" | "killed" | "killing", _) => ("stopped", "Stopped", 0x9299a4),
-            ("error", _) | (_, "erroring") => ("erroring", "Errored", 0xff8078),
-            (_, "waiting_user") => ("waiting_user", "Waiting on you", 0xffa64d),
+            ("error", _) | (_, "erroring") => ("erroring", "Errored", RED),
+            (_, "waiting_user") => ("waiting_user", "Waiting on you", ORANGE),
             (_, "waiting_other") => ("waiting_other", "Waiting on something else", 0xc39aff),
             ("running", _) | (_, "working") => ("working", "Working", 0x64b5ff),
             _ => ("done", "Idle", 0x9299a4),
@@ -51,9 +55,13 @@ impl Indicator {
         // Keep the extension key stable; the desktop label follows read state.
         if self.state == "done" {
             self.label = if unread { "Done" } else { "Idle" };
-            self.color = if unread { 0x64dc91 } else { 0x9299a4 };
+            self.color = if unread { GREEN } else { 0x9299a4 };
         }
         self
+    }
+
+    pub fn tab_number_color(self) -> Option<u32> {
+        matches!(self.color, ORANGE | RED | GREEN).then_some(self.color)
     }
 
     pub fn dot(self, key: (&'static str, usize)) -> impl IntoElement + use<> {
@@ -116,6 +124,21 @@ impl Reads {
 #[cfg(test)]
 mod tests {
     use super::{Indicator, Reads};
+
+    #[test]
+    fn only_orange_red_and_green_tint_tab_numbers() {
+        for (state, unread, expected) in [
+            ("waiting_user", false, Some(0xffa64d)),
+            ("erroring", false, Some(0xff8078)),
+            ("done", true, Some(0x64dc91)),
+            ("done", false, None),
+            ("working", true, None),
+            ("waiting_other", false, None),
+        ] {
+            let i = Indicator::new("idle", state).unread(unread);
+            assert_eq!(i.tab_number_color(), expected, "{state}");
+        }
+    }
 
     #[test]
     fn unread_is_per_session_and_survives_reopen() {

@@ -813,6 +813,7 @@ impl Preview {
         let mixed = visible
             .iter()
             .any(|&i| self.tabs[i].project_path() != current);
+        let show_tab_colors = self.jev_status && self.shown(extensions::Field::TabDots);
         for (position, &i) in visible.iter().enumerate() {
             let t = &self.tabs[i];
             let active = i == self.current;
@@ -863,16 +864,15 @@ impl Preview {
                     .flex()
                     .items_center()
                     .gap(unit(if mixed { 5. } else { 10. }))
-                    .child(shortcuts::tab_label(position))
-                    .when(
-                        self.jev_status && self.shown(extensions::Field::TabDots),
-                        |d| {
-                            d.child(
-                                self.extensions
-                                    .styled(self.tab_indicator(t))
-                                    .dot(("tab-dot", i)),
-                            )
-                        },
+                    .child(
+                        div()
+                            .child(shortcuts::tab_label(position))
+                            .when(show_tab_colors, |d| {
+                                let status = self.extensions.styled(self.tab_indicator(t));
+                                d.when_some(status.tab_number_color(), |d, color| {
+                                    d.text_color(rgb(color))
+                                })
+                            }),
                     )
                     .when(mixed && t.project, |d| {
                         d.child(self.settings.project_tile(&t.cwd, 16.))

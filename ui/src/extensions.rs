@@ -38,7 +38,7 @@ pub(super) enum Field {
 
 impl Field {
     pub const ALL: [(Self, &'static str); 8] = [
-        (Self::TabDots, "Tab dots"),
+        (Self::TabDots, "Tab number colors"),
         (Self::State, "Pane dots"),
         (Self::Subagents, "Subagents"),
         (Self::Model, "Model"),

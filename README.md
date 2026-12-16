@@ -137,7 +137,7 @@ name:"release notes" AND -cwd:/archive
 
 Spaces mean **OR**. **AND** binds more tightly. Use parentheses to group terms and `-` to negate a term or group. Matching ignores case. Bare text and `name:` match part of the tab title. `cwd:` matches part of the tab directory or any pane’s working directory. `project:` matches a selected project's full name or absolute path.
 
-The tab dot and `status:` use the highest-priority pane, including panes hidden by zoom: `waiting_user` → `errored` → `working` → `unread` → `waiting_other` → `idle`. `status:done` matches unread or idle. With Jev enabled, toggle **Tab dots** and **Pane dots** separately in **Settings → Status bar**. Hiding dots doesn’t change filtering or the inline status.
+Tab number colors and `status:` use the highest-priority pane, including panes hidden by zoom: `waiting_user` → `errored` → `working` → `unread` → `waiting_other` → `idle`. `status:done` matches unread or idle. Numbers turn orange for waiting on you, red for errors, and green for unread completions. With Jev enabled, toggle **Tab number colors** and **Pane dots** separately in **Settings → Status bar**. Turning these off doesn’t change filtering or the inline status.
 
 Green means finished and unread, gray means idle, blue means working, purple means waiting on something else, orange means waiting on you, and red means an error.
 
