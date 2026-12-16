@@ -7,6 +7,8 @@ use markdown::{
 };
 use std::{cell::OnceCell, cmp::Ordering, mem, ops::Range, rc::Rc};
 
+mod syntax;
+
 // Use the bundled face on every platform. Missing system fonts fall back to
 // proportional text, breaking column alignment in code and box drawings.
 pub const MONO: &str = "JetBrains Mono";
@@ -190,6 +192,7 @@ impl Rich {
 
 enum Section {
     Text(Rich),
+    Code(syntax::Code),
     Bullet(usize, Rich),
     Table(Table),
 }
@@ -240,8 +243,12 @@ impl<'a> Markdown<'a> {
                 Some(t.value.as_str())
             }
             Node::Code(t) => {
-                run.font.family = MONO.into();
-                Some(t.value.as_str())
+                self.flush();
+                self.sections.push(Section::Code(syntax::Code::new(
+                    &t.value,
+                    t.lang.as_deref(),
+                )));
+                return;
             }
             Node::Break(_) => Some("\n"),
             Node::Html(t) if matches!(t.value.as_str(), "<br>" | "<br/>" | "<br />") => Some("\n"),
@@ -330,7 +337,7 @@ impl<'a> Markdown<'a> {
             }
             if i > 0
                 && !self.draft.text.is_empty()
-                && !matches!(child, Node::Table(_))
+                && !matches!(child, Node::Table(_) | Node::Code(_))
                 && !matches!(child,Node::List(list) if !list.ordered)
             {
                 match node {
@@ -1216,6 +1223,7 @@ impl Block {
                     for section in sections {
                         match section {
                             Section::Text(text) | Section::Bullet(_, text) => collect(text),
+                            Section::Code(code) => collect(&code.plain),
                             Section::Table(table) => {
                                 table.rows.iter().flatten().for_each(&mut collect)
                             }
@@ -1266,6 +1274,7 @@ impl Block {
                 .children(sections.iter().enumerate().map(|(part, section)| {
                     match section {
                         Section::Text(text) => text.draw([pane, index, part, 0, 0], cx),
+                        Section::Code(code) => code.draw([pane, index, part, 0, 0], cx),
                         Section::Bullet(depth, text) => div()
                             .flex()
                             .items_start()
