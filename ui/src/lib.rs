@@ -1164,10 +1164,8 @@ fn install_dock_icon() {
     let Some(main) = MainThreadMarker::new() else {
         return;
     };
-    let png = NSData::with_bytes(include_bytes!(
-        "../../ios/Ply/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
-    ));
-    if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &png) {
+    let artwork = NSData::with_bytes(include_bytes!("../Ply.icns"));
+    if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &artwork) {
         // SAFETY: AppKit requires a non-null icon and a main-thread call.
         unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&icon)) };
     }

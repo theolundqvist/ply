@@ -21,19 +21,7 @@ mkdir -p "$bundle/Contents/"{MacOS,Resources}
 cp "$cache/target/debug/ply-ui" "$bundle/Contents/MacOS/Ply"
 cp "$cache/target/debug/ply-mcp" "$bundle/Contents/MacOS/ply-mcp"
 codesign -fs - "$bundle/Contents/MacOS/ply-mcp"
-# Generate Finder and Dock artwork directly from the iOS app icon.
-icons="$stage/Ply.iconset"
-mkdir "$icons"
-for size in 16 32 128 256 512; do
-    for scale in 1 2; do
-        px=$((size * scale))
-        suffix=''
-        if [[ $scale == 2 ]]; then suffix='@2x'; fi
-        sips -z "$px" "$px" ../ios/Ply/Assets.xcassets/AppIcon.appiconset/AppIcon.png \
-            --out "$icons/icon_${size}x${size}${suffix}.png" >/dev/null
-    done
-done
-iconutil -c icns "$icons" -o "$bundle/Contents/Resources/Ply.icns"
+cp Ply.icns "$bundle/Contents/Resources/Ply.icns"
 test -s "$bundle/Contents/Resources/Ply.icns"
 cp LICENSE-GPUI "$bundle/Contents/Resources/"
 printf '%s\n' "$rev" > "$bundle/Contents/Resources/revision"
