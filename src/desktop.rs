@@ -176,7 +176,7 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         let last = items.last().unwrap();
         next = json!({"updated":last["updated"],"id":last["id"]});
     }
-    if grouped {
+    if grouped || (parent.is_some() && limit.is_some()) {
         crate::states::session_labels(db, items);
     }
     if limit.is_some() || grouped {

@@ -302,18 +302,30 @@ pub(super) fn quick_look(path: &Path, edge: u32) -> Option<Arc<RenderImage>> {
     use std::process::{Command, Stdio};
 
     let output = tempfile::tempdir().ok()?;
-    let status = Command::new("/usr/bin/qlmanage")
+    let mut child = Command::new("/usr/bin/qlmanage")
         .args(["-t", "-s"])
         .arg(edge.to_string())
         .arg("-o")
         .arg(output.path())
         .arg(std::path::absolute(path).ok()?)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .ok()?;
-    if !status.success() {
-        return None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
     output.path().read_dir().ok()?.find_map(|entry| {
         let file = File::open(entry.ok()?.path()).ok()?;

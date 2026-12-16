@@ -27,11 +27,16 @@ enum Kind {
     Video(&'static str),
     Audio(&'static str),
     Pdf,
+    Html,
     Csv,
 }
 
 impl Kind {
     fn identify(mime: &str, name: &str) -> Option<Self> {
+        let mime = mime.split(';').next()?.trim();
+        if mime.eq_ignore_ascii_case("text/html") {
+            return Some(Self::Html);
+        }
         let ext;
         let format = if mime.is_empty() || mime == "application/octet-stream" {
             ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
@@ -50,6 +55,7 @@ impl Kind {
             "audio/flac" | "flac" => Self::Audio("flac"),
             "audio/ogg" | "ogg" => Self::Audio("ogg"),
             "application/pdf" | "pdf" => Self::Pdf,
+            "html" | "htm" => Self::Html,
             "text/csv" | "csv" => Self::Csv,
             "png" => Self::Image("png"),
             "jpg" | "jpeg" => Self::Image("jpg"),
@@ -64,6 +70,7 @@ impl Kind {
         match self {
             Self::Image(ext) | Self::Audio(ext) | Self::Video(ext) => ext,
             Self::Pdf => "pdf",
+            Self::Html => "html",
             Self::Csv => "csv",
         }
     }
@@ -154,11 +161,30 @@ impl Artifact {
         cx.spawn(async move |cx| {
             let result = work.await;
             if let Some(state) = state.upgrade() {
+                #[cfg(target_os = "macos")]
+                let html = result
+                    .as_ref()
+                    .ok()
+                    .filter(|_| matches!(kind, Kind::Html))
+                    .map(|loaded| loaded.file.clone());
                 *state.borrow_mut() = match result {
                     Ok(loaded) => State::Ready(loaded),
                     Err(error) => State::Failed(error.to_string().into()),
                 };
                 let _ = view.update(cx, |_, cx| cx.notify());
+                #[cfg(target_os = "macos")]
+                if let Some(file) = html {
+                    let image = cx
+                        .background_executor()
+                        .spawn(async move { attachments::quick_look(&file, EDGE) })
+                        .await;
+                    if let Some(image) = image
+                        && let State::Ready(loaded) = &mut *state.borrow_mut()
+                    {
+                        loaded.content = Content::Image(image);
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    }
+                }
             }
         })
         .detach();
@@ -318,8 +344,8 @@ impl Artifact {
                         let State::Ready(loaded) = &*state else {
                             return;
                         };
-                        if matches!(kind, Kind::Pdf) {
-                            open_pdf(loaded.file.clone(), cx);
+                        if matches!(kind, Kind::Pdf | Kind::Html) {
+                            open_document(loaded.file.clone(), kind, cx);
                             return;
                         }
                         use super::viewer::Viewer;
@@ -466,7 +492,7 @@ impl Source {
             Kind::Pdf | Kind::Video(_) => {
                 poster(&file, kind).map_or(Content::Native, Content::Image)
             }
-            Kind::Audio(_) => Content::Native,
+            Kind::Audio(_) | Kind::Html => Content::Native,
         };
         Ok(Loaded {
             file: Arc::new(file),
@@ -528,10 +554,12 @@ fn poster(path: &Path, kind: Kind) -> Option<Arc<RenderImage>> {
     attachments::raster_preview(io::Cursor::new(output.stdout), EDGE)
 }
 
-fn open_pdf(file: Arc<TempPath>, cx: &mut Context<Preview>) {
+fn open_document(file: Arc<TempPath>, kind: Kind, cx: &mut Context<Preview>) {
     let work = cx.background_executor().spawn(async move {
         #[cfg(target_os = "macos")]
-        let mut command = {
+        let mut command = if matches!(kind, Kind::Html) {
+            Command::new("/usr/bin/open")
+        } else {
             let mut command = Command::new("/usr/bin/qlmanage");
             command.arg("-p");
             command
@@ -548,7 +576,9 @@ fn open_pdf(file: Arc<TempPath>, cx: &mut Context<Preview>) {
     cx.spawn(async move |view, cx| {
         if !matches!(work.await, Ok(status) if status.success()) {
             let _ = view.update(cx, |v, cx| {
-                v.error = Some("Could not open PDF".into());
+                v.error = Some(
+                    format!("Could not open {} preview", kind.extension().to_uppercase()).into(),
+                );
                 cx.notify();
             });
         }
