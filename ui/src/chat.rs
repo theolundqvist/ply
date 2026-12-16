@@ -610,8 +610,6 @@ impl Table {
                             .w_full()
                             .min_w(unit(width))
                             .whitespace_normal()
-                            .text_size(unit(16.))
-                            .line_height(unit(23.))
                             .children(rows),
                     ),
             )
@@ -731,6 +729,7 @@ impl Tool {
             ToolKind::Call => "Tool",
             ToolKind::Notice { .. } => "From",
         };
+        let notice = matches!(self.kind, ToolKind::Notice { .. });
         let open = self.detail.is_some() && !self.input_only;
         let running = self
             .started
@@ -794,12 +793,12 @@ impl Tool {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_family(MONO)
+                    // A notice previews a message, not a command.
+                    .when(!notice, |d| d.font_family(MONO))
                     .text_color(rgb(DIM))
-                    .when(
-                        self.detail.is_none() || matches!(self.kind, ToolKind::Notice { .. }),
-                        |d| d.child(self.preview.clone()),
-                    ),
+                    .when(self.detail.is_none() || notice, |d| {
+                        d.child(self.preview.clone())
+                    }),
             )
             .when(self.loading.is_some(), |d| d.child("Loading…"))
             .when_some(elapsed, |d, ms| {
@@ -823,8 +822,6 @@ impl Tool {
         div()
             .w_full()
             .min_w_0()
-            .text_size(unit(16.))
-            .line_height(unit(23.))
             .child(header)
             .when(open && self.lazy && self.loading.is_none(), |d| {
                 let view = cx.weak_entity();
