@@ -271,6 +271,17 @@ impl std::fmt::Display for ContextOverflow {
 
 impl std::error::Error for ContextOverflow {}
 
+#[derive(Debug)]
+struct StalledArguments;
+
+impl std::fmt::Display for StalledArguments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Codex stopped producing tool arguments (repeated whitespace)")
+    }
+}
+
+impl std::error::Error for StalledArguments {}
+
 const MAX_RETRIES: u32 = 10;
 
 fn capacity_delay(detail: &str, retries: u32) -> Option<Duration> {
@@ -293,6 +304,7 @@ pub(super) fn turn(
     emit: &mut Emit<'_>,
 ) -> Result<Value> {
     let mut retries = 0;
+    let mut stalls = 0;
     loop {
         let mut started = false;
         let result = attempt(model, req, cancel, &mut |kind, body, data| {
@@ -313,6 +325,12 @@ pub(super) fn turn(
             (
                 "Gateway unavailable",
                 Duration::from_secs(1 << retries.min(3)),
+            )
+        } else if error.is::<StalledArguments>() && stalls < 2 {
+            stalls += 1;
+            (
+                "Retrying stalled Codex tool call",
+                Duration::from_millis(250 * stalls),
             )
         } else if model.starts_with("openai-codex/")
             && let Some(delay) = capacity_delay(&error.to_string(), retries)
@@ -350,6 +368,8 @@ fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -
     let mut pipe = Pipe::spawn(&mut cmd, cancel)?;
     pipe.post(body);
     let mut streamed = 0;
+    let mut whitespace = 0;
+    let mut argument_index = None;
     let mut message = None;
     let mut error = None;
     while let Some(line) = pipe.line()? {
@@ -389,6 +409,23 @@ fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -
         }
         let mut event: Value = serde_json::from_slice(data)?;
         match field(&event, "type")? {
+            "toolcall_delta" if model.starts_with("openai-codex/") => {
+                let index = event["contentIndex"].as_u64();
+                let delta = field(&event, "delta")?;
+                if index != argument_index {
+                    whitespace = 0;
+                    argument_index = index;
+                }
+                if !delta.trim_ascii().is_empty() {
+                    whitespace = 0;
+                } else if !delta.is_empty() {
+                    whitespace += 1;
+                    if whitespace >= 32 {
+                        return Err(StalledArguments.into());
+                    }
+                }
+            }
+            "toolcall_start" | "toolcall_end" => whitespace = 0,
             "text_delta" => {
                 let delta = event["delta"].as_str().ok_or("invalid gateway delta")?;
                 emit("delta", delta, None)?;

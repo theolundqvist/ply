@@ -1288,6 +1288,19 @@ case "$(cat scenario)" in
       2) busy invalid ;;
       *) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}]}}' ;;
     esac ;;
+  whitespace|whitespace_partial|whitespace_reset|whitespace_stuck)
+    scenario=$(cat scenario)
+    if [ "$scenario" = whitespace_partial ]; then
+        echo 'data: {"type":"text_delta","delta":"visible"}'
+    fi
+    if [ "$scenario" != whitespace ] || [ "$(wc -l < requests)" -eq 1 ]; then
+        awk 'BEGIN{for(i=0;i<31;i++) print "data: {\"type\":\"toolcall_delta\",\"contentIndex\":1,\"delta\":\"   \"}"}'
+        if [ "$scenario" = whitespace_reset ]; then
+            echo 'data: {"type":"toolcall_delta","contentIndex":1,"delta":"x"}'
+        fi
+        echo 'data: {"type":"toolcall_delta","contentIndex":1,"delta":"   "}'
+    fi
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"complete"}]}}' ;;
   cancel) busy 26000 ;;
   partial) echo 'data: {"type":"text_delta","delta":"partial"}'; busy 500 ;;
   permanent) echo 'data: {"type":"error","error":{"errorMessage":"Input too long (code=context_length_exceeded)"}}' ;;
@@ -1343,6 +1356,31 @@ esac
             .iter()
             .any(|e| e["kind"] == "assistant" && e["body"] == "connected")
     );
+    for (scenario, attempts, success) in [
+        ("whitespace", 2, true),
+        ("whitespace_reset", 1, true),
+        ("whitespace_partial", 1, false),
+        ("whitespace_stuck", 3, false),
+    ] {
+        let agent = submit(scenario);
+        host.call(&["wait", &agent], None);
+        let events = host.call(&["logs", &agent], None);
+        let events = events.as_array().unwrap();
+        assert_eq!(requests(), attempts, "{scenario}");
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "assistant" && e["body"] == "complete"),
+            success,
+            "{scenario}"
+        );
+        assert_eq!(
+            events.iter().any(|e| e["kind"] == "error"
+                && e["body"].as_str().unwrap().contains("repeated whitespace")),
+            !success,
+            "{scenario}"
+        );
+    }
     let agent = submit("fallback");
     assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
     assert_eq!(delays(&agent), [1000, 2000]);
