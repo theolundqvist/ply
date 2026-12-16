@@ -40,7 +40,3 @@ strip = "debuginfo"
 [[example]]
 name = "sessions-plugin"
 required-features = ["plugins"]
-
-[[example]]
-name = "pr-cockpit"
-required-features = ["plugins"]
