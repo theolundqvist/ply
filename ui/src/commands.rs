@@ -109,6 +109,8 @@ pub struct Preferences {
     pub reopen: bool,
     #[serde(default)]
     pub notification_minutes: u8,
+    #[serde(default)]
+    pub automatic_notifications: bool,
     pub metrics: bool,
     #[serde(default)]
     pub status_bar: BTreeMap<extensions::Field, bool>,
@@ -183,6 +185,7 @@ impl Default for Preferences {
             zoom_steps: 0,
             reopen: true,
             notification_minutes: 0,
+            automatic_notifications: false,
             metrics: true,
             status_bar: BTreeMap::new(),
             session_groups: Default::default(),

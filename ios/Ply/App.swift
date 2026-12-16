@@ -91,6 +91,7 @@ final class Workspace {
     var bridge: SSHBridge
     var hello: Hello?
     var path: [Route] = []
+    var visibleChat: String?
     private var pendingPR: String?
 
     func openPR(_ key: String) {

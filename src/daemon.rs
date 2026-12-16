@@ -154,7 +154,7 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
     }
     if state == "idle" && !stopped && claimed == 1 && running == 1 {
         compaction::arm(&tx, agent, seq, end)?;
-        if let Err(e) = push::queue(&tx, agent, end) {
+        if let Err(e) = push::queue(&tx, agent, seq, end) {
             eprintln!("Queueing iOS notification: {e}");
         }
     }
@@ -380,6 +380,18 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
                 info["preferences"] = preferences::load(c)?;
             }
             Ok(info)
+        }
+        Some("notify") => {
+            if !args.is_empty() {
+                return Err(crate::commands::NOTIFY_HELP.into());
+            }
+            push::ping(
+                c,
+                q["caller"]
+                    .as_str()
+                    .ok_or("ply notify requires a running agent")?,
+                now(),
+            )
         }
         Some("ios-notifications") => push::settings(c, &q),
         Some("desktop-instructions") => runtime::prompt::desktop(c, &q),

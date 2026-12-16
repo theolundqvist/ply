@@ -54,6 +54,12 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
         || data
             .get("emphasize_final_answers")
             .is_some_and(|v| !v.is_boolean())
+        || data
+            .get("automatic_notifications")
+            .is_some_and(|v| !v.is_boolean())
+        || data
+            .get("notification_minutes")
+            .is_some_and(|v| !matches!(v.as_u64(), Some(0 | 1 | 2 | 5 | 10 | 255)))
         || !data["reopen"].is_boolean()
         || !data["metrics"].is_boolean()
         || data.get("favorites").is_some_and(|v| {

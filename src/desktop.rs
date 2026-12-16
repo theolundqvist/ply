@@ -261,6 +261,19 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
         client.panes = crate::panes::Capabilities::from_request(req);
         reply["placements"] = client.panes.pending(&tx, after)?;
     }
+    if req["pings"] == true {
+        let now = crate::now();
+        reply["ping_head"] = tx
+            .query_row("SELECT coalesce(max(id),0) FROM agent_pings", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .into();
+        reply["pings"] = rows(
+            &tx,
+            "SELECT id,agent,?1-since age FROM active_pings WHERE since>=?1-7200000 ORDER BY since DESC LIMIT 80",
+            [now],
+        )?;
+    }
     if req["read_baseline"] == true {
         reply["read_baseline"] = tx
             .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| {

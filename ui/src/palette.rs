@@ -100,6 +100,7 @@ enum Pick {
     CompleteFilter(std::ops::Range<usize>, String, Option<Indicator>),
     ToggleField(extensions::Field),
     Notifications,
+    AutomaticNotifications,
     Project(projects::ProjectAction),
     Session(String),
     Tab(usize),
@@ -509,13 +510,25 @@ impl Preview {
                 ));
                 if cfg!(target_os = "macos") {
                     out.push(Entry::new(
-                        "Mac notifications · Waiting for you",
+                        "Mac notifications · Agent pings",
                         match pref.notification_minutes {
                             0 => "Off".to_owned(),
+                            notifications::IMMEDIATE => "Immediately".to_owned(),
                             n => format!("After {n} min"),
                         },
                         Pick::Notifications,
                     ));
+                    if pref.notification_minutes != 0 {
+                        out.push(Entry::new(
+                            "Also notify for inferred waits",
+                            if pref.automatic_notifications {
+                                "On"
+                            } else {
+                                "Off"
+                            },
+                            Pick::AutomaticNotifications,
+                        ));
+                    }
                 }
                 out.push(Entry::new(
                     "Reopen workspace",
@@ -913,9 +926,16 @@ impl Preview {
                     self.panel = Some(menu);
                 }
             }
+            Pick::AutomaticNotifications => {
+                self.settings.automatic_notifications = !self.settings.automatic_notifications;
+                self.alerts.reset_inferred(cx);
+                self.panel = Some(menu);
+                save = true;
+            }
             Pick::Notifications => {
                 self.settings.notification_minutes = match self.settings.notification_minutes {
-                    0 => 1,
+                    0 => notifications::IMMEDIATE,
+                    notifications::IMMEDIATE => 1,
                     1 => 2,
                     2 => 5,
                     5 => 10,
@@ -923,12 +943,12 @@ impl Preview {
                 };
                 if self.settings.notification_minutes == 0 {
                     self.alerts.clear(cx);
-                } else if self.settings.notification_minutes == 1 {
+                } else if self.settings.notification_minutes == notifications::IMMEDIATE {
                     // Trigger macOS authorization now, not on the first real wait.
                     cx.show_system_notification(SystemNotification {
                         tag: "ply-notifications".into(),
-                        title: "Waiting alerts enabled".into(),
-                        body: "Ply will notify you when an agent needs your input.".into(),
+                        title: "Agent pings enabled".into(),
+                        body: "Ply will skip alerts for the chat you’re viewing.".into(),
                         actions: vec![],
                     });
                 }

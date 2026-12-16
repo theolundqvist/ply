@@ -2817,7 +2817,7 @@ fn ios_notification_settings_require_a_matching_provider_and_survive_restart() {
     let mut q = json!({"op":"ios-notifications","device":"b".repeat(32),"topic":"test.ply","action":"status"});
     assert_eq!(
         host.request(&q)["ok"],
-        json!({"available":false,"minutes":null})
+        json!({"available":false,"minutes":null,"automatic":false})
     );
     q["action"] = "enable".into();
     q["token"] = "a".repeat(64).into();
@@ -2829,7 +2829,7 @@ fn ios_notification_settings_require_a_matching_provider_and_survive_restart() {
     )
     .unwrap();
     fs::write(host.dir.join("apns.pem"), "fixture").unwrap();
-    let saved = json!({"available":true,"minutes":2});
+    let saved = json!({"available":true,"minutes":2,"automatic":false});
     assert_eq!(host.request(&q)["ok"], saved);
     host.crash();
     fs::remove_file(host.dir.join("server.sock")).unwrap();
@@ -2845,7 +2845,7 @@ fn ios_notification_settings_require_a_matching_provider_and_survive_restart() {
     q["action"] = "disable".into();
     assert_eq!(
         host.request(&q)["ok"],
-        json!({"available":true,"minutes":null})
+        json!({"available":true,"minutes":null,"automatic":false})
     );
 }
 
@@ -2866,4 +2866,47 @@ fn file_panes_read_bounded_host_text_only() {
         fs::write(&file, invalid).unwrap();
         assert!(read(&file)["error"].is_string());
     }
+}
+
+#[test]
+fn notify_is_an_explicit_rate_limited_ping_not_a_transcript_message() {
+    let host = Host::new("agent-ping");
+    let agent = host.root();
+    let db = host.db();
+    let snapshot = || host.request(&json!({"op":"desktop","opened":{},"pings":true}))["ok"].clone();
+    assert_eq!(snapshot()["ping_head"], 0);
+    assert!(!host.cmd().arg("notify").output().unwrap().status.success());
+    let notify = || host.call(&["notify"], Some(&agent));
+    assert!(host.request(&json!({"op":"notify","caller":agent}))["error"].is_string());
+    db.execute(
+        "INSERT INTO events(agent,kind,body,time) VALUES(?,'user','private',1)",
+        [&agent],
+    )
+    .unwrap();
+    let turn = db.last_insert_rowid();
+    db.execute(
+        "INSERT INTO inbox VALUES(?,?,'queue','running')",
+        (turn, &agent),
+    )
+    .unwrap();
+    db.execute("UPDATE agents SET state='running' WHERE id=?", [&agent])
+        .unwrap();
+    assert!(
+        host.request(&json!({"op":"notify","caller":agent,"args":["--agent","other"]}))["error"]
+            .is_string()
+    );
+    assert_eq!(notify()["requested"], true);
+    assert_eq!(notify()["requested"], false);
+    let page = snapshot();
+    assert_eq!(page["ping_head"], 1);
+    assert_eq!(page["pings"][0]["agent"], agent);
+    assert!(!page["pings"].to_string().contains("private"));
+    assert!(
+        host.request(&json!({"op":"desktop","opened":{}}))["ok"]
+            .get("pings")
+            .is_none()
+    );
+    db.execute("UPDATE inbox SET state='interrupted' WHERE seq=?", [turn])
+        .unwrap();
+    assert_eq!(snapshot()["pings"], json!([]));
 }

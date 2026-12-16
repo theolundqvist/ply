@@ -262,11 +262,11 @@ impl Preview {
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(mut update) = rx.recv().await {
                 if let Update::Reply(COMMAND_RESULT,_,_) = &update { continue; }
-                if let Update::Reply(SNAPSHOT,reply,_) = &mut update && reply["ok"]["command"].is_object() {
+                if let Update::Reply(SNAPSHOT,reply,_) = &mut update {
                     let command = reply["ok"]["command"].take();
                     if view.update_in(cx, |v,w,cx| {
-                        v.update_live(update,cx);
-                        v.remote_action(command,w,cx);
+                        v.update_live(update,w.is_window_active() && w.is_visible(),cx);
+                        if command.is_object() { v.remote_action(command,w,cx); }
                         cx.notify();
                     }).is_err() { break; }
                     continue;
@@ -274,7 +274,7 @@ impl Preview {
                 if view
                     .update(cx, |v, cx| {
                         let empty_read=matches!(&update,Update::Reply(_,r,_) if r["ok"]["base64"]=="" && r["ok"]["eof"]==false);
-                        v.update_live(update, cx);
+                        v.update_live(update, false, cx);
                         if !empty_read{cx.notify();}
                     })
                     .is_err()
@@ -460,13 +460,13 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                views::capabilities(json!({"op":"desktop","commands":true,"recent_input":self.report_activity && recent_input(),"children":children,"read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(self.settings.notification_minutes),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
+                views::capabilities(json!({"op":"desktop","commands":true,"recent_input":self.report_activity && recent_input(),"children":children,"read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(&self.settings),"pings":notifications::enabled(&self.settings),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
                     "directory_children":children_only,"directory_parent":parent,
                     "defer_usage":poll != Poll::Live || self.initial})),
             ))
             .ok().map(|_| poll);
     }
-    fn update_live(&mut self, u: Update, cx: &mut Context<Self>) {
+    fn update_live(&mut self, u: Update, active: bool, cx: &mut Context<Self>) {
         match u {
             Update::Connected(mut info) => {
                 if let Some(launch) = &mut self.startup {
@@ -796,7 +796,7 @@ impl Preview {
                     p.apply_revisions(data, cx);
                 }
                 if !visible_batch {
-                    self.notify_waits(data, cx);
+                    self.notify_waits(data, active, cx);
                 }
                 for tab in &mut self.tabs {
                     if let Some(id) = tab.title_pane

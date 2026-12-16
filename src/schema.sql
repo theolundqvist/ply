@@ -95,10 +95,22 @@ CREATE TABLE IF NOT EXISTS cockpit_pr(key TEXT PRIMARY KEY,registered INTEGER NO
 CREATE TABLE IF NOT EXISTS cockpit_listeners(key TEXT NOT NULL REFERENCES cockpit_pr(key),agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,state TEXT,PRIMARY KEY(key,agent)) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS ios_devices(
- device TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, minutes INTEGER NOT NULL, topic TEXT NOT NULL
+ device TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, minutes INTEGER NOT NULL, topic TEXT NOT NULL, automatic INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS ios_waits(
  device TEXT NOT NULL REFERENCES ios_devices(device) ON DELETE CASCADE,
  agent TEXT NOT NULL, end_seq INTEGER NOT NULL, since INTEGER NOT NULL,
  retry INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(device,agent)
 );
+
+-- Keep one ping per root, separate from the transcript and read markers.
+CREATE TABLE IF NOT EXISTS agent_pings(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL UNIQUE REFERENCES agents(id) ON DELETE CASCADE,
+ turn INTEGER NOT NULL, head INTEGER NOT NULL, since INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS recent_pings ON agent_pings(since);
+CREATE VIEW IF NOT EXISTS active_pings AS
+ SELECT p.* FROM agent_pings p JOIN agents a ON a.id=p.agent JOIN inbox i ON i.seq=p.turn
+ WHERE a.parent IS NULL AND a.state IN ('running','idle') AND i.state IN ('running','done')
+ AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=p.agent AND state='pending')
+ AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=p.agent AND state IN ('running','done') AND seq>p.head);

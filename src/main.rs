@@ -99,6 +99,9 @@ fn init_schema(c: &Connection) -> Result<()> {
     if !c.column_exists(None, "agents", "resolved_effort")? {
         c.execute_batch("ALTER TABLE agents ADD COLUMN resolved_effort TEXT")?;
     }
+    if !c.column_exists(None, "ios_devices", "automatic")? {
+        c.execute_batch("ALTER TABLE ios_devices ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0; DELETE FROM ios_waits;")?;
+    }
     c.execute_batch(quota::SCHEMA)?;
     jobs::init(c)
 }
@@ -435,6 +438,7 @@ fn run() -> Result<Value> {
                 "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
                 | "split-window" | "new-window" | "join-pane" | "break-pane",
             ) => Ok(panes::help().into()),
+            Some("notify") => Ok(commands::NOTIFY_HELP.into()),
             Some("spawn") => Ok(commands::SPAWN_HELP.into()),
             Some("ui") => Ok(commands::UI_HELP.into()),
             Some("view" | "revise" | "fold" | "unfold") => Ok(commands::VIEW_HELP.into()),
@@ -447,6 +451,7 @@ fn run() -> Result<Value> {
         "project" | "projects" if wants_help => Ok(projects::HELP.into()),
         "filter" | "filters" if wants_help => Ok(filters::HELP.into()),
         "tab" | "pane" if wants_help => Ok(panes::help().into()),
+        "notify" if wants_help => Ok(commands::NOTIFY_HELP.into()),
         "spawn" if wants_help => Ok(commands::SPAWN_HELP.into()),
         "commands" => Ok(commands::list(rest, None)),
         "view" | "revise" | "fold" | "unfold" if wants_help => Ok(commands::VIEW_HELP.into()),

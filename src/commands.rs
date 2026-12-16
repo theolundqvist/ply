@@ -26,6 +26,10 @@ Only request a pane when the user wants to see the work. --cwd selects a directo
 
 Example: ply spawn -m astra -e high --notify 'Review the changes.'";
 
+pub const NOTIFY_HELP: &str = "ply notify   Request a generic notification linking to this chat. No message or target arguments.
+Only for a running top-level agent when the user requested a ping or must act now. Explain why in chat first.
+Once per turn, at most once per chat and three total per five minutes. Subject to device settings and focus; not a delivery receipt.";
+
 pub const VIEW_HELP: &str = "ply view                Print region (before/visible/after), sequence, role, text and links separated by tabs
 ply revise SEQ          Read the current Markdown and earlier versions
 ply revise SEQ OLD NEW  Replace a unique exact string in your own displayed reply

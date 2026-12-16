@@ -103,6 +103,11 @@ struct Chat: View {
             if value.isEmpty { UserDefaults.standard.removeObject(forKey: storage) }
             else { UserDefaults.standard.set(value, forKey: storage) }
         }
+        .onChange(of: active ? agent : nil, initial: true) { previous, current in
+            if let current { workspace.visibleChat = current }
+            else if workspace.visibleChat == previous { workspace.visibleChat = nil }
+        }
+        .onDisappear { if workspace.visibleChat == agent { workspace.visibleChat = nil } }
         .task(id: "\(active)-\(agent ?? "")-\(refresh)") {
             guard active, let agent else { return }
             while !Task.isCancelled {

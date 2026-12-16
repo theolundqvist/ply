@@ -356,6 +356,7 @@ host! {
     "ply fork" => "ID [--title TITLE]",
     "ply compact" => "ID [manual|soft]",
     "ply title" => "[--agent ID] TITLE",
+    "ply notify" => "Request a ping for this chat only for requested alerts or urgent user action (agent only)",
     "ply status" => "[--agent ID] TEXT [--attention]",
     "ply model" => "ID -m MODEL -e EFFORT",
     "ply schedule" => "(--cron 'M H D M W'|--every 15m|--at EPOCH_MS) (--agent ID|-m MODEL -e EFFORT) PROMPT",

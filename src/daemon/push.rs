@@ -68,37 +68,77 @@ fn configure(db: &mut Connection, q: &Value, provider: Option<&Provider>) -> Res
                 .as_i64()
                 .filter(|n| (1..=60).contains(n))
                 .ok_or("Choose 1–60 minutes")?;
+            let automatic = q["automatic"].as_bool().unwrap_or(false);
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // Reinstall with the same APNs token must not receive duplicates.
             tx.execute(
                 "DELETE FROM ios_devices WHERE token=? AND device<>?",
                 (token, device),
             )?;
-            tx.execute("INSERT INTO ios_devices(device,token,minutes,topic) VALUES(?,?,?,?)
-                ON CONFLICT(device) DO UPDATE SET token=excluded.token, minutes=excluded.minutes, topic=excluded.topic",
-                (device,token,minutes,topic))?;
+            tx.execute("INSERT INTO ios_devices(device,token,minutes,topic,automatic) VALUES(?,?,?,?,?)
+                ON CONFLICT(device) DO UPDATE SET token=excluded.token, minutes=excluded.minutes, topic=excluded.topic,automatic=excluded.automatic",
+                (device,token,minutes,topic,automatic))?;
+            if !automatic {
+                tx.execute("DELETE FROM ios_waits WHERE device=? AND NOT EXISTS(
+                    SELECT 1 FROM agent_pings WHERE agent=ios_waits.agent AND turn=ios_waits.end_seq)",[device])?;
+            }
             tx.commit()?;
         }
         Some("status") => (),
         _ => return Err("Expected notification action".into()),
     }
-    let minutes: Option<i64> = db
+    let settings: Option<(i64, bool)> = db
         .query_row(
-            "SELECT minutes FROM ios_devices WHERE device=?",
+            "SELECT minutes,automatic FROM ios_devices WHERE device=?",
             [device],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(json!({"available":available, "minutes":minutes}))
+    Ok(
+        json!({"available":available, "minutes":settings.map(|s|s.0),"automatic":settings.is_some_and(|s|s.1)}),
+    )
 }
 
-pub(super) fn queue(db: &Connection, agent: &str, end: i64) -> Result<()> {
+// A ping does not depend on the final answer or Jev. Rate-limit the request
+// atomically, before fan-out to devices (including when the Mac has focus).
+pub(super) fn ping(db: &mut Connection, agent: &str, time: i64) -> Result<Value> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let turn: i64 = tx
+        .query_row(
+            "SELECT i.seq FROM inbox i JOIN agents a ON a.id=i.agent
+        WHERE i.agent=? AND a.parent IS NULL AND a.state='running' AND i.state='running'",
+            [agent],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or("Only running top-level agents can notify")?;
+    if tx
+        .prepare_cached("SELECT 1 FROM agent_pings WHERE agent=? AND (turn=? OR since>?)")?
+        .exists((agent, turn, time - 5 * MINUTE))?
+        || tx
+            .prepare_cached("SELECT 1 FROM agent_pings WHERE since>? LIMIT 1 OFFSET 2")?
+            .exists([time - 5 * MINUTE])?
+    {
+        return Ok(
+            json!({"requested":false,"reason":"Already requested or rate limited. Do not retry."}),
+        );
+    }
+    tx.execute("INSERT OR REPLACE INTO agent_pings(agent,turn,head,since) VALUES(?,?,(SELECT max(seq) FROM events),?)",(agent,turn,time))?;
+    // end_seq is an events key: the turn's user event for a ping, the
+    // successful end event for automatic alerts. They can never collide.
+    tx.execute("INSERT OR REPLACE INTO ios_waits(device,agent,end_seq,since) SELECT device,?,?,? FROM ios_devices",(agent,turn,time))?;
+    tx.commit()?;
+    Ok(json!({"requested":true,"delivery":"subject to device settings and focus"}))
+}
+
+pub(super) fn queue(db: &Connection, agent: &str, turn: i64, end: i64) -> Result<()> {
     db.prepare_cached(
         "INSERT OR REPLACE INTO ios_waits(device,agent,end_seq,since)
-        SELECT device,?1,?2,?3 FROM ios_devices WHERE EXISTS(
-            SELECT 1 FROM agents WHERE id=?1 AND parent IS NULL)",
+        SELECT device,?1,?2,?3 FROM ios_devices WHERE automatic AND EXISTS(
+            SELECT 1 FROM agents WHERE id=?1 AND parent IS NULL)
+        AND NOT EXISTS(SELECT 1 FROM agent_pings WHERE agent=?1 AND turn=?4)",
     )?
-    .execute((agent, end, now()))?;
+    .execute((agent, end, now(), turn))?;
     Ok(())
 }
 
@@ -108,6 +148,7 @@ struct Wait {
     end: i64,
     token: String,
     minutes: i64,
+    ping: bool,
 }
 
 enum Outcome {
@@ -136,7 +177,12 @@ fn send(provider: &Provider, wait: &Wait) -> Result<Outcome> {
     headers.append("Content-Type: application/json")?;
     http.http_headers(headers)?;
     // No transcript, title, paths or server address on the lock screen.
-    let body = json!({"aps":{"alert":{"title":"Waiting for you","body":"An agent needs your input."},"sound":"default"},
+    let alert = if wait.ping {
+        json!({"title":"Agent ping","body":"Open Ply to see the message."})
+    } else {
+        json!({"title":"Waiting for you","body":"An agent needs your input."})
+    };
+    let body = json!({"aps":{"alert":alert,"sound":"default"},
         "device":wait.device,"agent":wait.agent});
     http.post_fields_copy(body.to_string().as_bytes())?;
     http.write_function(|data| Ok(data.len()))?;
@@ -154,6 +200,11 @@ fn send(provider: &Provider, wait: &Wait) -> Result<Outcome> {
 }
 
 fn current(db: &Connection, w: &Wait) -> Result<bool> {
+    if w.ping {
+        return Ok(db
+            .prepare_cached("SELECT 1 FROM active_pings WHERE agent=? AND turn=?")?
+            .exists((&w.agent, w.end))?);
+    }
     Ok(db
         .prepare_cached(
             "SELECT 1 FROM agents a WHERE a.id=?1 AND a.state='idle' AND a.parent IS NULL
@@ -175,12 +226,12 @@ fn deliver(
         return Ok(());
     }
     let due = db.prepare_cached(
-        "SELECT w.device,w.agent,w.end_seq,d.token,d.minutes FROM ios_waits w
+        "SELECT w.device,w.agent,w.end_seq,d.token,d.minutes, EXISTS(SELECT 1 FROM agent_pings WHERE agent=w.agent AND turn=w.end_seq) FROM ios_waits w
          JOIN ios_devices d USING(device) WHERE w.since+d.minutes*60000<? AND w.retry<=? AND d.topic=?
          ORDER BY w.since LIMIT 16",
     )?.query_map((time, time, &provider.topic), |r| {
         Ok(Wait {
-            device: r.get(0)?, agent: r.get(1)?, end: r.get(2)?, token: r.get(3)?, minutes: r.get(4)?,
+            device: r.get(0)?, agent: r.get(1)?, end: r.get(2)?, token: r.get(3)?, minutes: r.get(4)?, ping:r.get(5)?,
         })
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     for w in due {
@@ -188,7 +239,7 @@ fn deliver(
             break;
         }
         let key = (&w.device, &w.agent, w.end);
-        if current(db, &w)? && states::waiting_for_user(db, &w.agent)? {
+        if current(db, &w)? && (w.ping || states::waiting_for_user(db, &w.agent)?) {
             // Inference can take seconds. Recheck activity, turn and subscription
             // outside any long-lived read transaction right before delivery.
             if !away() {
@@ -289,7 +340,7 @@ mod tests {
         }
     }
     fn subscription(minutes: i64) -> Value {
-        json!({"action":"enable", "device":"0".repeat(32), "token":"a".repeat(64), "topic":"ply.test", "minutes":minutes})
+        json!({"action":"enable", "device":"0".repeat(32), "token":"a".repeat(64), "topic":"ply.test", "minutes":minutes,"automatic":true})
     }
     fn fixture() -> Connection {
         let db = Connection::open_in_memory().unwrap();
@@ -365,6 +416,91 @@ mod tests {
         db.execute("UPDATE agents SET parent='root'", []).unwrap();
         assert_eq!(finish_reply(&mut db, "Allow?"), 0);
     }
+    fn running(db: &Connection, agent: &str) -> i64 {
+        let seq = emit(db, agent, "user", "help", None).unwrap();
+        db.execute(
+            "INSERT INTO inbox VALUES(?,?,'queue','running')",
+            (seq, agent),
+        )
+        .unwrap();
+        db.execute("UPDATE agents SET state='running' WHERE id=?", [agent])
+            .unwrap();
+        seq
+    }
+
+    #[test]
+    fn explicit_only_by_default_even_without_a_question_or_final_reply() {
+        let mut db = fixture();
+        let mut q = subscription(1);
+        q.as_object_mut().unwrap().remove("automatic");
+        assert_eq!(
+            configure(&mut db, &q, Some(&provider())).unwrap()["automatic"],
+            false
+        );
+        assert_eq!(finish_reply(&mut db, "Can you approve?"), 0);
+        let turn = running(&db, "a");
+        let t = now();
+        assert_eq!(ping(&mut db, "a", t).unwrap()["requested"], true);
+        assert_eq!(sent(&db, t + MINUTE, 0), 0);
+        assert_eq!(sent(&db, t + MINUTE + 1, t + 100), 0);
+        assert_eq!(sent(&db, t + MINUTE + 101, t + 100), 1);
+        assert_eq!(
+            ping(&mut db, "a", t + 6 * MINUTE).unwrap()["requested"],
+            false
+        );
+        configure(&mut db, &subscription(1), Some(&provider())).unwrap();
+        emit(&db, "a", "assistant", "Could you approve?", None).unwrap();
+        finish(&mut db, "a", turn, "idle", "").unwrap();
+        assert_eq!(sent(&db, t + 7 * MINUTE, 0), 0);
+    }
+
+    #[test]
+    fn ping_survives_finish_but_not_new_input_or_opt_out() {
+        let mut db = fixture();
+        configure(&mut db, &subscription(1), Some(&provider())).unwrap();
+        let turn = running(&db, "a");
+        let t = now();
+        ping(&mut db, "a", t).unwrap();
+        emit(&db, "a", "assistant", "Here it is.", None).unwrap();
+        finish(&mut db, "a", turn, "idle", "").unwrap();
+        assert_eq!(sent(&db, t + MINUTE + 1, 0), 1);
+        let turn = running(&db, "a");
+        assert_eq!(ping(&mut db, "a", t + MINUTE).unwrap()["requested"], false);
+        assert_eq!(
+            ping(&mut db, "a", t + 6 * MINUTE).unwrap()["requested"],
+            true
+        );
+        finish(&mut db, "a", turn, "idle", "").unwrap();
+        running(&db, "a");
+        assert_eq!(sent(&db, t + 8 * MINUTE, 0), 0);
+        ping(&mut db, "a", t + 12 * MINUTE).unwrap();
+        let mut q = subscription(1);
+        q["action"] = "disable".into();
+        configure(&mut db, &q, None).unwrap();
+        assert_eq!(sent(&db, t + 14 * MINUTE, 0), 0);
+    }
+
+    #[test]
+    fn one_budget_across_roots_and_no_subagent_pings() {
+        let mut db = fixture();
+        let t = now();
+        for id in ["b", "c", "d", "e", "f"] {
+            db.execute("INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES(?,'title','','','',1,1)",[id]).unwrap();
+            running(&db, id);
+        }
+        db.execute("UPDATE agents SET parent='a' WHERE id='b'", [])
+            .unwrap();
+        assert!(ping(&mut db, "b", t).is_err());
+        for id in ["c", "d", "e"] {
+            assert_eq!(ping(&mut db, id, t).unwrap()["requested"], true);
+        }
+        assert_eq!(ping(&mut db, "f", t).unwrap()["requested"], false);
+        assert_eq!(
+            ping(&mut db, "f", t + 5 * MINUTE).unwrap()["requested"],
+            true
+        );
+    }
+
     #[test]
     fn validates_registration_and_retries_only_while_current() {
         let mut db = fixture();
@@ -376,7 +512,10 @@ mod tests {
         q["token"] = "x".repeat(64).into();
         assert!(configure(&mut db, &q, Some(&provider())).is_err());
         let result = configure(&mut db, &subscription(1), Some(&provider())).unwrap();
-        assert_eq!(result, json!({"available":true,"minutes":1}));
+        assert_eq!(
+            result,
+            json!({"available":true,"minutes":1,"automatic":true})
+        );
         let t = finish_reply(&mut db, "Allow?") + MINUTE + 1;
         deliver(&db, &provider(), t, &AtomicI64::new(0), |_, _| {
             Ok(Outcome::Retry)

@@ -191,7 +191,11 @@ Run `ply states` on the host for a JSON snapshot of the 50 most recently updated
 
 Each row has `state` (`working`, `done`, `waiting_user`, `waiting_other` or `erroring`), `reason` and the original `runtime` state. `done` means inactive, not necessarily successful: `reason: stopped` distinguishes interruptions and kills. Turn errors and active provider backoff count as `erroring`. A failed shell command alone doesn't. Recognizable waits like `job wait`, `sleep` and `pr-cockpit listen` count as `waiting_other` after 30 seconds if all foreground commands are waits. Long builds still count as work.
 
-On macOS, select **Settings → Mac notifications · Waiting for you** to cycle through Off (default), 1, 2, 5 and 10 minutes. Allow notifications when prompted. With Ply running, a new unread request in an open top-level chat shows one local banner after the delay, even if you're using another app. Read the reply or resume the agent to clear the banner. Click it to focus that chat. These alerts work without an Apple push certificate and use local question/approval heuristics if Jev is off. They are separate from iPhone alerts.
+A running top-level agent can use `ply notify` after explaining something in chat that warrants a ping. Reserve this for an alert the user requested or an urgent action, not routine questions or completion. It takes no message or target: the generic banner opens that chat without sharing the transcript. This is separate from `ply spawn --notify` (child completion). The host accepts one ping per turn, at most one per chat and three total in five minutes. Acceptance is not a delivery receipt.
+
+On macOS, select **Settings → Mac notifications · Agent pings** to cycle through Off (default), Immediately, 1, 2, 5 and 10 minutes. Allow notifications when prompted. With Ply running, Immediate means the next desktop update. No banner if you’re in that chat, even if you switch away later. Click a banner to open the chat. No Apple push certificate needed.
+
+**Also notify for inferred waits** is a separate opt-in. It alerts once for a new unread request in an open top-level chat using the same delay. It uses Jev if enabled or local question/approval heuristics otherwise. An explicit ping takes precedence. Enabling Jev alone never enables notifications.
 
 **Settings → Waiting for you (Jev)** is off by default. When enabled, the observer sends Jev the final reply (first and last 2,048 characters for long replies) through the OMP gateway. Only reply hashes and labels are cached. `ply states --local` skips network requests. This setting is separate from Auto effort.
 
@@ -325,7 +329,7 @@ This installs Ply at `~/Applications/Ply.app` and builds updates from `main`. Ch
 
 Open `/connect-phone` and scan the QR in Ply on your iPhone. Copy the phone’s public pairing code, paste it in Ply on the Mac and compare the fingerprints before approving. The phone connects directly to the Linux host over SSH. Your Mac never listens for connections. If your server uses Twingate, sign in on the phone first.
 
-On iPhone, **Settings → Notifications → Waiting for you** can send a push when a top-level agent needs input for more than a minute and your Mac is idle. Set the delay to 1–60 minutes. [Apple push setup and activity detection](ios/README.md#waiting-for-you-notifications).
+On iPhone, **Settings → Notifications → Agent pings** can send a push after 1–60 minutes when your Mac is idle. Inferred alerts are optional. [Apple push setup and activity detection](ios/README.md#waiting-for-you-notifications).
 
 ### Measuring desktop startup
 

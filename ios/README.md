@@ -36,18 +36,28 @@ Run the Ply scheme's tests with ⌘U. The optional live read test requires a pai
 
 ## Waiting-for-you notifications
 
-Open the gear on **Tabs → Settings → Notifications**, turn on **Waiting for you** and allow notifications. Choose **Notify after** (1–60 minutes; default 1). The switch and delay apply only to this installation and server. Turn it off before switching servers to stop alerts from the old host.
+Open **Tabs → Settings → Notifications**, turn on **Agent pings** and allow notifications. Choose **Notify after** (1–60 minutes; default 1). The switch and delay apply only to this installation and server. Turn it off before switching servers to stop alerts from the old host.
 
-The host checks every five seconds. A new top-level agent reply must still need your input after the delay, and your Mac must have been idle for at least a minute. These clocks run together. Typing or moving the pointer in another app counts. Keep an updated Ply running on the Mac: a sleeping, disconnected or closed desktop stops reporting and counts as away. No keyboard events leave the Mac, just a recent-activity flag while subscriptions exist. The host uses the same final-reply classifier as **Waiting for you (Jev)** when enabled, otherwise only local question/approval heuristics. Neither is perfect. No alerts for history, subagents, ordinary completions or waits on jobs. Turning off alerts clears pending waits for this device.
+By default, only a running top-level agent calling `ply notify` can trigger an alert. The host limits this to one ping per turn, one per chat and three total per five minutes. **Also notify for inferred waits** adds automatic alerts if a final reply appears to need your input. It uses Jev if enabled, otherwise local question/approval heuristics. Neither is perfect. A ping takes precedence over an inferred wait in the same turn. No history or subagent alerts. Turning alerts off clears pending notifications for this device.
+
+The host checks every five seconds. The delay and one minute of Mac inactivity run concurrently. Typing or moving the pointer in another app counts. Keep an updated Ply running on the Mac: a sleeping, disconnected or closed desktop stops reporting and counts as away. No keyboard events leave the Mac, just a recent-activity flag while subscriptions exist. The iPhone app suppresses foreground banners for the chat you’re viewing.
 
 Push works even when Ply isn't running on the phone. Tapping the generic alert opens the session on the paired server. Apple receives the device token, app ID and opaque installation and session IDs, not your transcript, project or session title. Host access (e.g. Twingate) is still required to open the chat.
 
 ### One-time Apple setup
 
+**Already using the Mac worker?** With Xcode signed into your Apple Developer Program account and the owner's phone connected, run this in Terminal on that Mac after the worker has built the current app:
+
+```sh
+python3 "$HOME/Library/Application Support/Ply/iOS-worker/source/ios/enable-push.py"
+```
+
+This interactive shortcut replaces step 1 below. Confirm the team and bundle ID before approving Xcode provisioning changes. It builds in a temporary directory, verifies the development push entitlement, team and bundle ID, installs on the owner’s phone only, then enables push signing on future worker builds. No Apple login or provisioning operation is available to the remote queue. If the team does not allow automatic provisioning, use step 1 manually. You still need the provider certificate in steps 2–3.
+
 1. Use an Apple Developer Program team and enable **Push Notifications** for the app's explicit bundle ID. Refresh its provisioning profile in Xcode. Build with `python3 configure.py --push my-linux-host` and select that team and ID. Ordinary builds omit the entitlement so existing teams without push can still install. For the optional worker below, after preparing the profile on the Mac, create `~/Library/Application Support/Ply/Push.enabled` there and queue a new `ply-mac install`. This applies to subsequent builds on that Mac. Remove the file to go back.
 2. On the trusted Linux host, install the matching **Apple Push Notification service SSL** certificate and private key together as a PEM file at `~/.ply/apns.pem` (readable only by the daemon user, mode `0600`). Use an app-specific certificate, not a team-wide key. Never send the PEM through chat or put it in the app or repository. Like any file owned by the daemon account, it is accessible to its agents. Renew the certificate before expiry. The host needs HTTP/2-enabled libcurl and outbound HTTPS to APNs.
 3. Set `~/.ply/apns.json` to `{"topic":"com.ludvig.ply","production":false}`, substituting the **actual** signed bundle ID. Use `false` for development installs (including the worker) or `true` for distribution profiles using production APNs. Use `$PLY_HOME` instead of `~/.ply` if customized. No daemon restart is required. Reopen Settings to refresh setup status. A listed provider means the files exist and topic matches; it doesn't test delivery.
-4. Check with a new agent asking for a decision. Leave that question unanswered, background the phone app and stop using the Mac for just over a minute. Check the daemon log for APNs errors if no banner arrives. Repeat while using the Mac: there should be no banner until you step away.
+4. Ask a new top-level agent to send a single test ping using `ply notify`, background the phone app and stop using the Mac for just over a minute. Check the daemon log for APNs errors if no banner arrives. Repeat while using the Mac: there should be no banner until you step away.
 
 ## Optional Mac build worker
 
