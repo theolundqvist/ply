@@ -13,11 +13,48 @@ mod typography;
 pub(crate) use sessions::{SessionGroups, session_request};
 
 const PR_FILTERS: [&str; 6] = ["All", "Open", "Ready", "Merging", "Merged", "Closed"];
+const GRID_COLS: usize = 6;
+const INITIAL_GRID_ROWS: usize = 4;
+
+fn grid_size(index: usize) -> (usize, usize) {
+    (index % GRID_COLS + 1, index / GRID_COLS + 1)
+}
+
+fn grid_move(i: usize, rows: &mut usize, key: &str) -> usize {
+    match key {
+        "left" => i.saturating_sub(1),
+        "right" | "tab" => (i + 1) % (GRID_COLS * *rows),
+        "up" if i >= GRID_COLS => i - GRID_COLS,
+        "down" => {
+            let next = i + GRID_COLS;
+            *rows = (*rows).max(grid_size(next).1);
+            next
+        }
+        _ => i,
+    }
+}
+
+#[::core::prelude::v1::test]
+fn grid_expands_down_and_keeps_the_selected_column() {
+    let mut rows = INITIAL_GRID_ROWS;
+    let mut i = 2;
+    for row in 2..=6 {
+        i = grid_move(i, &mut rows, "down");
+        assert_eq!(grid_size(i), (3, row));
+        assert_eq!(rows, row.max(4));
+    }
+    assert_eq!(grid_size(grid_move(i, &mut rows, "up")), (3, 5));
+    assert_eq!(grid_move(2, &mut rows, "up"), 2);
+    assert_eq!(grid_move(23, &mut rows, "tab"), 24);
+    assert_eq!(grid_move(35, &mut rows, "right"), 0);
+}
+
 pub struct Palette {
     parent: Option<Box<Palette>>,
     pub page: Page,
     pub input: Entity<TextInput>,
     index: usize,
+    grid_rows: usize,
     scroll: ScrollHandle,
     session_scroll: UniformListScrollHandle,
     session: sessions::SessionState,
@@ -242,6 +279,7 @@ impl Preview {
             page,
             input,
             index: 0,
+            grid_rows: INITIAL_GRID_ROWS,
             scroll: ScrollHandle::new(),
             session_scroll: Default::default(),
             session: Default::default(),
@@ -809,7 +847,8 @@ impl Preview {
         out
     }
     fn apply_grid(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
-        self.arrange_grid(i % 6 + 1, i / 6 + 1, cx);
+        let (cols, rows) = grid_size(i);
+        self.arrange_grid(cols, rows, cx);
         self.panel = None;
         self.refocus(w, cx);
     }
@@ -1166,13 +1205,9 @@ impl Preview {
                 self.apply_grid(i, w, cx);
                 return true;
             }
-            self.panel.as_mut().unwrap().index = match key {
-                "left" => i.saturating_sub(1),
-                "right" | "tab" => (i + 1) % 12,
-                "up" => i % 6,
-                "down" => i % 6 + 6,
-                _ => i,
-            };
+            let menu = self.panel.as_mut().unwrap();
+            menu.index = grid_move(i, &mut menu.grid_rows, key);
+            menu.scroll.scroll_to_item(menu.index / GRID_COLS);
             return true;
         }
         if menu.page == McpTool && menu.mcp_ready() {
@@ -1555,16 +1590,25 @@ impl Preview {
                 .into_any_element()
         } else if page == Grid {
             let i = menu.index;
-            let mut grid = div()
+            let (cols, rows) = grid_size(i);
+            let grid = div()
                 .p(unit(18.))
                 .flex()
                 .flex_col()
                 .gap(unit(7.))
-                .child(format!("{} columns × {} rows", i % 6 + 1, i / 6 + 1));
-            for y in 0..2 {
-                let mut line = div().flex().gap(unit(7.));
-                for x in 0..6 {
-                    let n = y * 6 + x;
+                .child(format!("{cols} columns × {rows} rows"));
+            let mut cells = div()
+                .id("grid-rows")
+                .flex()
+                .flex_col()
+                .gap(unit(7.))
+                .max_h(px((height * 0.8 - 94. * self.settings.scale()).max(48.)))
+                .overflow_y_scroll()
+                .track_scroll(&menu.scroll);
+            for y in 0..menu.grid_rows {
+                let mut line = div().flex_none().flex().gap(unit(7.));
+                for x in 0..GRID_COLS {
+                    let n = y * GRID_COLS + x;
                     line = line.child(
                         div()
                             .id(("cell", n))
@@ -1575,7 +1619,7 @@ impl Preview {
                             .border_1()
                             .border_color(rgb(RULE))
                             .bg(rgb(0x303030))
-                            .when(x <= i % 6 && y <= i / 6, |d| {
+                            .when(x < cols && y < rows, |d| {
                                 d.bg(rgb(0x424242)).border_color(rgb(ACCENT))
                             })
                             .on_hover(cx.listener(move |v, hover: &bool, _, cx| {
@@ -1587,9 +1631,10 @@ impl Preview {
                             .on_click(cx.listener(move |v, _, w, cx| v.apply_grid(n, w, cx))),
                     );
                 }
-                grid = grid.child(line);
+                cells = cells.child(line);
             }
-            let plan = self.plan_grid(i % 6 + 1, i / 6 + 1, cx);
+            let grid = grid.child(cells);
+            let plan = self.plan_grid(cols, rows, cx);
             let added = plan.cells.iter().filter(|id| id.is_none()).count();
             grid.child(div().text_color(rgb(DIM)).text_size(unit(13.)).child(
                 if !plan.overflow.is_empty() {
