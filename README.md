@@ -53,6 +53,8 @@ The desktop keeps your focused pane and moves open panes with their drafts intac
 
 Each Bash command can set `limit` in characters per stream (stdout and stderr separately). The default is 16,384; `null` uses the default and `0` is unlimited. A truncated preview includes the omitted character count and a path to the full output on the host.
 
+`inspect 01.png 02.png` lets the model read images without putting them in chat. Antigravity uses its native image reader. `display result.png` shows you the file without adding its pixels to model context.
+
 `display --table old.png new.png` puts each image in its own clickable cell. For labeled rows, use `display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'`. Only the row and file counts go back to the model.
 
 Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `agent spawn` or `agent model`. Auto keeps your model and asks `typesafe/jev-latest` through the OMP gateway to choose low, medium, high or extra high once per turn. Only the first 16,000 characters of the incoming prompt go to Jev, not attachments, tools or earlier messages. Tool calls and steering keep that turn’s choice. If Jev is unavailable or takes more than two seconds, Ply requests high, adjusted to the model’s supported levels. The session header changes from `auto` to the chosen level, for example `medium (auto)`, before generation starts. `agent logs ID` shows the requested level and its source in usage events. The default remains high.

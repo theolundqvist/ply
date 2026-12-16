@@ -291,6 +291,7 @@ impl Running {
             .env("PLYWAKE_AGENT", batch.agent)
             .env("PLYWAKE_HOME", home())
             .env("PLYWAKE_DISPLAY_FILE", &display.path)
+            .env("PLYWAKE_INSPECT_FILE", &display.path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

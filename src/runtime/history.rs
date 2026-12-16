@@ -181,10 +181,10 @@ fn inline_image(mut item: Value) -> Option<Value> {
     Some(image)
 }
 
-pub(super) fn model_image(item: &Value) -> bool {
+pub(crate) fn image_mime(mime: &str) -> bool {
     matches!(
-        item["mime"].as_str(),
-        Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
     )
 }
 
@@ -220,7 +220,7 @@ fn attachments(data: &mut Value, body: &mut String) -> Vec<Value> {
                     item["mime"] = mime.into();
                 }
             }
-            if model_image(&item) {
+            if item["mime"].as_str().is_some_and(image_mime) {
                 media.push(item);
             } else if let Some(path) = item["path"].as_str() {
                 body.push_str(&format!("\n[Attachment: {path}]"));

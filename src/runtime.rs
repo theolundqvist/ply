@@ -6,8 +6,9 @@ mod tools;
 
 use crate::{Result, db, emit, home, id, provider};
 use bash::Batch;
+use history::History;
 pub(crate) use history::full_messages;
-use history::{History, model_image};
+pub(crate) use history::image_mime;
 pub use history::{context, fork};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
@@ -54,7 +55,11 @@ impl DisplayFile {
     fn collect(&self, db: &Connection, agent: &str, media: &mut Vec<Value>) -> Result<()> {
         let file = fs::File::open(&self.path)?;
         for line in BufReader::new(file).lines() {
-            let item: Value = serde_json::from_str(&line?)?;
+            let mut item: Value = serde_json::from_str(&line?)?;
+            if let Some(image) = item.get_mut("inspect") {
+                media.push(image.take());
+                continue;
+            }
             if item["table"].is_array() {
                 emit(db, agent, "media", "", Some(&item))?;
                 continue;
@@ -63,9 +68,6 @@ impl DisplayFile {
                 .as_str()
                 .ok_or("display did not return a path")?;
             emit(db, agent, "media", path, Some(&item))?;
-            if model_image(&item) {
-                media.push(item);
-            }
         }
         Ok(())
     }

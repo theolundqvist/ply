@@ -73,7 +73,7 @@ fn init_home() -> Result<()> {
         .create(&bin)?;
     let exe = env::current_exe()?;
     for name in [
-        "ply", "plywake", "agent", "context", "job", "display", "mcp",
+        "ply", "plywake", "agent", "context", "job", "display", "inspect", "mcp",
     ] {
         let link = bin.join(name);
         if fs::read_link(&link).ok().as_ref() != Some(&exe) {
@@ -296,20 +296,50 @@ fn publish_media(item: &Value) -> Result<()> {
     Ok(())
 }
 
-const DISPLAY_HELP: &str = r#"display FILE...
+const INSPECT_HELP: &str = "inspect IMAGE...   Read PNG, JPEG, GIF or WebP pixels into the model only. Nothing is posted to chat.";
+const DISPLAY_HELP: &str = r#"display FILE...          Show files to the user only. Use inspect IMAGE... to read pixels yourself.
 display --table FILE...   One native image or file per column, with filename headers.
 display --table JSON|-    Text headers, then equal-width rows of text or {"file":"path"} cells. Use - for stdin.
 Example: display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'
 Each file opens separately. Tables go to chat; only row and file counts are returned."#;
 
+fn artifact_file(arg: &str) -> Result<PathBuf> {
+    let path = fs::canonicalize(arg)?;
+    if !path.is_file() {
+        return Err(format!("expected a file: {arg}").into());
+    }
+    Ok(path)
+}
+
+fn inspect_images(args: &[String]) -> Result<Value> {
+    if matches!(args,[flag] if matches!(flag.as_str(),"--help"|"-h")) {
+        return Ok(INSPECT_HELP.into());
+    }
+    if args.is_empty() {
+        return Err(INSPECT_HELP.into());
+    }
+    let out = env::var_os("PLYWAKE_INSPECT_FILE").ok_or(
+        "inspect requires a Ply Bash tool call. In Antigravity, use the native image reader.",
+    )?;
+    let paths = args
+        .iter()
+        .map(|arg| {
+            let path = artifact_file(arg)?;
+            if !runtime::image_mime(media::mime(&path)) {
+                return Err(format!("Unsupported image: {arg}. {INSPECT_HELP}").into());
+            }
+            Ok(path)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut file = fs::OpenOptions::new().append(true).open(out)?;
+    for path in paths {
+        let item = snapshot(&path, media::mime(&path))?;
+        file.write_all(format!("{}\n", json!({"inspect":item})).as_bytes())?;
+    }
+    Ok(json!({"images":args.len()}))
+}
+
 fn display(args: &[String]) -> Result<Value> {
-    let file = |arg: &str| -> Result<PathBuf> {
-        let path = fs::canonicalize(arg)?;
-        if !path.is_file() {
-            return Err(format!("expected a file: {arg}").into());
-        }
-        Ok(path)
-    };
     let table = args.first().is_some_and(|s| s == "--table");
     let inputs = &args[usize::from(table)..];
     if matches!(inputs, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
@@ -348,7 +378,7 @@ fn display(args: &[String]) -> Result<Value> {
         let mut files = Vec::new();
         for cell in rows.iter_mut().skip(1).flatten() {
             if let Some(name) = cell["file"].as_str() {
-                files.push((file(name)?, cell));
+                files.push((artifact_file(name)?, cell));
             } else if !cell.is_string() {
                 return Err("Expected text or a {\"file\":\"path\"} cell".into());
             }
@@ -361,20 +391,19 @@ fn display(args: &[String]) -> Result<Value> {
         publish_media(&json!({"table":rows}))?;
         return Ok(json!({"rows":n,"files":count}));
     }
-    let mut items = Vec::new();
     for arg in args {
-        let path = file(arg)?;
-        let item = snapshot(&path, media::mime(&path))?;
-        publish_media(&item)?;
-        items.push(item);
+        let path = artifact_file(arg)?;
+        publish_media(&snapshot(&path, media::mime(&path))?)?;
     }
-    Ok(Value::Array(items))
+    Ok(json!({"files":args.len()}))
 }
 fn run() -> Result<Value> {
     let mut a = env::args();
     let exe = a.next().unwrap();
     let mut args: Vec<_> = a.collect();
-    if let Some(name @ ("agent" | "job" | "context" | "mcp" | "display")) = exe.rsplit('/').next() {
+    if let Some(name @ ("agent" | "job" | "context" | "mcp" | "display" | "inspect")) =
+        exe.rsplit('/').next()
+    {
         args.insert(0, name.into());
     }
     if args.first().is_some_and(|s| s == "agent") {
@@ -400,6 +429,7 @@ fn run() -> Result<Value> {
                 | "split-window" | "new-window" | "join-pane" | "break-pane",
             ) => Ok(panes::help().into()),
             Some("display") => Ok(DISPLAY_HELP.into()),
+            Some("inspect") => Ok(INSPECT_HELP.into()),
             Some("filter" | "filters") => Ok(filters::HELP.into()),
             Some("project" | "projects") => Ok(projects::HELP.into()),
             _ => Ok(commands::help()),
@@ -500,6 +530,7 @@ fn run() -> Result<Value> {
         }
         "mcp" => hub::cli(rest, rpc),
         "display" => display(rest),
+        "inspect" => inspect_images(rest),
         "import" => {
             if !home().join("sessions.db").exists() {
                 init()?;
