@@ -155,7 +155,7 @@ agent filter delete urgent
 
 [Customize the status bar and Sessions list](docs/desktop-extensions.md) independently. This changes presentation only, not state inference or read tracking.
 
-**Sessions** groups top-level Ply agents by status: Waiting on you, Errored, Done, Working, and Waiting on someone else. The most recently active agent comes first within each group. Click a heading to collapse it, or drag it onto another heading to change the order. The desktop remembers both settings. Click **All**, **Unread**, or **Read**, or cycle with Tab and Shift+Tab. Use ↑/↓ and Enter to open a session.
+**Sessions** groups top-level Ply agents by status: Waiting on you, Errored, Done, Working, Idle, and Waiting on someone else. Completed agents stay in Done until you read their reply, then move to Idle. The most recently active agent comes first within each group. Click a heading to collapse it, or drag it onto another heading to change the order. The desktop remembers both settings. Click **All**, **Unread**, or **Read**, or cycle with Tab and Shift+Tab. Use ↑/↓ and Enter to open a session.
 
 Searching starts on **All** with the groups expanded. Clear the query to restore your previous filter and collapsed groups. History-only imports are searchable but stay out of the default list. Use `title:` to browse all top-level history. The separate Subagents picker still lists direct children.
 

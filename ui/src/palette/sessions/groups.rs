@@ -10,25 +10,28 @@ pub(super) enum Group {
     Errored,
     Done,
     Working,
+    Idle,
     Other,
 }
 
 impl Group {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Waiting,
         Self::Errored,
         Self::Done,
         Self::Working,
+        Self::Idle,
         Self::Other,
     ];
 
-    fn for_state(state: &str) -> Self {
+    fn for_state(state: &str, unread: bool) -> Self {
         match state {
             "waiting_user" => Self::Waiting,
             "erroring" => Self::Errored,
             "working" => Self::Working,
             "waiting_other" => Self::Other,
-            _ => Self::Done, // Includes stopped sessions, which keep their own dot.
+            _ if unread => Self::Done,
+            _ => Self::Idle, // Stopped sessions keep their own dot.
         }
     }
 
@@ -38,6 +41,7 @@ impl Group {
             Self::Errored => "Errored",
             Self::Done => "Done",
             Self::Working => "Working",
+            Self::Idle => "Idle",
             Self::Other => "Waiting on someone else",
         }
     }
@@ -56,6 +60,10 @@ impl SessionGroups {
         for &group in self.order.iter().chain(&Group::ALL) {
             if !order.contains(&group) {
                 order.push(group);
+                // Older saved layouts predate Idle. Respect any explicit placement.
+                if group == Group::Working && !self.order.contains(&Group::Idle) {
+                    order.push(Group::Idle);
+                }
             }
         }
         order
@@ -156,7 +164,7 @@ impl List {
         prefs: Option<&SessionGroups>,
     ) -> Self {
         let mut list = Self::default();
-        let mut buckets: [Vec<Line>; 5] = Default::default();
+        let mut buckets: [Vec<Line>; Group::ALL.len()] = Default::default();
         for (i, row) in rows.iter().enumerate() {
             let info = &row["live"];
             let indicator =
@@ -179,7 +187,7 @@ impl List {
             list.counts[Filter::All as usize] += 1;
             list.counts[tab as usize] += 1;
             if state.filter() == Filter::All || state.filter() == tab {
-                buckets[Group::for_state(indicator.state) as usize].push(line);
+                buckets[Group::for_state(indicator.state, unread) as usize].push(line);
             }
         }
         if let Some(prefs) = prefs {
@@ -247,16 +255,54 @@ mod tests {
     }
 
     #[test]
+    fn reading_a_completion_moves_it_to_idle_until_the_next_reply() {
+        let (mut rows, mut reads) = fixture();
+        let state = SessionState::default();
+        let prefs = SessionGroups::default();
+        let group = |rows: &[Value], reads: &indicator::Reads| {
+            let list = List::build(&rows[..1], reads, &state, Some(&prefs));
+            let Line::Header { group, .. } = list.lines[0] else {
+                panic!()
+            };
+            group
+        };
+        assert_eq!(group(&rows, &reads), Group::Done);
+        reads.mark("a", 11);
+        assert_eq!(group(&rows, &reads), Group::Idle);
+        rows[0]["notice"] = 16.into();
+        assert_eq!(group(&rows, &reads), Group::Done);
+    }
+
+    #[test]
+    fn older_layouts_gain_idle_after_working_and_can_move_it() {
+        use Group::*;
+        let mut prefs: SessionGroups = serde_json::from_value(json!({
+            "order": [Working, Other, Waiting, Done, Errored], "closed": [Done]
+        }))
+        .unwrap();
+        assert_eq!(
+            prefs.order(),
+            [Working, Idle, Other, Waiting, Done, Errored]
+        );
+        prefs.move_to(Idle, Errored);
+        assert_eq!(
+            prefs.order(),
+            [Working, Other, Waiting, Done, Errored, Idle]
+        );
+        assert!(!prefs.closed.contains(&Idle));
+    }
+
+    #[test]
     fn grouping_preserves_recency_and_arrows_skip_headers() {
         let (rows, reads) = fixture();
         let state = SessionState::default();
         let groups = SessionGroups::default();
         let list = List::build(&rows, &reads, &state, Some(&groups));
-        assert_eq!(agents(&list), [3, 2, 0, 4, 5, 1]);
+        assert_eq!(agents(&list), [3, 2, 0, 5, 4, 1]);
         assert_eq!(list.counts, [6, 3, 3]);
         assert_eq!(list.active, Some(1));
         assert_eq!(list.step(false), Some(3));
-        assert_eq!(list.step(true), Some(10));
+        assert_eq!(list.step(true), Some(11));
         assert_eq!(
             agents(&List::build(&rows, &reads, &state, None)),
             [0, 1, 2, 3, 4, 5]
@@ -277,9 +323,9 @@ mod tests {
         };
         assert_eq!(view(&state, &prefs), [2, 3]);
         state.edit(true);
-        assert_eq!(view(&state, &prefs), [2, 3, 0, 4, 5, 1]);
+        assert_eq!(view(&state, &prefs), [2, 3, 0, 5, 4, 1]);
         state.set_filter(Filter::All.cycle(true));
-        assert_eq!(view(&state, &prefs), [4, 5, 1]);
+        assert_eq!(view(&state, &prefs), [5, 4, 1]);
         assert!(!state.toggle(&mut prefs, Group::Working));
         state.edit(false);
         assert_eq!(view(&state, &prefs), [2, 3]);
@@ -303,7 +349,7 @@ mod tests {
         };
         rows[5]["live"] = json!({"runtime":"idle","state":"waiting_user","updated":39});
         let build = |rows: &[Value]| List::build(rows, &reads, &state, Some(&prefs));
-        assert_eq!(build(&rows).active, Some(8));
+        assert_eq!(build(&rows).active, Some(7));
         rows[5]["live"] = json!({"runtime":"idle","state":"waiting_user","updated":41,"notice":20});
         let list = build(&rows);
         assert_eq!(list.active, Some(2));
