@@ -614,15 +614,19 @@ impl Preview {
                         p.started = row["started"].as_u64();
                         p.activity = s(&row["activity"]).into();
                         let waiting = rows(&data["queued"][&p.agent]);
+                        let ids = rows(&data["queue_seqs"][&p.agent]);
+                        let messages = waiting
+                            .iter()
+                            .enumerate()
+                            .map(|(i, line)| (s(line), ids.get(i).and_then(Value::as_i64)));
                         if !p
                             .queued
                             .iter()
-                            .map(SharedString::as_str)
-                            .eq(waiting.iter().map(s))
+                            .map(|(text, seq)| (text.as_str(), *seq))
+                            .eq(messages.clone())
                         {
-                            p.queued = waiting
-                                .iter()
-                                .map(|v| SharedString::from(s(v).to_owned()))
+                            p.queued = messages
+                                .map(|(text, seq)| (text.to_owned().into(), seq))
                                 .collect();
                         }
                         p.parent = row["parent"].as_str().map(|parent| {
@@ -722,6 +726,21 @@ impl Preview {
         }
         cx.notify();
     }
+    pub(super) fn copy_queued(&self, agent: &str, seq: i64, cx: &mut Context<Self>) {
+        let request = json!({"op":"transcript","agent":agent,"message":seq});
+        cx.spawn(async move |view, cx| {
+            let result = remote::metadata(request).await;
+            let _ = view.update(cx, |v, cx| match result {
+                Ok(Value::String(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                _ => {
+                    v.error = Some("Could not copy the queued message.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let id = self.tabs[self.current].focus;
         if self.panes[&id].term.is_some() {

@@ -455,6 +455,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
             Ok(snapshot)
         }
         Some("transcript") => desktop::transcript(c, &q),
+        Some("pull-request") => crate::cockpit::pull_request(&q),
         Some("import") => import::request(c, &q),
         Some("services") => hub::services(&args).map_err(|_| "MCP discovery failed".into()),
         Some("catalog") => crate::catalog::discover(c),

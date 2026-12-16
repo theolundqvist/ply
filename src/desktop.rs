@@ -284,7 +284,7 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     let mut refresh_usage = directory;
     for (id, cursor) in opened.as_object().ok_or("expected open sessions")? {
         let cursor = cursor.as_i64().ok_or("invalid cursor")?;
-        let mut pending=tx.prepare_cached("SELECT substr(m.body,1,160),q.state FROM inbox q JOIN events m ON m.seq=q.seq
+        let mut pending=tx.prepare_cached("SELECT substr(m.body,1,160),q.state,q.seq,m.body<>'' FROM inbox q JOIN events m ON m.seq=q.seq
             WHERE q.agent=? AND q.state IN ('pending','held') AND json_extract(m.data,'$.sender') IS NULL ORDER BY q.seq")?;
         let mut queue = pending.query([id])?;
         while let Some(row) = queue.next()? {
@@ -300,10 +300,17 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
                 text.trim()
             };
             let line = Value::String(format!("{label} · {}", text.replace(['\n', '\r'], " ")));
-            if let Some(lines) = reply["queued"][id].as_array_mut() {
-                lines.push(line);
+            let seq = if row.get::<_, bool>(3)? {
+                Value::from(row.get::<_, i64>(2)?)
             } else {
-                reply["queued"][id] = Value::Array(vec![line]);
+                Value::Null
+            };
+            for (field, value) in [("queued", line), ("queue_seqs", seq)] {
+                if let Some(lines) = reply[field][id].as_array_mut() {
+                    lines.push(value);
+                } else {
+                    reply[field][id] = Value::Array(vec![value]);
+                }
             }
         }
         let events = if cursor == 0 && req["windowed"] == true {

@@ -223,7 +223,13 @@ fn request(http: &mut Easy, port: u16, path: &str, post: Option<&[u8]>) -> Resul
     http.reset();
     http.proxy("")?;
     http.url(&format!("http://127.0.0.1:{port}{path}"))?;
-    http.timeout(Duration::from_secs(3))?;
+    let detail = path.starts_with("/api/pr/") && post.is_none();
+    let limit = if detail {
+        16 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
+    http.timeout(Duration::from_secs(if detail { 10 } else { 3 }))?;
     if let Some(body) = post {
         let mut headers = List::new();
         headers.append("Content-Type: application/json")?;
@@ -234,7 +240,7 @@ fn request(http: &mut Easy, port: u16, path: &str, post: Option<&[u8]>) -> Resul
     {
         let mut transfer = http.transfer();
         transfer.write_function(|chunk| {
-            if bytes.len() + chunk.len() > 1024 * 1024 {
+            if bytes.len() + chunk.len() > limit {
                 return Ok(0);
             }
             bytes.extend_from_slice(chunk);
@@ -246,6 +252,87 @@ fn request(http: &mut Easy, port: u16, path: &str, post: Option<&[u8]>) -> Resul
         return Err("Cockpit unavailable".into());
     }
     Ok(bytes)
+}
+
+fn port() -> Result<u16> {
+    Ok(env::var("COCKPIT_PORT").map_or(Ok(4820), |s| s.parse::<u16>())?)
+}
+
+pub(crate) fn pull_request(q: &Value) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+    let (repo, number) = q["key"]
+        .as_str()
+        .and_then(reference)
+        .ok_or("Invalid PR link")?;
+    let path = format!("/api/pr/{repo}/{number}");
+    let port = port()?;
+    let mut http = Easy::new();
+    let change = q
+        .get("approved")
+        .map(|v| v.as_bool().ok_or("Expected approval state"))
+        .transpose()?;
+    let query = if change == Some(true) {
+        "?view=0&fresh=1"
+    } else {
+        "?view=0"
+    };
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Detail {
+        number: u64,
+        title: String,
+        body: Option<String>,
+        state: String,
+        head_ref_oid: Option<String>,
+        approved_for_safe_merge: bool,
+    }
+    let data = request(&mut http, port, &format!("{path}{query}"), None)?;
+    let detail: Detail = serde_json::from_slice(&data)?;
+    if detail.number != number {
+        return Err("Cockpit returned a different PR".into());
+    }
+    let enabled = serde_json::from_slice::<Value>(&request(
+        &mut http,
+        port,
+        "/api/settings",
+        None,
+    )?)?["safe_merge_approval_enabled"]
+        == true;
+    let body = detail.body.unwrap_or_default();
+    let revision = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            repo,
+            number,
+            &detail.head_ref_oid,
+            &detail.title,
+            &body
+        ))?)
+    );
+    let can_approve = enabled && detail.state == "OPEN" && detail.head_ref_oid.is_some();
+    let mut approved = detail.approved_for_safe_merge;
+    if let Some(next) = change {
+        if next && (!can_approve || q["revision"] != revision) {
+            return Err(
+                "The PR changed or approval is unavailable. Refresh before approving.".into(),
+            );
+        }
+        let payload = serde_json::to_vec(&json!({"approved":next}))?;
+        let result = request(
+            &mut http,
+            port,
+            &format!("{path}/merge-approval"),
+            Some(&payload),
+        )?;
+        if serde_json::from_slice::<Value>(&result)?["approvedForSafeMerge"] != next {
+            return Err("Approval not confirmed. Refresh to check the current state.".into());
+        }
+        approved = next;
+    }
+    Ok(
+        json!({"title":detail.title,"body":body,"state":detail.state,"revision":revision,
+        "canApprove":can_approve,"approved":approved}),
+    )
 }
 
 fn observe(c: &mut Connection, key: &str, record: &Value) -> Result<()> {
@@ -305,7 +392,7 @@ fn subscriptions(c: &Connection) -> Result<Vec<(String, bool)>> {
 }
 
 fn watch(mut keys: Vec<(String, bool)>) -> Result<()> {
-    let port = env::var("COCKPIT_PORT").map_or(Ok(4820), |s| s.parse::<u16>())?;
+    let port = port()?;
     let mut http = Easy::new();
     let mut c = crate::db()?;
     while !keys.is_empty() {

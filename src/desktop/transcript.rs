@@ -8,6 +8,13 @@ const VISIBLE: &str = "(kind IN ('user','shell','error','tool_call','media') OR 
 
 pub(crate) fn transcript(db: &Connection, req: &Value) -> Result<Value> {
     let id = req["agent"].as_str().ok_or("Missing session")?;
+    if let Some(seq) = req["message"].as_i64() {
+        let body: String = db.query_row(
+            "SELECT body FROM events WHERE agent=? AND seq=? AND kind='user' AND json_extract(data,'$.sender') IS NULL",
+            (id, seq), |r| r.get(0),
+        )?;
+        return Ok(Value::String(body));
+    }
     let tx = db.unchecked_transaction()?;
     let mut reply = page(&tx, id, req)?;
     tx.commit()?;
