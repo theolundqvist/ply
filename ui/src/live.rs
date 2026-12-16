@@ -479,7 +479,7 @@ impl Preview {
                 if let Err(e) = self.load_preferences(&mut info) {
                     self.error = Some(format!("Could not load preferences: {e}").into());
                 }
-                self.apply_tool_view(cx);
+                self.apply_tool_view();
                 self.jev_status = info["jev_status"] == true;
                 if let Some(n) = info["hard_context"].as_u64() {
                     self.hard_context = n as u16;
@@ -570,7 +570,7 @@ impl Preview {
                     if let Err(e) = self.preferences_reply(reply) {
                         self.error = Some(format!("Could not save preferences: {e}").into());
                     } else {
-                        self.apply_tool_view(cx);
+                        self.apply_tool_view();
                         self.save_workspace(cx);
                     }
                     return;

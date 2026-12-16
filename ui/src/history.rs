@@ -20,6 +20,8 @@ pub(super) struct Anchor {
     part: usize,
     header: bool,
     pub offset: f32,
+    #[serde(skip)]
+    through: i64,
 }
 
 #[derive(Default)]
@@ -42,6 +44,7 @@ pub(super) struct History {
     pub restore: Option<Anchor>,
     pub anchor: Cell<Option<(usize, Pixels)>>,
     edge_pending: Option<bool>,
+    prefill: Cell<Option<bool>>,
 }
 
 #[derive(Clone, Copy)]
@@ -75,12 +78,32 @@ impl Pane {
             let top = self.scroll.logical_scroll_top();
             (top.item_ix, -top.offset_in_item)
         });
-        let (i, header) = match self.visible_rows().nth(row)? {
+        let mut rows = self.visible_rows();
+        let first = rows.nth(row)?;
+        let (i, header) = match first {
             Row::Block(i) => (i, false),
             Row::Work { start, .. } => (start, true),
         };
         let seq = self.blocks[i].seq;
+        let mut through = seq;
+        let bottom = self.scroll.viewport_bounds().bottom();
+        for (ix, item) in (row..).zip(std::iter::once(first).chain(rows)) {
+            through = self.blocks[match item {
+                Row::Block(i) => i,
+                Row::Work { end, .. } => end - 1,
+            }]
+            .seq
+            .max(through);
+            if self
+                .scroll
+                .bounds_for_item(ix)
+                .is_some_and(|b| b.bottom() >= bottom)
+            {
+                break;
+            }
+        }
         Some(Anchor {
+            through,
             seq,
             part: i - self.index(seq)?,
             header,
@@ -187,9 +210,12 @@ impl Pane {
             return false;
         }
         let mut keep = if older { count - 1 } else { n - count };
-        if let Some(i) = anchor.and_then(|a| self.index(a.seq)) {
+        if let Some(anchor) = anchor
+            && let Some(i) = self.index(anchor.seq)
+        {
             keep = if older {
-                keep.max((i + 32).min(n - 1))
+                // A single visible group can span hundreds of underlying calls.
+                keep.max(self.index(anchor.through).unwrap_or(i))
             } else {
                 keep.min(i)
             };
@@ -236,7 +262,7 @@ impl Pane {
         }
     }
 
-    pub(super) fn set_tool_view(&mut self, level: ToolView, id: usize, cx: &mut Context<Preview>) {
+    pub(super) fn set_tool_view(&mut self, level: ToolView) {
         let anchor = (!self.at_bottom()).then(|| self.anchor()).flatten();
         self.tool_view = level;
         self.reset_tools();
@@ -245,18 +271,30 @@ impl Pane {
         if let Some(anchor) = anchor {
             self.place(anchor);
         }
-        self.fill_hidden(id, cx);
+        self.history.prefill.set(Some(false));
     }
 
-    fn fill_hidden(&mut self, id: usize, cx: &mut Context<Preview>) {
-        if self.tool_view.grouped()
-            && self.history.older
-            && self.history.loading.is_none()
-            && !self.history.newer
-            && self.visible_rows().nth(1).is_none()
+    pub(super) fn prefill(&self, id: usize, window: &mut Window, cx: &mut Context<Preview>) {
+        let Some(down) = self.history.prefill.take() else {
+            return;
+        };
+        if !self.tool_view.grouped()
+            || !(if down {
+                self.history.newer
+            } else {
+                self.history.older
+            })
+            || self.history.bytes >= WINDOW_BYTES
         {
-            self.request(id, Older, cx);
+            return;
         }
+        cx.on_next_frame(window, move |view, _, cx| {
+            if let Some(pane) = view.chat_pane(id)
+                && pane.history.edge_pending.is_none()
+            {
+                pane.prefetch(id, down, cx);
+            }
+        });
     }
 
     fn append(&mut self, events: &[Value], tail: bool) {
@@ -424,16 +462,19 @@ impl Pane {
             self.history.last = last;
         }
         self.append(events, true);
+        if events.is_empty() && !initial {
+            return;
+        }
         let browsing = !initial && !self.at_bottom();
         let anchor =
-            if browsing && (self.blocks.len() > WINDOW || self.history.bytes > WINDOW_BYTES) {
+            if !initial && (self.blocks.len() > WINDOW || self.history.bytes > WINDOW_BYTES) {
                 self.anchor()
             } else {
                 None
             };
         let trimmed = self.trim(browsing, anchor);
-        self.fill_hidden(id, cx);
         if initial {
+            self.history.prefill.set(Some(false));
             let offset = self.restore_offset.take();
             if let Some(a) = self.history.restore.take() {
                 self.place(a);
@@ -544,6 +585,7 @@ impl Pane {
             _ => None,
         };
         let older = matches!(fetch, Older | Earlier);
+        let follow = matches!(fetch, Latest) || matches!(fetch, Older) && self.at_bottom();
         if !older && !matches!(fetch, Newer) {
             if !self.history.newer && data["newer"] == true {
                 self.pin_latest(0);
@@ -601,12 +643,21 @@ impl Pane {
             self.history.automated = previous;
             self.blocks.rotate_left(start);
         }
-        self.trim(older, anchor);
-        self.fill_hidden(id, cx);
+        if older && follow {
+            // Prepending invalidates GPUI's cached heights above the viewport.
+            self.scroll.reset(0);
+        } else {
+            self.trim(older, anchor);
+        }
         self.smooth = None;
-        self.following = matches!(fetch, Latest);
+        self.following = follow;
+        self.history.prefill.set(match fetch {
+            Older | Latest => Some(false),
+            Newer => Some(true),
+            _ => None,
+        });
         match fetch {
-            Latest => (),
+            _ if follow => (),
             Earlier => self.history.anchor.set(Some((0, px(0.)))),
             Around(_) | Prompt(_) => {
                 let seq = match fetch {
@@ -696,7 +747,6 @@ impl Pane {
 
     pub(super) fn edge(&mut self, id: usize, down: bool, cx: &mut Context<Preview>) {
         let viewport = self.scroll.viewport_bounds();
-        let top = self.scroll.logical_scroll_top().item_ix;
         let count = self.scroll.item_count();
         let last = count
             .checked_sub(1)
@@ -704,13 +754,18 @@ impl Pane {
         self.following = down
             && !self.history.newer
             && last.is_some_and(|b| b.bottom() <= viewport.bottom() + px(2.));
-        let screen = (f32::from(viewport.size.height) / 30.).ceil() as usize;
-        let near_edge = if down {
-            count.saturating_sub(top) <= 3 * screen
+        self.prefetch(id, down, cx);
+    }
+
+    fn prefetch(&mut self, id: usize, down: bool, cx: &mut Context<Preview>) {
+        let viewport = self.scroll.viewport_bounds();
+        let offset = -self.scroll.scroll_px_offset_for_scrollbar().y;
+        let distance = if down {
+            self.scroll.max_offset_for_scrollbar().y - offset
         } else {
-            top <= (5 * screen).min(70)
+            offset
         };
-        if near_edge {
+        if viewport.size.height > px(0.) && distance < viewport.size.height.min(px(800.)) {
             self.request(id, if down { Newer } else { Older }, cx);
         }
     }

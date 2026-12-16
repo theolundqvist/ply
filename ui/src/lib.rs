@@ -220,7 +220,7 @@ impl Pane {
         &self,
         id: usize,
         r: Rect,
-        window: &Window,
+        window: &mut Window,
         view: &Preview,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
@@ -319,6 +319,7 @@ impl Pane {
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
                 v.scroll_chat(id, event, w, cx);
             }));
+        self.prefill(id, window, cx);
         let output = self.transcript(output, id, view.extensions.styled(indicator), cx);
         let input = div()
             .flex()
@@ -490,6 +491,7 @@ struct Preview {
     session_results: Value,
     recent_sessions: Value,
     background_search: Option<palette::Palette>,
+    command_history: Vec<String>,
     extensions: extensions::Extensions,
     indicators: Value,
     children: subagents::Children,
@@ -566,6 +568,7 @@ impl Preview {
             session_results: Value::Null,
             recent_sessions: Value::Null,
             background_search: None,
+            command_history: Vec::new(),
             extensions: extensions::Extensions::default(),
             indicators: Value::Null,
             children: Default::default(),

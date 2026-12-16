@@ -205,7 +205,7 @@ On macOS, select **Settings → Mac notifications · Agent pings** to cycle thro
 
 ## Desktop
 
-Press **⌘K** to find any command, setting or project, or type `/` in an empty composer.
+Press **⌘K** to find any command, setting or project, or type `/` in an empty composer. With the command field empty, press **↑** to recall previous inputs and **↓** to move forward. Recall does not execute a command. History stays in memory until you quit.
 
 The daemon saves your keyboard shortcuts, projects and icons, saved filters, model and effort defaults, favorites, working directory, appearance, status bar and session groups. Connect another desktop to the same daemon to load them, even if you’ve turned off reopening tabs.
 

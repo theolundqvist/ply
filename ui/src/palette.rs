@@ -53,6 +53,7 @@ pub struct Palette {
     parent: Option<Box<Palette>>,
     pub page: Page,
     pub input: Entity<TextInput>,
+    recalled: Option<usize>,
     index: usize,
     grid_rows: usize,
     scroll: ScrollHandle,
@@ -284,6 +285,7 @@ impl Preview {
             parent: None,
             page,
             input,
+            recalled: None,
             index: 0,
             grid_rows: INITIAL_GRID_ROWS,
             scroll: ScrollHandle::new(),
@@ -933,6 +935,17 @@ impl Preview {
             return;
         };
         let id = self.tabs[self.current].focus;
+        if menu.page == Commands {
+            let input = menu.input.read(cx).value();
+            if !input.trim().is_empty()
+                && self.command_history.last().is_none_or(|last| last != input)
+            {
+                if self.command_history.len() == 50 {
+                    self.command_history.remove(0);
+                }
+                self.command_history.push(input.to_owned());
+            }
+        }
         let mut save = false;
         match pick {
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
@@ -994,7 +1007,7 @@ impl Preview {
             }
             Pick::InheritVisibility => {
                 self.settings.chat_visibility.remove(&self.panes[&id].agent);
-                self.apply_tool_view(cx);
+                self.apply_tool_view();
                 save = true;
             }
             Pick::Visibility(level) => {
@@ -1007,7 +1020,7 @@ impl Preview {
                 } else {
                     self.settings.choose_tool_view(level);
                 }
-                self.apply_tool_view(cx);
+                self.apply_tool_view();
                 save = true;
             }
             Pick::Project(action) => save = self.pick_project(menu, action, cx),
@@ -1265,6 +1278,27 @@ impl Preview {
         let menu = self.panel.as_ref().unwrap();
         if menu.input.read(cx).composing() {
             return false;
+        }
+        if menu.page == Commands && !cmd && matches!(key, "up" | "down") && menu.index == 0 {
+            let value = menu.input.read(cx).value();
+            let history = &self.command_history;
+            let position = menu
+                .recalled
+                .filter(|&i| history.get(i).is_some_and(|q| q == value));
+            if let Some(i) = match (key, position) {
+                ("up", Some(i)) => Some(i.saturating_sub(1)),
+                ("up", None) if value.is_empty() => history.len().checked_sub(1),
+                ("down", Some(i)) => Some(i + 1),
+                _ => None,
+            } {
+                let menu = self.panel.as_mut().unwrap();
+                menu.recalled = (i < history.len()).then_some(i);
+                let next = history.get(i).map_or("", String::as_str);
+                menu.input.update(cx, |field, cx| {
+                    field.complete(0..field.value().len(), next, w, cx)
+                });
+                return true;
+            }
         }
         if menu.page == ProjectIcon && cmd && key == "v" {
             return self.paste_logo(cx);

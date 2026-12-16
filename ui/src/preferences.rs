@@ -154,11 +154,11 @@ impl Sync {
 }
 
 impl Preview {
-    pub(super) fn apply_tool_view(&mut self, cx: &mut Context<Self>) {
-        for (&id, pane) in &mut self.panes {
+    pub(super) fn apply_tool_view(&mut self) {
+        for pane in self.panes.values_mut() {
             let level = self.settings.visibility_for(&pane.agent);
             if pane.is_chat() && pane.tool_view != level {
-                pane.set_tool_view(level, id, cx);
+                pane.set_tool_view(level);
             }
         }
     }
