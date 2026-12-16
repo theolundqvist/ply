@@ -257,7 +257,7 @@ Tracking starts with the updated host. `~/.ply/costs.db` stores timestamps, purp
 The session host runs Linux. Install current stable Rust, Git, Bash, curl, pkg-config, SQLite with FTS5 and the SQLite and libcurl development packages. On Debian or Ubuntu:
 
 ```sh
-sudo apt install build-essential git curl pkg-config sqlite3 libsqlite3-dev libcurl4-openssl-dev
+sudo apt install build-essential git curl pkg-config sqlite3 libsqlite3-dev libcurl4-openssl-dev libssl-dev
 git clone https://github.com/theolundqvist/plywake.git ply
 cd ply
 ./deploy/install-linux.sh

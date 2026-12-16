@@ -27,3 +27,32 @@ The home screen shows the last workspace saved by the Mac, in desktop order. A s
 Use the magnifying glass to search all sessions. Tool calls between messages collapse into one line; expand it and tap a command to fetch its output. The model menu uses the server catalog. During a turn tap **Steer** to switch to **Queue**. If the connection drops during submission, **Retry** reuses the saved request and receipt key. Files upload when selected. The native client lists desktop-only terminal, dashboard and plugin panes but doesn't run them.
 
 Run the Ply scheme's tests with ⌘U. The optional live read test requires a paired SSH test server on `127.0.0.1` in the simulator's preset, with at least one non-empty session. It reads the directory, latest transcript, incremental updates and tool output without sending a prompt.
+
+## Optional Mac build worker
+
+For a personal build Mac, `deploy/ply-mac.py` runs as a per-user LaunchAgent. It checks a single-user queue over outbound SSH every 30 seconds while logged in. Neither the desktop app nor Paseo needs to be running. Use one Mac per queue. No new listener or daemon restart is required.
+
+On the Linux host, from the repository root:
+
+```sh
+install -Dm755 deploy/ply-mac.py ~/.local/bin/ply-mac
+```
+
+On the Mac, use a trusted checkout, Xcode, XcodeGen, Python 3.9+, and an SSH alias already configured for Ply. Set `TEAM`, `BUNDLE`, `PHONE` and `SIM` to your signing team ID, app bundle ID, paired device UDID and installed simulator UUID (`xcrun devicectl list devices` and `xcrun simctl list devices available`). Use the existing bundle ID to update in place. The Mac must already be able to fetch the upstream repository and sign for this phone.
+
+```sh
+python3 deploy/ply-mac.py setup --host my-linux-host --team "$TEAM" \
+    --bundle "$BUNDLE" --device "$PHONE" --simulator "$SIM"
+```
+
+This authorizes **any process running as your Linux user**, including agents, to request the following operations for Ply. Only enable it if you trust that user and the repository's `main`: building and testing runs code from `main` on the Mac. The worker fetches from the fixed upstream on the Mac. It does not accept a branch, command, source URL, signing settings or device IDs from the queue. It does not request provisioning changes, launch the app, or change SSH access.
+
+On Linux, `ply-mac build` builds unsigned for iOS, `ply-mac test` runs simulator tests, and `ply-mac install` builds and installs the latest main using existing signing. `ply-mac status` reports the last contact and latest task. `ply-mac cancel` cancels a queued task only. Tasks expire after one hour in the queue or 45 minutes after claim. A lost claim is never automatically retried; check the device before queuing another install. Only a short error summary returns to the host. Full build output is in `~/Library/Application Support/Ply/iOS-worker/build.log`; connection errors go to `worker.log` there.
+
+To stop and unregister the worker on the Mac:
+
+```sh
+python3 "$HOME/Library/Application Support/Ply/iOS-worker/worker.py" uninstall
+```
+
+This leaves local logs, settings and build caches in that directory. Remove the directory after uninstall if no longer needed. Re-run setup to update the worker itself.

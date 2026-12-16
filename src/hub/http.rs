@@ -279,3 +279,8 @@ impl Client {
         result(r.reply)
     }
 }
+
+#[test]
+fn mcp_transport_supports_https() {
+    assert!(curl::Version::get().protocols().any(|p| p == "https"));
+}
