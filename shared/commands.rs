@@ -218,11 +218,11 @@ commands![
     (Clear, "Close session and start fresh here", "clear", ""),
     (UndoClose, "Reopen closed pane", "reopen", "⌘Z"),
     (Instructions, "View AGENTS.md", "agents.md", ""),
-    (CheckUpdates, "Check for updates", "", "Update now"),
+    (CheckUpdates, "Update Ply", "update", "Check for updates"),
     (
         UpdateDaemon,
         "Update daemon",
-        "",
+        "update-daemon",
         "Restart and resume agents"
     ),
     (Restart, "Restart Ply", "", ""),
