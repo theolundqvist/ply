@@ -101,6 +101,8 @@ pub struct Preferences {
     pub reopen: bool,
     pub metrics: bool,
     #[serde(default)]
+    pub notify: bool,
+    #[serde(default)]
     pub status_bar: BTreeMap<extensions::Field, bool>,
     #[serde(default)]
     pub session_groups: palette::SessionGroups,
@@ -172,6 +174,7 @@ impl Preferences {
                 zoom_steps: 0,
                 reopen: true,
                 metrics: true,
+                notify: false,
                 status_bar: BTreeMap::new(),
                 session_groups: Default::default(),
             }),
@@ -240,9 +243,11 @@ impl Preview {
                     serde_json::json!({"op":"jev-status","enabled":!self.jev_status}),
                 ));
             }
-            ToggleReopen | ToggleMetrics => {
+            ToggleReopen | ToggleMetrics | ToggleNotify => {
                 if a == ToggleReopen {
                     self.settings.reopen = !self.settings.reopen;
+                } else if a == ToggleNotify {
+                    self.toggle_notify(w, cx);
                 } else {
                     use extensions::Field::{Context, Spend};
                     self.settings.metrics = !(self.shown(Context) && self.shown(Spend));

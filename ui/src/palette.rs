@@ -495,6 +495,11 @@ impl Preview {
                     if pref.reopen { "On" } else { "Off" },
                     Pick::Run(Action::ToggleReopen),
                 ));
+                out.push(Entry::new(
+                    "Notify on unread chats",
+                    if pref.notify { "On" } else { "Off" },
+                    Pick::Run(Action::ToggleNotify),
+                ));
             }
             StatusBar => {
                 for (field, name) in extensions::Field::ALL {
@@ -901,7 +906,10 @@ impl Preview {
                 self.run_action(action, w, cx);
                 if matches!(
                     action,
-                    Action::ToggleReopen | Action::ToggleMetrics | Action::ToggleJevStatus
+                    Action::ToggleReopen
+                        | Action::ToggleMetrics
+                        | Action::ToggleJevStatus
+                        | Action::ToggleNotify
                 ) {
                     self.panel = Some(menu);
                 } else if let Some(child) = &mut self.panel {

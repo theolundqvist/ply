@@ -1,3 +1,4 @@
+mod alerts;
 mod attachments;
 mod charts;
 mod cockpit;
@@ -423,6 +424,7 @@ struct Preview {
     background_search: Option<palette::Palette>,
     extensions: extensions::Extensions,
     indicators: Value,
+    alerts: alerts::Alerts,
     children: subagents::Children,
     visible_sessions: Vec<usize>,
     next: usize,
@@ -473,7 +475,11 @@ impl Preview {
         }
         let settings = Preferences::load().expect("Read Ply settings");
         let primary = Pane::new(&settings, cx);
-        let view = Self {
+        cx.observe_window_activation(window, |this, window, _| {
+            this.alerts.active = window.is_window_active();
+        })
+        .detach();
+        let mut view = Self {
             tx,
             online: false,
             preferred_context: 300,
@@ -492,6 +498,7 @@ impl Preview {
             background_search: None,
             extensions: extensions::Extensions::load(),
             indicators: Value::Null,
+            alerts: Default::default(),
             children: Default::default(),
             visible_sessions: Vec::new(),
             confirming: false,
@@ -542,6 +549,10 @@ impl Preview {
             }
         })
         .detach();
+        view.alerts.active = window.is_window_active();
+        if view.settings.notify {
+            view.listen_notifications(window, cx);
+        }
         view.refocus(window, cx);
         view
     }
@@ -1188,20 +1199,20 @@ impl Render for Preview {
                     this.finish_drag(cx);
                 }),
             );
+        self.alerts.active = window.is_window_active();
+        let watching = self.watching(self.alerts.active).is_some();
+        let mut read = false;
         for &(id, r) in &self.rects {
             let pane = &self.panes[&id];
             if tab.focus == id
-                && window.is_window_active()
-                && self.panel.is_none()
-                && self.viewer.is_none()
-                && pane.is_chat()
-                && pane.at_bottom()
+                && watching
                 && pane.history.loading.is_none()
                 && pane.smooth.is_none()
             {
                 // Use rendered content, not the server head: it can be ahead of
                 // this pane when replaying a backlog or fetching older pages.
-                self.workspace
+                read |= self
+                    .workspace
                     .reads
                     .mark(&pane.agent, pane.history.result_seq);
             }
@@ -1210,6 +1221,9 @@ impl Render for Preview {
             } else {
                 root = root.child(self.panes[&id].draw(id, r, self, cx));
             }
+        }
+        if read {
+            self.sync_alerts(cx);
         }
         for &h in &self.handles {
             let mut hit = h.line;

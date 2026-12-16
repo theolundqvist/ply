@@ -49,6 +49,15 @@ impl Indicator {
         self
     }
 
+    // What a notification says about a chat with an unread reply.
+    pub fn alert(self) -> &'static str {
+        match self.state {
+            "waiting_user" => "Waiting for you",
+            "erroring" => "Hit an error",
+            _ => "New reply",
+        }
+    }
+
     pub fn hint(self) -> &'static str {
         match self.label {
             "Done" => "Unread",
@@ -73,10 +82,12 @@ impl Reads {
             .is_some_and(|start| seq > self.seen.get(id).copied().unwrap_or(start))
     }
 
-    pub fn mark(&mut self, id: &str, seq: i64) {
-        if self.unread(id, seq) {
+    pub fn mark(&mut self, id: &str, seq: i64) -> bool {
+        let unread = self.unread(id, seq);
+        if unread {
             self.seen.insert(id.into(), seq);
         }
+        unread
     }
 }
 

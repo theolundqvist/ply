@@ -82,6 +82,7 @@ pub enum Action {
     ToggleReopen,
     ToggleJevStatus,
     ToggleMetrics,
+    ToggleNotify,
     Columns,
     Swap(bool),
     Direction(&'static str, bool),
@@ -234,6 +235,7 @@ commands![
     (ToggleReopen, "Reopen workspace", "", "Settings"),
     (ToggleJevStatus, "Waiting for you (Jev)", "", "Settings"),
     (ToggleMetrics, "Show context and cost", "", "Settings"),
+    (ToggleNotify, "Notify on unread chats", "", "Settings"),
 ];
 
 impl Command {

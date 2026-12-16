@@ -667,6 +667,7 @@ impl Preview {
                     self.crons = data["crons"].take();
                     self.sessions = data["sessions"].take();
                 }
+                self.sync_alerts(cx);
                 if self.apply_placements(rows(&data["placements"]), cx)
                     || first
                     || data["events"]
