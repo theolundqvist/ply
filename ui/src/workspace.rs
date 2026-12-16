@@ -114,6 +114,8 @@ struct View {
     #[serde(deserialize_with = "commands::read_model")]
     model: String,
     effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title_pane: Option<usize>,
     // Desktop defaults only. The session itself has its own cwd on the host.
     cwd: String,
     #[serde(default)]
@@ -150,6 +152,7 @@ impl View {
             import_source: p.import_source.clone(),
             model: p.model.clone(),
             effort: p.effort.clone(),
+            title_pane: tab.title_pane.filter(|&id| tab.tree.contains(id)),
             cwd: tab.cwd.clone(),
             project: tab.project,
             pane_cwd: p.agent_cwd.clone(),
@@ -306,7 +309,8 @@ impl Preview {
             let tab = &mut self.tabs[index];
             tab.tree.swap(id, next);
             tab.focus = next;
-            if ids.len() == 1 && tab.title == previous.title {
+            if ids.len() == 1 && tab.title_pane == Some(id) {
+                tab.title_pane = Some(next);
                 tab.title = "New tab".into();
             }
             self.refocus_needed = true;
@@ -372,6 +376,7 @@ impl Preview {
             self.tabs[i].focus = id;
             if self.tabs[i].tree == Layout::Pane(id) {
                 self.tabs[i].title = tab.title;
+                self.tabs[i].title_pane = tab.title_pane;
             }
             self.select(i);
         } else if !remaining.close(id) {
@@ -413,6 +418,7 @@ impl Preview {
                         .projects
                         .contains_key(std::path::Path::new(&view.cwd)),
                 title: title.into(),
+                title_pane: view.title_pane.filter(|&id| tree.contains(id)),
                 tree,
                 focus,
                 zoom,
@@ -504,7 +510,9 @@ impl Preview {
                     .and_then(|id| self.tabs.iter().find(|t| t.tree.contains(id)))
                     .map(|t| t.sibling("New tab", ids[0]))
                     .unwrap_or_else(|| Tab::new("New tab", ids[0], live::s(&data["cwd"]).into()));
-                tab.title = title.unwrap_or("Agents").to_owned().into();
+                if let Some(name) = title.filter(|&name| name != "New tab") {
+                    tab.rename(name.to_owned().into());
+                }
                 self.tabs.push(tab);
                 self.tabs.len() - 1
             } else {
@@ -939,6 +947,20 @@ fn tile_agents(
 #[cfg(test)]
 mod placement_tests {
     use super::{Layout, Tab, Value, json, tile_agents};
+    #[test]
+    fn tab_follows_first_session_until_manually_named() {
+        let mut tab = Tab::new("New session", 7, "/".into());
+        tab.session_title(7, &"WORKSPACE".into());
+        assert_eq!(tab.title, "WORKSPACE");
+        tab.tree.split(7, 8, true);
+        tab.focus = 8;
+        tab.session_title(7, &"SEARCH INDEX".into());
+        tab.session_title(8, &"OTHER".into());
+        assert_eq!(tab.title, "SEARCH INDEX");
+        tab.rename("My tab".into());
+        tab.session_title(7, &"UPDATED".into());
+        assert_eq!(tab.title, "My tab");
+    }
     #[test]
     fn two_stacks_of_workers_left_of_their_respective_main_agents() {
         let mut tabs = vec![Tab::new("DB", 7, "/".into())];
