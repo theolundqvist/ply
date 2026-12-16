@@ -168,7 +168,8 @@ commands![
     (Stop, "Stop current turn", "stop", "Ctrl C"),
     (Kill, "Kill agent and subagents", "kill", ""),
     (Resume, "Resume stopped session", "resume", ""),
-    (Detach, "Detach from parent", "detach", ""),
+    // Keep the action ID for saved shortcuts and older desktop bridges.
+    (Detach, "Promote subagent to root", "promote", ""),
     (Show(FilterTabs), "Filter tabs", "filter", ""),
     (Show(Tabs), "Switch tab", "tabs", "⌘1–9, ⌘⇧1–9, ⌘0"),
     (Show(MoveTab), "Move pane to tab", "move-tab", ""),
@@ -247,6 +248,13 @@ impl Command {
 
     pub fn find(input: &str) -> Option<&'static Self> {
         let input = input.trim().trim_start_matches('/');
+        let input = if input.eq_ignore_ascii_case("detach")
+            || input.eq_ignore_ascii_case("detach from parent")
+        {
+            "promote"
+        } else {
+            input
+        };
         COMMANDS.iter().find(|c| {
             c.name().eq_ignore_ascii_case(input)
                 || c.label.eq_ignore_ascii_case(input)
@@ -325,7 +333,8 @@ host! {
     "agent stop" => "ID",
     "agent kill" => "ID",
     "agent resume" => "ID",
-    "agent detach" => "ID",
+    "agent promote" => "ID  Make a subagent an independent root with its own pane lifetime",
+    "agent detach" => "ID  Alias for agent promote",
     "agent fork" => "ID [--title TITLE]",
     "agent compact" => "ID [manual|soft]",
     "agent title" => "[--agent ID] TITLE",

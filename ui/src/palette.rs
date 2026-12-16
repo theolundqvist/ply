@@ -772,6 +772,9 @@ impl Preview {
         if !q.is_empty() && !page.editing() && !matches!(page, Find | Tools | Sessions) {
             out.retain(|e| {
                 let mut hay = format!("{} {} {}", e.title, e.detail, e.hint).to_lowercase();
+                if matches!(e.pick, Pick::Run(Action::Detach)) {
+                    hay.push_str(" detach from parent");
+                }
                 if matches!(e.pick, Pick::Run(Action::Show(Projects))) {
                     hay.push_str(" switch project set tab project");
                 }

@@ -743,7 +743,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             )?;
             json!({"id":id})
         }
-        "detach" => {
+        "promote" | "detach" => {
             let id = target()?;
             c.execute("UPDATE agents SET parent=NULL WHERE id=?", [&id])?;
             if !crate::lifetime::ready(c, &id)? {

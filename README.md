@@ -218,6 +218,8 @@ Changing a tab’s project doesn’t move files, create worktrees, change existi
 
 Closing a top-level agent’s last pane starts a **30-second** countdown on the server. Reopen it with **⌘Z** or from Sessions to cancel the countdown. Closing a subagent pane only hides it. Quitting with panes open leaves their agents running.
 
+To keep a subagent running after its parent closes, focus the subagent’s pane and choose **⌘K → Promote subagent to root** (`/promote` or `agent promote ID`). It keeps its conversation, work and subagents. Closing its own last pane now starts the 30-second countdown. Opening a pane alone doesn’t promote it.
+
 **⌘K → Kill agent and subagents** skips the countdown. Both paths stop the whole tree, including terminals and background jobs (even detached ones). History stays available. Sending a message resumes just that session. It doesn’t restart canceled work, subagents or jobs. **Ctrl+C** only stops the current turn.
 
 Once the desktop manages agent lifetimes, a new top-level turn requested outside the desktop waits for its pane to open. Subagents can work without a pane.

@@ -1695,6 +1695,8 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     for (name, expected, success) in [
         ("session-usage", "Show(SessionUsage)", true),
         ("balance", "Balance", true),
+        ("promote", "Detach", true),
+        ("detach", "Detach", true),
         ("Split down", "Split(false)", false),
     ] {
         let child = host
@@ -1998,6 +2000,61 @@ fn pane_lifetime_is_durable_and_only_the_root_owns_the_tree() {
     }
     assert_eq!(h.call(&["job", "status", term], None)["state"], "stopped");
     assert_eq!(h.call(&["show", &other], None)["state"], "idle");
+}
+
+#[test]
+fn promoted_subtree_follows_its_own_pane_instead_of_the_old_root() {
+    let h = Host::new("promote");
+    let root = h.root();
+    let spawn = ["spawn", "-m", "astra", "-e", "high"];
+    let child = h.call(&spawn, Some(&root));
+    let child = child["id"].as_str().unwrap();
+    let grand = h.call(&spawn, Some(child));
+    let grand = grand["id"].as_str().unwrap();
+    let sync = |ids: &[&str]| {
+        assert_eq!(
+            h.request(&json!({"op":"agent-panes","opened":ids}))["ok"],
+            true
+        );
+    };
+    let expire = |id: &str| {
+        // Fast-forward only a countdown that the desktop close actually started.
+        assert_eq!(
+            h.db()
+                .execute(
+                    "UPDATE agent_panes SET deadline=0 WHERE agent=? AND deadline IS NOT NULL",
+                    [id]
+                )
+                .unwrap(),
+            1
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while h.call(&["show", id], None)["state"] != "killed" {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    sync(&[&root, child]);
+    let job = h.call(&["job", "run", "sleep 60"], Some(grand));
+    let job = job["id"].as_str().unwrap();
+    assert_eq!(h.call(&["promote", child], None)["id"], child);
+    let promoted = h.call(&["show", child], None);
+    assert!(promoted["parent"].is_null());
+    assert_eq!(promoted["creator"], root);
+    assert_eq!(promoted["children"][0]["id"], grand);
+    assert_eq!(h.call(&["tree", &root], None).as_array().unwrap().len(), 1);
+    let desktop = h.request(&json!({"op":"desktop","opened":{},"placement_after":0}));
+    assert_eq!(desktop["ok"]["placements"], json!([]));
+
+    sync(&[child]);
+    expire(&root);
+    assert_eq!(h.call(&["show", child], None)["state"], "idle");
+    assert_eq!(h.call(&["job", "status", job], None)["state"], "running");
+
+    sync(&[]);
+    expire(child);
+    assert_eq!(h.call(&["show", grand], None)["state"], "killed");
+    assert_eq!(h.call(&["job", "status", job], None)["state"], "stopped");
 }
 
 #[test]
