@@ -56,3 +56,15 @@ python3 "$HOME/Library/Application Support/Ply/iOS-worker/worker.py" uninstall
 ```
 
 This leaves local logs, settings and build caches in that directory. Remove the directory after uninstall if no longer needed. Re-run setup to update the worker itself.
+
+### Additional development phones
+
+With each owner's consent, pair the phone in Xcode and enable Developer Mode. The signing team must already cover the device. Update the server copy of `ply-mac` first. On the Mac, run the following from the checkout after the initial worker setup:
+
+```sh
+python3 deploy/ply-mac.py enroll owner teammate1 teammate2
+```
+
+The first name labels the existing phone. Pick each additional paired iPhone by number and confirm the list. This replaces the approved list and upgrades the worker. To drop all guests, run `enroll owner`. Device IDs stay in the local configuration. The server sees names, not availability; `ply-mac status` shows them after the next poll. Any process with access to that queue can request an install on those approved devices.
+
+Use `ply-mac install teammate1` for one phone, `ply-mac install all` for everyone, or plain `ply-mac install` for the owner only. Guest builds use separate build products and no server preset. Each guest pairs with their own host. Keep devices connected over USB or reachable through Xcode wireless pairing. Check the per-phone results before retrying only failed devices.

@@ -86,3 +86,63 @@ class MacWorker(unittest.TestCase):
             (app / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': config['bundle']}))
             self.assertEqual(worker.build(config, 'install'), 'Installed abc')
             self.assertEqual(run.call_args.args[0], ('xcrun', 'devicectl', 'device', 'install', 'app', '--device', 'test-phone', app))
+
+    def test_only_approved_targets_and_no_pending_fanout(self):
+        names = {'targets': ['owner', 'guest']}
+        self.run_job('poll', names)
+        with self.assertRaises(ValueError):
+            self.run_job('install:other')
+        self.run_job('install:all')
+        self.assertEqual(self.run_job('poll', {'targets': ['owner', 'guest', 'other']}), {})
+        self.assertEqual(self.run_job('status')['job']['state'], 'cancelled')
+        self.run_job('poll', names)
+        self.run_job('install:guest')
+        self.assertEqual(self.run_job('poll', names)['action'], 'install:guest')
+        with self.assertRaises(ValueError):
+            worker.build({'devices': {'owner': 'phone'}}, 'install:guest')
+
+    def test_guest_no_preset_even_with_stale_build(self):
+        source = worker.BASE / 'source/ios'
+        (source / 'Ply').mkdir(parents=True)
+        (source / 'Ply/Server.json').write_text('owner')
+        (source / 'Ply.xcodeproj').mkdir()
+        (source / 'Ply.xcodeproj/project.pbxproj').write_text('PRODUCT_BUNDLE_IDENTIFIER = com.ludvig.ply;')
+        app = worker.BASE / 'GuestDerivedData/Build/Products/Debug-iphoneos/Ply.app'
+        app.mkdir(parents=True)
+        config = dict(bundle='org.test.ply', team='TEST', host='private-host', device='primary',
+                      devices={'owner': 'primary', 'guest': 'other'})
+        (app / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': config['bundle']}))
+        (app / 'Server.json').write_text('stale')
+        with patch.object(subprocess, 'run') as run, patch.object(subprocess, 'check_output', return_value='abc'):
+            with self.assertRaises(worker.InstallFailure):
+                worker.build(config, 'install:guest')
+            self.assertFalse(any(c.args[0][0] == 'xcrun' for c in run.call_args_list))
+            (app / 'Server.json').unlink()
+            self.assertIn('guest: installed', worker.build(config, 'install:guest'))
+            self.assertFalse((worker.BASE / 'ios/Ply/Server.json').exists())
+            self.assertFalse(any('private-host' in c.args[0] for c in run.call_args_list))
+            self.assertEqual(run.call_args.args[0][-2:], ('other', app))
+
+    def test_all_reports_partial_success_without_retries(self):
+        config = dict(devices={'owner': 'one', 'guest': 'two', 'third': 'three'})
+        with patch.object(subprocess, 'run'), patch.object(subprocess, 'check_output', return_value='abc'), \
+             patch.object(worker, 'compile_app', side_effect=[None, ValueError('offline'), None]) as compile_app:
+            reply = worker.perform(config, dict(id='a'*32, action='install:all'))
+            self.assertEqual(reply['state'], 'failed')
+            self.assertIn('owner: installed, guest: failed (ValueError), third: installed', reply['result'])
+            self.assertEqual([call.args[-1] for call in compile_app.call_args_list], ['one', 'two', 'three'])
+
+    def test_enrollment_prompts_for_each_phone_and_requires_confirmation(self):
+        import json
+        (worker.BASE / 'config.json').write_text('{"device":"primary"}')
+        def discover(args, **kwargs):
+            rows = [dict(hardwareProperties=dict(deviceType='iPhone', udid=d*24),
+                         deviceProperties=dict(name=d), connectionProperties=dict(pairingState=state))
+                    for d, state in [('a', 'unpaired'), ('b', 'paired'), ('c', 'paired')]]
+            args[-1].write_text(json.dumps({'result': {'devices': rows}}))
+        with patch.object(subprocess, 'run', discover), patch.object(worker, 'setup') as setup, \
+             patch('builtins.input', side_effect=['', '1', 'no', '', '1', '', '1', 'yes']), patch('builtins.print'):
+            worker.enroll(['owner', 'guest'])
+            setup.assert_not_called()
+            worker.enroll(['owner', 'guest', 'third'])
+            self.assertEqual(setup.call_args.args[1], {'owner': 'primary', 'guest': 'b'*24, 'third': 'c'*24})
