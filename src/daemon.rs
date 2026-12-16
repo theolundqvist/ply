@@ -181,7 +181,7 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
         enqueue(
             &tx,
             &owner,
-            &format!("{title} ({address}) finished: {state}. Read with agent logs {address}"),
+            &format!("{title} ({address}) finished: {state}. Read with ply logs {address}"),
             "queue",
             &format!("finish:{end}:{owner}"),
             Some(agent),

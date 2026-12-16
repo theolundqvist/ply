@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const COMMANDS: &str = "Shell: Bash, separate stdout/stderr. Persistent jobs: job. Host: agent --help, agent commands QUERY. agent spawn runs a subagent in the background; --root creates an independent root. Session costs: agent usage [ID]. Desktop actions affect the user’s screen: agent ui --help. Model aliases: astra sol opus fable neon. Board: vb. MCP: mcp [SERVICE [TOOL --help]]. Show the user only: display FILE... or display --table JSON.\n\
+const COMMANDS: &str = "Shell: Bash, separate stdout/stderr. Persistent jobs: job. Host: ply --help, ply commands QUERY. ply spawn runs a subagent in the background; --root creates an independent root. Session costs: ply usage [ID]. Desktop actions affect the user’s screen: ply ui --help. Model aliases: astra sol opus fable neon. Board: vb. MCP: mcp [SERVICE [TOOL --help]]. Show the user only: display FILE... or display --table JSON.\n\
 Context: context meter/list/read/drop/replace/restore. Manage context for performance and cost.\n\
 Batched agent/job notices support silent completion via NO_REPLY.\n\
 Don’t keep the user in the dark. Briefly say what you’re doing now and then; tool calls and subagent messages may be hidden.\n";
@@ -76,7 +76,7 @@ pub(super) fn system(
     if let Some(parent) = parent {
         writeln!(
             text,
-            "You’re a subagent. Communicate with your parent via IPC (`agent send {parent} -- 'message'`) instead of user-facing chat."
+            "You’re a subagent. Communicate with your parent via IPC (`ply send {parent} -- 'message'`) instead of user-facing chat."
         )?;
     }
     if let Some(window) = meter.window {
@@ -87,7 +87,7 @@ pub(super) fn system(
     }
     if title_auto {
         text.push_str(
-            "Automatic tab title: agent title --auto 'SEARCH INDEX' (1–2 uppercase words).\n",
+            "Automatic tab title: ply title --auto 'SEARCH INDEX' (1–2 uppercase words).\n",
         );
     }
     if crate::provider::acp_profile(model).is_some() {

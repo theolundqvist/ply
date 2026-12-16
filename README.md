@@ -15,41 +15,41 @@ I run the server on Linux and connect from my Mac over SSH. I can close my lapto
 Agents use `rg` to search, `git diff` to review changes and `agent` to start other agents:
 
 ```bash
-agent spawn -m astra -e high --notify 'Review the offline map changes.'
-agent tree
+ply spawn -m astra -e high --notify 'Review the offline map changes.'
+ply tree
 ```
 
 Use `-m neon`, `-m astra`, `-m fable`, `-m opus` or `-m sol` for both agents and subagents. Ply stores the alias and resolves it through the [model catalog](src/catalog.rs) at request time, so a model upgrade does not require changing spawn commands.
 
-`agent spawn` returns immediately. From an agent, it starts a background subagent by default. `--notify` tells the caller when the review finishes. Killing the parent also kills its subagents. Use `--root` only for an independent agent with no parent. The old `--detach` spelling means `--root`, not “run in the background.” Outside an agent, spawn creates a root by default. See `agent spawn --help`.
+`ply spawn` returns immediately. From an agent, it starts a background subagent by default. `--notify` tells the caller when the review finishes. Killing the parent also kills its subagents. Use `--root` only for an independent agent with no parent. The old `--detach` spelling means `--root`, not “run in the background.” Outside an agent, spawn creates a root by default. See `ply spawn --help`.
 
 You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for the current batch of tools to finish and joins the next model request without interrupting those tools. If the agent finishes its reply first, the message starts a new turn. Scheduled prompts and compaction requests always get their own turn.
 
-Ply supports a subset of tmux pane commands. Use `agent` instead of `tmux` and agent IDs instead of pane numbers. `self` means the calling agent. Find sessions with `agent tree`, `agent list --all` or `agent search`.
+Ply supports a subset of tmux pane commands. Use `ply` instead of `tmux` and agent IDs instead of pane numbers. `self` means the calling agent. Find sessions with `ply tree`, `ply list --all` or `ply search`.
 
 Agent addresses are eight hex characters, or longer when needed to distinguish older sessions. Full IDs still work. `/clear` replaces the current chat with an empty pane in the same position. **⌘Z** reopens the closed chat.
 
 Linking a GitHub pull request or a PR Cockpit URL in a message, or running `pr-cockpit listen owner/repo#42`, subscribes that session to close and merge notices when PR Cockpit is running on the host.
 
 ```bash
-agent break-pane -s ID -n Tests   # Move one session into a new tab
-agent new-window -n Notes         # Open a blank tab
-agent split-window -h -t ID       # Open a blank pane to the right of ID
-agent join-pane -v -s A -t B      # Move A below B
+ply break-pane -s ID -n Tests   # Move one session into a new tab
+ply new-window -n Notes         # Open a blank tab
+ply split-window -h -t ID       # Open a blank pane to the right of ID
+ply join-pane -v -s A -t B      # Move A below B
 ```
 
 `-s` is the source and `-t` the target. `-h` splits side by side, `-v` stacks panes (the default), and `-b` places the source before the target, on the left or above. Each split affects just the target pane. For example, to stack two DB agents and put each one's workers on its left, substitute the actual IDs and run in order:
 
 ```bash
-agent break-pane -s M1 -n DB
-agent join-pane -v  -s M2 -t M1
-agent join-pane -bh -s A  -t M1
-agent join-pane -v  -s B  -t A
-agent join-pane -bh -s C  -t M2
-agent join-pane -v  -s D  -t C
+ply break-pane -s M1 -n DB
+ply join-pane -v  -s M2 -t M1
+ply join-pane -bh -s A  -t M1
+ply join-pane -v  -s B  -t A
+ply join-pane -bh -s C  -t M2
+ply join-pane -v  -s D  -t C
 ```
 
-`agent tab ID1 ID2` tiles selected agents in a new tab. `agent spawn` requests no pane by default. Use `--pane` to show the worker, or `--right` or `--down` to split beside a pane. `--from ID` chooses the split target, not the parent.
+`ply tab ID1 ID2` tiles selected agents in a new tab. `ply spawn` requests no pane by default. Use `--pane` to show the worker, or `--right` or `--down` to split beside a pane. `--from ID` chooses the split target, not the parent.
 
 The desktop keeps your focused pane and moves open panes with their drafts intact. Requests wait for the desktop if it’s offline. Moving a session doesn't restart it or change its parent.
 
@@ -59,7 +59,7 @@ Each Bash command can set `limit` in characters per stream (stdout and stderr se
 
 `display --table old.png new.png` puts each image in its own clickable cell. For labeled rows, use `display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'`. Only the row and file counts go back to the model.
 
-Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `agent spawn` or `agent model`. Auto keeps your model and asks `typesafe/jev-latest` through the OMP gateway to choose low, medium, high or extra high once per turn. Only the first 16,000 characters of the incoming prompt go to Jev, not attachments, tools or earlier messages. Tool calls and steering keep that turn’s choice. If Jev is unavailable or takes more than two seconds, Ply requests high, adjusted to the model’s supported levels. The session header changes from `auto` to the chosen level, for example `medium (auto)`, before generation starts. `agent logs ID` shows the requested level and its source in usage events. The default remains high.
+Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `ply spawn` or `ply model`. Auto keeps your model and asks `typesafe/jev-latest` through the OMP gateway to choose low, medium, high or extra high once per turn. Only the first 16,000 characters of the incoming prompt go to Jev, not attachments, tools or earlier messages. Tool calls and steering keep that turn’s choice. If Jev is unavailable or takes more than two seconds, Ply requests high, adjusted to the model’s supported levels. The session header changes from `auto` to the chosen level, for example `medium (auto)`, before generation starts. `ply logs ID` shows the requested level and its source in usage events. The default remains high.
 
 `context meter` shows how much room is left and how much input came from cache. Agents can `context drop` and `context restore` messages without deleting the original conversation.
 
@@ -75,7 +75,7 @@ If the gateway refuses a connection or Codex is temporarily at capacity, Ply sho
 
 ## Plugin panes
 
-`agent plugin pr-triage --right` opens an installed plugin beside the calling agent. `agent split-window -v -t ID --plugin pr-triage` puts it below another agent. Both the daemon and the desktop must support plugin panes. Older desktops leave these requests queued without blocking ordinary tabs or splits.
+`ply plugin pr-triage --right` opens an installed plugin beside the calling agent. `ply split-window -v -t ID --plugin pr-triage` puts it below another agent. Both the daemon and the desktop must support plugin panes. Older desktops leave these requests queued without blocking ordinary tabs or splits.
 
 The `plugins` Cargo feature is on by default. To build without plugin execution, the desktop renderer or the SDK dependency, pass `--no-default-features` to Cargo for both the root package and `ui/Cargo.toml`. A desktop without plugins preserves saved plugin panes as inactive placeholders. Invalid plugin state also stays local to that pane.
 
@@ -89,14 +89,14 @@ dir="${PLY_HOME:-$HOME/.ply}/plugins"
 install -d -m700 "$dir"
 install -m700 target/release/examples/sessions-plugin "$dir/.sessions.new"
 mv "$dir/.sessions.new" "$dir/sessions"
-agent plugin sessions
+ply plugin sessions
 ```
 
 Only install code you trust to run as the daemon user, including on workspace restore. Plugins have shell access and are **not sandboxed**. The host resolves a name, never a path supplied by the desktop. Both the directory and executable must belong to the daemon user, mode `0700`, no symlinks. Use lowercase letters, digits, underscores and hyphens, beginning with a letter or digit, up to 64 bytes. Replace a binary atomically as above to update it without restarting Ply. See the [Rust SDK](plugin-sdk/README.md).
 
 ## Live dashboards
 
-Run `agent dashboard /absolute/path.json` once from an agent to open a read-only table to its right. Update both the daemon and the desktop first. The path is on the host, even when the desktop runs on another machine. The workspace remembers the path, not a copy of the data.
+Run `ply dashboard /absolute/path.json` once from an agent to open a read-only table to its right. Update both the daemon and the desktop first. The path is on the host, even when the desktop runs on another machine. The workspace remembers the path, not a copy of the data.
 
 ```json
 {
@@ -148,13 +148,13 @@ The strip, numbered shortcuts, next/previous tab and tab pickers follow live mat
 From the host, with a desktop connected:
 
 ```sh
-agent filter save 'needs me' 'status:waiting_user status:errored'
-agent filter use 'needs me'
-agent filter list
-agent filter rename 'needs me' urgent
-agent filter apply 'project:work AND -status:idle'
-agent filter clear
-agent filter delete urgent
+ply filter save 'needs me' 'status:waiting_user status:errored'
+ply filter use 'needs me'
+ply filter list
+ply filter rename 'needs me' urgent
+ply filter apply 'project:work AND -status:idle'
+ply filter clear
+ply filter delete urgent
 ```
 
 `save` replaces a query with the same name. `use` activates a saved filter; `apply` runs a one-off query. `ply filter` works too.
@@ -171,11 +171,11 @@ By default, the Sessions picker and each pane’s status bar use the same dot: b
 
 The desktop marks replies and errors read when the focused pane is at the latest message in the active window. The Sessions picker, background panes, and scrolling through older messages don’t mark anything read. Read positions are saved with the workspace, including for closed sessions. Existing history starts read when you first use this feature.
 
-Run `agent states` on the host for a JSON snapshot of the 50 most recently updated Ply sessions, or `agent states ID` for one. `--limit N` changes the count. History-only imports are excluded from the list. The [observer](src/states.rs) reads the session database on demand, outside the daemon. It never schedules, stops or wakes an agent.
+Run `ply states` on the host for a JSON snapshot of the 50 most recently updated Ply sessions, or `ply states ID` for one. `--limit N` changes the count. History-only imports are excluded from the list. The [observer](src/states.rs) reads the session database on demand, outside the daemon. It never schedules, stops or wakes an agent.
 
 Each row has `state` (`working`, `done`, `waiting_user`, `waiting_other` or `erroring`), `reason` and the original `runtime` state. `done` means inactive, not necessarily successful: `reason: stopped` distinguishes interruptions and kills. Turn errors and active provider backoff count as `erroring`. A failed shell command alone doesn't. Recognizable waits like `job wait`, `sleep` and `pr-cockpit listen` count as `waiting_other` after 30 seconds if all foreground commands are waits. Long builds still count as work.
 
-**Settings → Waiting for you (Jev)** is off by default. When enabled, the observer sends Jev the final reply (first and last 2,048 characters for long replies) through the OMP gateway. Only reply hashes and labels are cached. `agent states --local` skips network requests. This setting is separate from Auto effort.
+**Settings → Waiting for you (Jev)** is off by default. When enabled, the observer sends Jev the final reply (first and last 2,048 characters for long replies) through the OMP gateway. Only reply hashes and labels are cached. `ply states --local` skips network requests. This setting is separate from Auto effort.
 
 ## Desktop
 
@@ -187,9 +187,9 @@ When upgrading, run **Update daemon** and restart Ply on your usual laptop first
 
 The SSH host, updater and unsent attachment files stay on the laptop. Draft text follows the workspace. On another laptop, remove or reattach missing files before sending.
 
-`agent commands [QUERY]` searches host commands. `agent usage [ID]` returns session token counts and API-equivalent costs as JSON without touching the desktop. In ⌘K, type a full host command such as `agent logs ID --limit 5` to run it in a terminal tab using the originating pane’s directory and agent identity.
+`ply commands [QUERY]` searches host commands. `ply usage [ID]` returns session token counts and API-equivalent costs as JSON without touching the desktop. In ⌘K, type a full host command such as `ply logs ID --limit 5` to run it in a terminal tab using the originating pane’s directory and agent identity.
 
-`agent ui commands [QUERY]` lists desktop actions without running them. `agent ui session-usage` opens the usage panel; `agent ui balance` rearranges panes. Actions target the caller’s open pane, or the focused pane outside an agent. Use `agent ui --agent ID NAME` to target another pane. The standalone `ui` alias still works. Sensitive actions such as sending a draft, using the clipboard or quitting require desktop confirmation. These actions require a connected desktop and never replay after reconnecting.
+`ply ui commands [QUERY]` lists desktop actions without running them. `ply ui session-usage` opens the usage panel; `ply ui balance` rearranges panes. Actions target the caller’s open pane, or the focused pane outside an agent. Use `ply ui --agent ID NAME` to target another pane. The standalone `ui` alias still works. Sensitive actions such as sending a draft, using the clipboard or quitting require desktop confirmation. These actions require a connected desktop and never replay after reconnecting.
 
 To look up a shortcut, press **⌘K** and type `cmd+u` or `cmd+shift+t`. Ply shows the assigned command, including any custom binding.
 
@@ -199,7 +199,7 @@ For a chord like `ctrl+b b`, press **Ctrl+B**, release it, then press **B**. Bin
 
 Projects are optional desktop shortcuts for host directories. **Projects → Create project** starts with the focused pane’s directory. Choose a name and paste a logo, type a symbol or press Enter for the initial. Custom directories and imported worktrees never create projects.
 
-With the desktop connected, `ply project` (also `agent project`) manages those same shortcuts and returns JSON. Use a unique name or an absolute host path. Creating a shortcut doesn't switch tabs.
+With the desktop connected, `ply project` (also `ply project`) manages those same shortcuts and returns JSON. Use a unique name or an absolute host path. Creating a shortcut doesn't switch tabs.
 
 ```sh
 ply project create . "My app"
@@ -218,7 +218,7 @@ ply project forget App
 
 **⌘T** inherits the active tab’s project and default directory. Use **⌘K → Change project** or search by name to set a different one. **Rename project** changes its display name. **⌘N** opens another agent. Before its first message, **Working directory** can give that pane a different path. Panes from different checkouts can share a tab.
 
-Changing a tab’s project doesn’t move files, create worktrees, change existing sessions or add project details to prompts. An agent can run `agent cwd` to print its directory or `agent cwd DIR` to change it for future shell commands. Already running commands and jobs stay where they started.
+Changing a tab’s project doesn’t move files, create worktrees, change existing sessions or add project details to prompts. An agent can run `ply cwd` to print its directory or `ply cwd DIR` to change it for future shell commands. Already running commands and jobs stay where they started.
 
 ![Finding terminal commands with ⌘K](docs/images/commands.png)
 
@@ -236,7 +236,7 @@ Closing a top-level agent’s last pane starts a **30-second** countdown on the 
 
 Ply closes hidden subagents after **3 hours of inactivity**. Open panes in any tab, schedules, running jobs and queued work keep them open. This doesn’t close their children or erase history. Send a message to reopen a closed session.
 
-To keep a subagent running after its parent closes, focus the subagent’s pane and choose **⌘K → Promote subagent to root** (`/promote` or `agent promote ID`). It keeps its conversation, work and subagents. Closing its own last pane now starts the 30-second countdown. Opening a pane alone doesn’t promote it.
+To keep a subagent running after its parent closes, focus the subagent’s pane and choose **⌘K → Promote subagent to root** (`/promote` or `ply promote ID`). It keeps its conversation, work and subagents. Closing its own last pane now starts the 30-second countdown. Opening a pane alone doesn’t promote it.
 
 **⌘K → Kill agent and subagents** skips the countdown. Both paths stop the whole tree, including terminals and background jobs (even detached ones). History stays available. Sending a message resumes just that session. It doesn’t restart canceled work, subagents or jobs. **Ctrl+C** only stops the current turn.
 
@@ -256,7 +256,7 @@ On the host, `ply import paseo --agent ID` copies one unarchived session by its 
 
 `/usage` shows how much you have left across accounts and when each limit resets.
 
-`/analytics` plots measured input with an estimated split by role. Drag across either graph to zoom both, press **3** for the last three hours or **0** to reset. Use ←/→ to step through compactions and Tab to switch between tokens and cost. `agent analytics [ID]` returns the data without opening the desktop.
+`/analytics` plots measured input with an estimated split by role. Drag across either graph to zoom both, press **3** for the last three hours or **0** to reset. Use ←/→ to step through compactions and Tab to switch between tokens and cost. `ply analytics [ID]` returns the data without opening the desktop.
 
 `/import` shows daily or cumulative API-equivalent spend across local histories before you import anything. It counts overlapping records once and flags missing prices and unreadable files.
 

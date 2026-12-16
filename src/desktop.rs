@@ -91,7 +91,7 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
             "a.parent=:parent AND a.source IS NULL"
         }
     } else if grouped && query.is_empty() {
-        // Match `agent states`: imported history only joins the inbox once
+        // Match `ply states`: imported history only joins the inbox once
         // it has had a Ply turn. Search still reaches archived conversations.
         "a.parent IS NULL AND (a.source IS NULL OR EXISTS(SELECT 1 FROM inbox WHERE agent=a.id))"
     } else if grouped || term.is_empty() {

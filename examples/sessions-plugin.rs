@@ -8,7 +8,7 @@ fn main() -> io::Result<()> {
         if request.action.as_deref() == Some("toggle") {
             running = !running;
         }
-        let output = Command::new("agent")
+        let output = Command::new("ply")
             .args(["list", "--all", "--limit", "20"])
             .output()
             .map_err(|e| e.to_string())?;

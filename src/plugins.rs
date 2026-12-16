@@ -59,7 +59,7 @@ pub(crate) fn place(db: &mut Connection, req: &Value, raw: &[String]) -> Result<
             )
         })
     {
-        return Err("expected agent plugin NAME [--right|--down] [--from ID]".into());
+        return Err("expected ply plugin NAME [--right|--down] [--from ID]".into());
     }
     let mut directions = ["left", "right", "up", "down"]
         .into_iter()
@@ -262,6 +262,8 @@ pub(crate) fn render(mut q: Value) -> Result<Value> {
     let path = resolve(q["plugin"].as_str().ok_or("missing plugin name")?)?;
     let input = Request {
         version: VERSION,
+        viewport: serde_json::from_value::<Option<ply_plugin::Viewport>>(q["viewport"].take())?
+            .unwrap_or_default(),
         state: q["state"].take(),
         action: serde_json::from_value(q["action"].take())?,
     };

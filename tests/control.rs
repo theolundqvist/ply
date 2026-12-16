@@ -142,20 +142,21 @@ fn tmux_commands_move_only_named_agents_in_order() {
 #[test]
 fn spawn_help_and_discovery_explain_parentage_without_spawning() {
     let host = Host::new("spawn-help");
-    let help = host.call(&["agent", "spawn", "--help"], None);
-    assert_eq!(help, host.call(&["agent", "help", "spawn"], None));
-    assert_eq!(help, host.call(&["agent", "spawn", "-h"], None));
-    assert_eq!(help, host.call(&["agent", "spawn", "help"], None));
-    let rows = host.call(&["agent", "commands", "spawn"], None);
+    let help = host.call(&["spawn", "--help"], None);
+    assert_eq!(help, host.call(&["help", "spawn"], None));
+    assert_eq!(help, host.call(&["spawn", "-h"], None));
+    assert_eq!(help, host.call(&["spawn", "help"], None));
+    let rows = host.call(&["commands", "spawn"], None);
     let spawn = rows
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["command"] == "agent spawn")
+        .find(|r| r["command"] == "ply spawn")
         .unwrap();
     let usage = spawn["usage"].as_str().unwrap();
     for term in [
         "background subagent",
+        "hidden",
         "--root",
         "independent root",
         "--pane",
@@ -165,6 +166,15 @@ fn spawn_help_and_discovery_explain_parentage_without_spawning() {
         assert!(help.as_str().unwrap().contains(term), "{term}");
     }
     assert!(!usage.contains("--detach"));
+    let layout = host.call(&["help", "tab"], None);
+    assert_eq!(layout, host.call(&["tab", "--help"], None));
+    assert!(
+        layout
+            .as_str()
+            .unwrap()
+            .contains("never selects an existing tab")
+    );
+    assert!(!host.dir.join("bin/agent").is_symlink());
     assert_eq!(host.call(&["list", "--all"], None), json!([]));
 }
 
@@ -173,7 +183,7 @@ fn spawn_root_is_independent_of_notifications_and_pane_placement() {
     let host = Host::new("spawn-root");
     let caller = host.root();
     let spawn = |flags: &[&str]| {
-        let mut args = vec!["agent", "spawn", "-m", "astra", "-e", "high"];
+        let mut args = vec!["spawn", "-m", "astra", "-e", "high"];
         args.extend_from_slice(flags);
         let spawned = host.call(&args, Some(&caller));
         let agent = host.call(&["show", spawned["id"].as_str().unwrap()], None);
@@ -1064,7 +1074,7 @@ fn agent_cwd_persists_across_shells_and_is_local_to_one_agent() {
     let other = h.root();
     let dir = h.dir.join("new dir");
     fs::create_dir(&dir).unwrap();
-    let batch = json!({"commands":[{"command":"agent cwd 'new dir'"},{"command":"pwd"}]});
+    let batch = json!({"commands":[{"command":"ply cwd 'new dir'"},{"command":"pwd"}]});
     let result = h.call(&["shell", &batch.to_string()], Some(&id));
     assert_eq!(
         result["results"][1]["stdout"],
@@ -1787,7 +1797,7 @@ fn filter_cli_preserves_quoted_queries_and_returns_desktop_json() {
     let query = r#"(status:waiting_user status:errored) AND -project:"My games""#;
     let child = host
         .cmd()
-        .args(["agent", "filter", "save", "needs me", query])
+        .args(["filter", "save", "needs me", query])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1854,23 +1864,21 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     let agent = host.root();
     let rows = host.call(&["commands", "pane"], None);
     let rows = rows.as_array().unwrap();
-    assert!(rows.iter().any(|r| r["command"] == "agent join-pane"));
-    let rows = host.call(&["agent", "commands", "ui"], None);
+    assert!(rows.iter().any(|r| r["command"] == "ply join-pane"));
+    let rows = host.call(&["commands", "ui"], None);
     assert!(
         rows.as_array()
             .unwrap()
             .iter()
-            .any(|r| r["command"] == "agent ui")
+            .any(|r| r["command"] == "ply ui")
     );
-    let help = host.call(&["agent", "ui", "--help"], None);
-    assert_eq!(help, host.call(&["agent", "help", "ui"], None));
-    assert!(help.as_str().unwrap().contains("agent ui commands"));
-    let actions = host.call(&["agent", "ui", "commands", "session-usage"], None);
-    assert_eq!(actions[0]["command"], "agent ui session-usage");
-    let actions = host.call(&["agent", "ui", "commands", "help"], None);
-    assert_eq!(actions[0]["command"], "agent ui -- help");
+    let help = host.call(&["ui", "--help"], None);
+    assert_eq!(help, host.call(&["help", "ui"], None));
+    assert!(help.as_str().unwrap().contains("ply ui commands"));
     let actions = host.call(&["ui", "commands", "session-usage"], None);
-    assert_eq!(actions[0]["command"], "ui session-usage");
+    assert_eq!(actions[0]["command"], "ply ui session-usage");
+    let actions = host.call(&["ui", "commands", "help"], None);
+    assert_eq!(actions[0]["command"], "ply ui -- help");
     assert!(
         host.call(&["commands", "session-usage"], None)
             .as_array()
@@ -1888,31 +1896,21 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     let other = host.root();
     for (args, expected, target, success) in [
         (
-            &["agent", "ui", "session-usage"][..],
+            &["ui", "session-usage"][..],
             "Show(SessionUsage)",
             &agent,
             true,
         ),
         (
-            &["agent", "ui", "--agent", &other, "balance"],
+            &["ui", "--agent", &other, "balance"],
             "Balance",
             &other,
             true,
         ),
-        (
-            &["agent", "ui", "--", "help"],
-            "Show(Commands)",
-            &agent,
-            true,
-        ),
-        (&["agent", "ui", "promote"], "Detach", &agent, true),
+        (&["ui", "--", "help"], "Show(Commands)", &agent, true),
+        (&["ui", "promote"], "Detach", &agent, true),
         (&["ui", "detach"], "Detach", &agent, true),
-        (
-            &["agent", "ui", "Split down"],
-            "Split(false)",
-            &agent,
-            false,
-        ),
+        (&["ui", "Split down"], "Split(false)", &agent, false),
     ] {
         let child = host
             .cmd()
@@ -2028,7 +2026,7 @@ fn plugin_renders_with_cli_and_round_trips_only_explicit_state() {
     fs::write(&path, r#"#!/bin/sh
 set -eu
 cat > request
-agent list --all > sessions
+ply list --all > sessions
 case "$(cat request)" in
   *'"action":"add"'*) count=1 ;;
   *'"state":1'*) count=1 ;;

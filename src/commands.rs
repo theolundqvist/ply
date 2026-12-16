@@ -8,7 +8,7 @@ use std::{
 };
 
 pub const SPAWN_HELP: &str =
-    "agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify]
+    "ply spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify]
             [--pane | --right | --down] [--from ID] [PROMPT]
 
 Spawn returns immediately. From an agent, the default is a background subagent
@@ -18,18 +18,18 @@ in the caller’s tree. Killing the parent also kills its subagents.
             The legacy --detach alias also means --root, not background execution.
 Outside an agent, spawn creates a root by default and -m and -e are optional.
 
-Desktop placement is separate from parentage. By default no pane is requested.
+Desktop placement is separate from parentage. Subagents stay hidden by default.
+Only request a pane when the user wants to see the work. --cwd selects a directory, not a tab.
   --pane             Request a desktop pane for the agent.
   --right | --down   Split beside or below the caller’s pane.
   --from ID          Anchor that split to another pane without changing the parent.
 
-Example: agent spawn -m astra -e high --notify 'Review the changes.'";
+Example: ply spawn -m astra -e high --notify 'Review the changes.'";
 
-pub const UI_HELP: &str =
-    "agent ui commands [QUERY]   List desktop actions without opening anything
-agent ui [--agent ID] NAME  Run an action on the user’s screen (connected desktop required)
+pub const UI_HELP: &str = "ply ui commands [QUERY]   List desktop actions without opening anything
+ply ui [--agent ID] NAME  Run an action on the user’s screen (connected desktop required)
 Target the caller’s pane, or the focused pane outside an agent. --agent selects another pane.
-Example: agent ui session-usage opens a panel. For usage data only, use agent usage [ID].";
+Example: ply ui session-usage opens a panel. For usage data only, use ply usage [ID].";
 
 pub fn help() -> Value {
     let mut lines: Vec<_> = HOST
@@ -86,8 +86,8 @@ pub fn run(db: &Connection, caller: Option<&str>, args: &[String]) -> Result<Val
         return Err(UI_HELP.into());
     }
     let name = args.words.join(" ");
-    let command = Command::find(&name)
-        .ok_or("unknown desktop action; search with agent ui commands QUERY")?;
+    let command =
+        Command::find(&name).ok_or("unknown desktop action; search with ply ui commands QUERY")?;
     let target = args
         .get("agent")
         .or(caller)

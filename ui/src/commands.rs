@@ -454,7 +454,7 @@ impl Preview {
             self.panes
                 .iter()
                 .find_map(|(&id, p)| (p.agent == agent).then_some(id))
-                .ok_or("agent has no open pane; open it with agent tab ID first")?
+                .ok_or("agent has no open pane; open it with ply tab ID first")?
         } else {
             previous
         };

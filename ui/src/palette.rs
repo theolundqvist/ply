@@ -1785,19 +1785,19 @@ mod host_tests {
             assert_eq!(cmd.name, command.name);
             assert_eq!(args.join(" "), command.name);
         }
-        let Pick::Host(_, args) = host_entry("agent send abc 'one | two; $HOME'")
+        let Pick::Host(_, args) = host_entry("ply send abc 'one | two; $HOME'")
             .unwrap()
             .pick
         else {
             panic!()
         };
-        assert_eq!(args, ["agent", "send", "abc", "one | two; $HOME"]);
-        for query in ["", "agent", "agent sp", "job", "pane", "agent sender"] {
+        assert_eq!(args, ["ply", "send", "abc", "one | two; $HOME"]);
+        for query in ["", "ply", "ply sp", "job", "pane", "ply sender"] {
             assert!(host_entry(query).is_none(), "{query}");
         }
         assert!(host_entry("bash -c anything").is_none());
         assert!(matches!(
-            host_entry("agent send 'unfinished").unwrap().pick,
+            host_entry("ply send 'unfinished").unwrap().pick,
             Pick::Info
         ));
     }

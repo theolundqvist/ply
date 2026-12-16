@@ -74,9 +74,13 @@ fn init_home() -> Result<()> {
         .mode(0o700)
         .create(&bin)?;
     let exe = env::current_exe()?;
-    for name in [
-        "ply", "agent", "ui", "context", "job", "display", "inspect", "mcp",
-    ] {
+    let legacy = bin.join("agent");
+    if let Ok(target) = fs::read_link(&legacy)
+        && (target == exe || fs::read_link(bin.join("ply")).as_ref().ok() == Some(&target))
+    {
+        fs::remove_file(legacy)?;
+    }
+    for name in ["ply", "ui", "context", "job", "display", "inspect", "mcp"] {
         let link = bin.join(name);
         if fs::read_link(&link).ok().as_ref() != Some(&exe) {
             if link.exists() && !link.is_symlink() {
@@ -403,21 +407,17 @@ fn run() -> Result<Value> {
     let mut a = env::args();
     let exe = a.next().unwrap();
     let mut args: Vec<_> = a.collect();
-    if let Some(name @ ("agent" | "ui" | "job" | "context" | "mcp" | "display" | "inspect")) =
+    if let Some(name @ ("ui" | "job" | "context" | "mcp" | "display" | "inspect")) =
         exe.rsplit('/').next()
     {
         args.insert(0, name.into());
-    }
-    let via_agent = args.first().is_some_and(|s| s == "agent");
-    if via_agent {
-        args.remove(0);
     }
     panes::normalize(&mut args)?;
     if args.first().is_some_and(|s| s == "split") {
         let direction = match args.get(1).map(String::as_str) {
             Some("right") => "--right",
             Some("down") => "--down",
-            _ => return Err("expected agent split right|down [ID...] [--from ID]".into()),
+            _ => return Err("expected ply split right|down [ID...] [--from ID]".into()),
         };
         args[0] = "pane".into();
         args[1] = direction.into();
@@ -445,11 +445,16 @@ fn run() -> Result<Value> {
         },
         "project" | "projects" if wants_help => Ok(projects::HELP.into()),
         "filter" | "filters" if wants_help => Ok(filters::HELP.into()),
+        "tab" | "pane" if wants_help => Ok(panes::help().into()),
         "spawn" if wants_help => Ok(commands::SPAWN_HELP.into()),
         "commands" => Ok(commands::list(rest, None)),
         "ui" if rest.is_empty() || wants_help => Ok(commands::UI_HELP.into()),
         "ui" if rest[0] == "commands" => {
-            let prefix = if via_agent { "agent ui" } else { "ui" };
+            let prefix = if exe.rsplit('/').next() == Some("ui") {
+                "ui"
+            } else {
+                "ply ui"
+            };
             Ok(commands::list(&rest[1..], Some(prefix)))
         }
         "init" => {

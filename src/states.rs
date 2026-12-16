@@ -10,7 +10,7 @@ fn monitor(command: &str) -> bool {
         let name = words.next().unwrap_or_default().rsplit('/').next().unwrap();
         match (name, words.next()) {
             ("sleep" | "wait" | "watch", _)
-            | ("agent" | "job", Some("wait"))
+            | ("ply" | "job", Some("wait"))
             | ("pr-cockpit", Some("listen"))
             | ("tail", Some("-f" | "-F")) => true,
             ("gh", Some("run")) => words.next() == Some("watch"),

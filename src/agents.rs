@@ -506,11 +506,11 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let a = Args::parse(raw)?;
     let caller = req["caller"].as_str();
     if a.has("root") && op != "spawn" {
-        return Err("--root requires agent spawn".into());
+        return Err("--root requires ply spawn".into());
     }
     let layout = a.get("layout");
     if layout.is_some() && op != "tab" {
-        return Err("--layout requires agent tab".into());
+        return Err("--layout requires ply tab".into());
     }
     let mut directions = ["right", "down", "left", "up"]
         .into_iter()
@@ -520,7 +520,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         return Err("choose one split direction".into());
     }
     if (direction.is_some() || a.has("from") || a.has("pane")) && !matches!(op, "spawn" | "pane") {
-        return Err("pane placement requires agent spawn or agent pane".into());
+        return Err("pane placement requires ply spawn or ply pane".into());
     }
     if a.has("from") && direction.is_none() {
         return Err("--from requires --right or --down".into());
@@ -605,7 +605,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         "models" => models(c, &a)?,
         "dashboard" => {
             if a.words.len() != 1 || a.flags.keys().any(|k| k != "key") {
-                return Err("expected agent dashboard /absolute/path.json".into());
+                return Err("expected ply dashboard /absolute/path.json".into());
             }
             let path = desktop::dashboard::path(a.first()?)?;
             let data = json!({"caller":caller,"cwd":cwd,"dashboard":path,"direction":"right"});
@@ -620,9 +620,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                     "key" | "right" | "down" | "left" | "up" | "from"
                 ) && !(op == "tab" && matches!(k.as_str(), "title" | "layout"))
             }) {
-                return Err(
-                    "expected agent pane ID... or agent tab [--title TITLE] [ID...]".into(),
-                );
+                return Err("expected ply pane ID... or ply tab [--title TITLE] [ID...]".into());
             }
             let mut ids = Vec::new();
             for name in &a.words {
@@ -640,7 +638,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                 );
             }
             if tab.is_none() && direction.is_none() && ids.is_empty() {
-                return Err("expected agent pane ID...".into());
+                return Err("expected ply pane ID...".into());
             }
             if direction.is_some() && ids.iter().any(|id| Some(id.as_str()) == anchor) {
                 return Err("cannot split a pane with itself".into());
@@ -688,7 +686,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             let id = target()?;
             let method = a.words.get(1).map_or("manual", String::as_str);
             if a.words.len() > 2 || !matches!(method, "manual" | "soft") {
-                return Err("usage: agent compact ID [manual|soft]".into());
+                return Err("usage: ply compact ID [manual|soft]".into());
             }
             let command = if method == "soft" {
                 "/compact soft"
@@ -778,7 +776,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             json!({"id":id,"model":m,"effort":e})
         }
         "cwd" => {
-            let agent = caller.ok_or("agent cwd must run inside an agent")?;
+            let agent = caller.ok_or("ply cwd must run inside an agent")?;
             match a.words.as_slice() {
                 [] => Value::String(c.query_row(
                     "SELECT cwd FROM agents WHERE id=?",
@@ -794,7 +792,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                     c.execute("UPDATE agents SET cwd=? WHERE id=?", (path, agent))?;
                     path.into()
                 }
-                _ => return Err("usage: agent cwd [DIR]".into()),
+                _ => return Err("usage: ply cwd [DIR]".into()),
             }
         }
         "title" | "status" => {

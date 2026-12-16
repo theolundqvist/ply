@@ -278,7 +278,7 @@ impl Running {
                 std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?,
             );
         }
-        // An earlier command, even in this same batch, may have run `agent cwd`.
+        // An earlier command, even in this same batch, may have run `ply cwd`.
         let cwd: String =
             batch
                 .db
