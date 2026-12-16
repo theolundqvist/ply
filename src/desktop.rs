@@ -85,7 +85,11 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     let grouped = parent.is_none() && req["grouped"] == true;
     let scope = if parent.is_some() {
         args.push((":parent", &parent));
-        "a.parent=:parent AND a.source IS NULL"
+        if query.is_empty() {
+            "a.parent=:parent AND a.source IS NULL AND a.state!='killed'"
+        } else {
+            "a.parent=:parent AND a.source IS NULL"
+        }
     } else if grouped && query.is_empty() {
         // Match `agent states`: imported history only joins the inbox once
         // it has had a Ply turn. Search still reaches archived conversations.
@@ -229,7 +233,7 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     if let Some(parents) = req["children"].as_array().filter(|ids| !ids.is_empty()) {
         let mut stmt = tx.prepare_cached(
             "SELECT parent,count(*),json_group_array(id) FILTER (WHERE state='running')
-             FROM agents WHERE parent IN (SELECT value FROM json_each(?)) AND source IS NULL
+             FROM agents WHERE parent IN (SELECT value FROM json_each(?)) AND source IS NULL AND state!='killed'
              GROUP BY parent",
         )?;
         let mut groups = stmt.query([serde_json::to_string(parents)?])?;

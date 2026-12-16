@@ -1307,6 +1307,13 @@ fn desktop_counts_direct_children_without_loading_the_directory() {
     db.execute("UPDATE agents SET state='idle' WHERE id=?", [&child])
         .unwrap();
     assert_eq!(poll()["children"][&parent], json!({"count":2,"running":[]}));
+    db.execute("UPDATE agents SET state='killed' WHERE parent=?", [&parent])
+        .unwrap();
+    assert_eq!(poll()["children"], json!({}));
+    for (query, count) in [("", 0), ("SEARCH", 2), ("title:SEARCH", 2)] {
+        let page = host.request(&json!({"op":"sessions","parent":parent,"query":query}));
+        assert_eq!(page["ok"]["rows"].as_array().unwrap().len(), count);
+    }
     db.execute("UPDATE agents SET parent=NULL WHERE parent=?", [&parent])
         .unwrap();
     assert_eq!(poll()["children"], json!({}));

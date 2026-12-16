@@ -25,6 +25,9 @@ impl Children {
             self.legacy_refresh = Some(Instant::now());
             let mut groups = serde_json::Map::new();
             for row in live::rows(&data["sessions"]) {
+                if row["state"] == "killed" {
+                    continue;
+                }
                 let Some(parent) = row["parent"].as_str() else {
                     continue;
                 };
@@ -131,6 +134,7 @@ mod tests {
         assert!(children.refresh_due());
         children.update(&mut json!({"crons":[],"sessions":[
             {"id":"a"}, {"id":"b","parent":"a","state":"running"},
+            {"id":"dead","parent":"a","state":"killed"},
             {"id":"c","parent":"a","state":"idle"}, {"id":"d","parent":"c","state":"running"}
         ]}));
         assert!(!children.refresh_due());

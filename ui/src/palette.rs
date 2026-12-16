@@ -554,6 +554,7 @@ impl Preview {
             Subagents => {
                 for r in rows(&self.sessions) {
                     if r["parent"].is_null()
+                        || (input.is_empty() && r["state"] == "killed")
                         || menu
                             .session_parent
                             .as_deref()
