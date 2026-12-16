@@ -258,6 +258,19 @@ fn answer(message: Value, streamed: usize, emit: &mut Emit<'_>) -> Result<Value>
     Ok(result)
 }
 
+// Only an unanswered request is safe to rebuild. Keep the original diagnostic
+// for callers that cannot reduce the prompt (e.g. a single large user input).
+#[derive(Debug)]
+pub(crate) struct ContextOverflow(String);
+
+impl std::fmt::Display for ContextOverflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ContextOverflow {}
+
 const MAX_RETRIES: u32 = 10;
 
 fn capacity_delay(detail: &str, retries: u32) -> Option<Duration> {
@@ -287,6 +300,9 @@ pub(super) fn turn(
             emit(kind, body, data)
         });
         let Err(error) = &result else { return result };
+        if !started && error.to_string().contains("(code=context_length_exceeded)") {
+            return Err(ContextOverflow(error.to_string()).into());
+        }
         if started || !model.starts_with("openai-codex/") {
             return result;
         }

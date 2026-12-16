@@ -11,7 +11,7 @@ mod agy;
 mod auto;
 pub use auto::auto_effort;
 mod gateway;
-pub(crate) use gateway::judge;
+pub(crate) use gateway::{ContextOverflow, judge};
 mod pipe;
 mod profiles;
 pub(crate) use profiles::{agy_command, agy_directory, agy_profiles, agy2_shared, login_agy};

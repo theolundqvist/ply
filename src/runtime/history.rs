@@ -243,6 +243,10 @@ fn attachments(data: &mut Value, body: &mut String) -> Vec<Value> {
     media
 }
 
+pub(super) fn changed(db: &Connection, agent: &str, cursor: i64) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('compaction','reset_boundary','context')")?.exists((agent, cursor))?)
+}
+
 impl History {
     pub fn new(db: &Connection, agent: &str) -> Result<Self> {
         let model: String =
@@ -266,7 +270,7 @@ impl History {
         db: &Connection,
         agent: &str,
     ) -> Result<(i64, Vec<Value>)> {
-        self.replay(db, agent, false, false)?;
+        self.replay(db, agent, false, false, &[])?;
         let Some((keep, cut)) = self.recent_turn.filter(|(_, cut)| *cut > 0) else {
             return Err("No older turns to summarize. The latest turn is kept intact.".into());
         };
@@ -287,22 +291,62 @@ impl History {
 
     pub fn refresh(&mut self, db: &Connection, agent: &str, inspect: bool) -> Result<()> {
         let resume = !inspect && acp_profile(&self.model).is_some();
-        self.replay(db, agent, inspect, resume)
+        self.replay(db, agent, inspect, resume, &[])
     }
 
-    fn replay(&mut self, db: &Connection, agent: &str, inspect: bool, resume: bool) -> Result<()> {
+    // Stage a reversible context drop without touching the transcript. Rebuild
+    // through normal replay so interrupted calls and delivery ordering survive.
+    pub(super) fn overflow_retry(&mut self, db: &Connection, agent: &str) -> Result<Vec<i64>> {
+        let Some((_, cut)) = self.recent_turn else {
+            return Ok(Vec::new());
+        };
+        let mut protected = HashSet::new();
+        for entry in &self.entries {
+            let m = &self.messages[entry.slot];
+            // Cross-provider tools are recorded as user-role messages. Never
+            // infer their type from the text, which a user can also supply.
+            let tool = matches!(
+                m["recorded_kind"].as_str(),
+                Some("tool" | "tool_call" | "tool_result")
+            ) || m["role"] == "tool"
+                || (m["role"] == "assistant"
+                    && m["content"] == ""
+                    && m["calls"].as_array().is_some_and(|c| !c.is_empty()));
+            if entry.slot >= cut || entry.edited || !tool {
+                protected.insert(entry.group);
+            }
+        }
+        let ids: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| !protected.contains(&e.group))
+            .map(|e| e.seq)
+            .collect();
+        if !ids.is_empty() {
+            let retry = Self::new(db, agent)?;
+            if retry.model != self.model {
+                return Ok(Vec::new());
+            }
+            *self = retry;
+            self.replay(db, agent, false, false, &ids)?;
+        }
+        Ok(ids)
+    }
+
+    fn replay(
+        &mut self,
+        db: &Connection,
+        agent: &str,
+        inspect: bool,
+        resume: bool,
+        omit: &[i64],
+    ) -> Result<()> {
         let tx = if db.is_autocommit() {
             Some(db.unchecked_transaction()?)
         } else {
             None
         };
-        if self.cursor > 0
-            && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('compaction','reset_boundary','context'))",
-                (agent, self.cursor),
-                |r| r.get::<_, bool>(0),
-            )?
-        {
+        if self.cursor > 0 && changed(db, agent, self.cursor)? {
             *self = Self::new(db, agent)?;
         }
         let (mut boundary, mut markers);
@@ -310,6 +354,7 @@ impl History {
         let mut start = self.cursor;
         if self.cursor == 0 {
             self.edits = Edits::load(db, agent)?;
+            self.edits.hidden.extend(omit);
             boundary = db.prepare_cached(BOUNDARY)?;
             markers = boundary.query([agent])?;
             if let Some(marker) = markers.next()? {
@@ -493,15 +538,13 @@ impl History {
             }
             msg["timestamp"] = row.get::<_, i64>(5)?.into();
             msg["content"] = Value::String(body);
-            if inspect {
-                self.entries.push(Entry {
-                    seq,
-                    group,
-                    slot: self.messages.len(),
-                    edited,
-                    hidden,
-                });
-            }
+            self.entries.push(Entry {
+                seq,
+                group,
+                slot: self.messages.len(),
+                edited,
+                hidden,
+            });
             self.messages.push(msg);
         }
         drop(rows);
@@ -514,13 +557,13 @@ impl History {
 
 pub(crate) fn full_messages(db: &Connection, agent: &str) -> Result<Vec<Value>> {
     let mut history = History::new(db, agent)?;
-    history.replay(db, agent, false, false)?;
+    history.replay(db, agent, false, false, &[])?;
     Ok(history.messages)
 }
 
 pub fn fork(db: &Connection, from: &str, to: &str) -> Result<()> {
     let mut history = History::new(db, from)?;
-    history.replay(db, from, false, false)?;
+    history.replay(db, from, false, false, &[])?;
     history.interrupted();
     let mut group = 0;
     for mut msg in history.messages {

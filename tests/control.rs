@@ -1007,6 +1007,81 @@ fn agent_cwd_persists_across_shells_and_is_local_to_one_agent() {
 }
 
 #[test]
+fn context_overflow_retries_once_and_only_commits_a_successful_reduction() {
+    let host = Host::new("overflow");
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat >> requests
+echo >> requests
+case "$(cat scenario):$(wc -l < requests)" in
+  partial:*) echo 'data: {"type":"text_delta","delta":"partial"}' ;;
+  recover:1) ;;
+  recover:*) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}]}}'; exit ;;
+esac
+echo 'data: {"type":"error","error":{"errorMessage":"Input too long (code=context_length_exceeded)"}}'
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    for (scenario, attempts) in [("partial", 1), ("still-full", 2), ("recover", 2)] {
+        let agent = host.root();
+        let db = host.db();
+        let event = |kind, body, data: Value| {
+            db.execute(
+                "INSERT INTO events(agent,kind,body,time,data) VALUES(?,?,?,1,?)",
+                (&agent, kind, body, data.to_string()),
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+        event("user", "[Recorded tool]\nkeep user", json!({}));
+        let imported = event("tool_call", "old command", json!({}));
+        let output = event("tool", "old output", json!({}));
+        let call = event(
+            "assistant",
+            "",
+            json!({"calls":[{"name":"shell","id":"old-call","arguments":{}}]}),
+        );
+        let result = event("tool", "old result", json!({"id":"old-call","group":call}));
+        event("assistant", "keep decision", json!({}));
+        fs::write(host.dir.join("scenario"), scenario).unwrap();
+        fs::write(host.dir.join("requests"), "").unwrap();
+        host.call(&["send", &agent, "new task"], None);
+        let state = host.call(&["wait", &agent], None);
+        let success = scenario == "recover";
+        assert_eq!(state["state"], if success { "idle" } else { "error" });
+        let logs = host.call(&["logs", &agent], None);
+        let edits: Vec<_> = logs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "context")
+            .collect();
+        assert_eq!(edits.len(), usize::from(success));
+        if success {
+            assert_eq!(
+                edits[0]["data"]["ids"],
+                json!([imported, output, call, result])
+            );
+            host.call(&["send", &agent, "next task"], None);
+            assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+        }
+        let requests = fs::read_to_string(host.dir.join("requests")).unwrap();
+        assert_eq!(requests.lines().count(), attempts + usize::from(success));
+        for (i, request) in requests.lines().enumerate() {
+            let messages =
+                serde_json::from_str::<Value>(request).unwrap()["context"]["messages"].to_string();
+            for s in ["keep user", "keep decision", "new task"] {
+                assert_eq!(messages.matches(s).count(), 1);
+            }
+            for s in ["old command", "old output", "old-call", "old result"] {
+                assert_eq!(messages.contains(s), i == 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn codex_capacity_retries_only_the_unanswered_request_and_stop_cancels_the_wait() {
     let host = Host::new("capacity");
     let curl = host.dir.join("curl");

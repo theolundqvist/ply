@@ -138,7 +138,7 @@ impl Stream<'_> {
 fn infer(
     db: &Connection,
     agent: &str,
-    req: &Value,
+    req: &mut Value,
     acp: bool,
     history: &mut History,
     cancel: &AtomicBool,
@@ -151,6 +151,7 @@ fn infer(
         flushed: Instant::now(),
         usage: None,
     };
+    req["messages"] = Value::Array(std::mem::take(&mut history.messages));
     let started = Instant::now();
     let mut response = provider::turn(
         db,
@@ -159,6 +160,7 @@ fn infer(
         cancel,
         &mut |kind, body, data| stream.push(kind, body, data),
     );
+    history.messages = std::mem::take(req["messages"].as_array_mut().unwrap());
     let elapsed = json!(started.elapsed().as_millis());
     if req["notification"] == true
         && let Ok(answer) = &mut response
@@ -201,6 +203,51 @@ fn infer(
     }
     emit(db, agent, "usage", "", Some(&usage))?;
     response
+}
+
+fn infer_with_recovery(
+    db: &mut Connection,
+    agent: &str,
+    req: &mut Value,
+    acp: bool,
+    history: &mut History,
+    cancel: &AtomicBool,
+) -> Result<Value> {
+    let error = match infer(db, agent, req, acp, history, cancel) {
+        Err(e) if e.is::<provider::ContextOverflow>() && !cancel.load(Ordering::Acquire) => e,
+        other => return other,
+    };
+    let cursor = history.cursor;
+    let ids = history.overflow_retry(db, agent)?;
+    if ids.is_empty() || history::changed(db, agent, cursor)? {
+        return Err(error);
+    }
+    emit(
+        db,
+        agent,
+        "activity",
+        "Context full; retrying without older tool exchanges",
+        None,
+    )?;
+    let notice = "Earlier tool exchanges omitted to fit the context window. Use context list/read for original evidence before repeating work.";
+    req["system"] = format!("{}\n{notice}", req["system"].as_str().unwrap_or_default()).into();
+    let answer = infer(db, agent, req, acp, history, cancel)?;
+
+    // Never persist a speculative reduction after another rejection, a stop,
+    // or a conflicting edit. Only the successful reply can trigger tools.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if cancel.load(Ordering::Acquire) || history::changed(&tx, agent, cursor)? {
+        return Err("Context recovery interrupted; original context retained.".into());
+    }
+    emit(
+        &tx,
+        agent,
+        "context",
+        "",
+        Some(&json!({"op":"drop","ids":ids,"reason":"context_length_exceeded"})),
+    )?;
+    tx.commit()?;
+    Ok(answer)
 }
 
 fn deliver(db: &Connection, agent: &str, seq: i64) -> Result<()> {
@@ -342,7 +389,6 @@ fn run_loop(
         }
         history.refresh(&db, agent, false)?;
         req["new_messages"] = fresh.into();
-        req["messages"] = Value::Array(std::mem::take(&mut history.messages));
         let display = if acp {
             let file = DisplayFile::new()?;
             req["display_file"] = json!(file.path);
@@ -350,12 +396,11 @@ fn run_loop(
         } else {
             None
         };
-        let response = infer(&db, agent, &req, acp, &mut history, cancel);
+        let response = infer_with_recovery(&mut db, agent, &mut req, acp, &mut history, cancel);
         if let Some(display) = display {
             display.collect(&db, agent, &mut Vec::new())?;
         }
         let mut assistant = response?;
-        history.messages = std::mem::take(req["messages"].as_array_mut().unwrap());
         let body = assistant["content"].take();
         let data = assistant
             .as_object_mut()
@@ -435,7 +480,7 @@ fn summarize(
     }
     usage["model"] = history.model.as_str().into();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if cancel.load(Ordering::Acquire) || tx.prepare("SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('context','compaction','reset_boundary')")?.exists((agent,history.cursor))? {
+    if cancel.load(Ordering::Acquire) || history::changed(&tx, agent, history.cursor)? {
         return Err("Compaction interrupted; original context retained.".into());
     }
     emit(
