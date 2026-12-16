@@ -171,7 +171,7 @@ commands![
     // Keep the action ID for saved shortcuts and older desktop bridges.
     (Detach, "Promote subagent to root", "promote", ""),
     (Show(FilterTabs), "Filter tabs", "filter", ""),
-    (Show(Tabs), "Switch tab", "tabs", "⌘1–9, ⌘⇧1–9, ⌘0"),
+    (Show(Tabs), "Switch tab", "tabs", "⌘1–9, ⌘⌥1–9, ⌘0"),
     (Show(MoveTab), "Move pane to tab", "move-tab", ""),
     (Rename, "Rename tab", "rename", "Ctrl B  ,"),
     (Switch(true), "Previous tab", "", "Ctrl ⇧ H"),
