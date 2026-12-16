@@ -545,15 +545,37 @@ impl Preview {
         window.focus(&input.focus_handle(cx), cx);
         cx.notify();
     }
+    fn solo_agent(&self, t: &Tab) -> Option<usize> {
+        match t.tree {
+            Layout::Pane(id) => self.panes.get(&id).filter(|p| !p.agent.is_empty()).map(|_| id),
+            _ => None,
+        }
+    }
+    fn tab_name(&self, t: &Tab) -> SharedString {
+        match self.solo_agent(t) {
+            Some(id) if !self.panes[&id].title.is_empty() => self.panes[&id].title.clone(),
+            _ => t.title.clone(),
+        }
+    }
     fn rename(&mut self, cx: &mut Context<Self>) {
-        let title = self.tabs[self.current].title.clone();
+        let title = self.tab_name(&self.tabs[self.current]);
         self.rename = Some(cx.new(|cx| TextInput::new(title, cx)));
     }
     fn apply_name(&mut self, cx: &App) {
         if let Some(edit) = self.rename.take() {
-            let name = edit.read(cx).value().trim();
-            if !name.is_empty() {
-                self.tabs[self.current].title = name.to_owned().into();
+            let name = edit.read(cx).value().trim().to_owned();
+            if name.is_empty() {
+                return;
+            }
+            if let Some(id) = self.solo_agent(&self.tabs[self.current]) {
+                let p = self.panes.get_mut(&id).unwrap();
+                p.title = name.clone().into();
+                let _ = self.tx.send((
+                    id,
+                    json!({"op":"title","args":["--agent",p.agent,"--",name]}),
+                ));
+            } else {
+                self.tabs[self.current].title = name.into();
             }
         }
     }
@@ -811,9 +833,9 @@ impl Preview {
                 rail::Entry::Tab(i) => {
                     let t = &self.tabs[*i];
                     let title = if t.zoom {
-                        format!("{} · zoom", t.title).into()
+                        format!("{} · zoom", self.tab_name(t)).into()
                     } else {
-                        t.title.clone()
+                        self.tab_name(t)
                     };
                     let id = ElementId::from(("tab", *i));
                     (Some(t), title, self.tab_indicator(t), self.tab_updated(t), id)
