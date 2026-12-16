@@ -7,11 +7,9 @@ use markdown::{
 };
 use std::{cell::OnceCell, cmp::Ordering, mem, ops::Range, rc::Rc};
 
-pub const MONO: &str = if cfg!(target_os = "macos") {
-    "0xProto Nerd Font Mono"
-} else {
-    "JetBrains Mono"
-};
+// Use the bundled face on every platform. Missing system fonts fall back to
+// proportional text, breaking column alignment in code and box drawings.
+pub const MONO: &str = "JetBrains Mono";
 pub const UI: &str = if cfg!(target_os = "macos") {
     ".SystemUIFont"
 } else {
