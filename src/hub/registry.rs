@@ -120,6 +120,7 @@ impl Source {
 #[derive(Default)]
 pub(super) struct Catalog {
     pub servers: Map<String, Value>,
+    pub defaults: BTreeMap<String, String>,
     pub sources: BTreeMap<String, String>,
     pub legacy: std::collections::HashSet<String>,
 }
@@ -160,6 +161,10 @@ impl Catalog {
                 suffix += 1;
                 key = format!("{name}-{suffix}");
             }
+            // Group by the declared name, not a suffix: e.g. "db-1" can itself be a server.
+            self.defaults
+                .entry(name.clone())
+                .or_insert_with(|| key.clone());
             if !self.servers.contains_key(&key) {
                 self.sources.insert(key.clone(), source.into());
                 self.servers.insert(key, server);
@@ -218,7 +223,9 @@ fn normalize(entry: &Value, remote_only: bool) -> Option<Value> {
         };
         (entry["command"].as_str()?, args)
     };
-    if command.is_empty()
+    // Other clients can register Ply itself as their single stdio server.
+    if std::path::Path::new(command).ends_with("ply-mcp")
+        || command.is_empty()
         || (command.contains('/') && !command.starts_with('/'))
         || !args.iter().all(Value::is_string)
     {

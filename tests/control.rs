@@ -24,6 +24,8 @@ impl Host {
     fn cmd(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ply"));
         cmd.current_dir(&self.dir)
+            .env("HOME", self.dir.canonicalize().unwrap())
+            .env_remove("XDG_CONFIG_HOME")
             .env("PLY_HOME", &self.dir)
             .env("PASEO_HOME", self.dir.join("paseo-home"))
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.display()))
@@ -2473,4 +2475,67 @@ fn desktop_preferences_migrate_once_and_survive_restarts_and_stale_clients() {
         host.request(&hello)["ok"]["preferences"]["saved"],
         reset["ok"]
     );
+}
+
+#[test]
+fn mcp_discovery_and_search_use_one_connection_but_keep_explicit_routes() {
+    let host = Host::new("mcp");
+    let ply = host.dir.join(".config/ply");
+    fs::create_dir_all(&ply).unwrap();
+    fs::write(
+        host.dir.join("server.py"),
+        r#"import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg: continue
+    if msg['method'] == 'initialize':
+        result = {'protocolVersion':'2025-03-26','capabilities':{'tools':{}}}
+    else:
+        result = {'tools':[{'name':sys.argv[1]}]}
+    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
+"#,
+    )
+    .unwrap();
+    let server = |tool: &str| json!({"command":"python3","args":["server.py",tool]});
+    fs::write(
+        ply.join("mcp.json"),
+        json!({"mcpServers":{
+            "db":server("primary"), "db-1":server("separate")
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        host.dir.join(".claude.json"),
+        json!({"mcpServers":{
+            "db":server("secondary"), "db-1":server("separate"),
+            "hub":{"command":"/usr/local/bin/ply-mcp"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        host.request(&json!({"op":"services"}))["ok"],
+        json!([
+            {"name":"db","source":"Ply"}, {"name":"db-1","source":"Ply, Claude Code"}
+        ])
+    );
+    let list = host.call(&["mcp"], None);
+    assert!(!list.as_str().unwrap().contains("db-2"));
+    let search = host.call(&["mcp", "search", "db"], None);
+    let hits = search.as_str().unwrap();
+    assert!(
+        hits.contains("db primary") && hits.contains("db-1 separate"),
+        "{hits}"
+    );
+    assert!(!hits.contains("db-2"), "{hits}");
+    let all = host.call(&["mcp", "--all"], None);
+    assert!(
+        all.as_str()
+            .unwrap()
+            .contains("db-2 — Claude Code (alternate)")
+    );
+    let other = host.call(&["mcp", "db-2"], None);
+    assert!(other.as_str().unwrap().contains("secondary"));
 }

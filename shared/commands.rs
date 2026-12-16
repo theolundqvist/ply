@@ -377,7 +377,7 @@ host! {
     "context meter" => "",
     "inspect" => "IMAGE...  Read pixels into model context only",
     "display" => "FILE... | --table FILE... | --table JSON|-  Show files to the user only",
-    "mcp" => "[SERVICE [TOOL [JSON|--help]]]",
+    "mcp" => "[--all | search QUERY | SERVICE [TOOL [JSON|--help]]]",
     "login" => "agy|claude|codex  Add an account",
     "ply import" => "[all|omp|claude|codex|agy|paseo] [PATH] | paseo --agent ID",
     "ply models" => "[--enable astra,opus,... --default astra]",
