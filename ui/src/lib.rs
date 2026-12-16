@@ -1162,7 +1162,11 @@ impl Render for Preview {
         }
         let bar_scale = self.bar_scale(cx);
         for &(id, r) in &self.rects {
-            let pane = &self.panes[&id];
+            let pane = self.panes.get_mut(&id).unwrap();
+            #[cfg(feature = "plugins")]
+            if let Some(views::View::Plugin(plugin)) = &mut pane.view {
+                plugin.show(id, self.online, cx);
+            }
             if tab.focus == id
                 && window.is_window_active()
                 && self.panel.is_none()
@@ -1178,7 +1182,7 @@ impl Render for Preview {
                     .reads
                     .mark(&pane.agent, pane.history.result_seq);
             }
-            if let Some(term) = self.panes.get_mut(&id).unwrap().term.as_mut() {
+            if let Some(term) = pane.term.as_mut() {
                 root = root.child(term.render(
                     id,
                     r,

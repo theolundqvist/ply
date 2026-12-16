@@ -241,15 +241,7 @@ impl Preview {
                         tick = std::time::Instant::now();
                         v.save_workspace(cx);
                         v.poll_import();
-                        for (&id, p) in &mut v.panes {
-                            if let Some(view) = &mut p.view {
-                                if !v.rects.iter().any(|&(visible, _)| visible == id) {
-                                    view.unload();
-                                } else if v.online {
-                                    view.refresh(id, &v.tx, cx);
-                                }
-                            }
-                        }
+                        v.refresh_views(cx);
                         if v.online
                             && v.panel.as_ref().is_some_and(|p| {
                                 matches!(p.page, Page::Usage | Page::Accounts | Page::AddAccount)

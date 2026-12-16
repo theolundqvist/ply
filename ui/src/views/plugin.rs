@@ -43,6 +43,26 @@ fn decode(mut response: Value) -> Reply {
 }
 
 const MAX_FAILURES: u8 = 3;
+const MAX_HIDDEN_VIEWS: usize = 8;
+
+// Keep recent validated trees in their own panes, not in workspace storage.
+// Let in-flight calls finish before parking so a click is never replayed.
+pub(super) fn park_hidden(mut hidden: Vec<&mut Plugin>) {
+    hidden.retain_mut(|p| {
+        if p.loading.is_some() {
+            return false;
+        }
+        p.actions.clear();
+        p.workers = None;
+        p.root.is_some()
+    });
+    if hidden.len() > MAX_HIDDEN_VIEWS {
+        hidden.sort_unstable_by_key(|p| std::cmp::Reverse(p.last_visible));
+        for p in &mut hidden[MAX_HIDDEN_VIEWS..] {
+            p.evict();
+        }
+    }
+}
 
 pub(crate) struct Plugin {
     pub(super) source: Source,
@@ -54,6 +74,7 @@ pub(crate) struct Plugin {
     workers: Option<async_channel::Sender<PluginCall>>,
     failures: u8,
     last: Option<Instant>,
+    last_visible: Instant,
     loading: Option<Task<()>>,
     actions: VecDeque<String>,
 }
@@ -90,19 +111,22 @@ impl Plugin {
             workers: None,
             failures: 0,
             last: None,
+            last_visible: Instant::now(),
             loading: None,
             actions: VecDeque::new(),
         }
     }
 
-    // Keep only pane state and scroll position while hidden. Complete any
-    // in-flight click before unloading; a completed action must not replay.
-    pub(super) fn unload(&mut self) {
-        if self.loading.is_some() {
-            return;
+    pub fn show(&mut self, id: usize, online: bool, cx: &mut Context<Preview>) {
+        self.last_visible = Instant::now();
+        // Start on the first frame instead of waiting for the workspace tick.
+        // A recent cached view still observes the normal refresh interval.
+        if online && self.workers.is_none() {
+            self.refresh(id, cx);
         }
-        self.actions.clear();
-        self.workers = None;
+    }
+
+    fn evict(&mut self) {
         if self.root.take().is_some() {
             self.resume = Some(self.list.logical_scroll_top());
             self.list.reset(0);
@@ -189,7 +213,8 @@ impl Plugin {
                 self.failures = self.failures.saturating_add(1);
                 self.actions.clear();
                 if self.failures >= MAX_FAILURES {
-                    self.unload();
+                    self.workers = None;
+                    self.evict();
                 }
                 return None;
             }
@@ -532,17 +557,56 @@ mod tests {
     }
 
     #[test]
-    fn hidden_or_repeatedly_failing_panes_release_render_resources() {
+    fn hidden_pane_releases_workers_but_reuses_unchanged_view() {
         let mut pane = demo();
         let view = View::new("Test", text("One")).state(json!(42));
         pane.receive(decode(json!({"ok":{"revision":"r1","view":view}})));
         pane.workers = Some(super::pool());
         let pool = pane.workers.as_ref().unwrap().downgrade();
-        pane.unload();
+        let last = super::Instant::now();
+        pane.last = Some(last);
+        let root = pane.root.clone().unwrap();
+        super::park_hidden(vec![&mut pane]);
         assert!(pool.upgrade().is_none());
-        assert!(pane.root.is_none() && pane.revision.is_none());
+        assert_eq!(pane.last, Some(last));
+        assert_eq!(pane.request()["revision"], "r1");
         assert_eq!(pane.request()["state"], 42);
-        pane.receive(decode(json!({"ok":{"revision":"r2","view":view}})));
+        pane.receive(Ok(None));
+        assert!(super::Rc::ptr_eq(&root, pane.root.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn oldest_hidden_view_is_evicted_but_its_state_and_scroll_survive() {
+        let mut panes: Vec<_> = (0..=super::MAX_HIDDEN_VIEWS).map(|_| demo()).collect();
+        let view =
+            View::new("Test", column().child(text("One")).child(text("Two"))).state(json!(42));
+        for p in &mut panes {
+            p.receive(decode(json!({"ok":{"revision":"r1","view":view}})));
+            p.list.scroll_to(ListOffset {
+                item_ix: 1,
+                offset_in_item: px(3.),
+            });
+        }
+        panes[1].last_visible = panes[0].last_visible - super::Duration::from_secs(1);
+        super::park_hidden(panes.iter_mut().collect());
+        for (i, p) in panes.iter_mut().enumerate() {
+            assert_eq!(p.root.is_none(), i == 1);
+            if i == 1 {
+                assert_eq!(p.request()["revision"], json!(null));
+                assert_eq!(p.request()["state"], 42);
+                p.receive(decode(json!({"ok":{"revision":"r2","view":view}})));
+            }
+            let top = p.list.logical_scroll_top();
+            assert_eq!(top.item_ix, 1);
+            assert_eq!(top.offset_in_item, px(3.));
+        }
+    }
+
+    #[test]
+    fn repeated_failures_discard_cached_view() {
+        let mut pane = demo();
+        let view = View::new("Test", text("One")).state(json!(42));
+        pane.receive(decode(json!({"ok":{"revision":"r1","view":view}})));
         for _ in 0..super::MAX_FAILURES {
             pane.actions.push_back("never replay".into());
             pane.receive(Err("crashed".into()));

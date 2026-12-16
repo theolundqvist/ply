@@ -79,27 +79,6 @@ impl View {
             Self::Unavailable(_) => false,
         }
     }
-
-    pub fn unload(&mut self) {
-        #[cfg(feature = "plugins")]
-        if let Self::Plugin(p) = self {
-            p.unload();
-        }
-    }
-
-    pub fn refresh(
-        &mut self,
-        id: usize,
-        tx: &std::sync::mpsc::Sender<remote::Request>,
-        _cx: &mut Context<Preview>,
-    ) {
-        match self {
-            Self::Dashboard(d) => d.request(id, tx),
-            #[cfg(feature = "plugins")]
-            Self::Plugin(p) => p.refresh(id, _cx),
-            Self::Unavailable(_) => {}
-        }
-    }
 }
 
 impl Pane {
@@ -125,6 +104,25 @@ impl Pane {
 }
 
 impl Preview {
+    pub(super) fn refresh_views(&mut self, _cx: &mut Context<Self>) {
+        #[cfg(feature = "plugins")]
+        let mut hidden = Vec::new();
+        for (&id, pane) in &mut self.panes {
+            let Some(view) = &mut pane.view else { continue };
+            let visible = self.rects.iter().any(|&(pane, _)| pane == id);
+            match (view, visible) {
+                (View::Dashboard(d), true) if self.online => d.request(id, &self.tx),
+                #[cfg(feature = "plugins")]
+                (View::Plugin(p), false) => hidden.push(p),
+                #[cfg(feature = "plugins")]
+                (View::Plugin(p), true) if self.online => p.refresh(id, _cx),
+                _ => {}
+            }
+        }
+        #[cfg(feature = "plugins")]
+        plugin::park_hidden(hidden);
+    }
+
     pub(super) fn place_view(&mut self, data: &Value, cx: &mut App) -> Option<usize> {
         let view = if let Some(path) = data["dashboard"].as_str() {
             if let Some((&id, _)) = self
