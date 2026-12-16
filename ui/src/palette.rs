@@ -124,6 +124,8 @@ enum Pick {
     ToggleField(extensions::Field),
     Notifications,
     AutomaticNotifications,
+    SystemNotifications,
+    TestNotification,
     Project(projects::ProjectAction),
     Session(String),
     Tab(usize),
@@ -215,6 +217,9 @@ impl Preview {
         session_parent: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if page == Settings {
+            self.authorization.check(false, cx);
+        }
         self.apply_name(cx);
         self.leader = None;
         self.drag = None;
@@ -606,13 +611,35 @@ impl Preview {
                 if cfg!(target_os = "macos") {
                     out.push(Entry::new(
                         "Mac notifications",
-                        if pref.notification_minutes == 0 {
-                            "Off"
-                        } else {
-                            "On"
-                        },
+                        self.authorization
+                            .status
+                            .label(pref.notification_minutes != 0),
                         Pick::Notifications,
                     ));
+                    if matches!(
+                        self.authorization.status,
+                        notifications::Permission::Denied
+                            | notifications::Permission::Quiet
+                            | notifications::Permission::Unavailable
+                    ) {
+                        out.push(Entry::new(
+                            "Open macOS Notification Settings",
+                            "Allow banners for Ply",
+                            Pick::SystemNotifications,
+                        ));
+                    }
+                    if pref.notification_minutes != 0
+                        && matches!(
+                            self.authorization.status,
+                            notifications::Permission::Allowed | notifications::Permission::Ask
+                        )
+                    {
+                        out.push(Entry::new(
+                            "Send test notification",
+                            "This Mac only",
+                            Pick::TestNotification,
+                        ));
+                    }
                     out.push(Entry::new(
                         "Inferred waits",
                         if pref.automatic_notifications {
@@ -1092,19 +1119,21 @@ impl Preview {
                 self.panel = Some(menu);
                 save = true;
             }
+            Pick::TestNotification => {
+                self.panel = Some(menu);
+                self.authorization.test(cx);
+            }
+            Pick::SystemNotifications => {
+                self.panel = Some(menu);
+                cx.open_url("x-apple.systempreferences:com.apple.Notifications-Settings.extension");
+            }
             Pick::Notifications => {
                 if self.settings.notification_minutes != 0 {
                     self.settings.notification_minutes = 0;
                     self.alerts.clear(cx);
                 } else {
                     self.settings.notification_minutes = notifications::IMMEDIATE;
-                    // Trigger macOS authorization now, not on the first real wait.
-                    cx.show_system_notification(SystemNotification {
-                        tag: "ply-notifications".into(),
-                        title: "Mac notifications enabled".into(),
-                        body: "Ply will skip alerts for the chat you’re viewing.".into(),
-                        actions: vec![],
-                    });
+                    self.authorization.check(true, cx);
                 }
                 self.panel = Some(menu);
                 save = true;
