@@ -25,6 +25,15 @@ pub(crate) fn preferred_context(db: &Connection) -> Result<u16> {
     Ok(db.query_row("SELECT coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key='preferred_context'),300)",[],|r|r.get(0))?)
 }
 
+pub(crate) fn hard_context(db: &Connection) -> Result<u16> {
+    Ok(db.query_row("SELECT coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key='hard_context'),600)",[],|r|r.get(0))?)
+}
+
+pub(crate) fn hard_limit(db: &Connection, window: Option<u64>) -> Result<u64> {
+    let configured = u64::from(hard_context(db)?) * 1000;
+    Ok(window.map_or(configured, |n| configured.min(n * 9 / 10)))
+}
+
 pub fn capacity(model: &str) -> Option<u64> {
     match crate::catalog::route(model) {
         "openai/gpt-6.3-astra" | "openai/gpt-6.2-sol" | "openai-codex/gpt-6.3-astra" => {
@@ -131,7 +140,7 @@ fn infer(
     agent: &str,
     req: &Value,
     acp: bool,
-    history: &History,
+    history: &mut History,
     cancel: &AtomicBool,
 ) -> Result<Value> {
     let mut stream = Stream {
@@ -165,6 +174,12 @@ fn infer(
     stream.flush()?;
     let mut usage = stream.usage.unwrap_or_else(|| json!({}));
     usage["model"] = req["model"].clone();
+    history.meter.hard = hard_limit(db, history.meter.window)?;
+    history.meter.preferred =
+        (u64::from(preferred_context(db)?) * 1000).min(history.meter.window.unwrap_or(u64::MAX));
+    if let Some(window) = history.meter.window {
+        usage["context_window"] = window.into();
+    }
     if let Some(reminder) = history.meter.reminder(&usage) {
         usage["context_reminder"] = reminder.into();
     }
@@ -259,7 +274,7 @@ fn run_loop(
     };
     let (soft, mut notification): (bool,bool) = db.query_row(
         "SELECT json_extract(data,'$.compact') IS 'soft',
-         json_extract(data,'$.mode')='queue' AND json_extract(data,'$.compact') IS NULL
+            json_extract(data,'$.mode')='queue' AND (json_extract(data,'$.compact') IS NULL OR json_extract(data,'$.compact')='maintenance')
          AND coalesce(json_extract(data,'$.sender') NOT LIKE 'schedule:%',0) FROM events WHERE seq=?",
         [seq],
         |r| Ok((r.get(0)?,r.get(1)?)),
@@ -335,7 +350,7 @@ fn run_loop(
         } else {
             None
         };
-        let response = infer(&db, agent, &req, acp, &history, cancel);
+        let response = infer(&db, agent, &req, acp, &mut history, cancel);
         if let Some(display) = display {
             display.collect(&db, agent, &mut Vec::new())?;
         }

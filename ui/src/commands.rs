@@ -37,6 +37,7 @@ impl Page {
             Font => "Font size",
             LineSpacing => "Line spacing",
             PreferredContext => "Preferred max context",
+            HardContext => "Hard context limit",
             Colours => "Colours",
             Colour(i) => colours::NAMES[i],
             FilterTabs => "Filter tabs",

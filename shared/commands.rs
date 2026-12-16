@@ -41,6 +41,7 @@ pub enum Page {
     Font,
     LineSpacing,
     PreferredContext,
+    HardContext,
     Colours,
     Colour(usize),
     FilterTabs,
@@ -221,6 +222,7 @@ commands![
         "",
         "Settings"
     ),
+    (Show(HardContext), "Hard context limit", "", "Settings"),
     (Show(Folder), "Working directory", "", "Settings"),
     (Show(Font), "Font size", "", "Settings"),
     (Show(LineSpacing), "Line spacing", "", "Settings"),

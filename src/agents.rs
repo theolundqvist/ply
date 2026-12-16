@@ -710,6 +710,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         }
         "stop" => {
             let id = target()?;
+            c.execute("DELETE FROM context_wakes WHERE agent=?", [&id])?;
             c.execute("UPDATE inbox SET state='held' WHERE agent=?1 AND state='pending' AND EXISTS(SELECT 1 FROM agents WHERE id=?1 AND state='running')",[&id])?;
             interrupt = Some(id.clone());
             json!({"stopping":id})

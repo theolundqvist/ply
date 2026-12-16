@@ -63,7 +63,9 @@ Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `a
 
 `/compact` asks the agent to trim redundant context itself. `/compact soft` summarizes older turns with the current model and keeps the latest turn verbatim. Both leave the original transcript searchable.
 
-**Settings → Preferred max context** is advisory. At 90% of the preference (300k tokens by default), Ply sends a reminder. The goal is lower total cost, not shorter context: reusing cached history can cost less than compacting it. **Ctrl+C** stops the focused agent’s current turn.
+**Settings → Preferred max context** gives an advisory reminder at 90% of the preference (300k tokens by default). **Hard context limit** tells the agent to compact now at 600k tokens by default, or 90% of the model’s input window if lower. The agent chooses what to trim. **Ctrl+C** stops the focused agent’s current turn.
+
+When an open chat reaches the preference and goes idle, Ply asks it to compact once before estimated cache expiry. For Astra and Sol that’s 25 minutes after the last request started. Cache reuse isn’t guaranteed. New work replaces the timer; stopping or closing the session cancels it.
 
 If Codex is temporarily at capacity before a reply starts, Ply shows a countdown and retries the same model request up to ten times. It uses `retry-after-ms` when provided, otherwise waits 1, 2, 4, 8 seconds and so on, doubling each time. Stop cancels the wait. Other errors and partial replies are surfaced instead of replayed.
 

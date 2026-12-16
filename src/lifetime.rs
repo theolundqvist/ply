@@ -8,6 +8,11 @@ const UNDO_MS: i64 = 30_000;
 pub fn sync(c: &mut Connection, opened: &Value) -> Result<Value> {
     let ids: Vec<String> = serde_json::from_value(opened.clone())?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let snapshot = opened.to_string();
+    tx.execute(
+        "DELETE FROM context_wakes WHERE agent NOT IN (SELECT value FROM json_each(?))",
+        [&snapshot],
+    )?;
     if tx.execute(
         "INSERT OR IGNORE INTO settings VALUES('pane_lifetime','1')",
         [],
@@ -29,7 +34,7 @@ pub fn sync(c: &mut Connection, opened: &Value) -> Result<Value> {
     tx.execute(
         "UPDATE agent_panes SET deadline=?
         WHERE deadline IS NULL AND agent NOT IN (SELECT value FROM json_each(?))",
-        (now() + UNDO_MS, opened.to_string()),
+        (now() + UNDO_MS, snapshot),
     )?;
     for id in ids {
         tx.execute("INSERT OR REPLACE INTO agent_panes VALUES(?,NULL)", [id])?;

@@ -138,6 +138,21 @@ impl<'s, 'env> Tools<'s, 'env> {
             };
             if i + 1 == count {
                 result["meter"] = history.meter.report(&history.model);
+                if result["meter"]["last"]["input"]
+                    .as_u64()
+                    .is_some_and(|n| n >= history.meter.hard)
+                    && let Some(instruction) = result["meter"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("context_reminder")
+                    && !c
+                        .prepare_cached(
+                            "SELECT 1 FROM events WHERE agent=? AND seq>? AND kind='context'",
+                        )?
+                        .exists((self.agent, group))?
+                {
+                    result["instruction"] = instruction;
+                }
             }
             data["isError"] = result["isError"].clone();
             emit(c, self.agent, "tool", &result.to_string(), Some(&data))?;

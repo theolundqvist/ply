@@ -11,6 +11,7 @@ pub const QUOTA: usize = usize::MAX - 8;
 pub const CATALOG: usize = usize::MAX - 6;
 pub const CONTEXT_LIMIT: usize = usize::MAX - 12;
 pub const JEV_STATUS: usize = usize::MAX - 15;
+pub const HARD_CONTEXT: usize = usize::MAX - 16;
 pub fn rows(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
@@ -390,6 +391,9 @@ impl Preview {
                 self.workspace.agents = None;
                 self.error = None;
                 self.jev_status = info["jev_status"] == true;
+                if let Some(n) = info["hard_context"].as_u64() {
+                    self.hard_context = n as u16;
+                }
                 if let Some(n) = info["preferred_context"].as_u64() {
                     self.preferred_context = n as u16;
                 }
@@ -482,9 +486,13 @@ impl Preview {
                     self.jev_status = data == true;
                     return;
                 }
-                if id == CONTEXT_LIMIT {
+                if id == CONTEXT_LIMIT || id == HARD_CONTEXT {
                     if let Some(n) = data.as_u64() {
-                        self.preferred_context = n as u16;
+                        if id == HARD_CONTEXT {
+                            self.hard_context = n as u16;
+                        } else {
+                            self.preferred_context = n as u16;
+                        }
                     }
                     return;
                 }

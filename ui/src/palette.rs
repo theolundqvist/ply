@@ -158,6 +158,7 @@ impl Preview {
                 .into(),
             Font => self.settings.font.to_string().into(),
             PreferredContext => format!("{}000", self.preferred_context).into(),
+            HardContext => format!("{}000", self.hard_context).into(),
             Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
             LineSpacing => format!("{:.2}", self.settings.spacing as f32 / 100.).into(),
             FilterTabs => self
@@ -413,6 +414,11 @@ impl Preview {
                         format!("{}k tokens", self.preferred_context),
                         PreferredContext,
                     ),
+                    (
+                        HardContext.title(),
+                        format!("{}k tokens", self.hard_context),
+                        HardContext,
+                    ),
                     (Font.title(), format!("{} px", pref.font), Font),
                     (StatusBar.title(), "Customise".into(), StatusBar),
                     (Colours.title(), "Customise".into(), Colours),
@@ -452,7 +458,8 @@ impl Preview {
                     return out;
                 }
             }
-            Grid | Model | DefaultModel | Font | LineSpacing | PreferredContext | Colour(_) => {}
+            Grid | Model | DefaultModel | Font | LineSpacing | PreferredContext | HardContext
+            | Colour(_) => {}
             Colours => {
                 for (i, &name) in colours::NAMES.iter().enumerate() {
                     out.push(Entry::new(

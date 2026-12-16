@@ -1,4 +1,5 @@
 use crate::*;
+mod compaction;
 use rusqlite::TransactionBehavior;
 use std::{
     collections::HashMap,
@@ -124,12 +125,18 @@ pub fn wait(c: &Connection, id: &str) -> Result<Value> {
 }
 fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) -> Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A restart must not turn a maintenance-only wake into a request to resume the user's work.
+    let maintenance = state=="interrupted" && tx.prepare_cached(
+        "SELECT 1 FROM events WHERE seq=?1 AND json_extract(data,'$.compact')='maintenance'
+         AND NOT EXISTS(SELECT 1 FROM events WHERE agent=?2 AND seq>?1 AND kind='delivery' AND json_extract(data,'$.seq')<>?1)"
+    )?.exists((seq,agent))?;
     let delivery = if state == "idle" { "done" } else { state };
     let claimed = tx.execute(
         "UPDATE inbox SET state=? WHERE seq=? AND state='running'",
         (delivery, seq),
     )?;
-    let running = tx.execute("UPDATE agents SET state=?,updated=?,attention=max(attention,?) WHERE id=? AND state='running'",params![state,now(),state!="idle",agent])?;
+    let final_state = if maintenance { "idle" } else { state };
+    let running = tx.execute("UPDATE agents SET state=?,updated=?,attention=max(attention,?) WHERE id=? AND state='running'",params![final_state,now(),final_state!="idle",agent])?;
     // A user stop or explicit interrupt wins even if it races the restart.
     let stopped = tx.execute("DELETE FROM settings WHERE key='stop:' || ?", [seq])? != 0;
     let end = emit(
@@ -139,6 +146,13 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
         detail,
         Some(&json!({"seq":seq,"state":state,"stopped":stopped})),
     )?;
+    if maintenance {
+        tx.commit()?;
+        return Ok(());
+    }
+    if state == "idle" && !stopped && claimed == 1 && running == 1 {
+        compaction::arm(&tx, agent, seq, end)?;
+    }
     if state == "interrupted"
         && !stopped
         && claimed == 1
@@ -197,16 +211,31 @@ fn start_pending(c: &mut Connection) -> Result<()> {
         return Ok(());
     }
     let mut stmt=c.prepare_cached("SELECT i.agent FROM inbox i JOIN agents a ON a.id=i.agent WHERE i.state='pending' AND a.state NOT IN ('running','killed','killing') GROUP BY i.agent ORDER BY min(i.seq)")?;
-    let agents = stmt
+    let mut agents = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
+    let mut wakes =
+        c.prepare_cached("SELECT agent FROM context_wakes WHERE due<=? ORDER BY due")?;
+    for id in wakes.query_map([now()], |row| row.get::<_, String>(0))? {
+        agents.push(id?);
+    }
+    drop(wakes);
     for agent in agents {
         if STOP.load(Ordering::Relaxed) {
             break;
         }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(seq)=tx.query_row("SELECT seq FROM inbox WHERE agent=? AND state='pending' ORDER BY (mode='interrupt') DESC,(mode='steer') DESC,seq LIMIT 1",[&agent],|r|r.get::<_,i64>(0)).optional()? else{continue};
+        let seq=tx.query_row("SELECT seq FROM inbox WHERE agent=? AND state='pending' ORDER BY (mode='interrupt') DESC,(mode='steer') DESC,seq LIMIT 1",[&agent],|r|r.get::<_,i64>(0)).optional()?;
+        let seq = if let Some(seq) = seq {
+            tx.execute("DELETE FROM context_wakes WHERE agent=?", [&agent])?;
+            seq
+        } else if let Some(seq) = compaction::take(&tx, &agent)? {
+            seq
+        } else {
+            tx.commit()?;
+            continue;
+        };
         if !lifetime::ready(&tx, &agent)? {
             tx.commit()?;
             continue;
@@ -252,6 +281,7 @@ fn recover(c: &mut Connection) -> Result<()> {
             AND (EXISTS (SELECT 1 FROM settings WHERE key='update_after')
                  OR EXISTS (SELECT 1 FROM agents WHERE id=?2 AND parent IS NOT NULL))
             AND NOT EXISTS (SELECT 1 FROM settings WHERE key='stop:' || ?1)
+            AND NOT EXISTS (SELECT 1 FROM events WHERE seq=?1 AND json_extract(data,'$.compact')='maintenance')
             AND EXISTS (SELECT 1 FROM agents WHERE id=?2 AND state='running')
             AND NOT EXISTS (SELECT 1 FROM events WHERE agent=?2 AND seq>?1 AND kind='delivery' AND json_extract(data,'$.seq')=?1)", (seq,&agent))? != 0 {
             tx.execute("UPDATE agents SET state='idle' WHERE id=?", [&agent])?;
@@ -336,7 +366,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
     match q["op"].as_str() {
         Some("prepare-update") => Ok(prepare_update()),
         Some("hello") => Ok(
-            json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"jev_status":states::enabled(c),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
+            json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"hard_context":runtime::hard_context(c)?,"jev_status":states::enabled(c),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
         ),
         Some("jev-status") => {
             let enabled = q["enabled"].as_bool().ok_or("Expected enabled")?;
@@ -346,14 +376,21 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
             )?;
             Ok(enabled.into())
         }
-        Some("preferred-context") => {
+        Some(op @ ("preferred-context" | "hard-context")) => {
             let value = q["thousands"]
                 .as_u64()
                 .filter(|n| (1..=65535).contains(n))
                 .ok_or("Expected a positive context preference in thousands of tokens")?;
             c.execute(
-                "INSERT OR REPLACE INTO settings VALUES('preferred_context',?)",
-                [value.to_string()],
+                "INSERT OR REPLACE INTO settings VALUES(?,?)",
+                (
+                    if op == "hard-context" {
+                        "hard_context"
+                    } else {
+                        "preferred_context"
+                    },
+                    value.to_string(),
+                ),
             )?;
             Ok(value.into())
         }
