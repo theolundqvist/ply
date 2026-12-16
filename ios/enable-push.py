@@ -7,9 +7,22 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from xml.parsers.expat import ExpatError
 
 
 BASE = Path.home() / 'Library/Application Support/Ply'
+
+
+def entitlements(app):
+    # Recent codesign versions default to a human-readable representation.
+    raw = subprocess.check_output(['codesign', '-d', '--entitlements', '-', '--xml', app])
+    try:
+        data = plistlib.loads(raw)
+    except (plistlib.InvalidFileException, ExpatError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        sys.exit('Could not read the signed app entitlements from codesign. Nothing installed.')
+    return data
 
 
 def main():
@@ -44,7 +57,7 @@ def main():
                         '-allowProvisioningUpdates', '-destination', 'platform=iOS,id=' + device, 'build'],
                        cwd=ios, check=True)
         app = derived / 'Build/Products/Debug-iphoneos/Ply.app'
-        signed = plistlib.loads(subprocess.check_output(['codesign', '-d', '--entitlements', '-', app]))
+        signed = entitlements(app)
         if (signed.get('aps-environment') != 'development' or
                 signed.get('com.apple.developer.team-identifier') != team or
                 plistlib.loads((app / 'Info.plist').read_bytes())['CFBundleIdentifier'] != bundle):
