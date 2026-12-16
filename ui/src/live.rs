@@ -749,14 +749,30 @@ impl Preview {
                             .iter()
                             .enumerate()
                             .map(|(i, line)| (s(line), ids.get(i).and_then(Value::as_i64)));
-                        if !p
-                            .queued
-                            .iter()
-                            .map(|(text, seq)| (text.as_str(), *seq))
-                            .eq(messages.clone())
+                        if p.queued.len() != waiting.len()
+                            || p.queued
+                                .iter()
+                                .zip(messages.clone())
+                                .any(|(m, (text, seq))| m.seq != seq || m.preview.as_str() != text)
                         {
+                            let mut previous = std::mem::take(&mut p.queued);
                             p.queued = messages
-                                .map(|(text, seq)| (text.to_owned().into(), seq))
+                                .map(|(text, seq)| {
+                                    let body = seq.and_then(|seq| {
+                                        if let Some(old) =
+                                            previous.iter_mut().find(|m| m.seq == Some(seq))
+                                        {
+                                            return old.body.take();
+                                        }
+                                        Self::load_queued(id, &p.agent, seq, cx);
+                                        None
+                                    });
+                                    Queued {
+                                        preview: text.to_owned().into(),
+                                        seq,
+                                        body,
+                                    }
+                                })
                                 .collect();
                         }
                         p.parent = row["parent"].as_str().map(|parent| {
@@ -872,16 +888,23 @@ impl Preview {
         }
         cx.notify();
     }
-    pub(super) fn copy_queued(&self, agent: &str, seq: i64, cx: &mut Context<Self>) {
+    fn load_queued(id: usize, agent: &str, seq: i64, cx: &mut Context<Self>) {
         let request = json!({"op":"transcript","agent":agent,"message":seq});
         cx.spawn(async move |view, cx| {
             let result = remote::metadata(request).await;
-            let _ = view.update(cx, |v, cx| match result {
-                Ok(Value::String(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-                _ => {
-                    v.error = Some("Could not copy the queued message.".into());
-                    cx.notify();
+            let _ = view.update(cx, |v, cx| {
+                let Some(message) = v
+                    .panes
+                    .get_mut(&id)
+                    .and_then(|p| p.queued.iter_mut().find(|m| m.seq == Some(seq)))
+                else {
+                    return;
+                };
+                match result {
+                    Ok(Value::String(text)) => message.body = Some(text.into()),
+                    _ => v.error = Some("Could not load the full queued message.".into()),
                 }
+                cx.notify();
             });
         })
         .detach();

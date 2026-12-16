@@ -155,6 +155,12 @@ impl ToolView {
     }
 }
 
+struct Queued {
+    preview: SharedString,
+    seq: Option<i64>,
+    body: Option<SharedString>,
+}
+
 struct Pane {
     agent: String,
     agent_cwd: Option<String>,
@@ -165,7 +171,7 @@ struct Pane {
     state: String,
     indicator: Indicator,
     activity: String,
-    queued: Vec<(SharedString, Option<i64>)>,
+    queued: Vec<Queued>,
     smooth: Option<std::time::Instant>,
     following: bool,
     expanded: std::collections::BTreeSet<i64>,
@@ -360,34 +366,44 @@ impl Pane {
                         .text_size(unit(14.))
                         .text_color(rgb(FG))
                         .opacity(0.65)
-                        .children(self.queued.iter().map(|(message, seq)| {
+                        .children(self.queued.iter().enumerate().map(|(i, message)| {
+                            let (label, preview) = message
+                                .preview
+                                .split_once(" · ")
+                                .unwrap_or(("", &message.preview));
+                            let text = message
+                                .body
+                                .clone()
+                                .unwrap_or_else(|| SharedString::from(preview.to_owned()));
+                            let key = [id, usize::MAX, 1, message.seq.map_or(i, |n| n as usize), 0];
+                            let mut run = TextRun {
+                                len: text.len(),
+                                font: font(UI),
+                                color: rgb(FG).into(),
+                                ..Default::default()
+                            };
+                            Theme::current(cx).paint(std::slice::from_mut(&mut run));
+                            let body = selection::styled(key, text.clone(), vec![run], cx);
                             div().flex().justify_end().child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .gap(unit(10.))
+                                    .items_start()
+                                    .gap(unit(5.))
                                     .max_w(relative(0.85))
                                     .rounded(unit(8.))
                                     .bg(rgb(0x343434))
                                     .px(unit(10.))
                                     .py(unit(3.))
                                     .mb(unit(3.))
-                                    .child(div().min_w_0().truncate().child(message.clone()))
-                                    .when_some(*seq, |d, seq| {
-                                        let agent = self.agent.clone();
-                                        d.child(
-                                            div()
-                                                .id(("copy-queued", seq as usize))
-                                                .flex_none()
-                                                .text_color(rgb(ACCENT))
-                                                .cursor_pointer()
-                                                .hover(|d| d.text_color(rgb(FG)))
-                                                .child("Copy")
-                                                .on_click(cx.listener(move |v, _, _, cx| {
-                                                    v.copy_queued(&agent, seq, cx)
-                                                })),
-                                        )
-                                    }),
+                                    .when(!label.is_empty(), |d| {
+                                        d.child(div().flex_none().child(format!("{label} ·")))
+                                    })
+                                    .child(selection::selectable(
+                                        key,
+                                        text,
+                                        body.layout().clone(),
+                                        body,
+                                    )),
                             )
                         })),
                 )
