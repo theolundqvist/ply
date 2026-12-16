@@ -288,7 +288,7 @@ pub fn download(path: &str, dest: &mut impl Write, limit: u64) -> io::Result<()>
             .as_u64()
             .ok_or_else(|| io::Error::other("Missing media size"))?;
         if size > limit {
-            return Err(io::Error::other("File too large to preview"));
+            return Err(io::Error::other("File exceeds size limit"));
         }
         if *total.get_or_insert(size) != size {
             return Err(io::Error::other("Media changed during download"));
