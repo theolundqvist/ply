@@ -9,6 +9,8 @@ mod mcp;
 pub(super) mod models;
 #[cfg(feature = "plugins")]
 mod plugins;
+#[cfg(feature = "plugins")]
+pub(super) use plugins::PluginCatalog;
 pub(super) mod projects;
 mod sessions;
 mod typography;
@@ -63,8 +65,6 @@ pub struct Palette {
     session: sessions::SessionState,
     pub(super) session_parent: Option<String>,
     models: Option<models::List>,
-    #[cfg(feature = "plugins")]
-    catalog: Option<Result<Vec<std::sync::Arc<plugins::Listing>>, String>>,
     mcp: mcp::Browser,
     pub(super) reading: Option<Box<import::Reading>>,
     _watch: Subscription,
@@ -311,8 +311,6 @@ impl Preview {
             session: Default::default(),
             session_parent: session_parent.clone(),
             models: matches!(page, Model | DefaultModel).then(models::List::default),
-            #[cfg(feature = "plugins")]
-            catalog: None,
             mcp: Default::default(),
             reading: None,
             _watch: watch,
@@ -462,7 +460,7 @@ impl Preview {
         let model_name = |id: &str| self.models.name(id).to_owned();
         match page {
             #[cfg(feature = "plugins")]
-            Plugins => match &menu.catalog {
+            Plugins => match &self.plugin_catalog.entries {
                 None => return vec![Entry::new("Loading plugins…", "", Pick::Info)],
                 Some(Err(error)) => return vec![Entry::new(error, "", Pick::Info)],
                 Some(Ok(list)) => {
@@ -1576,7 +1574,7 @@ impl Preview {
             #[cfg(feature = "plugins")]
             if let Pick::Install(plugin) = &e.pick {
                 line = line.child(
-                    img(plugin.image.clone())
+                    img(plugin.image())
                         .w(unit(245.))
                         .h(unit(138.))
                         .flex_none()

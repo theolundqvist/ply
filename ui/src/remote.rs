@@ -362,7 +362,9 @@ fn page_worker() -> mpsc::Sender<PageRequest> {
 
 pub(super) async fn metadata(request: Value) -> Result<Value, String> {
     let (send, recv) = async_channel::bounded(1);
-    if request["op"] == "transcript" && request["query"].is_null() && request["tool"].is_null() {
+    if request["op"] == "plugin-catalog"
+        || (request["op"] == "transcript" && request["query"].is_null() && request["tool"].is_null())
+    {
         static PAGES: std::sync::LazyLock<mpsc::Sender<PageRequest>> =
             std::sync::LazyLock::new(page_worker);
         PAGES.send((request, send)).map_err(|e| e.to_string())?;

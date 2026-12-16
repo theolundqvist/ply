@@ -519,6 +519,8 @@ struct Preview {
     confirming: bool,
     refocus_needed: bool,
     panel: Option<palette::Palette>,
+    #[cfg(feature = "plugins")]
+    plugin_catalog: palette::PluginCatalog,
     viewer: Option<viewer::Viewer>,
     table_drag: Option<chat::TableDrag>,
     settings: Preferences,
@@ -575,6 +577,8 @@ impl Preview {
             confirming: false,
             refocus_needed: false,
             panel: None,
+            #[cfg(feature = "plugins")]
+            plugin_catalog: Default::default(),
             viewer: None,
             table_drag: None,
             error: None,

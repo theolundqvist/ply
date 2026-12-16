@@ -489,6 +489,11 @@ impl Preview {
                 }
                 self.models.extend(info["models"].take());
                 self.filter_models(cx);
+                #[cfg(feature = "plugins")]
+                {
+                    self.plugin_catalog = Default::default();
+                    self.load_plugins(cx);
+                }
                 if self.workspace.loaded {
                     self.poll();
                     self.recover_import();

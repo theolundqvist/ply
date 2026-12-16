@@ -49,7 +49,7 @@ fn resolve(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(crate) fn catalog() -> Result<Value> {
+pub(crate) fn catalog(known: &Value) -> Result<Value> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let managed = PathBuf::from(std::env::var_os("HOME").ok_or("Missing HOME")?)
         .join(".cache/ply/daemon/source");
@@ -108,11 +108,19 @@ pub(crate) fn catalog() -> Result<Value> {
             "Install plugin {name}, customize the code as much as needed and open it in a pane beside this one with `ply plugin {name} --right`.\n\nWork from a private copy of `{}`. See `../README.md` for installation.",
             path.display()
         );
-        plugins.push(json!({
+        let image = fs::read(image)?;
+        let mut item = json!({
             "name":name, "title":title, "prompt":prompt, "authors":authors,
             "version":package["version"].as_str(), "description":package["description"].as_str(),
-            "preview":STANDARD.encode(fs::read(image)?), "installed":resolve(&name).is_ok()
-        }));
+            "installed":resolve(&name).is_ok()
+        });
+        if !known[&name]
+            .as_str()
+            .is_some_and(|digest| digest == format!("{:x}", Sha256::digest(&image)))
+        {
+            item["preview"] = STANDARD.encode(image).into();
+        }
+        plugins.push(item);
     }
     plugins.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(Value::Array(plugins))
