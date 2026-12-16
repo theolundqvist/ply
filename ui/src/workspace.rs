@@ -86,9 +86,9 @@ pub struct Sync {
     pub placement: i64,
     pub reads: indicator::Reads,
     saving: bool,
-    quitting: bool,
+    pub(super) quitting: bool,
     warned_quit: Option<std::time::Instant>,
-    restarting: bool,
+    pub(super) restarting: bool,
     last: String,
     cached: std::collections::BTreeSet<String>,
 }
@@ -127,6 +127,8 @@ struct View {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions: Option<instructions::Target>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     // Decode separately: a bad or newer extension must not break the workspace.
     plugin: Option<Box<serde_json::value::RawValue>>,
     job: Option<String>,
@@ -159,6 +161,7 @@ impl View {
             project: tab.project,
             pane_cwd: p.agent_cwd.clone(),
             file: p.file_path().map(str::to_owned),
+            instructions: p.instructions().map(|e| e.target.clone()),
             dashboard: p.dashboard_path().map(str::to_owned),
             plugin: p.view.as_ref().and_then(views::View::saved),
             job: p.term.as_ref().map(|t| t.job.clone()),
@@ -202,6 +205,8 @@ impl View {
             p.open_view(views::View::Dashboard(dashboard::Dashboard::new(path)));
         } else if let Some(path) = self.file {
             p.open_view(views::View::file(path));
+        } else if let Some(target) = self.instructions {
+            p.open_view(target.open());
         } else if let Some(job) = self.job {
             let mut term = terminal::Terminal::new(Some(job));
             term.owned = self.owned;
@@ -247,6 +252,9 @@ impl Preview {
         self.close(id, false, true, cx)
     }
     fn close(&mut self, id: usize, detach: bool, replace: bool, cx: &mut Context<Self>) {
+        if self.defer_instruction_close(id, cx) {
+            return;
+        }
         let p = self.panes.get_mut(&id).unwrap();
         if let Some(t) = &mut p.term {
             if detach && !t.job.is_empty() && !t.closing {
@@ -627,7 +635,10 @@ impl Preview {
         .unwrap();
         if state == self.workspace.last {
             self.acknowledge_moves();
-            if !self.preferences.pending && std::mem::take(&mut self.workspace.quitting) {
+            if !self.preferences.pending
+                && std::mem::take(&mut self.workspace.quitting)
+                && !self.defer_instruction_quit(cx)
+            {
                 if !std::mem::take(&mut self.workspace.restarting) {
                     cx.quit();
                 } else if let Err(err) = relaunch(cx) {
@@ -725,8 +736,7 @@ impl Preview {
         }
     }
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        if self.instructions.is_some() {
-            self.close_instructions(true, cx);
+        if self.defer_instruction_quit(cx) {
             return;
         }
         if !self.workspace.loaded || !self.online || self.initial || self.preferences.unsaved() {

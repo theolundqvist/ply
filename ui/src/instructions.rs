@@ -1,373 +1,502 @@
 use super::*;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Source {
+    agent: String,
+    model: String,
+    cwd: String,
+}
+
+impl Source {
+    fn request(&self) -> Value {
+        json!({"op":"desktop-instructions","agent":self.agent,"model":self.model,"cwd":self.cwd})
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Part {
+    Discover,
+    Prompt,
+    File(String),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Target {
+    source: Source,
+    part: Part,
+}
+
+impl Target {
+    pub fn open(self) -> views::View {
+        self.view(Content::Unloaded)
+    }
+
+    fn view(self, content: Content) -> views::View {
+        views::View::Instructions(Box::new(Editor {
+            target: self,
+            content,
+            error: None,
+        }))
+    }
+}
 
 struct Document {
-    path: String,
-    saved: Option<String>,
     input: Entity<TextInput>,
     _watch: Subscription,
+    saved: Option<SharedString>,
+    saving: Option<SharedString>,
+    debounce: Option<Task<()>>,
+    closing: bool,
 }
+
 impl Document {
+    fn new(id: usize, file: &Value, cx: &mut Context<Preview>) -> Self {
+        let saved = file["text"]
+            .as_str()
+            .map(|s| SharedString::from(s.to_owned()));
+        let initial = saved.clone().unwrap_or_default();
+        let input = cx.new(|cx| TextInput::editor(initial.clone(), cx));
+        let mut last = Some(initial);
+        let watch = cx.observe(&input, move |v, input, cx| {
+            let field = input.read(cx);
+            if field.composing() {
+                last = None;
+                return;
+            }
+            if last.as_deref() == Some(field.value()) {
+                return;
+            }
+            last = Some(field.snapshot());
+            let Some(editor) = v.panes.get_mut(&id).and_then(Pane::instructions_mut) else {
+                return;
+            };
+            let Content::File(doc) = &mut editor.content else {
+                return;
+            };
+            let timer = cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(350));
+            doc.debounce = Some(cx.spawn(async move |view, cx| {
+                timer.await;
+                let _ = view.update(cx, |v, cx| v.flush_instruction(id, cx));
+            }));
+            cx.notify();
+        });
+        Self {
+            input,
+            _watch: watch,
+            saved,
+            saving: None,
+            debounce: None,
+            closing: false,
+        }
+    }
+
     fn dirty(&self, cx: &App) -> bool {
         self.input.read(cx).value() != self.saved.as_deref().unwrap_or_default()
     }
+
+    fn pending(&self, cx: &App) -> bool {
+        self.saving.is_some() || self.input.read(cx).composing() || self.dirty(cx)
+    }
 }
 
-#[derive(Default)]
+enum Content {
+    Unloaded,
+    Loading(usize),
+    Prompt(Block, ScrollHandle),
+    File(Document),
+}
+
 pub(super) struct Editor {
-    pub id: usize,
-    request: Value,
-    header: SharedString,
-    tail: SharedString,
-    files: Vec<Document>,
-    expanded: Option<usize>,
-    scroll: ScrollHandle,
-    debounce: Option<Task<()>>,
-    saving: Option<(usize, String)>,
-    error: Option<String>,
-    close: bool,
-    quit: bool,
+    pub target: Target,
+    content: Content,
+    error: Option<SharedString>,
 }
+
 impl Editor {
-    fn focused(&self, w: &Window, cx: &App) -> Option<&Document> {
-        self.files
-            .iter()
-            .find(|doc| doc.input.focus_handle(cx).is_focused(w))
-    }
-    pub fn focus(&self, w: &mut Window, cx: &mut App) {
-        if self.focused(w, cx).is_none()
-            && let Some(doc) = self.files.get(self.expanded.unwrap_or(0))
-        {
-            w.focus(&doc.input.focus_handle(cx), cx);
-        }
-    }
-    pub fn offline(&mut self) {
-        self.saving = None;
-        self.error = Some("Disconnected · retry after reconnecting".into());
-        self.close = false;
-        self.quit = false;
-    }
-    fn overview(&self, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
-        let mut content = div()
-            .id("instructions-scroll")
-            .track_scroll(&self.scroll)
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(unit(28.))
-            .py(unit(20.));
-        if !self.header.is_empty() {
-            content = content
-                .child(
-                    div()
-                        .text_color(rgb(ACCENT))
-                        .mb(unit(8.))
-                        .child("System prompt"),
-                )
-                .child(div().text_color(rgb(0xbdbdbd)).child(self.header.clone()));
-        }
-        for (index, doc) in self.files.iter().enumerate() {
-            let label = if doc.saved.is_none() {
-                format!("{}  ·  Type to create", doc.path)
-            } else {
-                doc.path.clone()
-            };
-            content = content
-                .child(
-                    div()
-                        .mt(unit(20.))
-                        .mb(unit(8.))
-                        .flex()
-                        .items_center()
-                        .gap(unit(12.))
-                        .child(div().flex_1().text_color(rgb(ACCENT)).child(label))
-                        .child(
-                            div()
-                                .id(("expand-instructions", index))
-                                .cursor_pointer()
-                                .text_color(rgb(DIM))
-                                .hover(|d| d.text_color(rgb(FG)))
-                                .child("Full screen")
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.expand_instructions(Some(index), w, cx)
-                                })),
-                        ),
-                )
-                .child(div().font_family(chat::MONO).child(doc.input.clone()));
-        }
-        if !self.tail.is_empty() {
-            content = content.child(
-                div()
-                    .mt(unit(20.))
-                    .text_color(rgb(DIM))
-                    .child(self.tail.clone()),
-            );
-        }
-        content
+    pub fn needs_load(&self) -> bool {
+        matches!(self.content, Content::Unloaded) && self.error.is_none()
     }
 
-    pub fn draw(&self, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
-        let dirty = self.files.iter().any(|doc| doc.dirty(cx));
-        let status = if self.files.is_empty() {
-            "Loading…"
-        } else if self.saving.is_some() || dirty {
-            "Saving…"
-        } else {
-            "Saved"
-        };
-        let expanded = self.expanded.map(|index| &self.files[index]);
-        let content = if let Some(doc) = expanded {
-            div()
-                .flex_1()
-                .min_h_0()
-                .font_family(chat::MONO)
-                .child(doc.input.clone())
-                .into_any_element()
-        } else {
-            self.overview(cx).into_any_element()
+    pub fn waiting_for_content(&self) -> bool {
+        self.needs_load() || matches!(self.content, Content::Loading(_))
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.target.part {
+            Part::File(_) => "AGENTS.md",
+            _ => "System prompt",
+        }
+    }
+
+    pub fn details(&self, cx: &App) -> Div {
+        let status = match &self.content {
+            _ if self.error.is_some() => "Error",
+            Content::Prompt(..) => "Generated · Read only",
+            Content::File(d) if d.pending(cx) => "Saving…",
+            Content::File(d) if d.saved.is_none() => "Type to create",
+            Content::File(_) => "Saved",
+            _ => "Loading…",
         };
         div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(FG))
-            .child(
+            .min_w_0()
+            .truncate()
+            .text_color(rgb(DIM))
+            .child(status)
+    }
+
+    pub fn draw(&self, id: usize, cx: &mut Context<Preview>) -> Div {
+        let mut body = div().flex_1().min_h_0().flex().flex_col();
+        if let Part::File(path) = &self.target.part {
+            body = body.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(unit(16.))
-                    .px(unit(28.))
-                    .py(unit(12.))
-                    .border_b_1()
-                    .border_color(rgb(RULE))
-                    .child(div().min_w_0().truncate().child(
-                        expanded.map_or_else(|| "AGENTS.md".to_owned(), |doc| doc.path.clone()),
-                    ))
+                    .flex_none()
+                    .px(unit(14.))
+                    .py(unit(6.))
+                    .text_size(unit(13.))
+                    .text_color(rgb(DIM))
+                    .child(path.clone()),
+            );
+        }
+        if let Some(error) = &self.error {
+            body = body.child(
+                div()
+                    .px(unit(14.))
+                    .py(unit(8.))
+                    .text_color(rgb(0xff9988))
+                    .child(error.clone())
                     .child(
                         div()
-                            .flex_1()
-                            .text_color(rgb(if self.error.is_some() { 0xff9988 } else { DIM }))
-                            .child(self.error.clone().unwrap_or_else(|| status.into())),
-                    )
-                    .when(self.error.is_some() && dirty, |d| {
-                        d.child(
-                            div()
-                                .id("retry-instructions")
-                                .cursor_pointer()
-                                .child("Retry")
-                                .on_click(cx.listener(|v, _, _, cx| v.retry_instructions(cx))),
-                        )
-                        .child(
-                            div()
-                                .id("discard-instructions")
-                                .cursor_pointer()
-                                .child("Discard edits")
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.instructions = None;
-                                    v.refocus(w, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("close-instructions")
-                            .cursor_pointer()
-                            .text_color(rgb(DIM))
-                            .child(if expanded.is_some() {
-                                "Exit full screen  ·  Esc"
-                            } else {
-                                "Esc  ×"
-                            })
-                            .on_click(cx.listener(|v, _, w, cx| v.escape_instructions(w, cx))),
+                            .flex()
+                            .gap(unit(16.))
+                            .text_color(rgb(FG))
+                            .child(
+                                div()
+                                    .id(("retry-instructions", id))
+                                    .cursor_pointer()
+                                    .child("Retry")
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.retry_instruction(id, cx);
+                                    })),
+                            )
+                            .when(
+                                matches!(&self.content, Content::File(d) if d.dirty(cx)),
+                                |d| {
+                                    d.child(
+                                        div()
+                                            .id(("discard-instructions", id))
+                                            .cursor_pointer()
+                                            .child("Discard edits")
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                v.discard_instruction(id, cx);
+                                            })),
+                                    )
+                                },
+                            ),
                     ),
-            )
-            .child(content)
+            );
+        }
+        match &self.content {
+            Content::Prompt(prompt, scroll) => body.child(
+                div()
+                    .id(("system-prompt", id))
+                    .track_scroll(scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(unit(14.))
+                    .py(unit(6.))
+                    .child(prompt.draw(0, id, None, cx)),
+            ),
+            Content::File(doc) => body.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .font_family(chat::MONO)
+                    .child(doc.input.clone()),
+            ),
+            _ => body,
+        }
+    }
+}
+
+impl Pane {
+    pub(super) fn instructions(&self) -> Option<&Editor> {
+        match self.view.as_ref()? {
+            views::View::Instructions(editor) => Some(editor),
+            _ => None,
+        }
+    }
+
+    fn instructions_mut(&mut self) -> Option<&mut Editor> {
+        match self.view.as_mut()? {
+            views::View::Instructions(editor) => Some(editor),
+            _ => None,
+        }
+    }
+
+    pub(super) fn instruction_input(&self) -> Option<&Entity<TextInput>> {
+        match &self.instructions()?.content {
+            Content::File(doc) => Some(&doc.input),
+            _ => None,
+        }
     }
 }
 
 impl Preview {
-    fn expand_instructions(
-        &mut self,
-        index: Option<usize>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(editor) = &mut self.instructions else {
-            return;
-        };
-        let Some(target) = index.or(editor.expanded) else {
-            return;
-        };
-        let input = &editor.files[target].input;
-        editor.expanded = index;
-        input.update(cx, |field, cx| field.expand_editor(index.is_some(), cx));
-        w.focus(&input.focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    fn escape_instructions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .instructions
-            .as_ref()
-            .is_some_and(|e| e.expanded.is_some())
-        {
-            self.expand_instructions(None, w, cx);
-        } else {
-            self.close_instructions(false, cx);
-        }
-    }
-
-    pub fn open_instructions(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_instructions(&mut self, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.current];
         let pane = &self.panes[&tab.focus];
-        let request = json!({"op":"desktop-instructions","agent":pane.agent,"model":pane.model,"cwd":pane.working_directory(tab)});
-        // A delayed load from a dismissed editor must never populate its replacement.
-        let id = self.next;
-        self.next += 1;
-        let _ = self.tx.send((id, request.clone()));
-        self.instructions = Some(Editor {
-            id,
-            request,
-            ..Default::default()
-        });
-        cx.notify();
+        let source = Source {
+            agent: pane.agent.clone(),
+            model: pane.model.clone(),
+            cwd: pane.working_directory(tab).to_owned(),
+        };
+        let id = self.new_pane(cx);
+        self.panes.get_mut(&id).unwrap().open_view(
+            Target {
+                source,
+                part: Part::Discover,
+            }
+            .open(),
+        );
+        self.tabs
+            .push(self.tabs[self.current].sibling("System prompt and AGENTS.md", id));
+        self.select(self.tabs.len() - 1);
+        self.load_instructions(id, cx);
     }
-    pub fn instruction_reply(&mut self, reply: Value, cx: &mut Context<Self>) {
-        let Some(editor) = &mut self.instructions else {
+
+    pub(super) fn load_instructions(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(editor) = self.panes[&id].instructions().filter(|e| e.needs_load()) else {
             return;
         };
-        if let Some(message) = reply["error"].as_str() {
-            editor.saving = None;
-            editor.close = false;
-            editor.quit = false;
-            editor.error = Some(message.to_owned());
-        } else if let Some((index, text)) = editor.saving.take() {
-            editor.files[index].saved = Some(text);
-            self.flush_instructions(cx);
-        } else {
-            let data = &reply["ok"];
-            editor.header = live::s(&data["header"]).trim_end().to_owned().into();
-            editor.tail = live::s(&data["tail"]).trim().to_owned().into();
-            for file in live::rows(&data["files"]) {
-                let saved = file["text"].as_str().map(str::to_owned);
-                let mut last = saved.clone().unwrap_or_default();
-                let input = cx.new(|cx| TextInput::editor(last.clone().into(), cx));
-                let watch = cx.observe(&input, move |v, input, cx| {
-                    let field = input.read(cx);
-                    if field.composing() || field.value() == last {
-                        return;
-                    }
-                    last = field.value().to_owned();
-                    let Some(editor) = &mut v.instructions else {
-                        return;
-                    };
-                    let timer = cx
-                        .background_executor()
-                        .timer(std::time::Duration::from_millis(350));
-                    editor.debounce = Some(cx.spawn(async move |view, cx| {
-                        timer.await;
-                        let _ = view.update(cx, |v, cx| v.flush_instructions(cx));
-                    }));
-                    cx.notify();
-                });
-                editor.files.push(Document {
-                    path: live::s(&file["path"]).into(),
-                    saved,
-                    input,
-                    _watch: watch,
-                });
+        let source = editor.target.source.clone();
+        let ticket = self.next;
+        self.next += 1;
+        for editor in self.panes.values_mut().filter_map(Pane::instructions_mut) {
+            if editor.needs_load() && editor.target.source == source {
+                editor.content = Content::Loading(ticket);
             }
-            self.refocus_needed = true;
+        }
+        cx.spawn(async move |view, cx| {
+            let result = remote::metadata(source.request()).await;
+            let _ = view.update(cx, |v, cx| {
+                v.instructions_loaded(ticket, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn instructions_loaded(
+        &mut self,
+        ticket: usize,
+        result: Result<Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut discover = Vec::new();
+        for (&id, pane) in &mut self.panes {
+            let Some(editor) = pane.instructions_mut() else {
+                continue;
+            };
+            if !matches!(editor.content, Content::Loading(t) if t == ticket) {
+                continue;
+            }
+            let data = match &result {
+                Ok(data) => data,
+                Err(error) => {
+                    editor.content = Content::Unloaded;
+                    editor.error = Some(error.clone().into());
+                    continue;
+                }
+            };
+            match &editor.target.part {
+                Part::File(path) => {
+                    let Some(file) = live::rows(&data["files"])
+                        .iter()
+                        .find(|f| f["path"] == *path)
+                    else {
+                        editor.content = Content::Unloaded;
+                        editor.error = Some("Instructions changed. Reopen AGENTS.md.".into());
+                        continue;
+                    };
+                    editor.content = Content::File(Document::new(id, file, cx));
+                    if self.tabs[self.current].focus == id {
+                        self.refocus_needed = true;
+                    }
+                }
+                Part::Discover | Part::Prompt => {
+                    if matches!(editor.target.part, Part::Discover) {
+                        discover.push((id, editor.target.source.clone()));
+                        editor.target.part = Part::Prompt;
+                    }
+                    let text = format!("{}{}", live::s(&data["header"]), live::s(&data["tail"]));
+                    editor.content =
+                        Content::Prompt(Block::new("text-file", &text), ScrollHandle::new());
+                }
+            }
+        }
+        if let Ok(data) = result {
+            for (id, source) in discover {
+                self.place_instruction_files(id, source, live::rows(&data["files"]), cx);
+            }
         }
     }
-    fn retry_instructions(&mut self, cx: &mut Context<Self>) {
-        if self.online
-            && let Some(editor) = &mut self.instructions
-        {
-            editor.error = None;
-            self.flush_instructions(cx);
+
+    fn place_instruction_files(
+        &mut self,
+        prompt: usize,
+        source: Source,
+        files: &[Value],
+        cx: &mut Context<Self>,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        let mut ids = Vec::with_capacity(files.len());
+        for file in files {
+            let id = self.new_pane(cx);
+            ids.push(id);
+            let target = Target {
+                source: source.clone(),
+                part: Part::File(live::s(&file["path"]).into()),
+            };
+            let pane = self.panes.get_mut(&id).unwrap();
+            pane.open_view(target.view(Content::File(Document::new(id, file, cx))));
+        }
+        let cols = ids.len().div_ceil(3);
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if tab.tree.replace_pane(prompt, &|| {
+                Layout::pair(
+                    Layout::Pane(prompt),
+                    Layout::grid(&ids, cols),
+                    true,
+                    1. / (cols + 1) as f32,
+                )
+            }) {
+                if index == self.current {
+                    self.moving = None;
+                    self.drag = None;
+                }
+                break;
+            }
+        }
+    }
+
+    pub(super) fn retry_instruction(&mut self, id: usize, cx: &mut Context<Self>) {
+        if !self.online {
+            return;
+        }
+        let editor = self.panes.get_mut(&id).unwrap().instructions_mut().unwrap();
+        editor.error = None;
+        if editor.needs_load() {
+            self.load_instructions(id, cx);
+        } else {
+            self.flush_instruction(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn discard_instruction(&mut self, id: usize, cx: &mut Context<Self>) {
+        let editor = self.panes.get_mut(&id).unwrap().instructions_mut().unwrap();
+        if editor.error.is_some() {
+            editor.content = Content::Unloaded;
+            self.close_pane(id, false, cx);
+            self.refocus_needed = true;
             cx.notify();
         }
     }
-    pub fn close_instructions(&mut self, quit: bool, cx: &mut Context<Self>) {
-        if let Some(editor) = &mut self.instructions {
-            editor.close = true;
-            editor.quit = quit;
-            self.flush_instructions(cx);
+
+    pub(super) fn defer_instruction_close(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
+        if let Some(editor) = self.panes.get_mut(&id).and_then(Pane::instructions_mut)
+            && let Content::File(doc) = &mut editor.content
+            && doc.pending(cx)
+        {
+            doc.closing = true;
+            self.flush_instruction(id, cx);
+            return true;
         }
+        false
     }
-    fn flush_instructions(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = &mut self.instructions else {
+
+    pub(super) fn defer_instruction_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((&id, _)) = self.panes.iter().find(|(_, p)| {
+            matches!(p.instructions().map(|e| &e.content), Some(Content::File(d)) if d.pending(cx))
+        }) else {
+            return false;
+        };
+        self.workspace.quitting = true;
+        self.flush_instruction(id, cx);
+        true
+    }
+
+    fn flush_instruction(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(editor) = self.panes.get_mut(&id).and_then(Pane::instructions_mut) else {
             return;
         };
-        if editor.saving.is_some() {
+        let (Content::File(doc), Part::File(path)) = (&mut editor.content, &editor.target.part)
+        else {
+            return;
+        };
+        doc.debounce = None;
+        if doc.saving.is_some() {
             return;
         }
-        if let Some((index, doc)) = editor.files.iter().enumerate().find(|(_, d)| d.dirty(cx)) {
-            if editor.error.is_some() || doc.input.read(cx).composing() {
-                editor.close = false;
+        if !doc.pending(cx) {
+            editor.error = None;
+            if doc.closing {
+                self.refocus_needed |= self.tabs[self.current].focus == id;
+                self.close_pane(id, false, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if !self.online && editor.error.is_none() {
+            editor.error = Some("Disconnected · retry after reconnecting".into());
+        }
+        let field = doc.input.read(cx);
+        if editor.error.is_none() && !field.composing() {
+            let text = field.snapshot();
+            let mut request = editor.target.source.request();
+            request["edit"] =
+                json!({"path":path,"before":doc.saved.as_deref(),"text":text.as_str()});
+            if self.tx.send((id, request)).is_ok() {
+                doc.saving = Some(text);
+                cx.notify();
                 return;
             }
-            let text = doc.input.read(cx).value().to_owned();
-            let mut request = editor.request.clone();
-            request["edit"] = json!({"path":doc.path,"before":doc.saved,"text":text});
-            editor.saving = Some((index, text));
-            let _ = self.tx.send((editor.id, request));
-        } else if editor.close {
-            let quit = editor.quit;
-            self.instructions = None;
+            editor.error = Some("Bridge stopped".into());
+        }
+        doc.closing = false;
+        if std::mem::take(&mut self.workspace.quitting) {
+            self.workspace.restarting = false;
+            self.apply_name(cx);
+            self.panel = None;
+            self.viewer = None;
+            self.focus_existing(id);
             self.refocus_needed = true;
-            if quit {
-                self.quit(cx);
-            }
         }
         cx.notify();
     }
-    pub fn instruction_key(
-        &mut self,
-        stroke: &Keystroke,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let m = stroke.modifiers;
-        let cmd = shortcuts::primary(m);
-        let key = stroke.key.as_str();
-        if key == "escape" {
-            self.escape_instructions(w, cx);
-            return true;
-        }
-        if cmd && matches!(key, "w" | "q") {
-            self.close_instructions(key == "q", cx);
-            return true;
-        }
-        if cmd && key == "s" {
-            self.retry_instructions(cx);
-            return true;
-        }
-        let Some(doc) = self.instructions.as_ref().and_then(|e| e.focused(w, cx)) else {
-            return true;
+
+    pub(super) fn instruction_reply(&mut self, id: usize, reply: Value, cx: &mut Context<Self>) {
+        let editor = self.panes.get_mut(&id).unwrap().instructions_mut().unwrap();
+        let Content::File(doc) = &mut editor.content else {
+            return;
         };
-        doc.input.update(cx, |field, cx| {
-            if field.composing() {
-                return false;
-            }
-            if cmd && key == "z" {
-                field.undo_edit(m.shift, w, cx);
-                return true;
-            }
-            if key == "enter" {
-                field.insert("\n", w, cx);
-                return true;
-            }
-            if (m.alt || m.platform)
-                && matches!(
-                    key,
-                    "left" | "right" | "up" | "down" | "backspace" | "delete"
-                )
-            {
-                return field.modified_key(stroke, w, cx);
-            }
-            false
-        })
+        let Some(sent) = doc.saving.take() else {
+            return;
+        };
+        if let Some(error) = reply["error"].as_str() {
+            editor.error = Some(error.to_owned().into());
+        } else {
+            doc.saved = Some(sent);
+        }
+        self.flush_instruction(id, cx);
+        if std::mem::take(&mut self.workspace.quitting) {
+            self.quit(cx);
+        }
     }
 }

@@ -2815,6 +2815,74 @@ for line in sys.stdin:
 }
 
 #[test]
+fn instruction_changes_preserve_the_cached_prefix_and_survive_restart() {
+    let mut host = Host::new("prompt-diff");
+    let curl = host.dir.join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+set -eu
+cat > "$PLY_HOME/request.json"
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = host.dir.join("AGENTS.md");
+    let stable = "Keep the whole document out of the follow-up message.\n".repeat(50);
+    fs::write(&file, format!("{stable}Use north.\n")).unwrap();
+    let agent = host.root();
+    let turn = |host: &Host, prompt: &str| {
+        host.call(&["send", &agent, prompt], None);
+        assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+        let body = fs::read(host.dir.join("request.json")).unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["context"].take()
+    };
+    let first = turn(&host, "first");
+    assert!(
+        first["systemPrompt"][0]
+            .as_str()
+            .unwrap()
+            .contains("Use north.")
+    );
+    fs::write(&file, format!("{stable}Use south instead.\n")).unwrap();
+    let second = turn(&host, "second");
+    assert_eq!(second["systemPrompt"], first["systemPrompt"]);
+    assert_eq!(second["messages"][0], first["messages"][0]);
+    let messages = second["messages"].to_string();
+    assert!(
+        messages.contains("AGENTS.md")
+            && messages.contains("Use north.")
+            && messages.contains("Use south instead.")
+    );
+    assert!(messages.matches("Keep the whole document").count() < 5);
+    host.crash();
+    host.start();
+    let third = turn(&host, "third");
+    assert_eq!(third["systemPrompt"], first["systemPrompt"]);
+    let prefix = second["messages"].as_array().unwrap();
+    assert!(third["messages"].as_array().unwrap().starts_with(prefix));
+    assert_eq!(
+        third["messages"]
+            .to_string()
+            .matches("Use south instead.")
+            .count(),
+        1
+    );
+    fs::remove_file(file).unwrap();
+    let fourth = turn(&host, "fourth");
+    let tail =
+        &fourth["messages"].as_array().unwrap()[third["messages"].as_array().unwrap().len()..];
+    assert!(serde_json::to_string(tail).unwrap().contains("AGENTS.md"));
+    let chat = host.request(&json!({"op":"transcript","agent":agent}));
+    assert!(
+        !chat["ok"]["events"]
+            .to_string()
+            .contains("Use south instead.")
+    );
+}
+
+#[test]
 fn desktop_instructions_follow_session_scope_and_reject_stale_writes() {
     let h = Host::new("instructions");
     let agent = h.root();

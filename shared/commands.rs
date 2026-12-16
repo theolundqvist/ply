@@ -217,7 +217,7 @@ commands![
     (Close, "Close pane or tab", "close", "⌘W"),
     (Clear, "Close session and start fresh here", "clear", ""),
     (UndoClose, "Reopen closed pane", "reopen", "⌘Z"),
-    (Instructions, "View AGENTS.md", "agents.md", ""),
+    (Instructions, "System prompt and AGENTS.md", "agents.md", ""),
     (CheckUpdates, "Update Ply", "update", "Check for updates"),
     (
         UpdateDaemon,

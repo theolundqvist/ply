@@ -505,9 +505,6 @@ impl Preview {
                 }
                 self.online = false;
                 self.preferences.offline();
-                if let Some(editor) = &mut self.instructions {
-                    editor.offline();
-                }
                 for dashboard in self.panes.values_mut().filter_map(Pane::dashboard_mut) {
                     dashboard.offline();
                 }
@@ -525,9 +522,9 @@ impl Preview {
                 }
             }
             Update::Reply(id, reply, _)
-                if self.instructions.as_ref().is_some_and(|e| e.id == id) =>
+                if self.panes.get(&id).and_then(Pane::instruction_input).is_some() =>
             {
-                self.instruction_reply(reply, cx)
+                self.instruction_reply(id, reply, cx)
             }
             Update::Reply(id, mut reply, timing) => {
                 if let Some(launch) = &mut self.startup {
@@ -915,6 +912,10 @@ impl Preview {
 
     pub fn paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let id = self.tabs[self.current].focus;
+        if let Some(input) = self.panes[&id].instruction_input() {
+            input.update(cx, |field, cx| field.paste_text(w, cx));
+            return;
+        }
         if self.panes[&id].term.is_some() {
             if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                 self.term_input(id, text, true);
@@ -936,7 +937,7 @@ impl Preview {
     pub(super) fn details(&self, id: usize, width: f32, cx: &mut Context<Self>) -> Div {
         let p = &self.panes[&id];
         if let Some(view) = &p.view {
-            return view.details();
+            return view.details(cx);
         }
         let running = p.state == "running";
         let scale = self.bar_scale(cx);

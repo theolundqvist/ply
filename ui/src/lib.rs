@@ -519,7 +519,6 @@ struct Preview {
     confirming: bool,
     refocus_needed: bool,
     panel: Option<palette::Palette>,
-    instructions: Option<instructions::Editor>,
     viewer: Option<viewer::Viewer>,
     table_drag: Option<chat::TableDrag>,
     settings: Preferences,
@@ -577,7 +576,6 @@ impl Preview {
             refocus_needed: false,
             panel: None,
             viewer: None,
-            instructions: None,
             table_drag: None,
             error: None,
             models: Default::default(),
@@ -632,17 +630,14 @@ impl Preview {
         self.refocus(window, cx);
     }
     fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(editor) = &self.instructions {
-            editor.focus(window, cx);
-            cx.notify();
-            return;
-        }
+        let pane = &self.panes[&self.tabs[self.current].focus];
         let input = self
             .panel
             .as_ref()
             .map(|m| &m.input)
             .or(self.rename.as_ref())
-            .unwrap_or(&self.panes[&self.tabs[self.current].focus].input);
+            .or_else(|| pane.instruction_input())
+            .unwrap_or(&pane.input);
         window.focus(&input.focus_handle(cx), cx);
         cx.notify();
     }
@@ -702,9 +697,6 @@ impl Preview {
         let key = stroke.key.as_str();
         let m = stroke.modifiers;
         let cmd = shortcuts::primary(m);
-        if self.instructions.is_some() {
-            return self.instruction_key(stroke, w, cx);
-        }
         if self.capture_shortcut(stroke, cx) {
             return true;
         }
@@ -806,19 +798,20 @@ impl Preview {
         {
             return true;
         }
+        let editor = self.panes[&id].instruction_input();
         if (m.alt || m.platform)
             && matches!(
                 key,
                 "left" | "right" | "up" | "down" | "backspace" | "delete"
             )
-            && (self.panes[&id].is_chat() || self.panel.is_some() || self.rename.is_some())
-        {
-            let input = self
+            && let Some(input) = self
                 .panel
                 .as_ref()
                 .map(|m| &m.input)
                 .or(self.rename.as_ref())
-                .unwrap_or(&self.panes[&id].input);
+                .or(editor)
+                .or_else(|| self.panes[&id].is_chat().then_some(&self.panes[&id].input))
+        {
             return input.update(cx, |field, cx| field.modified_key(stroke, w, cx));
         }
         if self.panel.is_some() {
@@ -831,6 +824,23 @@ impl Preview {
                 _ => return false,
             }
             return true;
+        }
+        if cmd && key == "s" && self.panes[&id].instructions().is_some() {
+            self.retry_instruction(id, cx);
+            return true;
+        }
+        if let Some(input) = editor {
+            if input.read(cx).composing() {
+                return false;
+            }
+            if cmd && key == "z" {
+                input.update(cx, |field, cx| field.undo_edit(m.shift, w, cx));
+                return true;
+            }
+            if key == "enter" {
+                input.update(cx, |field, cx| field.insert("\n", w, cx));
+                return true;
+            }
         }
         let action = if let Some(number) = shortcuts::tab_number(stroke) {
             let visible = self.visible_tabs();
@@ -856,7 +866,7 @@ impl Preview {
         }) {
             action
         } else if is_view {
-            return true;
+            return editor.is_none();
         } else if terminal {
             self.terminal_key(id, stroke);
             return true;
@@ -1226,9 +1236,6 @@ impl Render for Preview {
                     this.finish_drag(cx);
                 }),
             );
-        if let Some(editor) = &self.instructions {
-            return root.child(editor.draw(cx));
-        }
         // Chart cursor frames shouldn't lay out and paint the transcripts behind the modal.
         if let Some(menu) = &self.panel
             && menu.page == Page::Analytics

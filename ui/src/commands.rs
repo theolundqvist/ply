@@ -230,14 +230,14 @@ impl Preview {
         let p = &self.panes[&t.focus];
         let split = matches!(t.tree, Layout::Split { .. });
         match a {
-            Instructions => self.online && p.is_chat(),
+            Instructions => self.workspace.loaded && self.online && p.is_chat(),
             Show(Files) => !p.input.read(cx).files.is_empty(),
             Show(Tools) => {
                 p.history.older || p.history.newer || p.blocks.iter().any(Block::is_tool)
             }
             Show(Collapse) => p.is_chat(),
             Show(ChatCollapse) => p.is_chat() && !p.agent.is_empty(),
-            Paste if p.is_view() => false,
+            Paste if p.is_view() => p.instruction_input().is_some(),
             Show(Model | Effort | SessionUsage) if !p.is_chat() => false,
             Show(Title | Analytics) | Fork | CurrentSubagents => !p.agent.is_empty(),
             Compact(_) => !p.agent.is_empty() && !p.pending() && p.state != "killed",
@@ -485,7 +485,6 @@ impl Preview {
     pub(crate) fn check_remote_ready(&self) -> Result<(), &'static str> {
         if self.panel.is_some()
             || self.rename.is_some()
-            || self.instructions.is_some()
             || self.viewer.is_some()
             || self.moving.is_some()
             || self.drag.is_some()

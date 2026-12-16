@@ -73,7 +73,6 @@ pub fn bind(cx: &mut App) {
 type Revision = (SharedString, Range<usize>, bool);
 #[derive(Default)]
 struct Edits {
-    expanded: bool,
     undo: std::collections::VecDeque<Revision>,
     redo: Vec<Revision>,
     typing: Option<(usize, std::time::Instant)>,
@@ -193,15 +192,8 @@ impl TextInput {
         }
     }
 
-    pub fn expand_editor(&mut self, expanded: bool, cx: &mut Context<Self>) {
-        if let Some(edits) = &mut self.edits {
-            edits.expanded = expanded;
-            cx.notify();
-        }
-    }
-
-    fn expanded(&self) -> bool {
-        self.edits.as_ref().is_some_and(|e| e.expanded)
+    pub fn snapshot(&self) -> SharedString {
+        self.content.clone()
     }
 
     pub fn undo_edit(&mut self, redo: bool, w: &Window, cx: &mut Context<Self>) {
@@ -1122,7 +1114,7 @@ impl Element for TextElement {
         let cache = Rc::new(RefCell::new(Vec::<WrappedLine>::new()));
         let input = self.input.read(cx);
         let height = window.line_height();
-        if input.expanded() {
+        if input.edits.is_some() {
             style.size.height = relative(1.).into();
             return (window.request_layout(style, [], cx), cache);
         }
@@ -1134,7 +1126,6 @@ impl Element for TextElement {
         let runs = input.runs(window);
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
         let caret = unit(2.).to_pixels(window.rem_size());
-        let editor = input.edits.is_some();
         let measured = cache.clone();
         let id = window.request_measured_layout(style, move |known, available, window, _| {
             let width = known.width.or(match available.width {
@@ -1157,15 +1148,7 @@ impl Element for TextElement {
             let width = width.unwrap_or_else(|| {
                 lines.iter().map(|l| l.width()).fold(px(0.), Pixels::max) + caret
             });
-            size(
-                width,
-                height
-                    * if editor {
-                        rows.clamp(3, 18)
-                    } else {
-                        rows.min(MAX_ROWS)
-                    },
-            )
+            size(width, height * rows.min(MAX_ROWS))
         });
         (id, cache)
     }
@@ -1321,7 +1304,7 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .overflow_hidden()
-            .when(self.expanded(), |d| d.h_full())
+            .when(self.edits.is_some(), |d| d.h_full())
             .child(TextElement { input: cx.entity() });
         let field = div()
             .min_w_0()
@@ -1334,7 +1317,7 @@ impl Render for TextInput {
                     .border_color(rgb(super::RULE))
             })
             .child(field);
-        if self.expanded() {
+        if self.edits.is_some() {
             return field.h_full();
         }
         self.with_previews(field, cx)

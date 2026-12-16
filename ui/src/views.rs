@@ -11,6 +11,7 @@ pub(super) use file::file_link;
 pub(super) enum View {
     Dashboard(dashboard::Dashboard),
     File(Box<file::Document>),
+    Instructions(Box<instructions::Editor>),
     #[cfg(feature = "plugins")]
     Plugin(plugin::Plugin),
     // Never let an unavailable extension turn into a chat, prevent restore,
@@ -63,7 +64,7 @@ impl View {
 
     pub fn saved(&self) -> Option<Box<RawValue>> {
         match self {
-            Self::Dashboard(_) | Self::File(_) => None,
+            Self::Dashboard(_) | Self::File(_) | Self::Instructions(_) => None,
             #[cfg(feature = "plugins")]
             Self::Plugin(plugin) => Some(serde_json::value::to_raw_value(&plugin.source).unwrap()),
             Self::Unavailable(raw) => Some(raw.clone()),
@@ -77,10 +78,11 @@ impl View {
         }
     }
 
-    pub fn details(&self) -> Div {
+    pub fn details(&self, cx: &App) -> Div {
         let label: String = match self {
             Self::Dashboard(d) => return d.details(),
             Self::File(f) => f.path.clone(),
+            Self::Instructions(e) => return e.details(cx),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.source.name.clone(),
             Self::Unavailable(_) => "Unavailable".into(),
@@ -92,6 +94,7 @@ impl View {
         match self {
             Self::Dashboard(d) => d.draw(id, cx),
             Self::File(f) => f.draw(id, cx),
+            Self::Instructions(e) => e.draw(id, cx),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.draw(id, _online, cx),
             Self::Unavailable(_) => div()
@@ -105,6 +108,7 @@ impl View {
         match self {
             Self::Dashboard(d) => d.waiting_for_content(),
             Self::File(f) => f.content.is_none(),
+            Self::Instructions(e) => e.waiting_for_content(),
             #[cfg(feature = "plugins")]
             Self::Plugin(p) => p.waiting_for_content(),
             Self::Unavailable(_) => false,
@@ -116,6 +120,7 @@ impl Pane {
     pub(super) fn open_view(&mut self, view: View) {
         self.title = match &view {
             View::File(f) => f.path.rsplit('/').next().unwrap_or("File"),
+            View::Instructions(e) => e.title(),
             View::Dashboard(_) => "Dashboard",
             _ => "Plugin",
         }
@@ -137,6 +142,7 @@ impl Pane {
 
 impl Preview {
     pub(super) fn refresh_views(&mut self, _cx: &mut Context<Self>) {
+        let mut instructions = Vec::new();
         #[cfg(feature = "plugins")]
         let mut hidden = Vec::new();
         for (&id, pane) in &mut self.panes {
@@ -144,6 +150,9 @@ impl Preview {
             let visible = self.rects.iter().any(|&(pane, _)| pane == id);
             match (view, visible) {
                 (View::File(f), true) if self.online => f.load(id, _cx),
+                (View::Instructions(e), true) if self.online && e.needs_load() => {
+                    instructions.push(id);
+                }
                 (View::Dashboard(d), true) if self.online => d.request(id, &self.tx),
                 #[cfg(feature = "plugins")]
                 (View::Plugin(p), false) => hidden.push(p),
@@ -154,6 +163,9 @@ impl Preview {
         }
         #[cfg(feature = "plugins")]
         plugin::park_hidden(hidden);
+        for id in instructions {
+            self.load_instructions(id, _cx);
+        }
     }
 
     pub(super) fn open_adjacent(

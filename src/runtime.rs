@@ -16,7 +16,7 @@ use std::{
     env, fs,
     io::{self, BufRead, BufReader},
     os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -223,6 +223,7 @@ fn infer_with_recovery(
         other => return other,
     };
     let cursor = history.cursor;
+    let prompt = history.prompt.take().unwrap();
     let ids = history.overflow_retry(db, agent)?;
     if ids.is_empty() || history::changed(db, agent, cursor)? {
         return Err(error);
@@ -235,7 +236,7 @@ fn infer_with_recovery(
         None,
     )?;
     let notice = "Earlier tool exchanges omitted to fit the context window. Use context list/read for original evidence before repeating work.";
-    req["system"] = format!("{}\n{notice}", req["system"].as_str().unwrap_or_default()).into();
+    req["system"] = format!("{}\n{notice}", prompt.current()?).into();
     let answer = infer(db, agent, req, acp, history, cancel, turn_cost)?;
 
     // Never persist a speculative reduction after another rejection, a stop,
@@ -357,19 +358,8 @@ fn run_loop(
         )?;
         req["notification"] = notification.into();
         if req["cwd"] != cwd {
-            req["system"] = prompt::system(
-                crate::agents::address(&db, agent)?,
-                parent
-                    .as_deref()
-                    .map(|id| crate::agents::address(&db, id))
-                    .transpose()?,
-                Path::new(&cwd),
-                auto,
-                &history.model,
-                &history.meter,
-            )?
-            .into();
             req["cwd"] = cwd.into();
+            history.prompt = None;
         }
         if effort == "auto" {
             if let Some((level, source)) = &automatic {
@@ -404,7 +394,15 @@ fn run_loop(
             return summarize(&mut db, agent, history, req, cancel);
         }
         history.refresh(&db, agent, false)?;
-        req["new_messages"] = fresh.into();
+        let updated = prompt::prepare(
+            &mut db,
+            agent,
+            parent.as_deref(),
+            auto,
+            &mut history,
+            &mut req,
+        )?;
+        req["new_messages"] = (fresh + usize::from(updated)).into();
         let display = if acp {
             let file = DisplayFile::new()?;
             req["display_file"] = json!(file.path);

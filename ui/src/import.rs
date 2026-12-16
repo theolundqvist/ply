@@ -163,19 +163,6 @@ fn grid(ids: &[usize]) -> Layout {
     Layout::grid(ids, (ids.len() as f32).sqrt().ceil() as usize)
 }
 
-fn replace_with_grid(tree: &mut Layout, target: usize, ids: &[usize]) -> bool {
-    match tree {
-        Layout::Pane(id) if *id == target => {
-            *tree = grid(ids);
-            true
-        }
-        Layout::Pane(_) => false,
-        Layout::Split { first, second, .. } => {
-            replace_with_grid(first, target, ids) || replace_with_grid(second, target, ids)
-        }
-    }
-}
-
 impl Preview {
     fn importing(&self) -> bool {
         self.panel.as_ref().is_some_and(|p| p.page == Page::Import)
@@ -449,7 +436,7 @@ impl Preview {
                 "Imported".into()
             };
         }
-        replace_with_grid(&mut tab.tree, target, ids);
+        tab.tree.replace_pane(target, &|| grid(ids));
         tab.focus = ids[0];
         tab.zoom &= ids.len() == 1;
         if previous.blank(cx) {

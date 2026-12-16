@@ -155,6 +155,14 @@ impl Edits {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Replay {
+    Transcript,
+    Inspect,
+    Prompt,
+    Resume,
+}
+
 struct Entry {
     seq: i64,
     group: i64,
@@ -168,6 +176,7 @@ pub(super) struct History {
     pub messages: Vec<Value>,
     pub session: Option<Session>,
     pub meter: Meter,
+    pub(super) prompt: Option<super::prompt::Prompt>,
     pending_feedback: bool,
     recent_turn: Option<(i64, usize)>,
     pub(super) cursor: i64,
@@ -257,6 +266,7 @@ impl History {
             session: None,
             messages: Vec::new(),
             cursor: 0,
+            prompt: None,
             edits: Edits::default(),
             entries: Vec::new(),
             calls: VecDeque::new(),
@@ -270,7 +280,7 @@ impl History {
         db: &Connection,
         agent: &str,
     ) -> Result<(i64, Vec<Value>)> {
-        self.replay(db, agent, false, false, &[])?;
+        self.replay(db, agent, Replay::Transcript, &[])?;
         let Some((keep, cut)) = self.recent_turn.filter(|(_, cut)| *cut > 0) else {
             return Err("No older turns to summarize. The latest turn is kept intact.".into());
         };
@@ -290,8 +300,19 @@ impl History {
     }
 
     pub fn refresh(&mut self, db: &Connection, agent: &str, inspect: bool) -> Result<()> {
-        let resume = !inspect && acp_profile(&self.model).is_some();
-        self.replay(db, agent, inspect, resume, &[])
+        let mode = if inspect {
+            Replay::Inspect
+        } else if acp_profile(&self.model).is_some() {
+            Replay::Resume
+        } else {
+            Replay::Prompt
+        };
+        self.replay(db, agent, mode, &[])
+    }
+
+    pub(super) fn restart(&mut self, db: &Connection, agent: &str) -> Result<()> {
+        *self = Self::new(db, agent)?;
+        self.replay(db, agent, Replay::Prompt, &[])
     }
 
     // Stage a reversible context drop without touching the transcript. Rebuild
@@ -328,19 +349,13 @@ impl History {
                 return Ok(Vec::new());
             }
             *self = retry;
-            self.replay(db, agent, false, false, &ids)?;
+            self.replay(db, agent, Replay::Transcript, &ids)?;
         }
         Ok(ids)
     }
 
-    fn replay(
-        &mut self,
-        db: &Connection,
-        agent: &str,
-        inspect: bool,
-        resume: bool,
-        omit: &[i64],
-    ) -> Result<()> {
+    fn replay(&mut self, db: &Connection, agent: &str, mode: Replay, omit: &[i64]) -> Result<()> {
+        let resume = mode == Replay::Resume;
         let tx = if db.is_autocommit() {
             Some(db.unchecked_transaction()?)
         } else {
@@ -352,6 +367,7 @@ impl History {
         let (mut boundary, mut markers);
         let mut summary = None;
         let mut start = self.cursor;
+        let mut updates = VecDeque::new();
         if self.cursor == 0 {
             self.edits = Edits::load(db, agent)?;
             self.edits.hidden.extend(omit);
@@ -367,6 +383,9 @@ impl History {
             } else if resume {
                 start = resume_start(db, agent)?;
             }
+            if matches!(mode, Replay::Prompt | Replay::Resume) {
+                updates = super::prompt::updates(db, agent, start)?;
+            }
         }
         let mut stmt = db.prepare_cached(EVENTS)?;
         let mut rows = stmt.query((agent, start))?;
@@ -375,7 +394,10 @@ impl History {
         } else {
             rows.next()?
         } {
-            let cursor = row.get(0)?;
+            let cursor: i64 = row.get(0)?;
+            while updates.front().is_some_and(|(after, _)| *after < cursor) {
+                self.messages.push(updates.pop_front().unwrap().1);
+            }
             self.cursor = self.cursor.max(cursor);
             let seq: i64 = row.get(1)?;
             let kind = row.get_ref(2)?.as_str()?;
@@ -438,7 +460,7 @@ impl History {
             }
             let group = data["group"].as_i64().unwrap_or(seq);
             let hidden = self.edits.hidden.contains(&group);
-            if hidden && !inspect {
+            if hidden && mode != Replay::Inspect {
                 continue;
             }
             let edited = self.edits.text.contains_key(&seq);
@@ -546,6 +568,8 @@ impl History {
             });
             self.messages.push(msg);
         }
+        self.messages
+            .extend(updates.into_iter().map(|(_, msg)| msg));
         drop(rows);
         if let Some(tx) = tx {
             tx.commit()?;
@@ -556,13 +580,13 @@ impl History {
 
 pub(crate) fn full_messages(db: &Connection, agent: &str) -> Result<Vec<Value>> {
     let mut history = History::new(db, agent)?;
-    history.replay(db, agent, false, false, &[])?;
+    history.replay(db, agent, Replay::Prompt, &[])?;
     Ok(history.messages)
 }
 
 pub fn fork(db: &Connection, from: &str, to: &str) -> Result<()> {
     let mut history = History::new(db, from)?;
-    history.replay(db, from, false, false, &[])?;
+    history.replay(db, from, Replay::Transcript, &[])?;
     history.interrupted();
     let mut group = 0;
     for mut msg in history.messages {

@@ -63,17 +63,21 @@ impl Layout {
         horizontal: bool,
         before: bool,
     ) -> bool {
+        self.replace_pane(focus, &|| {
+            let mut cells = next.to_vec();
+            cells.insert(if before { cells.len() } else { 0 }, focus);
+            Self::grid(&cells, if horizontal { cells.len() } else { 1 })
+        })
+    }
+    pub fn replace_pane(&mut self, focus: usize, build: &impl Fn() -> Self) -> bool {
         match self {
             Self::Pane(id) if *id == focus => {
-                let mut cells = next.to_vec();
-                cells.insert(if before { cells.len() } else { 0 }, focus);
-                *self = Self::grid(&cells, if horizontal { cells.len() } else { 1 });
+                *self = build();
                 true
             }
             Self::Pane(_) => false,
             Self::Split { first, second, .. } => {
-                first.split_group(focus, next, horizontal, before)
-                    || second.split_group(focus, next, horizontal, before)
+                first.replace_pane(focus, build) || second.replace_pane(focus, build)
             }
         }
     }
