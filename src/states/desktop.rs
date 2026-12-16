@@ -76,13 +76,14 @@ fn worker(rx: Receiver<Vec<String>>) {
             let Some(mut row) = view.rows.pop() else {
                 continue;
             };
-            if let Some((key, reply)) = view.replies.into_iter().next() {
-                if let Some(label) = cached_label(cache.as_ref(), &key) {
-                    row["state"] = label.into();
-                } else if missing.is_none() {
+            let label = view.replies.into_iter().next().and_then(|(key, reply)| {
+                let label = cached_label(cache.as_ref(), &key);
+                if label.is_none() && missing.is_none() {
                     missing = Some((key, reply));
                 }
-            }
+                label
+            });
+            resolve_label(&mut row, label.as_deref());
             let notice = row["reply_seq"]
                 .as_i64()
                 .or_else(|| crate::desktop::notice(&db, &id).ok());

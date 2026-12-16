@@ -140,7 +140,8 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
     };
     let mut stmt = tx.prepare(&format!(
         "SELECT a.id,a.title,a.state,a.updated,
-            EXISTS(SELECT 1 FROM inbox WHERE agent=a.id AND state='pending')
+            EXISTS(SELECT 1 FROM inbox WHERE agent=a.id AND state='pending'),
+            a.state='idle' AND EXISTS(SELECT 1 FROM automations WHERE target=a.id AND enabled=1 AND next IS NOT NULL)
          FROM agents a WHERE {filter} ORDER BY updated DESC LIMIT ?2"
     ))?;
     let mut rows = stmt.query((id, limit))?;
@@ -170,9 +171,23 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
         };
         entry["state"] = label.into();
         entry["reason"] = reason.into();
+        if row.get::<_, bool>(5)? {
+            entry["scheduled"] = true.into();
+        }
         out.rows.push(entry);
     }
     Ok(out)
+}
+
+fn resolve_label(row: &mut Value, prediction: Option<&str>) {
+    if let Some(label) = prediction {
+        row["state"] = label.into();
+        row["reason"] = "jev".into();
+    }
+    if row.as_object_mut().unwrap().remove("scheduled").is_some() && row["state"] == "done" {
+        row["state"] = "waiting_other".into();
+        row["reason"] = "schedule".into();
+    }
 }
 
 fn cached_label(cache: Option<&Connection>, key: &str) -> Option<String> {
@@ -219,12 +234,12 @@ fn observe(
         view = snapshot(c, id, limit, now())?;
     }
     for row in &mut view.rows {
-        if let Some(key) = row.as_object_mut().unwrap().remove("key")
-            && let Some(label) = predictions.get(key.as_str().unwrap())
-        {
-            row["state"] = label.as_str().into();
-            row["reason"] = "jev".into();
-        }
+        let key = row.as_object_mut().unwrap().remove("key");
+        let label = key
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(|k| predictions.get(k));
+        resolve_label(row, label.map(String::as_str));
     }
     Ok(view.rows.into())
 }
@@ -259,11 +274,11 @@ pub(crate) fn session_labels(db: &Connection, items: &mut [Value]) {
             && row["updated"] == item["updated"]
             && row["runtime"] == item["state"]
         {
-            item["inferred"] = row["key"]
+            let label = row["key"]
                 .as_str()
-                .and_then(|key| cached_label(cache.as_ref(), key))
-                .map(Value::String)
-                .unwrap_or_else(|| row["state"].take());
+                .and_then(|key| cached_label(cache.as_ref(), key));
+            resolve_label(&mut row, label.as_deref());
+            item["inferred"] = row["state"].take();
         }
     }
 }
@@ -347,6 +362,42 @@ mod tests {
         assert!(monitor("job wait id; tail -10 file"));
         assert!(monitor("sleep 300"));
         assert!(!monitor("job run 'sleep 300'"));
+    }
+
+    #[test]
+    fn only_a_pending_wake_for_this_agent_overrides_done() {
+        let c = fixture();
+        c.execute_batch(
+            "UPDATE agents SET state='idle';
+            INSERT INTO automations(id,creator,owner,target,cwd,model,effort,prompt,next)
+            VALUES('timer','a','a',NULL,'','','','',500);",
+        )
+        .unwrap();
+        let state = |verdict: &str| {
+            observe(&c, None, None, 1, |_| Some(verdict.to_owned())).unwrap()[0].clone()
+        };
+        assert_eq!(state("done")["state"], "done");
+        c.execute_batch("UPDATE automations SET target='a',owner=NULL,creator=NULL")
+            .unwrap();
+        assert_eq!(state("done")["reason"], "schedule");
+        c.execute_batch("INSERT INTO settings VALUES('jev_status','1')")
+            .unwrap();
+        event(&c, "user", "Review", Value::Null);
+        event(&c, "assistant", "Ready", Value::Null);
+        event(&c, "end", "", json!({"state":"idle","seq":1}));
+        assert_eq!(state("done")["state"], "waiting_other");
+        for verdict in ["waiting_user", "erroring"] {
+            assert_eq!(state(verdict)["state"], verdict);
+        }
+        c.execute_batch("UPDATE agents SET state='running'")
+            .unwrap();
+        assert_eq!(state("done")["state"], "working");
+        c.execute_batch("UPDATE agents SET state='idle'; UPDATE automations SET enabled=0")
+            .unwrap();
+        assert_eq!(state("done")["state"], "done");
+        c.execute_batch("UPDATE automations SET enabled=1,next=NULL")
+            .unwrap();
+        assert_eq!(state("done")["state"], "done");
     }
 
     #[test]

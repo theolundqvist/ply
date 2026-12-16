@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS automations(
 CREATE INDEX IF NOT EXISTS due ON automations(next) WHERE enabled=1;
 CREATE INDEX IF NOT EXISTS schedules_by_creator ON automations(creator);
 CREATE INDEX IF NOT EXISTS schedules_by_owner ON automations(owner);
+CREATE INDEX IF NOT EXISTS scheduled_wakes ON automations(target) WHERE enabled=1 AND next IS NOT NULL;
 CREATE TABLE IF NOT EXISTS subscriptions(
  owner TEXT NOT NULL, target TEXT NOT NULL, after_seq INTEGER NOT NULL,
  PRIMARY KEY(owner,target)
