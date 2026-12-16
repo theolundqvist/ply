@@ -26,6 +26,38 @@ Only request a pane when the user wants to see the work. --cwd selects a directo
 
 Example: ply spawn -m astra -e high --notify 'Review the changes.'";
 
+pub const VIEW_HELP: &str = "ply view                Print region (before/visible/after), sequence, role, text and links separated by tabs
+ply revise SEQ          Read the current Markdown and earlier versions
+ply revise SEQ OLD NEW  Replace a unique exact string in your own displayed reply
+ply fold SEQ...         Collapse your own earlier replies; they remain expandable
+ply unfold SEQ...       Restore the expanded presentation
+Use message sequence numbers from ply view. Edits preserve the original conversation and model context.";
+
+pub fn presentation(
+    db: &mut Connection,
+    caller: Option<&str>,
+    op: &str,
+    args: &[String],
+) -> Result<Value> {
+    use crate::desktop::revisions;
+    let agent = agents::resolve(db, caller.ok_or("Run this command from a Ply agent")?)?;
+    match (op, args) {
+        ("view", []) => {
+            let mut answer = dispatch(json!({"view":true,"target":agent}))?;
+            if let Some(reason) = answer["result"]["error"].as_str() {
+                return Err(reason.to_owned().into());
+            }
+            Ok(answer["result"].take())
+        }
+        ("revise", [seq]) => {
+            revisions::history(db, &json!({"agent":agent,"seq":seq.parse::<i64>()?}))
+        }
+        ("revise", [_, _, _]) => revisions::revise(db, &agent, args),
+        ("fold" | "unfold", [_, ..]) => revisions::fold(db, &agent, args, op == "fold"),
+        _ => Err(VIEW_HELP.into()),
+    }
+}
+
 pub const UI_HELP: &str = "ply ui commands [QUERY]   List desktop actions without opening anything
 ply ui [--agent ID] NAME  Run an action on the user’s screen (connected desktop required)
 Target the caller’s pane, or the focused pane outside an agent. --agent selects another pane.

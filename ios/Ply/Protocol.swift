@@ -11,6 +11,7 @@ struct Hello: Decodable {
     let `protocol`: Int
     let cwd: String
     let models: Models
+    let plugins: [String]?
 }
 
 struct Session: Decodable, Identifiable, Hashable {
@@ -97,7 +98,10 @@ enum Media: Decodable {
 
 struct Event: Decodable, Identifiable {
     let seq: Int64
-    let kind, body: String
+    let kind: String
+    var body: String
+    var revision: Int64?
+    var folded: Bool?
     let sender, tool_id: String?
     let tool_index: Int?
     let tool_started: Int64?
@@ -105,6 +109,12 @@ struct Event: Decodable, Identifiable {
     let data: Media?
     var id: Int64 { seq }
     var tool: Bool { kind == "shell" || kind == "tool_call" }
+}
+
+struct ReplyChange: Decodable {
+    let seq, revision: Int64
+    let body: String
+    let folded: Bool
 }
 
 struct Snapshot: Decodable {
@@ -116,17 +126,21 @@ struct Snapshot: Decodable {
     let older: [String: Bool]?
     let queued: [String: [String]]?
     let queue_seqs: [String: [Int64?]]?
+    let edits: [String: [ReplyChange]]?
+    let edit_head: [String: Int64]?
     let children: [String: Children]?
     let usage: [Usage]?
 }
 
 struct History: Decodable {
     let events: [Event]
+    let edit_head: Int64?
     let older: Bool?
 }
 
 struct Transcript {
     private(set) var cursor: Int64 = 0
+    private(set) var editHead: Int64?
     private(set) var before: Int64?
     private(set) var events: [Event] = []
     private(set) var stream = ""
@@ -157,6 +171,16 @@ struct Transcript {
         }
         // The first window elides old tool output and already includes the current delta.
         if let head = snapshot.head?[id] { cursor = max(cursor, head) }
+        if let head = snapshot.edit_head?[id] { editHead = head }
+        if let changes = snapshot.edits?[id] {
+            for change in changes {
+                guard let i = events.lastIndex(where: { $0.seq == change.seq && $0.kind == "assistant" }),
+                      change.revision > (events[i].revision ?? 0) else { continue }
+                events[i].body = change.body
+                events[i].revision = change.revision
+                events[i].folded = change.folded
+            }
+        }
     }
 
     mutating func prepend(_ page: History) {
@@ -217,7 +241,7 @@ extension SSHBridge {
     }
 
     func hello() async throws -> Hello {
-        let info: Hello = try await call(["op": "hello"])
+        let info: Hello = try await call(["op": "hello", "plugins": true])
         guard info.protocol == 1 else { throw Problem("Unsupported Ply protocol.") }
         return info
     }
@@ -229,8 +253,10 @@ extension SSHBridge {
         return try await call(request)
     }
 
-    func snapshot(_ id: String, after cursor: Int64) async throws -> Snapshot {
-        try await call(["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id]])
+    func snapshot(_ id: String, after cursor: Int64, editHead: Int64? = nil) async throws -> Snapshot {
+        var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id]]
+        if let editHead { request["edit_after"] = [id: editHead] }
+        return try await call(request)
     }
 
     func command(_ op: String, _ args: [String]) async throws {

@@ -47,6 +47,19 @@ fn resolve(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(crate) fn installed() -> Vec<String> {
+    let Ok(files) = fs::read_dir(home().join("plugins")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = files
+        .flatten()
+        .filter_map(|file| file.file_name().into_string().ok())
+        .filter(|name| resolve(name).is_ok())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 // Opening a view never submits agent work. Check installation outside the
 // sessions writer lock; recheck the receipt inside it for concurrent retries.
 pub(crate) fn place(db: &mut Connection, req: &Value, raw: &[String]) -> Result<Value> {

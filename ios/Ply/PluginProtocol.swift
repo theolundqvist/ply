@@ -22,6 +22,11 @@ struct PluginSource {
     let name: String
     let state: Any
 
+    init(installed name: String) {
+        self.name = name
+        state = NSNull()
+    }
+
     init(_ raw: Any?) throws {
         guard let object = raw as? [String: Any], let name = object["name"] as? String,
               name.utf8.count <= 64, name.wholeMatch(of: #/[a-z0-9][a-z0-9_-]*/#) != nil,

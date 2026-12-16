@@ -1523,10 +1523,16 @@ fn desktop_counts_direct_children_without_loading_the_directory() {
     let host = Host::new("children");
     let parent = host.root();
     let child = host.root();
+    let open = host.root();
     let db = host.db();
+    db.execute(
+        "INSERT OR REPLACE INTO agent_panes(agent) VALUES(?)",
+        [&open],
+    )
+    .unwrap();
     for (id, up, state) in [
         (child.clone(), &parent, "running"),
-        (host.root(), &parent, "idle"),
+        (open.clone(), &parent, "idle"),
         (host.root(), &child, "running"),
     ] {
         db.execute(
@@ -1574,7 +1580,12 @@ fn desktop_counts_direct_children_without_loading_the_directory() {
     );
     db.execute("UPDATE agents SET state='idle' WHERE id=?", [&child])
         .unwrap();
-    assert_eq!(poll()["children"][&parent], json!({"count":2,"running":[]}));
+    assert_eq!(poll()["children"][&parent], json!({"count":1,"running":[]}));
+    db.execute("DELETE FROM agent_panes WHERE agent=?", [open])
+        .unwrap();
+    assert_eq!(poll()["children"], json!({}));
+    let picker = host.request(&json!({"op":"sessions","parent":parent,"query":""}));
+    assert_eq!(picker["ok"]["rows"], json!([]));
     db.execute("UPDATE agents SET state='killed' WHERE parent=?", [&parent])
         .unwrap();
     assert_eq!(poll()["children"], json!({}));
@@ -1942,6 +1953,73 @@ fn project_cli_targets_the_callers_tab_and_returns_desktop_json() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),
         result
     );
+}
+
+#[test]
+fn display_edits_preserve_originals_scope_and_incremental_delivery() {
+    let host = Host::new("revisions");
+    let agent = host.root();
+    let other = host.root();
+    let db = host.db();
+    let event = |kind: &str, body: &str| {
+        db.execute(
+            "INSERT INTO events(agent,kind,body,time) VALUES(?,?,?,1)",
+            (&agent, kind, body),
+        )
+        .unwrap();
+        db.last_insert_rowid()
+    };
+    let imported = event("assistant", "Before this session");
+    let human = event("user", "Which route?");
+    event("delivery", "");
+    let first = event("assistant", "Take the north route");
+    let second = event("assistant", "Old trail, old trail");
+    let command =
+        |op: &str, args: Value| host.request(&json!({"op":op,"args":args,"caller":agent}));
+    let snap = |after: i64| {
+        host.request(&json!({"op":"desktop","opened":{(agent.as_str()):second},"edit_after":{(agent.as_str()):after},"windowed":true}))["ok"].clone()
+    };
+    assert!(command("fold", json!([first.to_string(), human.to_string()]))["error"].is_string());
+    assert!(command("fold", json!([imported.to_string()]))["error"].is_string());
+    assert!(
+        host.request(&json!({"op":"fold","args":[first.to_string()],"caller":other}))["error"]
+            .is_string()
+    );
+    assert!(command("revise", json!([second.to_string(), "trail", "bridge"]))["error"].is_string());
+    assert_eq!(snap(0)["edit_head"][&agent], 0);
+    host.call(
+        &["revise", &first.to_string(), "north", "south"],
+        Some(&agent),
+    );
+    let cursor = snap(0)["edit_head"][&agent].as_i64().unwrap();
+    host.call(
+        &["fold", &first.to_string(), &second.to_string()],
+        Some(&agent),
+    );
+    let changes = snap(cursor);
+    let edit = &changes["edits"][&agent][0];
+    assert_eq!(edit["body"], "Take the south route");
+    assert_eq!(edit["folded"], true);
+    let head = changes["edit_head"][&agent].as_i64().unwrap();
+    assert!(snap(head)["edits"][&agent].is_null());
+    host.call(&["unfold", &first.to_string()], Some(&agent));
+    let history = host.call(&["revise", &first.to_string()], Some(&agent));
+    assert_eq!(history["versions"][0]["body"], "Take the north route");
+    assert_eq!(history["folded"], false);
+    assert_eq!(history["body"], "Take the south route");
+    let page = host.request(&json!({"op":"transcript","agent":agent}));
+    let shown = page["ok"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["seq"] == first)
+        .unwrap();
+    assert_eq!(shown["body"], history["body"]);
+    assert_eq!(shown["folded"], false);
+    let original: String = db
+        .query_row("SELECT body FROM events WHERE seq=?", [first], |r| r.get(0))
+        .unwrap();
+    assert_eq!(original, "Take the north route");
 }
 
 #[test]

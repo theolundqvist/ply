@@ -28,6 +28,8 @@ struct PlyApp: App {
                                 switch route {
                                 case .sessions: Sessions(parent: nil)
                                 case .pullRequest(let key): PullRequestView(key: key).id(key)
+                                case .installed(let name):
+                                    PluginPane(source: PluginSource(installed: name), server: workspace.bridge.server)
                                 case .plugin(let id):
                                     if let source = workspace.desktop?.panes[id]?.source {
                                         PluginPane(source: source, server: workspace.bridge.server)
@@ -65,6 +67,7 @@ enum Route: Hashable {
     case pullRequest(String)
     case sessions
     case plugin(Int)
+    case installed(String)
     case panes(Int)
     case chat(Session?)
     case children(String)

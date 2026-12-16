@@ -4,6 +4,7 @@ use std::{io::Read, path::Path};
 
 pub(crate) mod agy_usage;
 pub(crate) mod dashboard;
+pub(crate) mod revisions;
 mod transcript;
 pub(crate) use transcript::transcript;
 pub(crate) mod analytics;
@@ -66,6 +67,9 @@ pub(crate) fn notice(db: &Connection, agent: &str) -> Result<i64> {
         .query_row([agent], |r| r.get(0))?)
 }
 
+const OPEN_CHILD: &str = "a.source IS NULL AND a.state NOT IN ('killed','killing') AND
+    (a.state='running' OR EXISTS(SELECT 1 FROM agent_panes p WHERE p.agent=a.id AND p.deadline IS NULL))";
+
 pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     let query = req["query"].as_str().unwrap_or("").trim();
     let title = query.strip_prefix("title:").map(str::trim);
@@ -83,10 +87,12 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     .to_vec();
     let parent = req["parent"].as_str();
     let grouped = parent.is_none() && req["grouped"] == true;
+    let open;
     let scope = if parent.is_some() {
         args.push((":parent", &parent));
         if query.is_empty() {
-            "a.parent=:parent AND a.source IS NULL AND a.state!='killed'"
+            open = format!("a.parent=:parent AND {OPEN_CHILD}");
+            &open
         } else {
             "a.parent=:parent AND a.source IS NULL"
         }
@@ -181,7 +187,7 @@ fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> 
     rows(
         db,
         &format!(
-            "{EVENT_FIELDS} FROM chat_events AS events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
+            "{EVENT_FIELDS},revision,folded FROM desktop_events AS events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
              OR (kind='tool' AND key GLOB 'i:*')) AND seq{order}"
         ),
         (id, cursor),
@@ -211,7 +217,7 @@ pub(crate) struct Client {
 
 pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
-    let mut reply = json!({"sessions":[],"events":{}});
+    let mut reply = json!({"sessions":[],"events":{},"edits":{},"edit_head":{}});
     if let Some(after) = req["placement_after"].as_i64() {
         client.panes = crate::panes::Capabilities::from_request(req);
         reply["placements"] = client.panes.pending(&tx, after)?;
@@ -232,11 +238,11 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
         reply["children"] = json!({});
     }
     if let Some(parents) = req["children"].as_array().filter(|ids| !ids.is_empty()) {
-        let mut stmt = tx.prepare_cached(
+        let mut stmt = tx.prepare_cached(&format!(
             "SELECT parent,count(*),json_group_array(id) FILTER (WHERE state='running')
-             FROM agents WHERE parent IN (SELECT value FROM json_each(?)) AND source IS NULL AND state!='killed'
-             GROUP BY parent",
-        )?;
+             FROM agents a WHERE parent IN (SELECT value FROM json_each(?)) AND {OPEN_CHILD}
+             GROUP BY parent"
+        ))?;
         let mut groups = stmt.query([serde_json::to_string(parents)?])?;
         while let Some(group) = groups.next()? {
             let parent = group.get_ref(0)?.as_str()?;
@@ -285,6 +291,11 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     let mut refresh_usage = directory;
     for (id, cursor) in opened.as_object().ok_or("expected open sessions")? {
         let cursor = cursor.as_i64().ok_or("invalid cursor")?;
+        let head = revisions::head(&tx, id)?;
+        reply["edit_head"][id] = head.into();
+        if let Some(after) = req["edit_after"][id].as_i64().filter(|n| *n < head) {
+            reply["edits"][id] = revisions::changes(&tx, id, after)?;
+        }
         let mut pending=tx.prepare_cached("SELECT substr(m.body,1,160),q.state,q.seq,m.body<>'' FROM inbox q JOIN events m ON m.seq=q.seq
             WHERE q.agent=? AND q.state IN ('pending','held') AND json_extract(m.data,'$.sender') IS NULL ORDER BY q.seq")?;
         let mut queue = pending.query([id])?;

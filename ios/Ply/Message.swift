@@ -7,6 +7,14 @@ struct Message: View {
     let open: (FileRef) -> Void
     @State private var expanded = false
     @State private var output: String?
+    @State private var showVersions = false
+    @State private var versions: [Version] = []
+    @State private var versionError: String?
+    private struct Version: Decodable {
+        let body: String
+        let folded: Bool
+    }
+    private struct Versions: Decodable { let versions: [Version] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -45,12 +53,46 @@ struct Message: View {
                     .background(Color(rgb: 0x303030), in: RoundedRectangle(cornerRadius: 12))
                     .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in width * 0.84 }
                     .frame(maxWidth: .infinity, alignment: .trailing)
+            } else if event.folded == true {
+                DisclosureGroup("Earlier update") {
+                    VStack(alignment: .leading, spacing: 6) { revisedContents }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.tint(Color.dim)
             } else {
-                contents
+                revisedContents
             }
-        }.contextMenu {
+        }.frame(maxWidth: .infinity, alignment: .leading).contextMenu {
             if !event.body.isEmpty {
                 Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = event.body }
+            }
+        }
+    }
+
+    @ViewBuilder private var revisedContents: some View {
+        contents
+        if let revision = event.revision, revision > 0 {
+            Button(showVersions ? "Hide history" : "Show edit history") { showVersions.toggle() }
+                .font(.caption).foregroundStyle(Color.dim)
+            if showVersions {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let versionError { Text(versionError) }
+                    else if versions.isEmpty { ProgressView() }
+                    ForEach(versions.indices, id: \.self) { index in
+                        let version = versions[index]
+                        Text((index == 0 ? "Original" : "Version \(index + 1)") + (version.folded ? " · folded" : ""))
+                            .font(.caption.bold()).foregroundStyle(Color.dim)
+                        Text(verbatim: version.body).font(.subheadline).textSelection(.enabled)
+                    }
+                }
+                .padding(10).background(Color.surface, in: RoundedRectangle(cornerRadius: 8))
+                .task(id: revision) {
+                    versionError = nil
+                    do {
+                        let result: Versions = try await bridge.call(["op":"revision-history", "agent":agent, "seq":event.seq])
+                        if !Task.isCancelled { versions = result.versions }
+                    } catch { if !Task.isCancelled { versionError = error.localizedDescription } }
+                }
+                .onDisappear { versions = [] }
             }
         }
     }

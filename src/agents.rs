@@ -151,7 +151,12 @@ pub(crate) fn row_value(r: &rusqlite::Row<'_>) -> Result<Value> {
         let name = r.as_ref().column_name(i)?;
         use rusqlite::types::ValueRef as V;
         let value = match r.get_ref(i)? {
-            V::Integer(n) if matches!(name, "attention" | "enabled" | "detached" | "pty") => {
+            V::Integer(n)
+                if matches!(
+                    name,
+                    "attention" | "enabled" | "detached" | "pty" | "folded"
+                ) =>
+            {
                 (n != 0).into()
             }
             V::Integer(n) => n.into(),

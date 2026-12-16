@@ -107,7 +107,7 @@ struct Chat: View {
             guard active, let agent else { return }
             while !Task.isCancelled {
                 do {
-                    let page = try await bridge.snapshot(agent, after: transcript.cursor)
+                    let page = try await bridge.snapshot(agent, after: transcript.cursor, editHead: transcript.editHead)
                     try Task.checkCancellation()
                     guard let info = page.sessions.first else { throw Problem("Session not found.") }
                     current = info; model = info.model ?? model; effort = info.effort ?? effort
@@ -115,7 +115,9 @@ struct Chat: View {
                     queueSeqs = page.queue_seqs?[agent] ?? []
                     children = page.children?[agent]?.count ?? 0
                     usage = page.usage?.first ?? usage
+                    let restore = !follow && !scrolling && page.edits?[agent]?.isEmpty == false ? anchors.center : nil
                     transcript.apply(page, for: agent)
+                    if let restore { position.scrollTo(id: restore.key, anchor: UnitPoint(x: 0.5, y: restore.value)) }
                     if follow && !info.running { workspace.markSeen(agent, through: transcript.cursor) }
                     offline = nil
                     if page.events[agent]?.count == 200 { continue }
@@ -200,9 +202,10 @@ struct Chat: View {
         }
         .onChange(of: active && nearTop && !scrolling && earlier != nil) { _, ready in
             guard ready, let earlier else { return }
+            self.earlier = nil
+            if let head = earlier.edit_head, let current = transcript.editHead, current > head { return }
             let anchor = anchors.center
             transcript.prepend(earlier)
-            self.earlier = nil
             if follow { position.scrollTo(edge: .bottom) }
             else if let anchor {
                 position.scrollTo(id: anchor.key, anchor: UnitPoint(x: 0.5, y: anchor.value))
@@ -237,8 +240,8 @@ struct Chat: View {
 
     private func readingRow<Content: View>(_ id: Int64, @ViewBuilder content: () -> Content) -> some View {
         content()
-            .onGeometryChange(for: CGFloat?.self) { [older = transcript.older] g in
-                guard older, let viewport = g.bounds(of: .scrollView),
+            .onGeometryChange(for: CGFloat?.self) { g in
+                guard let viewport = g.bounds(of: .scrollView),
                       viewport.minY < g.size.height, viewport.maxY > 0 else { return nil }
                 let space = viewport.height - g.size.height
                 if space == 0 { return viewport.minY == 0 ? 0 : nil }

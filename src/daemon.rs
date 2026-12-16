@@ -368,6 +368,10 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
         Some("prepare-update") => Ok(prepare_update()),
         Some("hello") => {
             let mut info = json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"hard_context":runtime::hard_context(c)?,"jev_status":states::enabled(c),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?});
+            #[cfg(feature = "plugins")]
+            if q["plugins"] == true {
+                info["plugins"] = json!(crate::plugins::installed());
+            }
             if q["preferences"] == true {
                 info["preferences"] = preferences::load(c)?;
             }
@@ -429,6 +433,10 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
         Some("dashboard-read") => desktop::dashboard::read(&q),
         Some("filter" | "filters") => crate::filters::run(&args),
         Some("project" | "projects") => crate::projects::run(c, &q, &args),
+        Some(op @ ("view" | "revise" | "fold" | "unfold")) => {
+            crate::commands::presentation(c, q["caller"].as_str(), op, &args)
+        }
+        Some("revision-history") => desktop::revisions::history(c, &q),
         Some("ui") => crate::commands::run(c, q["caller"].as_str(), &args),
         Some(op @ ("usage" | "analytics")) => {
             let target = match args.as_slice() {

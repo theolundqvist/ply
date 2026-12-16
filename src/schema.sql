@@ -44,6 +44,20 @@ CREATE VIEW IF NOT EXISTS chat_events AS
         CASE WHEN u.seq IS NULL THEN e.data ELSE u.data END data,e.time,e.key
  FROM events e LEFT JOIN events u ON u.seq=CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.seq') END AND u.agent=e.agent
  WHERE e.kind!='user' OR NOT EXISTS(SELECT 1 FROM inbox WHERE seq=e.seq);
+CREATE TABLE IF NOT EXISTS revisions(
+ revision INTEGER PRIMARY KEY, agent TEXT NOT NULL, seq INTEGER NOT NULL REFERENCES events(seq),
+ body TEXT, folded INTEGER NOT NULL, time INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS revision_changes ON revisions(agent,revision);
+CREATE INDEX IF NOT EXISTS revision_history ON revisions(seq,revision);
+CREATE INDEX IF NOT EXISTS revision_text ON revisions(seq,revision) WHERE body IS NOT NULL;
+-- Fold-only revisions inherit the last text, or the original if never rewritten.
+CREATE VIEW IF NOT EXISTS desktop_events AS
+ SELECT e.seq,e.agent,e.kind,coalesce(r.body,CASE WHEN r.revision IS NOT NULL THEN
+          (SELECT body FROM revisions WHERE seq=e.seq AND body IS NOT NULL ORDER BY revision DESC LIMIT 1)
+        END,e.body) body,e.data,e.time,e.key,coalesce(r.revision,0) revision,coalesce(r.folded,0) folded
+ FROM chat_events e LEFT JOIN revisions r ON r.revision=CASE WHEN e.kind='assistant' THEN
+   (SELECT max(revision) FROM revisions WHERE seq=e.seq) END;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS automations(
  id TEXT PRIMARY KEY, creator TEXT, owner TEXT, target TEXT, cwd TEXT NOT NULL,

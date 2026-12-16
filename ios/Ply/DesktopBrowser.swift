@@ -82,6 +82,17 @@ struct DesktopBrowser: View {
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if tabID == nil, let plugins = workspace.hello?.plugins, !plugins.isEmpty {
+                    if plugins == ["pr-cockpit"] {
+                        Button("PR Cockpit", systemImage: "tray.full") { workspace.path.append(.installed("pr-cockpit")) }
+                    } else {
+                        Menu("Plugins", systemImage: "puzzlepiece.extension") {
+                            ForEach(plugins, id: \.self) { name in
+                                Button(name == "pr-cockpit" ? "PR Cockpit" : name) { workspace.path.append(.installed(name)) }
+                            }
+                        }
+                    }
+                }
                 Button("All sessions", systemImage: "magnifyingglass") { workspace.path.append(.sessions) }
                 Button("New session", systemImage: "plus") { workspace.path.append(.chat(nil)) }
             }
