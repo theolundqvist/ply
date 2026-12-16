@@ -45,12 +45,29 @@ pub fn validate_input(state: &Value, action: Option<&str>) -> Result<(), String>
     Ok(())
 }
 
+/// Layout hint, not a device identifier. Older clients default to regular.
+#[derive(Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Viewport {
+    #[default]
+    Regular,
+    Compact,
+}
+
+impl Viewport {
+    pub fn is_compact(&self) -> bool {
+        matches!(self, Self::Compact)
+    }
+}
+
 /// The desktop round-trips the last successful view's state independently for each pane.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Request {
     pub version: u8,
     pub state: Value,
     pub action: Option<String>,
+    #[serde(default)]
+    pub viewport: Viewport,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -274,4 +291,15 @@ pub fn serve(render: impl FnOnce(Request) -> Result<View, String>) -> io::Result
         Err(error) => serde_json::to_writer(out, &json!({"error":error}))?,
     }
     Ok(())
+}
+
+#[test]
+fn viewport_is_optional_and_bounded() {
+    let mut raw = json!({"version":1,"state":null,"action":null});
+    let parse = |v| serde_json::from_value::<Request>(v);
+    assert!(!parse(raw.clone()).unwrap().viewport.is_compact());
+    raw["viewport"] = json!("compact");
+    assert!(parse(raw.clone()).unwrap().viewport.is_compact());
+    raw["viewport"] = json!("unknown");
+    assert!(parse(raw).is_err());
 }

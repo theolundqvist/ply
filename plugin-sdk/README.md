@@ -22,3 +22,5 @@ printf '%s\n' '{"version":1,"state":null,"action":null}' | ./target/release/my-p
 Keep each plugin's data sources, commands, layout and dependencies in its own executable outside Ply. Don't add a plugin's name, schema or behavior to the agent runtime or the desktop. The [host adapter](../src/plugins.rs) handles installation, placement and bounded execution. The [desktop adapter](../ui/src/views/plugin.rs) uses separate bridge workers and only renders validated views. No worker starts until a plugin pane needs a render.
 
 When changing the boundary, run `cargo test --locked` and `cargo test --locked --no-default-features` in both the root and `ui/`.
+
+`request.viewport.is_compact()` is true for compact-width clients. It defaults to false for older clients and regular windows. Use it to stack wide rows; existing plugins can ignore it.
