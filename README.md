@@ -73,7 +73,15 @@ When an open chat reaches the preference and goes idle, Ply asks it to compact o
 
 If the gateway refuses a connection or Codex is temporarily at capacity, Ply shows a countdown and retries the unanswered request up to ten times. Connection retries wait 1, 2, 4, then 8 seconds. Codex uses `retry-after-ms` or exponential backoff. Stop cancels the wait. Ply won’t replay a partial reply or a request that disconnected after reaching the gateway.
 
+## Reading and revising the pane
+
+Ply commands do one job and write to standard output. Use shell pipelines for filtering and formatting. From the agent’s Bash session, `ply view` prints the region (`before`, `visible`, `after`), sequence number, role, text and links separated by tabs. It includes half a screen above and below. For example, `ply view | grep -F 'sample/routes'` finds links without scrolling. Hidden panes and busy windows report unavailable.
+
+`ply revise SEQ` reads the displayed Markdown and its history. `ply revise SEQ OLD NEW` replaces one exact, unambiguous match. `ply fold SEQ...` collapses earlier replies; `ply unfold SEQ...` restores them. Only the agent’s own authored replies are editable. Expand **Earlier update** or choose **Show edits** to inspect changes. These commands leave the original events and model context intact.
+
 ## Plugin panes
+
+The PR Cockpit plugin reads the local Cockpit inbox. Run `cargo build --release --example pr-cockpit`, then `install -Dm700 target/release/examples/pr-cockpit "${PLY_HOME:-$HOME/.ply}/plugins/pr-cockpit"` with the private plugin directory described below. Open `ply plugin pr-cockpit` on desktop or choose PR Cockpit from Tabs on iPhone. A row opens the native reader; only a separate confirmation changes safe-merge approval.
 
 `ply plugin pr-triage --right` opens an installed plugin beside the calling agent. `ply split-window -v -t ID --plugin pr-triage` puts it below another agent. Both the daemon and the desktop must support plugin panes. Older desktops leave these requests queued without blocking ordinary tabs or splits.
 

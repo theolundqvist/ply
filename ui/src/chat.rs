@@ -1,11 +1,11 @@
-use super::{ACCENT, DIM, FG, Preview, RULE, cockpit::normalize, selection, unit};
+use super::{ACCENT, DIM, FG, Preview, RULE, cockpit::normalize, selection, unit, viewport};
 use gpui::{prelude::*, *};
 use markdown::{
     ParseOptions,
     mdast::{AlignKind, Node, Table as MdTable},
     to_mdast,
 };
-use std::{cell::OnceCell, cmp::Ordering, mem, ops::Range, rc::Rc};
+use std::{borrow::Cow, cell::OnceCell, cmp::Ordering, mem, ops::Range, rc::Rc, time::Instant};
 
 mod syntax;
 
@@ -20,7 +20,7 @@ pub const UI: &str = if cfg!(target_os = "macos") {
 pub(super) const CODE: u32 = 0x00ff88;
 pub(super) const LINK: u32 = 0x09b3ff;
 
-type Links = Vec<(Range<usize>, String)>;
+pub(super) type Links = Vec<(Range<usize>, String)>;
 
 fn bare_prs(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
     text.match_indices("://").filter_map(move |(colon, _)| {
@@ -87,22 +87,64 @@ impl Draft {
             text: self.text.into(),
             runs: self.runs,
             links: (!self.links.is_empty()).then(|| Rc::new(self.links)),
+            flash: None,
         }
     }
+}
+
+struct Flash {
+    at: Instant,
+    range: Range<usize>,
 }
 
 struct Rich {
     text: SharedString,
     runs: Vec<TextRun>,
     links: Option<Rc<Links>>,
+    flash: Option<Box<Flash>>,
 }
 impl Rich {
+    fn flash_changes(&mut self, previous: Option<&Self>, at: Instant) {
+        let old = previous.map_or("", |rich| &rich.text[..]);
+        let new = &self.text[..];
+        let shared = |(a, b): &(char, char)| a == b;
+        let prefix: usize = new
+            .chars()
+            .zip(old.chars())
+            .take_while(shared)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        let suffix: usize = new[prefix..]
+            .chars()
+            .rev()
+            .zip(old[prefix..].chars().rev())
+            .take_while(shared)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        let range = prefix..new.len() - suffix;
+        self.flash = (!range.is_empty()).then(|| Box::new(Flash { at, range }));
+    }
+
     fn draw(&self, key: selection::Key, cx: &App) -> AnyElement {
+        self.draw_with_flash(key, self.flash.as_deref(), cx)
+    }
+
+    fn draw_with_flash(&self, key: selection::Key, flash: Option<&Flash>, cx: &App) -> AnyElement {
+        let mut runs = Cow::Borrowed(self.runs.as_slice());
+        if let Some(flash) = flash {
+            let remaining = 1. - flash.at.elapsed().as_secs_f32() / 1.5;
+            if remaining > 0. {
+                let blue = rgba(0x358aff00 | (140. * remaining) as u32);
+                selection::shade(runs.to_mut(), flash.range.clone(), blue.into());
+            }
+        }
         let Some(links) = &self.links else {
-            let mut runs = self.runs.clone();
+            let mut runs = runs.into_owned();
             super::Theme::current(cx).paint(&mut runs);
             let body = selection::styled(key, self.text.clone(), runs, cx);
+            let watch = viewport::watch(key, &self.text, body.layout(), None, cx);
             return selection::selectable(key, self.text.clone(), body.layout().clone(), body)
+                .when_some(watch, Div::on_children_prepainted)
                 .into_any_element();
         };
         let links = links.clone();
@@ -110,7 +152,7 @@ impl Rich {
         let mut decorated = Draft::default();
         let mut badges = Vec::new();
         let mut offset = 0;
-        for run in &self.runs {
+        for run in runs.iter() {
             let end = offset + run.len;
             decorated.push(&self.text[offset..end], run);
             offset = end;
@@ -136,6 +178,7 @@ impl Rich {
         let content: SharedString = decorated.text.into();
         let text = selection::styled(key, content.clone(), decorated.runs, cx);
         let layout = text.layout().clone();
+        let watch = viewport::watch(key, &content, &layout, Some((&links, &ranges)), cx);
         let body = InteractiveText::new(("link", key[2] + key[4]), text).on_click(
             ranges,
             move |i, _, cx| {
@@ -143,7 +186,8 @@ impl Rich {
                 cx.open_url(&links[i].1);
             },
         );
-        let body = selection::selectable(key, content, layout.clone(), body);
+        let body = selection::selectable(key, content, layout.clone(), body)
+            .when_some(watch, Div::on_children_prepainted);
         if badges.is_empty() {
             return body.into_any_element();
         }
@@ -894,6 +938,7 @@ pub struct Block {
     pub user: bool,
     pub work: bool,
     pub background: bool,
+    prose: bool,
     body: Body,
     prs: OnceCell<Vec<String>>,
 }
@@ -958,6 +1003,7 @@ impl Block {
             user: kind == "user",
             work: false,
             background: false,
+            prose: matches!(kind, "user" | "assistant"),
             body: Body::Message(sections),
             prs: OnceCell::new(),
         }
@@ -976,6 +1022,7 @@ impl Block {
             user: false,
             work: false,
             background: false,
+            prose: false,
             body: Body::Media(super::artifact::Artifact::new(data), sent),
             prs: OnceCell::new(),
         }
@@ -1023,6 +1070,7 @@ impl Block {
             user: false,
             work: false,
             background: false,
+            prose: false,
             body: Body::Message(vec![Section::Table(table)]),
             prs: OnceCell::new(),
         })
@@ -1044,6 +1092,7 @@ impl Block {
             user: false,
             work: !matches!(kind, ToolKind::Notice { .. }),
             background: false,
+            prose: false,
             body: Body::Tool(Tool {
                 kind,
                 started: event["tool_started"].as_u64(),
@@ -1066,6 +1115,41 @@ impl Block {
             }),
             prs: OnceCell::new(),
         }
+    }
+
+    pub(super) fn flash_changes(&mut self, previous: &Self, at: Instant) {
+        let (Body::Message(sections), Body::Message(old)) = (&mut self.body, &previous.body) else {
+            return;
+        };
+        for (i, section) in sections.iter_mut().enumerate() {
+            let before = old.get(i);
+            let text = match section {
+                Section::Text(text) | Section::Bullet(_, text) => text,
+                Section::Code(code) => &mut code.plain,
+                Section::Table(table) => {
+                    for (r, row) in table.rows.iter_mut().enumerate() {
+                        for (c, cell) in row.iter_mut().enumerate() {
+                            let old = match before {
+                                Some(Section::Table(t)) => t.rows.get(r).and_then(|row| row.get(c)),
+                                _ => None,
+                            };
+                            cell.flash_changes(old, at);
+                        }
+                    }
+                    continue;
+                }
+            };
+            let old = match before {
+                Some(Section::Text(text) | Section::Bullet(_, text)) => Some(text),
+                Some(Section::Code(code)) => Some(&code.plain),
+                _ => None,
+            };
+            text.flash_changes(old, at);
+        }
+    }
+
+    pub(super) fn published(&self) -> bool {
+        self.prose && self.seq > 0
     }
 
     pub(super) fn notice_counts(group: &[Self]) -> String {
@@ -1242,6 +1326,7 @@ impl Block {
         turn_start: Option<u64>,
         cx: &mut Context<Preview>,
     ) -> Div {
+        viewport::drawing(pane, self, cx);
         let bubble = div()
             .id(("message", index))
             .min_w_0()

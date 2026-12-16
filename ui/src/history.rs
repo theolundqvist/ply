@@ -16,17 +16,18 @@ const WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Anchor {
-    seq: i64,
+    pub seq: i64,
     part: usize,
     header: bool,
-    offset: f32,
+    pub offset: f32,
 }
 
 #[derive(Default)]
 pub(super) struct History {
+    pub edits: revisions::Edits,
     first: i64,
     last: i64,
-    bytes: usize,
+    pub bytes: usize,
     pub latest: Vec<Block>,
     latest_after: i64,
     latest_automated: bool,
@@ -87,7 +88,7 @@ impl Pane {
         })
     }
 
-    fn place(&self, a: Anchor) {
+    pub(super) fn place(&self, a: Anchor) {
         let Some(i) = self.index(a.seq).map(|i| i + a.part) else {
             return;
         };
@@ -308,6 +309,7 @@ impl Pane {
                             .max(e["seq"].as_i64().unwrap_or_default());
                     }
                     if visible {
+                        self.history.edits.observe(e);
                         self.blocks.push(Block::new(kind, body));
                     }
                 }
@@ -329,6 +331,7 @@ impl Pane {
                 && visible_reply(s(&e["body"]))
         }) {
             self.last_reply = Some(s(&e["body"]).to_owned());
+            self.history.edits.last_reply = e["seq"].as_i64();
         }
     }
 
@@ -490,6 +493,18 @@ impl Pane {
     }
 
     fn receive(&mut self, id: usize, fetch: Fetch, data: &Value, cx: &mut Context<Preview>) {
+        if let Some(head) = data["edit_head"].as_i64() {
+            if self
+                .history
+                .edits
+                .head
+                .is_some_and(|current| current > head)
+            {
+                self.request(id, fetch, cx);
+                return;
+            }
+            self.history.edits.head.get_or_insert(head);
+        }
         if let Prompt(next) = fetch
             && data["prompt"].is_null()
         {

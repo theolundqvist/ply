@@ -370,6 +370,7 @@ impl Preview {
             return;
         }
         let mut opened = json!({});
+        let mut edit_after = json!({});
         for (&id, p) in &mut self.panes {
             if p.agent.is_empty() || (poll == Poll::Visible && !self.tabs[self.current].visible(id))
             {
@@ -377,6 +378,9 @@ impl Preview {
             }
             p.history.polled = p.cursor;
             opened[&p.agent] = json!(p.cursor);
+            if let Some(head) = p.history.edits.head {
+                edit_after[&p.agent] = head.into();
+            }
         }
         let picker = self.panel.as_ref().filter(|p| p.page == Page::Sessions);
         let session_rows = rows(&self.session_results["rows"]);
@@ -425,7 +429,7 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                views::capabilities(json!({"op":"desktop","commands":true,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory,"defer_usage":poll != Poll::Live})),
+                views::capabilities(json!({"op":"desktop","commands":true,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,"defer_usage":poll != Poll::Live})),
             ))
             .ok().map(|_| poll);
     }
@@ -738,6 +742,7 @@ impl Preview {
                         }
                     }
                     p.snapshot(id, data, cx);
+                    p.apply_revisions(data, cx);
                 }
                 for tab in &mut self.tabs {
                     if let Some(id) = tab.title_pane
@@ -748,13 +753,17 @@ impl Preview {
                         tab.session_title(id, &p.title);
                     }
                 }
-                if data["events"].as_object().is_some_and(|events| {
-                    events.values().any(|batch| {
-                        rows(batch)
-                            .iter()
-                            .any(|e| e["kind"] == "assistant" || e["kind"] == "user")
+                if data["edits"]
+                    .as_object()
+                    .is_some_and(|changes| !changes.is_empty())
+                    || data["events"].as_object().is_some_and(|events| {
+                        events.values().any(|batch| {
+                            rows(batch)
+                                .iter()
+                                .any(|e| e["kind"] == "assistant" || e["kind"] == "user")
+                        })
                     })
-                }) {
+                {
                     self.refresh_prs(cx);
                 }
                 if data["usage"].is_array() {

@@ -41,7 +41,12 @@ impl Code {
                             if let (Some(slot), Some(spans)) = (slot.upgrade(), spans) {
                                 let runs =
                                     runs(&spans, links.as_deref().map_or(&[], Vec::as_slice));
-                                let _ = slot.set(Rich { text, runs, links });
+                                let _ = slot.set(Rich {
+                                    text,
+                                    runs,
+                                    links,
+                                    flash: None,
+                                });
                                 let _ = view.update(cx, |_, cx| cx.notify());
                             }
                         })
@@ -57,7 +62,7 @@ impl Code {
             .bg(rgba(0x00000040))
             .px(unit(13.))
             .py(unit(10.))
-            .child(rich.draw(key, cx))
+            .child(rich.draw_with_flash(key, self.plain.flash.as_deref(), cx))
             .into_any_element()
     }
 }
@@ -260,7 +265,7 @@ fn runs(spans: &[(usize, u32)], links: &[(Range<usize>, String)]) -> Vec<TextRun
 
 #[cfg(test)]
 mod tests {
-    use super::{Code, highlight, language, runs, FG, LINK, rgb};
+    use super::{Code, FG, LINK, highlight, language, rgb, runs};
     #[test]
     fn colors_do_not_change_source_or_link_offsets() {
         let code =

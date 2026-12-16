@@ -71,29 +71,33 @@ impl Selection {
     }
 }
 
+pub(super) fn shade(runs: &mut Vec<TextRun>, range: Range<usize>, color: Hsla) {
+    let mut offset = 0;
+    let mut i = 0;
+    while i < runs.len() && offset < range.end {
+        let edge = if offset < range.start {
+            range.start
+        } else {
+            range.end
+        };
+        let n = runs[i].len;
+        if offset + n > edge {
+            let mut tail = runs[i].clone();
+            runs[i].len = edge - offset;
+            tail.len -= runs[i].len;
+            runs.insert(i + 1, tail);
+        }
+        if offset >= range.start {
+            runs[i].background_color = Some(color);
+        }
+        offset += runs[i].len;
+        i += 1;
+    }
+}
+
 pub fn styled(key: Key, text: SharedString, mut runs: Vec<TextRun>, cx: &App) -> StyledText {
     if let Some(range) = cx.global::<Selection>().range(key, &text) {
-        let mut offset = 0;
-        let mut i = 0;
-        while i < runs.len() && offset < range.end {
-            let edge = if offset < range.start {
-                range.start
-            } else {
-                range.end
-            };
-            let n = runs[i].len;
-            if offset + n > edge {
-                let mut tail = runs[i].clone();
-                runs[i].len = edge - offset;
-                tail.len -= runs[i].len;
-                runs.insert(i + 1, tail);
-            }
-            if offset >= range.start {
-                runs[i].background_color = Some(rgba(0x519bf578).into());
-            }
-            offset += runs[i].len;
-            i += 1;
-        }
+        shade(&mut runs, range, rgba(0x519bf578).into());
     }
     StyledText::new(text).with_runs(runs)
 }

@@ -189,7 +189,13 @@ impl Pane {
                 self.scroll.scroll_to_end();
             }
         }
-        output.child(
+        let output = output.when_some(self.history.edits.reflow.take(), |output, old| {
+            let adjust = cx.processor(move |view, _: (), w, cx| {
+                view.transcript_pane(id).anchor_replacement(id, &old, w, cx);
+            });
+            output.child(canvas(move |_, w, cx| adjust((), w, cx), |_, _, _, _| {}).absolute())
+        });
+        let output = output.child(
             list(
                 self.scroll.clone(),
                 cx.processor(move |view, position: usize, _, cx| {
@@ -222,13 +228,14 @@ impl Pane {
                 }),
             )
             .size_full(),
-        )
+        );
+        viewport::observe(id, output, cx)
     }
 
-    fn draw_row(&self, row: Row, id: usize, cx: &mut Context<Preview>) -> Div {
+    pub(super) fn draw_row(&self, row: Row, id: usize, cx: &mut Context<Preview>) -> Div {
         match row {
-            Row::Block(i) => self.blocks[i]
-                .draw(i, id, self.started, cx)
+            Row::Block(i) => self
+                .revision_row(i, id, cx)
                 .when(self.page == Some(self.blocks[i].seq), |d| {
                     d.bg(rgb(0x303030))
                 }),

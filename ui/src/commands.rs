@@ -396,6 +396,17 @@ impl Preview {
     pub(super) fn remote_action(&mut self, request: Value, w: &mut Window, cx: &mut Context<Self>) {
         let project = request["project"].is_string();
         let filter = request.get("filter");
+        if request["view"] == true {
+            let tx = self.tx.clone();
+            let id = request["id"].clone();
+            viewport::request(self, live::s(&request["target"]), w, cx, move |result| {
+                let _ = tx.send((
+                    live::COMMAND_RESULT,
+                    json!({"op":"command-result","id":id,"result":result}),
+                ));
+            });
+            return;
+        }
         let result = if let Some(value) = filter {
             serde_json::from_value(value.clone())
                 .map_err(|e| e.to_string())
