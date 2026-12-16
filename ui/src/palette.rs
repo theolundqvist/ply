@@ -74,6 +74,7 @@ pub struct Palette {
     slider: Option<typography::Slider>,
     logo: Option<Result<projects::Logo, String>>,
     account: String,
+    pub(super) pulls: Vec<cockpit::Pull>,
     pr_filter: usize,
     breakdown: bool,
     analytics: Option<analytics::State>,
@@ -331,6 +332,7 @@ impl Preview {
             slider: typography::Slider::new(page),
             logo: None,
             account: String::new(),
+            pulls: Vec::new(),
             pr_filter: 0,
             breakdown: false,
             analytics: None,
@@ -378,7 +380,28 @@ impl Preview {
             self.load_mcp(cx);
         }
         if page == Pulls {
-            self.refresh_prs(cx);
+            let pulls = self.pr_links(&Value::Null);
+            let menu = self.panel.as_mut().unwrap();
+            menu.pulls = pulls;
+            let target = menu.input.entity_id();
+            menu.search = Some(cx.spawn(async move |view, cx| {
+                let saved = remote::metadata(json!({"op":"session-prs"}))
+                    .await
+                    .unwrap_or_default();
+                let _ = view.update(cx, |v, cx| {
+                    if v.panel
+                        .as_ref()
+                        .is_some_and(|menu| menu.input.entity_id() == target)
+                    {
+                        let pulls = v.pr_links(&saved);
+                        let menu = v.panel.as_mut().unwrap();
+                        menu.pulls = pulls;
+                        menu.search = None;
+                        v.refresh_prs(cx);
+                        cx.notify();
+                    }
+                });
+            }));
         }
         #[cfg(feature = "plugins")]
         if page == Plugins {
@@ -922,14 +945,22 @@ impl Preview {
                 }
             }
             Pulls => {
-                for (key, url) in self.pr_links() {
-                    let state = &self.pr_states[&key];
-                    let title = state["title"].as_str().unwrap_or(&key);
+                for pull in &menu.pulls {
+                    let key = &pull.key;
+                    let state = &self.pr_states[key];
+                    let title = state["title"].as_str().unwrap_or(key);
                     let status = cockpit::Badge::from_record(state).map_or("", |b| b.label);
                     if menu.pr_filter != 0 && status != PR_FILTERS[menu.pr_filter] {
                         continue;
                     }
-                    out.push(Entry::new(title, status, Pick::Link(url)).detail(key));
+                    let detail = if title == key {
+                        pull.session.clone()
+                    } else {
+                        format!("{key} · {}", pull.session)
+                    };
+                    out.push(
+                        Entry::new(title, status, Pick::Link(pull.url.clone())).detail(detail),
+                    );
                 }
             }
             Accounts | AddAccount | EditAccount => {
@@ -1563,23 +1594,25 @@ impl Preview {
                     .py(unit(20.))
                     .px(unit(12.))
                     .text_color(rgb(DIM))
-                    .child(if matches!(page, Find | Tools) && menu.search.is_some() {
-                        "Searching…".to_owned()
-                    } else if matches!(page, Folder | ProjectPath) {
-                        "Use an absolute path on the session host".to_owned()
-                    } else if matches!(page, ProjectName | ProjectRename) {
-                        "Enter a project name".into()
-                    } else if menu.input.read(cx).value().is_empty() {
-                        if page == Mcp {
-                            "No MCP servers".into()
-                        } else if page == Subagents {
-                            "None".into()
+                    .child(
+                        if matches!(page, Find | Tools | Pulls) && menu.search.is_some() {
+                            "Searching…".to_owned()
+                        } else if matches!(page, Folder | ProjectPath) {
+                            "Use an absolute path on the session host".to_owned()
+                        } else if matches!(page, ProjectName | ProjectRename) {
+                            "Enter a project name".into()
+                        } else if menu.input.read(cx).value().is_empty() {
+                            if page == Mcp {
+                                "No MCP servers".into()
+                            } else if page == Subagents {
+                                "None".into()
+                            } else {
+                                format!("No {}", page.title().to_lowercase())
+                            }
                         } else {
-                            format!("No {}", page.title().to_lowercase())
-                        }
-                    } else {
-                        "No matches".into()
-                    }),
+                            "No matches".into()
+                        },
+                    ),
             );
         }
         for (i, e) in rows.into_iter().enumerate() {

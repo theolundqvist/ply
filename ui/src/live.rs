@@ -1057,25 +1057,20 @@ impl Preview {
                         })),
                 )
             })
-            .when(
-                self.shown(Field::Pulls)
-                    && remaining >= 520.
-                    && p.blocks.iter().any(|b| !b.pr_links().is_empty()),
-                |d| {
-                    d.child(
-                        div()
-                            .id(("prs", id))
-                            .cursor_pointer()
-                            .text_color(rgb(ACCENT))
-                            .child("PRs")
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.tabs[v.current].focus = id;
-                                v.show(Page::Pulls, cx);
-                                v.refocus(w, cx);
-                            })),
-                    )
-                },
-            )
+            .when(self.shown(Field::Pulls) && remaining >= 520., |d| {
+                d.child(
+                    div()
+                        .id(("prs", id))
+                        .cursor_pointer()
+                        .text_color(rgb(ACCENT))
+                        .child("PRs")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.tabs[v.current].focus = id;
+                            v.show(Page::Pulls, cx);
+                            v.refocus(w, cx);
+                        })),
+                )
+            })
     }
     pub fn focus_existing(&mut self, id: usize) {
         for (i, t) in self.tabs.iter_mut().enumerate() {

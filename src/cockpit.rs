@@ -258,6 +258,23 @@ fn port() -> Result<u16> {
     Ok(env::var("COCKPIT_PORT").map_or(Ok(4820), |s| s.parse::<u16>())?)
 }
 
+// Use the existing mention/listen index, including sessions without a live pane.
+pub(crate) fn session_prs(c: &Connection) -> Result<Value> {
+    let mut stmt = c.prepare_cached(
+        "WITH mentions AS (
+            SELECT l.key, a.id, substr(a.title,1,120) title, a.updated,
+                   row_number() OVER (PARTITION BY l.key COLLATE NOCASE ORDER BY a.updated DESC,a.id) rank
+            FROM cockpit_listeners l JOIN agents a ON a.id=l.agent
+            WHERE a.state NOT IN ('killing','killed')
+              AND NOT EXISTS(SELECT 1 FROM import_archives WHERE agent=a.id)
+        ) SELECT key,id,title FROM mentions WHERE rank=1 ORDER BY updated DESC,key LIMIT 500",
+    )?;
+    let entries = stmt.query_map([], |r| {
+        Ok(json!({"key": r.get::<_, String>(0)?, "agent": r.get::<_, String>(1)?, "title": r.get::<_, String>(2)?}))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Value::Array(entries))
+}
+
 pub(crate) fn inbox() -> Result<Value> {
     let bytes = request(&mut Easy::new(), port()?, "/api/inbox", None)?;
     let mut inbox: Value = serde_json::from_slice(&bytes)?;
@@ -571,4 +588,22 @@ pub fn tick(c: &Connection) {
         RUNNING.store(false, Ordering::Release);
         eprintln!("Starting Cockpit worker: {e}");
     }
+}
+
+#[test]
+fn session_prs_include_unopened_sessions_once_and_skip_killed_agents() {
+    let c = Connection::open_in_memory().unwrap();
+    crate::init_schema(&c).unwrap();
+    for (id, updated) in [("old", 1), ("new", 2), ("gone", 3)] {
+        c.execute("INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES(?1,?1,'/','','',0,?2)",(id,updated)).unwrap();
+    }
+    mention(&c, "old", "https://github.com/demo/app/pull/42").unwrap();
+    listen(&c, "new", "pr-cockpit listen Demo/app#42").unwrap();
+    mention(&c, "gone", "pr://demo/app/99").unwrap();
+    c.execute("UPDATE agents SET state='killed' WHERE id='gone'", [])
+        .unwrap();
+    assert_eq!(
+        session_prs(&c).unwrap(),
+        json!([{"key":"Demo/app#42","title":"new","agent":"new"}])
+    );
 }
