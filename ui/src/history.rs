@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::{cell::Cell, time::Instant};
 use transcript::Row;
 
+pub(super) const SILENT_REPLIES: [&str; 2] = ["NO_REPLY", "NO REPLY"];
+
+fn visible_reply(body: &str) -> bool {
+    let body = body.trim();
+    !body.is_empty() && !SILENT_REPLIES.contains(&body)
+}
+
 const WINDOW: usize = 240;
 const WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
@@ -62,11 +69,10 @@ impl Pane {
     }
 
     pub(super) fn anchor(&self) -> Option<Anchor> {
-        let (row, offset) = self
-            .history
-            .anchor
-            .get()
-            .unwrap_or_else(|| self.scroll.logical_scroll_top());
+        let (row, offset) = self.history.anchor.get().unwrap_or_else(|| {
+            let top = self.scroll.logical_scroll_top();
+            (top.item_ix, -top.offset_in_item)
+        });
         let (i, header) = match self.visible_rows().nth(row)? {
             Row::Block(i) => (i, false),
             Row::Work { start, .. } => (start, true),
@@ -230,8 +236,6 @@ impl Pane {
         self.smooth = None;
         if let Some(anchor) = anchor {
             self.place(anchor);
-        } else {
-            self.scroll.scroll_to_bottom();
         }
         self.fill_hidden(id, cx);
     }
@@ -283,37 +287,34 @@ impl Pane {
                         .extend(rows(&e["data"]).iter().map(|file| Block::media(file, sent)));
                 }
                 "assistant" | "error" => {
+                    let visible = if kind == "assistant" {
+                        visible_reply(body)
+                    } else {
+                        !body.trim().is_empty()
+                    };
                     let work = e["calls"].as_u64().is_some_and(|n| n > 0);
                     if tail {
-                        if self.stream.working
-                            && !body.trim().is_empty()
-                            && self.tool_view.grouped()
-                        {
+                        if self.stream.working && visible && self.tool_view.grouped() {
                             self.reset_tools();
                         }
                         self.stream.clear();
                         self.stream.working = work;
                     }
-                    if !work && !matches!(body.trim(), "" | "NO_REPLY" | "NO REPLY") {
+                    if !work && visible {
                         self.history.result_seq = self
                             .history
                             .result_seq
                             .max(e["seq"].as_i64().unwrap_or_default());
                     }
-                    if !body.trim().is_empty() {
-                        let mut block = Block::new(kind, body);
-                        block.work = work;
-                        self.blocks.push(block);
+                    if visible {
+                        self.blocks.push(Block::new(kind, body));
                     }
                 }
                 _ => (),
             }
             for block in &mut self.blocks[start..] {
                 block.seq = e["seq"].as_i64().unwrap();
-                block.background = automated
-                    && (kind == "user"
-                        || block.work
-                        || (kind == "assistant" && matches!(body.trim(), "NO_REPLY" | "NO REPLY")));
+                block.background = automated && kind == "user";
                 self.history.bytes += block.bytes;
             }
         }
@@ -324,9 +325,7 @@ impl Pane {
         if let Some(e) = events.iter().rev().find(|e| {
             e["kind"] == "assistant"
                 && e["calls"].as_u64().unwrap_or(0) == 0
-                && !s(&e["body"]).trim().is_empty()
-                && !(self.tool_view == ToolView::Quiet
-                    && matches!(s(&e["body"]).trim(), "NO_REPLY" | "NO REPLY"))
+                && visible_reply(s(&e["body"]))
         }) {
             self.last_reply = Some(s(&e["body"]).to_owned());
         }
@@ -413,7 +412,7 @@ impl Pane {
             }
             if let Some(y) = offset {
                 if !self.history.older {
-                    self.scroll.set_offset(point(px(0.), px(y)));
+                    self.history.anchor.set(Some((0, px(y))));
                     return;
                 }
                 self.following = true;
@@ -423,11 +422,10 @@ impl Pane {
         if self.at_bottom() && !events.is_empty() {
             if initial
                 || trimmed
-                || self.scroll.bounds().size.height == px(0.)
+                || self.scroll.viewport_bounds().size.height == px(0.)
                 || events.len() == 200
             {
                 self.smooth = None;
-                self.scroll.scroll_to_bottom();
             } else {
                 self.smooth = Some(Instant::now());
             }
@@ -512,7 +510,7 @@ impl Pane {
             }
             self.history.restore = None;
             self.restore_offset = None;
-            self.scroll = ScrollHandle::new();
+            self.scroll.reset(0);
         }
         if !matches!(fetch, Newer) {
             self.history.older = data["older"] == true;
@@ -561,8 +559,8 @@ impl Pane {
         self.smooth = None;
         self.following = matches!(fetch, Latest);
         match fetch {
-            Latest => self.scroll.scroll_to_bottom(),
-            Earlier => self.scroll.set_offset(point(px(0.), px(0.))),
+            Latest => (),
+            Earlier => self.history.anchor.set(Some((0, px(0.)))),
             Around(_) | Prompt(_) => {
                 let seq = match fetch {
                     Around(seq) => seq,
@@ -600,7 +598,6 @@ impl Pane {
             self.join_latest(None);
         }
         self.following = true;
-        self.scroll.scroll_to_bottom();
     }
 
     pub(super) fn seek(&mut self, id: usize, seq: i64, cx: &mut Context<Preview>) {
@@ -620,8 +617,7 @@ impl Pane {
         self.following = false;
         let row = self.reveal(i);
         self.load_tool(id, i, cx);
-        self.scroll = ScrollHandle::new();
-        self.scroll.scroll_to_top_of_item(row);
+        self.history.anchor.set(Some((row, px(0.))));
     }
 
     pub(super) fn jump(&mut self, id: usize, next: bool, cx: &mut Context<Preview>) {
@@ -652,15 +648,22 @@ impl Pane {
     }
 
     pub(super) fn edge(&mut self, id: usize, down: bool, cx: &mut Context<Preview>) {
-        let offset = self.scroll.offset().y;
-        let gap = if down {
-            self.scroll.max_offset().y + offset
+        let viewport = self.scroll.viewport_bounds();
+        let top = self.scroll.logical_scroll_top().item_ix;
+        let count = self.scroll.item_count();
+        let last = count
+            .checked_sub(1)
+            .and_then(|i| self.scroll.bounds_for_item(i));
+        self.following = down
+            && !self.history.newer
+            && last.is_some_and(|b| b.bottom() <= viewport.bottom() + px(2.));
+        let screen = (f32::from(viewport.size.height) / 30.).ceil() as usize;
+        let near_edge = if down {
+            count.saturating_sub(top) <= 3 * screen
         } else {
-            -offset
+            top <= (5 * screen).min(70)
         };
-        self.following = down && !self.history.newer && gap <= px(2.);
-        let viewport = self.scroll.bounds().size.height.max(px(120.));
-        if gap <= viewport * if down { 2. } else { 5. } {
+        if near_edge {
             self.request(id, if down { Newer } else { Older }, cx);
         }
     }

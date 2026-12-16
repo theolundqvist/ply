@@ -1,11 +1,12 @@
 mod agents;
 mod catalog;
+mod cockpit;
 mod commands;
 mod costs;
 mod daemon;
 mod desktop;
 mod filters;
-mod hub;
+use ply::{Result, hub, id};
 mod import;
 mod jobs;
 mod lifetime;
@@ -28,7 +29,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Write},
     os::unix::{
         fs::{DirBuilderExt, symlink},
         net::UnixStream,
@@ -38,13 +39,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 fn home() -> PathBuf {
     static HOME: LazyLock<PathBuf> = LazyLock::new(|| {
-        env::var_os("PLYWAKE_HOME")
+        env::var_os("PLY_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                PathBuf::from(env::var_os("HOME").expect("HOME missing")).join(".plywake")
+                PathBuf::from(env::var_os("HOME").expect("HOME missing")).join(".ply")
             })
     });
     HOME.clone()
@@ -54,12 +54,6 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
-}
-fn id() -> String {
-    static RANDOM: LazyLock<fs::File> = LazyLock::new(|| fs::File::open("/dev/urandom").unwrap());
-    let mut bytes = [0; 16];
-    (&*RANDOM).read_exact(&mut bytes).unwrap();
-    format!("{:032x}", u128::from_be_bytes(bytes))
 }
 fn db() -> Result<Connection> {
     let c = Connection::open(home().join("sessions.db"))?;
@@ -79,7 +73,7 @@ fn init_home() -> Result<()> {
         .create(&bin)?;
     let exe = env::current_exe()?;
     for name in [
-        "ply", "plywake", "agent", "context", "job", "display", "mcp",
+        "ply", "agent", "ui", "context", "job", "display", "inspect", "mcp",
     ] {
         let link = bin.join(name);
         if fs::read_link(&link).ok().as_ref() != Some(&exe) {
@@ -115,6 +109,11 @@ fn emit(c: &Connection, agent: &str, kind: &str, body: &str, data: Option<&Value
     c.prepare_cached("INSERT INTO events(agent,kind,body,data,time) VALUES(?,?,?,?,?)")?
         .execute(params![agent, kind, body, data.map(Value::to_string), t])?;
     let seq = c.last_insert_rowid();
+    match kind {
+        "assistant" => cockpit::mention(c, agent, body)?,
+        "shell" => cockpit::listen(c, agent, body)?,
+        _ => (),
+    }
     c.prepare_cached("UPDATE agents SET updated=? WHERE id=?")?
         .execute((t, agent))?;
     if let Some(tx) = tx {
@@ -188,6 +187,7 @@ fn deliver(
     )?;
     let seq = c.last_insert_rowid();
     if data["sender"].is_null() {
+        cockpit::mention(c, agent, body)?;
         c.execute(
             "UPDATE inbox SET state='pending' WHERE agent=? AND state='held'",
             [agent],
@@ -228,7 +228,7 @@ fn connect_bridge() -> io::Result<UnixStream> {
         )
     };
     match UnixStream::connect(&path) {
-        Err(e) if unavailable(&e) && env::var_os("PLYWAKE_HOME").is_none() => {}
+        Err(e) if unavailable(&e) && env::var_os("PLY_HOME").is_none() => {}
         result => return result,
     }
 
@@ -244,12 +244,12 @@ fn connect_bridge() -> io::Result<UnixStream> {
         }
     }
     let status = ctl
-        .args(["--no-block", "--job-mode=fail", "start", "plywake.service"])
+        .args(["--no-block", "--job-mode=fail", "start", "ply.service"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .status()?;
     if !status.success() {
-        return Err(io::Error::other("Could not start plywake.service"));
+        return Err(io::Error::other("Could not start ply.service"));
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -287,31 +287,86 @@ fn snapshot(path: &std::path::Path, mime: &str) -> Result<Value> {
     Ok(json!({"path":dest,"source":path,"mime":mime}))
 }
 fn publish_media(item: &Value) -> Result<()> {
-    if let Some(out) = env::var_os("PLYWAKE_DISPLAY_FILE") {
+    if let Some(out) = env::var_os("PLY_DISPLAY_FILE") {
         let mut file = fs::OpenOptions::new().append(true).create(true).open(out)?;
         file.write_all(format!("{item}\n").as_bytes())?;
-    } else if let Ok(agent) = env::var("PLYWAKE_AGENT") {
+    } else if let Ok(agent) = env::var("PLY_AGENT") {
         emit(&db()?, &agent, "media", "", Some(item))?;
     }
     Ok(())
 }
 
+const INSPECT_HELP: &str = "inspect IMAGE...   Read PNG, JPEG, GIF or WebP pixels into the model only. Nothing is posted to chat.";
+const DISPLAY_HELP: &str = r#"display FILE...          Show files to the user only. Use inspect IMAGE... to read pixels yourself.
+display --table FILE...   One native image or file per column, with filename headers.
+display --table JSON|-    Text headers, then equal-width rows of text or {"file":"path"} cells. Use - for stdin.
+Example: display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'
+Each file opens separately. Tables go to chat; only row and file counts are returned."#;
+
+fn artifact_file(arg: &str) -> Result<PathBuf> {
+    let path = fs::canonicalize(arg)?;
+    if !path.is_file() {
+        return Err(format!("expected a file: {arg}").into());
+    }
+    Ok(path)
+}
+
+fn inspect_images(args: &[String]) -> Result<Value> {
+    if matches!(args,[flag] if matches!(flag.as_str(),"--help"|"-h")) {
+        return Ok(INSPECT_HELP.into());
+    }
+    if args.is_empty() {
+        return Err(INSPECT_HELP.into());
+    }
+    let out = env::var_os("PLY_INSPECT_FILE").ok_or(
+        "inspect requires a Ply Bash tool call. In Antigravity, use the native image reader.",
+    )?;
+    let paths = args
+        .iter()
+        .map(|arg| {
+            let path = artifact_file(arg)?;
+            if !runtime::image_mime(media::mime(&path)) {
+                return Err(format!("Unsupported image: {arg}. {INSPECT_HELP}").into());
+            }
+            Ok(path)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut file = fs::OpenOptions::new().append(true).open(out)?;
+    for path in paths {
+        let item = snapshot(&path, media::mime(&path))?;
+        file.write_all(format!("{}\n", json!({"inspect":item})).as_bytes())?;
+    }
+    Ok(json!({"images":args.len()}))
+}
+
 fn display(args: &[String]) -> Result<Value> {
-    let file = |arg: &str| -> Result<PathBuf> {
-        let path = fs::canonicalize(arg)?;
-        if !path.is_file() {
-            return Err(format!("expected a file: {arg}").into());
-        }
-        Ok(path)
-    };
-    if args.first().is_some_and(|s| s == "--table") {
-        let [_, input] = args else {
-            return Err("display --table JSON|-".into());
-        };
-        let mut rows: Vec<Vec<Value>> = if input == "-" {
-            serde_json::from_reader(io::stdin().lock())?
-        } else {
-            serde_json::from_str(input)?
+    let table = args.first().is_some_and(|s| s == "--table");
+    let inputs = &args[usize::from(table)..];
+    if matches!(inputs, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
+        return Ok(DISPLAY_HELP.into());
+    }
+    if inputs.is_empty() {
+        return Err(DISPLAY_HELP.into());
+    }
+    if table {
+        let mut rows: Vec<Vec<Value>> = match inputs {
+            [input] if input == "-" => serde_json::from_reader(io::stdin().lock())?,
+            [input] if input.trim_start().starts_with('[') => serde_json::from_str(input)?,
+            files => {
+                let headers = files
+                    .iter()
+                    .map(|name| {
+                        json!(
+                            std::path::Path::new(name)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(name)
+                        )
+                    })
+                    .collect();
+                let cells = files.iter().map(|name| json!({"file": name})).collect();
+                vec![headers, cells]
+            }
         };
         if rows.len() < 2
             || rows[0].is_empty()
@@ -323,7 +378,7 @@ fn display(args: &[String]) -> Result<Value> {
         let mut files = Vec::new();
         for cell in rows.iter_mut().skip(1).flatten() {
             if let Some(name) = cell["file"].as_str() {
-                files.push((file(name)?, cell));
+                files.push((artifact_file(name)?, cell));
             } else if !cell.is_string() {
                 return Err("Expected text or a {\"file\":\"path\"} cell".into());
             }
@@ -336,23 +391,19 @@ fn display(args: &[String]) -> Result<Value> {
         publish_media(&json!({"table":rows}))?;
         return Ok(json!({"rows":n,"files":count}));
     }
-    if args.is_empty() {
-        return Err("display FILE ... | display --table JSON|-".into());
-    }
-    let mut items = Vec::new();
     for arg in args {
-        let path = file(arg)?;
-        let item = snapshot(&path, media::mime(&path))?;
-        publish_media(&item)?;
-        items.push(item);
+        let path = artifact_file(arg)?;
+        publish_media(&snapshot(&path, media::mime(&path))?)?;
     }
-    Ok(Value::Array(items))
+    Ok(json!({"files":args.len()}))
 }
 fn run() -> Result<Value> {
     let mut a = env::args();
     let exe = a.next().unwrap();
     let mut args: Vec<_> = a.collect();
-    if let Some(name @ ("agent" | "job" | "context" | "mcp" | "display")) = exe.rsplit('/').next() {
+    if let Some(name @ ("agent" | "ui" | "job" | "context" | "mcp" | "display" | "inspect")) =
+        exe.rsplit('/').next()
+    {
         args.insert(0, name.into());
     }
     if args.first().is_some_and(|s| s == "agent") {
@@ -377,6 +428,9 @@ fn run() -> Result<Value> {
                 "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
                 | "split-window" | "new-window" | "join-pane" | "break-pane",
             ) => Ok(panes::help().into()),
+            Some("ui") => Ok(commands::UI_HELP.into()),
+            Some("display") => Ok(DISPLAY_HELP.into()),
+            Some("inspect") => Ok(INSPECT_HELP.into()),
             Some("filter" | "filters") => Ok(filters::HELP.into()),
             Some("project" | "projects") => Ok(projects::HELP.into()),
             _ => Ok(commands::help()),
@@ -397,7 +451,16 @@ fn run() -> Result<Value> {
         {
             Ok(filters::HELP.into())
         }
-        "commands" => Ok(commands::list(rest)),
+        "commands" => Ok(commands::list(rest, false)),
+        "ui" if rest.is_empty()
+            || matches!(
+                rest.first().map(String::as_str),
+                Some("help" | "--help" | "-h")
+            ) =>
+        {
+            Ok(commands::UI_HELP.into())
+        }
+        "ui" if rest[0] == "commands" => Ok(commands::list(&rest[1..], true)),
         "init" => {
             init()?;
             Ok(json!({"home":home(),"bin":home().join("bin")}))
@@ -411,7 +474,7 @@ fn run() -> Result<Value> {
             // Before the first worker starts, give every descendant the same CLI and absolute state directory.
             unsafe {
                 env::set_var("PATH", path);
-                env::set_var("PLYWAKE_HOME", fs::canonicalize(home())?);
+                env::set_var("PLY_HOME", fs::canonicalize(home())?);
             }
             daemon::serve()?;
             Ok(Value::Null)
@@ -450,16 +513,46 @@ fn run() -> Result<Value> {
         "job" => jobs::cli(rest),
         "context" => runtime::context(rest),
         "shell" => runtime::shell(rest),
-        "mcp" => hub::cli(rest),
+        "login" => {
+            let [name] = rest else {
+                return Err("usage: ply login claude|codex|agy".into());
+            };
+            match name.as_str() {
+                "agy" => provider::login_agy()?,
+                "claude" | "codex" => {
+                    let provider = if name == "claude" {
+                        "anthropic"
+                    } else {
+                        "openai-codex"
+                    };
+                    if !std::process::Command::new("omp")
+                        .args(["login", provider])
+                        .status()?
+                        .success()
+                    {
+                        return Err(format!("{name} login did not complete").into());
+                    }
+                }
+                _ => return Err("usage: ply login claude|codex|agy".into()),
+            }
+            db()?.execute("DELETE FROM settings WHERE key='catalog'", [])?;
+            rpc(&json!({"op":"refresh-usage"}))
+        }
+        "mcp" => hub::cli(rest, rpc),
         "display" => display(rest),
+        "inspect" => inspect_images(rest),
         "import" => {
             if !home().join("sessions.db").exists() {
                 init()?;
             }
-            import::run(rest)
+            let mut answer = import::run(rest)?;
+            if let Some(Value::String(id)) = answer.get_mut("id") {
+                id.truncate(agents::address(&db()?, id)?.len());
+            }
+            Ok(answer)
         }
         _ => {
-            let mut q = json!({"op":op,"args":rest,"caller":env::var("PLYWAKE_AGENT").ok(),"cwd":env::current_dir()?});
+            let mut q = json!({"op":op,"args":rest,"caller":env::var("PLY_AGENT").ok(),"cwd":env::current_dir()?});
             if matches!(
                 op.as_str(),
                 "spawn"
@@ -474,7 +567,34 @@ fn run() -> Result<Value> {
             ) {
                 q["key"] = id().into();
             }
-            rpc(&q)
+            let mut answer = rpc(&q)?;
+            if matches!(
+                op.as_str(),
+                "list"
+                    | "tree"
+                    | "show"
+                    | "search"
+                    | "spawn"
+                    | "fork"
+                    | "send"
+                    | "watch"
+                    | "stop"
+                    | "resume"
+            ) {
+                let c = db()?;
+                for row in match &mut answer {
+                    Value::Array(rows) => rows.as_mut_slice(),
+                    row => std::slice::from_mut(row),
+                } {
+                    for key in ["id", "parent", "creator", "watching", "stopping"] {
+                        if let Some(Value::String(id)) = row.get_mut(key) {
+                            let len = agents::address(&c, id)?.len();
+                            id.truncate(len);
+                        }
+                    }
+                }
+            }
+            Ok(answer)
         }
     }
 }

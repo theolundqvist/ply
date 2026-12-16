@@ -1,5 +1,5 @@
 //! A tiny pane whose data and layout both come from compiled host Rust.
-use plywake_plugin::{Value, View, column, json, row, serve, text};
+use ply_plugin::{Value, View, column, json, row, serve, text};
 use std::{io, process::Command};
 
 fn main() -> io::Result<()> {

@@ -8,9 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const COMMANDS: &str = "Shell: Bash, separate stdout/stderr. Persistent jobs: job. Agents, messaging, schedules and panes: agent --help, agent commands QUERY. Model aliases: astra sol opus fable neon. Board: vb. MCP: mcp [SERVICE [TOOL --help]]. Artifacts: display FILE...; display --table JSON is human-only.\n\
-Context: context meter/list/read/drop/replace/restore. Edits change replay, not the transcript. Cache reuse depends on an unchanged prefix; edits can invalidate everything from the first change onward.\n\
-Batched agent/job notices support silent completion via NO_REPLY.\n";
+const COMMANDS: &str = "Shell: Bash, separate stdout/stderr. Persistent jobs: job. Host: agent --help, agent commands QUERY. Session costs: agent usage [ID]. Desktop actions affect the user’s screen: ui --help. Model aliases: astra sol opus fable neon. Board: vb. MCP: mcp [SERVICE [TOOL --help]]. Show the user only: display FILE... or display --table JSON.\n\
+Context: context meter/list/read/drop/replace/restore. Manage context for performance and cost.\n\
+Batched agent/job notices support silent completion via NO_REPLY.\n\
+Don’t keep the user in the dark. Briefly say what you’re doing now and then; tool calls and subagent messages may be hidden.\n";
 
 fn describe(path: &Path) -> io::Result<String> {
     let mut lines = BufReader::new(fs::File::open(path)?).lines();
@@ -83,7 +84,9 @@ pub(super) fn system(
         );
     }
     if crate::provider::acp_profile(model).is_some() {
-        text.push_str("AGY terminal bridge: ply shell '{\"commands\":[{\"command\":\"pwd\",\"timeout\":0,\"limit\":null}],\"parallel\":false}'. Schema: ply shell --help. Context edits start a fresh AGY session next turn.\n");
+        text.push_str("Read images with the native image reader. AGY terminal bridge: ply shell '{\"commands\":[{\"command\":\"pwd\",\"timeout\":0,\"limit\":null}],\"parallel\":false}'. Schema: ply shell --help. Context edits start a fresh AGY session next turn.\n");
+    } else {
+        text.push_str("Read pixels privately: inspect IMAGE... (model only).\n");
     }
     let mut skills = BTreeMap::new();
     let mut seen = HashSet::new();
@@ -120,7 +123,7 @@ pub(super) fn system(
             ".agents/skills",
             ".omp/skills",
             ".claude/skills",
-            ".plywake/skills",
+            ".ply/skills",
         ] {
             discover(&dir.join(root), &mut skills)?;
         }
@@ -131,10 +134,10 @@ pub(super) fn system(
             writeln!(text, "{name}: {} — {}", path.display(), describe(&path)?)?;
         }
     }
-    let limit = meter.preferred;
     writeln!(
         text,
-        "\nPreferred max context: {limit} tokens (advisory). Advisory priority: lower total cost while retaining user messages, goals, constraints, decisions, key facts and open work. Reusing cached context can cost less than compacting it."
+        "\nPreferred max context: {} tokens (advisory).",
+        meter.preferred
     )?;
     Ok(text)
 }

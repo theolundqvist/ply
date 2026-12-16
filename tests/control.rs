@@ -22,14 +22,14 @@ impl Host {
         host
     }
     fn cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_plywake"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ply"));
         cmd.current_dir(&self.dir)
-            .env("PLYWAKE_HOME", &self.dir)
+            .env("PLY_HOME", &self.dir)
             .env("PASEO_HOME", self.dir.join("paseo-home"))
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.display()))
-            .env_remove("PLYWAKE_AGENT")
-            .env("PLYWAKE_GATEWAY_URL", "http://127.0.0.1:0")
-            .env("PLYWAKE_GATEWAY_TOKEN_FILE", "");
+            .env_remove("PLY_AGENT")
+            .env("PLY_GATEWAY_URL", "http://127.0.0.1:0")
+            .env("PLY_GATEWAY_TOKEN_FILE", "");
         cmd
     }
     fn start(&mut self) {
@@ -66,7 +66,7 @@ impl Host {
     fn call(&self, args: &[&str], caller: Option<&str>) -> Value {
         let mut cmd = self.cmd();
         if let Some(id) = caller {
-            cmd.env("PLYWAKE_AGENT", id);
+            cmd.env("PLY_AGENT", id);
         }
         let o = cmd.args(args).output().unwrap();
         assert!(
@@ -296,10 +296,8 @@ fn live_paseo_handoff_is_per_session_and_replay_safe() {
         &paseo,
         r#"#!/bin/sh
 set -eu
-[ "$1 $2 $3 $4 $5" = 'agent send --behavior queue --no-wait' ]
-[ "$8 $9 ${10}" = "--json --home $PASEO_HOME" ]
-printf '%s %s\n' "$6" "$7" >> "$PLYWAKE_HOME/notices"
-printf '{"agentId":"old-id","status":"queued"}'
+echo "$2" >> "$PLY_HOME/notices"
+exit 1
 "#,
     )
     .unwrap();
@@ -308,7 +306,7 @@ printf '{"agentId":"old-id","status":"queued"}'
     let second = host.root();
     let history = host.root();
     let db = host.db();
-    let message = "Moved to Plywake, continue.";
+    let message = "Moved to Ply, continue.";
     let key = "move:paseo:old-id:one";
     let other = "move:two";
     db.execute(
@@ -346,10 +344,7 @@ printf '{"agentId":"old-id","status":"queued"}'
             .unwrap()
     };
     let sent = messages(&first);
-    assert_eq!(sent.len(), 1);
-    assert!(sent[0].contains("Paseo old-id"));
-    assert!(sent[0].contains(&format!("plywake agent send {first} --")));
-    assert!(sent[0].contains("paseo send --behavior queue --no-wait"));
+    assert_eq!(sent, [message]);
     assert!(messages(&second).is_empty() && messages(&history).is_empty());
     host.request(&json!({"op":"send","key":other,"args":[second,"--",message]}));
     assert_eq!(messages(&second), [message]);
@@ -359,39 +354,7 @@ printf '{"agentId":"old-id","status":"queued"}'
         host.call(&["wait", id], None);
     }
     assert_eq!(messages(&history), [message]);
-    let notices = fs::read_to_string(host.dir.join("notices")).unwrap();
-    assert_eq!(notices.lines().count(), 1);
-    assert!(notices.starts_with("old-id "));
-    assert!(notices.contains(&format!("plywake agent send {first} --")));
-    assert!(notices.contains("pending or future follow-ups"));
-    assert!(notices.contains("agents actively talking to you"));
-    assert!(notices.contains("Do not resume the task"));
-
-    let failed = host.root();
-    let key = "move:paseo:other-id:three";
-    db.execute(
-        "INSERT INTO import_moves(agent,key) VALUES(?,?)",
-        (&failed, key),
-    )
-    .unwrap();
-    let send = json!({"op":"send","key":key,"args":[failed,"--",message]});
-    let accepted = host.request(&send);
-    assert_eq!(accepted["ok"]["accepted"], true);
-    host.call(&["wait", &failed], None);
-    assert!(
-        messages(&failed)
-            .last()
-            .unwrap()
-            .contains("could not confirm delivery")
-    );
-    assert_eq!(host.request(&send), accepted);
-    assert_eq!(
-        fs::read_to_string(host.dir.join("notices"))
-            .unwrap()
-            .lines()
-            .count(),
-        2
-    );
+    assert!(!host.dir.join("notices").exists());
 }
 
 #[test]
@@ -459,12 +422,50 @@ fn typed_search_and_dedup_across_reconnect() {
 }
 
 #[test]
+fn only_a_new_user_send_resumes_a_killed_session() {
+    let h = Host::new("resume-on-send");
+    let root = h.root();
+    let other = h.root();
+    let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&root));
+    let child = child["id"].as_str().unwrap();
+    // Leave the root without a pane so accepted messages stay pending.
+    assert_eq!(
+        h.request(&json!({"op":"agent-panes","opened":[]}))["ok"],
+        true
+    );
+    h.call(&["send", &root, "old task"], None);
+    h.call(&["kill", &root], None);
+    let state = || h.call(&["show", &root], None)["state"].take();
+    let send = json!({"op":"send","key":"new","args":[root,"--steer","--","new task"]});
+    let mut from_agent = send.clone();
+    from_agent["caller"] = json!(other);
+    assert!(h.request(&from_agent)["error"].is_string());
+    assert!(h.request(&json!({"op":"send","key":"empty","args":[root," "]}))["error"].is_string());
+    assert_eq!(state(), "killed");
+
+    let receipt = h.request(&send);
+    assert_eq!(receipt["ok"]["accepted"], true);
+    assert_eq!(state(), "idle");
+    assert_eq!(h.call(&["show", child], None)["state"], "killed");
+    let log = h.call(&["logs", &root], None);
+    assert_eq!(log[0]["delivery"], "cancelled");
+    assert_eq!(log[1]["delivery"], "pending");
+    assert_eq!(log[1]["body"], "new task");
+
+    // A lost receipt retried after another kill must not undo that kill.
+    h.call(&["kill", &root], None);
+    assert_eq!(h.request(&send), receipt);
+    assert_eq!(state(), "killed");
+    assert_eq!(h.call(&["logs", &root], None).as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn nested_ownership_and_detached_terminal() {
     let mut h = Host::new("owner");
     let root = h.root();
     assert!(
         !h.cmd()
-            .env("PLYWAKE_AGENT", &root)
+            .env("PLY_AGENT", &root)
             .args(["spawn", "-m", "sol"])
             .output()
             .unwrap()
@@ -545,9 +546,9 @@ fn writer_contention_preserves_the_turn_and_keeps_reads_live() {
         r#"#!/bin/sh
 case "$*" in */v1/pi/stream*) ;; *) exit 1 ;; esac
 cat >/dev/null
-echo request >> "$PLYWAKE_HOME/requests"
-while [ ! -f "$PLYWAKE_HOME/release" ]; do sleep 0.01; done
-touch "$PLYWAKE_HOME/sent"
+echo request >> "$PLY_HOME/requests"
+while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
+touch "$PLY_HOME/sent"
 echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'
 "#,
     )
@@ -591,10 +592,10 @@ fn desktop_bridge_starts_a_stopped_service_only_for_the_default_home() {
     fs::set_permissions(ctl, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!host.cmd().arg("bridge").output().unwrap().status.success());
     assert!(!host.dir.join("starts").exists());
-    std::os::unix::fs::symlink(".", host.dir.join(".plywake")).unwrap();
+    std::os::unix::fs::symlink(".", host.dir.join(".ply")).unwrap();
     let mut bridge = host
         .cmd()
-        .env_remove("PLYWAKE_HOME")
+        .env_remove("PLY_HOME")
         .env("HOME", &host.dir)
         .arg("bridge")
         .stdin(Stdio::piped())
@@ -610,7 +611,7 @@ fn desktop_bridge_starts_a_stopped_service_only_for_the_default_home() {
     assert_eq!(reply["ok"]["protocol"], 1);
     let starts = fs::read_to_string(host.dir.join("starts")).unwrap();
     assert_eq!(starts.lines().count(), 1);
-    assert!(starts.ends_with(" start plywake.service\n"));
+    assert!(starts.ends_with(" start ply.service\n"));
     assert_eq!(starts.contains("--user"), unsafe { libc::geteuid() } != 0);
 }
 
@@ -836,13 +837,13 @@ fn auto_effort_persists_but_the_gateway_gets_a_concrete_level_per_turn() {
 set -eu
 case "$*" in
   */v1/systemone*)
-    cat >> "$PLYWAKE_HOME/judgments"
-    echo >> "$PLYWAKE_HOME/judgments"
-    cat "$PLYWAKE_HOME/answer" ;;
+    cat >> "$PLY_HOME/judgments"
+    echo >> "$PLY_HOME/judgments"
+    cat "$PLY_HOME/answer" ;;
   */v1/pi/stream*)
-    cat >> "$PLYWAKE_HOME/requests"
-    echo >> "$PLYWAKE_HOME/requests"
-    while [ ! -f "$PLYWAKE_HOME/release" ]; do sleep 0.01; done
+    cat >> "$PLY_HOME/requests"
+    echo >> "$PLY_HOME/requests"
+    while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
     echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}' ;;
   *) exit 1 ;;
 esac
@@ -903,6 +904,8 @@ esac
     assert_eq!(group["input"], 1000);
     assert_eq!(group["output"], 40);
     assert!((costs["24h"]["jev_priced_usd"].as_f64().unwrap() - 0.000042).abs() < 1e-12);
+    assert_eq!(host.call(&["states", &id], None)[0]["reason"], "idle");
+    host.request(&json!({"op":"jev-status","enabled":true}));
     // Only the first status lookup hits the gateway, and this response lacks usage.
     fs::write(
         host.dir.join("answer"),
@@ -942,7 +945,7 @@ fn running_chat_uses_new_effort_on_next_request_without_switching_models() {
         &curl,
         r#"#!/bin/sh
 set -eu
-cd "$PLYWAKE_HOME"
+cd "$PLY_HOME"
 if [ ! -f first ]; then
     cat > request
     mv request first
@@ -1004,12 +1007,87 @@ fn agent_cwd_persists_across_shells_and_is_local_to_one_agent() {
 }
 
 #[test]
+fn context_overflow_retries_once_and_only_commits_a_successful_reduction() {
+    let host = Host::new("overflow");
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat >> requests
+echo >> requests
+case "$(cat scenario):$(wc -l < requests)" in
+  partial:*) echo 'data: {"type":"text_delta","delta":"partial"}' ;;
+  recover:1) ;;
+  recover:*) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}]}}'; exit ;;
+esac
+echo 'data: {"type":"error","error":{"errorMessage":"Input too long (code=context_length_exceeded)"}}'
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    for (scenario, attempts) in [("partial", 1), ("still-full", 2), ("recover", 2)] {
+        let agent = host.root();
+        let db = host.db();
+        let event = |kind, body, data: Value| {
+            db.execute(
+                "INSERT INTO events(agent,kind,body,time,data) VALUES(?,?,?,1,?)",
+                (&agent, kind, body, data.to_string()),
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+        event("user", "[Recorded tool]\nkeep user", json!({}));
+        let imported = event("tool_call", "old command", json!({}));
+        let output = event("tool", "old output", json!({}));
+        let call = event(
+            "assistant",
+            "",
+            json!({"calls":[{"name":"shell","id":"old-call","arguments":{}}]}),
+        );
+        let result = event("tool", "old result", json!({"id":"old-call","group":call}));
+        event("assistant", "keep decision", json!({}));
+        fs::write(host.dir.join("scenario"), scenario).unwrap();
+        fs::write(host.dir.join("requests"), "").unwrap();
+        host.call(&["send", &agent, "new task"], None);
+        let state = host.call(&["wait", &agent], None);
+        let success = scenario == "recover";
+        assert_eq!(state["state"], if success { "idle" } else { "error" });
+        let logs = host.call(&["logs", &agent], None);
+        let edits: Vec<_> = logs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "context")
+            .collect();
+        assert_eq!(edits.len(), usize::from(success));
+        if success {
+            assert_eq!(
+                edits[0]["data"]["ids"],
+                json!([imported, output, call, result])
+            );
+            host.call(&["send", &agent, "next task"], None);
+            assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+        }
+        let requests = fs::read_to_string(host.dir.join("requests")).unwrap();
+        assert_eq!(requests.lines().count(), attempts + usize::from(success));
+        for (i, request) in requests.lines().enumerate() {
+            let messages =
+                serde_json::from_str::<Value>(request).unwrap()["context"]["messages"].to_string();
+            for s in ["keep user", "keep decision", "new task"] {
+                assert_eq!(messages.matches(s).count(), 1);
+            }
+            for s in ["old command", "old output", "old-call", "old result"] {
+                assert_eq!(messages.contains(s), i == 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn codex_capacity_retries_only_the_unanswered_request_and_stop_cancels_the_wait() {
     let host = Host::new("capacity");
     let curl = host.dir.join("curl");
     fs::write(&curl, r#"#!/bin/sh
 set -eu
-cd "$PLYWAKE_HOME"
+cd "$PLY_HOME"
 cat > latest
 cat latest >> requests
 echo >> requests
@@ -1109,7 +1187,7 @@ fn queued_messages_reach_the_next_model_step_without_interrupting_a_running_tool
     let curl = host.dir.join("curl");
     fs::write(&curl, r#"#!/bin/sh
 set -eu
-cd "$PLYWAKE_HOME"
+cd "$PLY_HOME"
 if [ ! -f first ]; then
     cat > first
     echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"touch running; while [ ! -f release ]; do sleep .01; done; echo completed","timeout":8}]}}]}}'
@@ -1180,7 +1258,12 @@ fn grouped_sessions_include_all_ply_roots_and_search_archives_without_children()
     assert_eq!(result["grouped"], true);
     assert_eq!(result["rows"].as_array().unwrap().len(), 2);
     assert_eq!(result["rows"][0]["id"], "continued");
-    assert_eq!(result["rows"][1]["inferred"], "waiting_user");
+    assert_eq!(result["rows"][1]["inferred"], "done");
+    assert_eq!(
+        host.request(&json!({"op":"jev-status","enabled":true}))["ok"],
+        true
+    );
+    assert_eq!(page("")["rows"][1]["inferred"], "waiting_user");
     assert_eq!(result["rows"][1]["notice"], 3);
     for query in ["needle", "title:needle", "title:"] {
         let result = page(query);
@@ -1299,6 +1382,13 @@ fn desktop_counts_direct_children_without_loading_the_directory() {
     db.execute("UPDATE agents SET state='idle' WHERE id=?", [&child])
         .unwrap();
     assert_eq!(poll()["children"][&parent], json!({"count":2,"running":[]}));
+    db.execute("UPDATE agents SET state='killed' WHERE parent=?", [&parent])
+        .unwrap();
+    assert_eq!(poll()["children"], json!({}));
+    for (query, count) in [("", 0), ("SEARCH", 2), ("title:SEARCH", 2)] {
+        let page = host.request(&json!({"op":"sessions","parent":parent,"query":query}));
+        assert_eq!(page["ok"]["rows"].as_array().unwrap().len(), count);
+    }
     db.execute("UPDATE agents SET parent=NULL WHERE parent=?", [&parent])
         .unwrap();
     assert_eq!(poll()["children"], json!({}));
@@ -1311,8 +1401,8 @@ fn desktop_indicators_are_optional_and_do_not_block_on_jev() {
     fs::write(
         &curl,
         r#"#!/bin/sh
-cat > "$PLYWAKE_HOME/asked"
-while [ ! -f "$PLYWAKE_HOME/release" ]; do sleep 0.01; done
+cat > "$PLY_HOME/asked"
+while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
 echo '{"answers":{"state":{"type":"choice","choice":"waiting_user"}}}'
 "#,
     )
@@ -1335,6 +1425,13 @@ echo '{"answers":{"state":{"type":"choice","choice":"waiting_user"}}}'
         .unwrap();
     let req = json!({"op":"desktop","opened":{(&id):0},"indicators":[other]});
     let read = || host.request(&req)["ok"].clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while read()["indicators"][&id]["state"] != "done" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!host.dir.join("asked").exists());
+    host.request(&json!({"op":"jev-status","enabled":true}));
     read();
     host.wait_for_file("asked");
     let live = read();
@@ -1357,7 +1454,7 @@ fn update_waits_for_tools_resumes_once_and_respects_stop() {
     let curl = host.dir.join("curl");
     fs::write(&curl, r#"#!/bin/sh
 set -eu
-cd "$PLYWAKE_HOME"
+cd "$PLY_HOME"
 input=$(cat)
 case "$input" in
     *'server updated'*|*'queued message'*)
@@ -1443,12 +1540,64 @@ esac
 }
 
 #[test]
+fn restart_only_continues_the_child_that_was_working() {
+    let mut host = Host::new("recover-child");
+    let parent = host.root();
+    let child = || {
+        host.call(&["spawn", "-m", "astra", "-e", "high"], Some(&parent))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let active = child();
+    let idle = child();
+    let stopped = child();
+    let closed = child();
+    host.call(&["kill", &closed], None);
+    let curl = host.dir.join("curl");
+    fs::write(&curl,r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+input=$(cat)
+case "$input" in
+    *'server updated'*) echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}' ;;
+    *'pause here'*) touch paused; exec sleep 15 ;;
+    *) touch working; exec sleep 15 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(&["send", &stopped, "pause here"], None);
+    host.wait_for_file("paused");
+    host.call(&["stop", &stopped], None);
+    host.call(&["wait", &stopped], None);
+    host.call(&["send", &active, "start"], None);
+    host.wait_for_file("working");
+    host.crash();
+    host.start();
+    assert_eq!(host.call(&["wait", &active], None)["state"], "idle");
+    host.crash();
+    host.start();
+    let db = host.db();
+    let resumed = db
+        .prepare("SELECT agent FROM events WHERE key LIKE 'update:%'")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(resumed, [active]);
+    for (id, state) in [(idle, "idle"), (stopped, "interrupted"), (closed, "killed")] {
+        assert_eq!(host.call(&["show", &id], None)["state"], state);
+    }
+}
+
+#[test]
 fn abandoned_update_releases_scheduling_and_recovers_unseen_input() {
     let mut host = Host::new("update-abandoned");
     let agent = host.root();
     let curl = host.dir.join("curl");
     fs::write(&curl,r#"#!/bin/sh
-cat >> "$PLYWAKE_HOME/requests"
+cat >> "$PLY_HOME/requests"
 echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished"}]}}'
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1573,7 +1722,7 @@ fn project_cli_targets_the_callers_tab_and_returns_desktop_json() {
     let agent = host.root();
     let child = host
         .cmd()
-        .env("PLYWAKE_AGENT", &agent)
+        .env("PLY_AGENT", &agent)
         .args(["project", "select", "My app"])
         .stdout(Stdio::piped())
         .spawn()
@@ -1608,19 +1757,34 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     let agent = host.root();
     let rows = host.call(&["commands", "pane"], None);
     let rows = rows.as_array().unwrap();
-    assert!(rows.iter().any(|r| r["command"] == "agent command balance"));
     assert!(rows.iter().any(|r| r["command"] == "agent join-pane"));
+    let actions = host.call(&["ui", "commands", "session-usage"], None);
+    assert_eq!(actions[0]["command"], "ui session-usage");
+    assert!(
+        host.call(&["commands", "session-usage"], None)
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    host.db().execute("INSERT INTO events(agent,kind,body,time,data) VALUES(?,'assistant','reply',1,?)",(&agent,json!({"usage":{"model":"astra","input":150,"output":12,"cached":100,"cache_write":0}}).to_string())).unwrap();
+    let usage = host.call(&["usage"], Some(&agent));
+    assert_eq!(usage[0]["input"], 150);
+    assert_eq!(usage, host.call(&["usage", &agent], None));
     let poll = || {
         host.request(&json!({"op":"desktop","opened":{},"commands":true}))["ok"]["command"].take()
     };
+    assert!(poll().is_null());
     for (name, expected, success) in [
+        ("session-usage", "Show(SessionUsage)", true),
         ("balance", "Balance", true),
+        ("promote", "Detach", true),
+        ("detach", "Detach", true),
         ("Split down", "Split(false)", false),
     ] {
         let child = host
             .cmd()
-            .env("PLYWAKE_AGENT", &agent)
-            .args(["command", name])
+            .env("PLY_AGENT", &agent)
+            .args(["ui", name])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1810,7 +1974,7 @@ fn core_build_cannot_open_or_run_installed_plugins() {
     fs::create_dir(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.join("demo");
-    fs::write(&path, "#!/bin/sh\ntouch \"$PLYWAKE_HOME/ran\"\n").unwrap();
+    fs::write(&path, "#!/bin/sh\ntouch \"$PLY_HOME/ran\"\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         !host
@@ -1868,6 +2032,75 @@ echo '{"error":"local failure"}'
 }
 
 #[test]
+fn idle_subagents_close_individually_without_losing_work_or_history() {
+    let mut h = Host::new("idle-children");
+    let root = h.root();
+    let spawn = |parent: &str| {
+        h.call(&["spawn", "-m", "astra", "-e", "high"], Some(parent))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let stale = spawn(&root);
+    let visible = spawn(&stale);
+    let scheduled = spawn(&root);
+    let owner = spawn(&root);
+    let recent = spawn(&root);
+    let working = spawn(&root);
+    let held = spawn(&root);
+    assert_eq!(
+        h.request(&json!({"op":"agent-panes","opened":[visible]})),
+        json!({"ok":true})
+    );
+    h.call(
+        &[
+            "schedule",
+            "--cron",
+            "0 0 1 1 *",
+            "--agent",
+            &scheduled,
+            "annual",
+        ],
+        Some(&owner),
+    );
+    let job = h.call(&["job", "run", "sleep 60"], Some(&working));
+    let job = job["id"].as_str().unwrap();
+    h.crash();
+    let db = h.db();
+    db.execute(
+        "INSERT INTO events(agent,kind,body,time) VALUES(?,'user','old request',1)",
+        [&stale],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO events(agent,kind,body,time) VALUES(?,'user','on hold',1)",
+        [&held],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO inbox(seq,agent,mode,state) VALUES(last_insert_rowid(),?,'queue','held')",
+        [&held],
+    )
+    .unwrap();
+    db.execute("UPDATE agents SET updated=unixepoch('now')*1000-CASE WHEN id=? THEN 10740000 ELSE 10800000 END",[&recent]).unwrap();
+    h.start();
+    let until = Instant::now() + Duration::from_secs(5);
+    while h.call(&["show", &stale], None)["state"] != "killed" {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for id in [
+        &root, &visible, &scheduled, &owner, &recent, &working, &held,
+    ] {
+        assert_eq!(h.call(&["show", id], None)["state"], "idle", "{id}");
+    }
+    assert_eq!(h.call(&["job", "status", job], None)["state"], "running");
+    h.call(&["job", "stop", job], None);
+    h.call(&["resume", &stale], None);
+    assert_eq!(h.call(&["logs", &stale], None)[0]["body"], "old request");
+}
+
+#[test]
 fn pane_lifetime_is_durable_and_only_the_root_owns_the_tree() {
     let mut h = Host::new("pane-life");
     let root = h.root();
@@ -1921,6 +2154,61 @@ fn pane_lifetime_is_durable_and_only_the_root_owns_the_tree() {
 }
 
 #[test]
+fn promoted_subtree_follows_its_own_pane_instead_of_the_old_root() {
+    let h = Host::new("promote");
+    let root = h.root();
+    let spawn = ["spawn", "-m", "astra", "-e", "high"];
+    let child = h.call(&spawn, Some(&root));
+    let child = child["id"].as_str().unwrap();
+    let grand = h.call(&spawn, Some(child));
+    let grand = grand["id"].as_str().unwrap();
+    let sync = |ids: &[&str]| {
+        assert_eq!(
+            h.request(&json!({"op":"agent-panes","opened":ids}))["ok"],
+            true
+        );
+    };
+    let expire = |id: &str| {
+        // Fast-forward only a countdown that the desktop close actually started.
+        assert_eq!(
+            h.db()
+                .execute(
+                    "UPDATE agent_panes SET deadline=0 WHERE agent=? AND deadline IS NOT NULL",
+                    [id]
+                )
+                .unwrap(),
+            1
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while h.call(&["show", id], None)["state"] != "killed" {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    sync(&[&root, child]);
+    let job = h.call(&["job", "run", "sleep 60"], Some(grand));
+    let job = job["id"].as_str().unwrap();
+    assert_eq!(h.call(&["promote", child], None)["id"], child);
+    let promoted = h.call(&["show", child], None);
+    assert!(promoted["parent"].is_null());
+    assert_eq!(promoted["creator"], root);
+    assert_eq!(promoted["children"][0]["id"], grand);
+    assert_eq!(h.call(&["tree", &root], None).as_array().unwrap().len(), 1);
+    let desktop = h.request(&json!({"op":"desktop","opened":{},"placement_after":0}));
+    assert_eq!(desktop["ok"]["placements"], json!([]));
+
+    sync(&[child]);
+    expire(&root);
+    assert_eq!(h.call(&["show", child], None)["state"], "idle");
+    assert_eq!(h.call(&["job", "status", job], None)["state"], "running");
+
+    sync(&[]);
+    expire(child);
+    assert_eq!(h.call(&["show", grand], None)["state"], "killed");
+    assert_eq!(h.call(&["job", "status", job], None)["state"], "stopped");
+}
+
+#[test]
 fn hidden_root_waits_for_a_pane_but_child_runs_and_kill_stops_its_shell() {
     let h = Host::new("pane-start");
     let root = h.root();
@@ -1929,7 +2217,7 @@ fn hidden_root_waits_for_a_pane_but_child_runs_and_kill_stops_its_shell() {
     let curl = h.dir.join("curl");
     fs::write(&curl,r#"#!/bin/sh
 cat >/dev/null
-echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo $$ > $PLYWAKE_AGENT; exec sleep 60","timeout":60}]}}]}}'
+echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo $$ > $PLY_AGENT; exec sleep 60","timeout":60}]}}]}}'
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(

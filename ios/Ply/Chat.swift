@@ -49,7 +49,7 @@ struct Chat: View {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 2) {
                     Text(current?.title ?? "New session").font(.headline).lineLimit(1)
-                    Text(current?.project ?? "Plywake").font(.caption.monospaced()).foregroundStyle(.secondary)
+                    Text(workspace.desktop?.catalog[cwd]?.name ?? current?.project ?? "ply").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -82,7 +82,7 @@ struct Chat: View {
             current = session; agent = session?.id
             model = session?.model ?? workspace.hello?.models.default ?? "astra"
             effort = session?.effort ?? "high"
-            cwd = session?.cwd ?? workspace.hello?.cwd ?? ""
+            cwd = session?.cwd ?? workspace.projectFilter ?? workspace.hello?.cwd ?? ""
             text = UserDefaults.standard.string(forKey: storage) ?? ""
             if let data = UserDefaults.standard.data(forKey: storage + ":pending"),
                let delivery = try? JSONDecoder().decode(Delivery.self, from: data) {
@@ -122,7 +122,14 @@ struct Chat: View {
             HStack {
                 TextField("Absolute path on server", text: $cwd, axis: .vertical)
                     .autocorrectionDisabled().textInputAutocapitalization(.never).font(.body.monospaced())
-                Menu("Recent folders", systemImage: "chevron.down.circle") {
+                Menu("Projects and folders", systemImage: "chevron.down.circle") {
+                    if let catalog = workspace.desktop?.catalog, !catalog.isEmpty {
+                        Section("Projects") {
+                            ForEach(catalog.keys.sorted(), id: \.self) { path in
+                                Button(catalog[path]?.name ?? path) { cwd = path }
+                            }
+                        }
+                    }
                     ForEach(workspace.directories, id: \.self) { path in Button(path) { cwd = path } }
                 }.labelStyle(.iconOnly)
             }.padding().background(Color.surface, in: RoundedRectangle(cornerRadius: 14))
@@ -137,8 +144,8 @@ struct Chat: View {
                     if transcript.older {
                         Button("Load earlier messages") { loadEarlier() }.frame(maxWidth: .infinity)
                     }
-                    ForEach(transcript.events) { event in
-                        Message(event: event, agent: agent ?? "", bridge: bridge) { file in
+                    ForEach(transcript.rows) { row in
+                        TranscriptRow(row: row, agent: agent ?? "", bridge: bridge) { file in
                             Task {
                                 do { preview = try await bridge.download(file) }
                                 catch { self.error = error.localizedDescription }
@@ -212,7 +219,7 @@ struct Chat: View {
                 }
             }
         }
-        .padding(14).background(Color.surface, in: RoundedRectangle(cornerRadius: 22)).padding(10)
+        .padding(14).background(Color.canvas).overlay(alignment: .top) { Color.rule.frame(height: 1) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
             guard let url = try? result.get() else { return }
             upload {

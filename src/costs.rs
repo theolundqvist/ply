@@ -65,7 +65,7 @@ pub fn compaction(db: &Connection, model: &str, usage: &Value, failed: bool) {
     record(
         "session_equivalent",
         "compaction",
-        model,
+        &crate::registry::model_id(model),
         usage["input"].as_u64(),
         usage["output"].as_u64(),
         crate::desktop::estimate_call(&pricing, model, usage),
@@ -74,8 +74,14 @@ pub fn compaction(db: &Connection, model: &str, usage: &Value, failed: bool) {
 }
 
 fn window(db: &Connection, since: i64) -> Result<Value> {
-    let mut stmt = db.prepare("SELECT purpose,model,count(*),sum(input),sum(output),total(usd),count(*)-count(usd),sum(failed),billing
-        FROM calls WHERE time>=? GROUP BY billing,purpose,model ORDER BY billing,purpose,model")?;
+    let mut stmt = db.prepare(
+        "SELECT purpose,CASE
+            WHEN model IN ('agy2/gemini-4-neon','antigravity-cli/gemini-4-neon') THEN 'neon'
+            WHEN model GLOB 'agy2/*' THEN 'antigravity-cli/'||substr(model,6)
+            ELSE model END,
+            count(*),sum(input),sum(output),total(usd),count(*)-count(usd),sum(failed),billing
+         FROM calls WHERE time>=? GROUP BY billing,1,2 ORDER BY billing,1,2",
+    )?;
     let mut rows = stmt.query([since])?;
     let mut groups = vec![];
     let mut api = 0.;

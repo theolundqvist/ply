@@ -73,10 +73,22 @@ fn defaults(
     }
     for profiles in [xdg.join("profiles"), home.join(".omp/profiles")] {
         if profiles.exists() {
-            for entry in fs::read_dir(profiles)? {
-                let p = entry?.path();
-                bases.push(p.join("agent"));
-                bases.push(p);
+            let entries = match fs::read_dir(&profiles) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    report.error(profiles.display(), e);
+                    continue;
+                }
+            };
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let p = entry.path();
+                        bases.push(p.join("agent"));
+                        bases.push(p);
+                    }
+                    Err(e) => report.error(profiles.display(), e),
+                }
             }
         }
     }
@@ -133,7 +145,10 @@ pub(super) fn files(
         defaults(home, paseo, &mut store.report, &mut files)?;
         for handle in store.meta.keys().filter_map(|x| x.strip_prefix("omp:/")) {
             let p = Path::new("/").join(handle);
-            if p.is_file() && supported(Path::new(p.file_name().unwrap())) {
+            if !files.contains(&p) && p.is_file() && supported(Path::new(p.file_name().unwrap())) {
+                if p.extension().is_some_and(|ext| ext == "jsonl") {
+                    collect(&p.with_extension(""), &mut store.report, &mut files);
+                }
                 files.insert(p);
             }
         }
@@ -161,7 +176,7 @@ pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Pa
                 continue;
             }
         };
-        let version = format!("usage:{signature}");
+        let version = format!("usage2:{signature}");
         if store.unchanged(&key, &version)? {
             continue;
         }
@@ -219,11 +234,14 @@ pub(super) fn member_path(file: &Path, member: &Path, raw: bool) -> Result<Optio
             .join(member.strip_prefix(".").unwrap_or(member)),
     ))
 }
-fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
-    let raw = file
-        .with_extension("")
+pub(super) fn raw_archive(file: &Path) -> bool {
+    file.with_extension("")
         .extension()
-        .is_some_and(|x| x == "jsonl");
+        .is_some_and(|x| x == "jsonl")
+}
+
+fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
+    let raw = raw_archive(file);
     let mut archive = api.open(file, raw)?;
     let mut found = false;
     let mtime = modified(file);
@@ -253,6 +271,45 @@ fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn record<T: serde::de::DeserializeOwned>(buf: &mut [u8]) -> serde_json::Result<T> {
+    let result = serde_json::from_slice(buf);
+    if result.is_ok() || !buf.windows(2).any(|s| s == b"\\u") {
+        return result;
+    }
+    // JavaScript can persist isolated UTF-16 halves when truncating a message.
+    let unit = |s: &[u8]| {
+        let digits = s.strip_prefix(b"\\u")?.get(..4)?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let mut i = 0;
+    let mut changed = false;
+    while i < buf.len() {
+        if buf[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let Some(code) = unit(&buf[i..]) else {
+            i += 2;
+            continue;
+        };
+        if (0xd800..=0xdbff).contains(&code) && matches!(unit(&buf[i + 6..]), Some(0xdc00..=0xdfff))
+        {
+            i += 12;
+            continue;
+        }
+        if (0xd800..=0xdfff).contains(&code) {
+            buf[i..i + 6].copy_from_slice(b"\\ufffd");
+            changed = true;
+        }
+        i += 6;
+    }
+    if changed {
+        serde_json::from_slice(buf)
+    } else {
+        result
+    }
+}
+
 pub(super) fn next(
     reader: &mut impl BufRead,
     buf: &mut Vec<u8>,
@@ -267,7 +324,10 @@ pub(super) fn next(
         if buf.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        return serde_json::from_slice(buf)
+        if *n > 1 && buf.iter().all(|&b| b == 0) {
+            return Ok(None);
+        }
+        return record(buf)
             .map(Some)
             .map_err(|e| format!("line {n}: {e}").into());
     }
@@ -333,6 +393,42 @@ fn keep<'a>(tree: &'a [Node], mut parent: Option<&'a str>, target: &str, after: 
     ""
 }
 
+pub(super) fn parent(header: &Value, path: &Path, nested: bool) -> String {
+    let Some(dir) = path.parent() else {
+        return String::new();
+    };
+    let trigger = text(header, "forkTrigger");
+    let parent = text(header, "parentSession");
+    // Paseo copies record the original journal as fork provenance, not a task parent.
+    let copy = dir.file_name().is_some_and(|s| s == "omp-import");
+    if !parent.is_empty() && (trigger == "task" || (trigger.is_empty() && !copy)) {
+        return format!("omp:{parent}");
+    }
+    let file = sibling(dir, ".jsonl");
+    if nested || trigger == "task" || file.is_file() || sibling(dir, ".tar.zst").is_file() {
+        format!("omp:{}", file.display())
+    } else {
+        String::new()
+    }
+}
+
+pub(super) fn repeated_compaction(v: &Value, previous: &mut Option<(bool, Value)>) -> bool {
+    let last = previous.take();
+    if !v["usage"].is_object() {
+        return false;
+    }
+    let auxiliary = match text(v, "type") {
+        "compaction" => false,
+        "model_usage" if matches!(text(v, "purpose"), "compact" | "compaction") => true,
+        _ => return false,
+    };
+    if last.is_some_and(|(other, usage)| auxiliary != other && usage == v["usage"]) {
+        return true;
+    }
+    *previous = Some((auxiliary, v["usage"].clone()));
+    false
+}
+
 pub(super) fn journal(
     store: &mut Store,
     path: &Path,
@@ -359,20 +455,14 @@ pub(super) fn journal(
             session.reference(&db, &format!("omp:{f}"))?;
         }
     }
-    let parent = text(&header, "parentSession");
-    if !parent.is_empty() {
-        session.parent = format!("omp:{parent}");
-    } else if let Some(dir) = path.parent() {
-        let p = sibling(dir, ".jsonl");
-        if nested || p.is_file() || sibling(dir, ".tar.zst").is_file() {
-            session.parent = format!("omp:{}", p.display());
-        }
-    }
+    session.parent = parent(&header, path, nested);
     let mut tree: Vec<Node> = Vec::new();
     let mut branched = false;
     let mut prev: Option<String> = None;
+    let mut compact_usage = None;
     while let Some(v) = next(&mut reader, &mut buf, &mut line)? {
         let typ = text(&v, "type");
+        let duplicate = repeated_compaction(&v, &mut compact_usage);
         if typ == "session" || typ.is_empty() {
             return Err(format!("line {line}: invalid session entry").into());
         }
@@ -496,9 +586,10 @@ pub(super) fn journal(
                     )?;
                 }
             }
-            "model_usage" if v["usage"].is_object() => {
+            "model_usage" if v["usage"].is_object() && !duplicate => {
+                let compact = matches!(text(&v, "purpose"), "compact" | "compaction");
                 let data = json!({"model":v["model"],"provider":v["provider"],
-                    "usage":v["usage"],"auxiliary":true});
+                    "usage":v["usage"],"auxiliary":true,"compact":compact});
                 session.event(
                     &db,
                     &format!("{key}:usage"),
@@ -552,6 +643,14 @@ pub(super) fn journal(
                     }
                 }
                 if typ == "compaction" {
+                    for field in ["tokensBefore", "tokensAfter", "model", "provider"] {
+                        if let Some(value) = v.get(field) {
+                            data[field] = value.clone();
+                        }
+                    }
+                    if !duplicate && v["usage"].is_object() {
+                        data["usage"] = v["usage"].clone();
+                    }
                     if !data["firstKeptEntryId"].is_string()
                         && let Some(entry) = v["firstKeptEntryIndex"]
                             .as_u64()
@@ -569,7 +668,7 @@ pub(super) fn journal(
                     };
                     let first = keep(&tree, parent.as_deref(), target, remote.is_array());
                     if remote.is_array() || first != target {
-                        data["plywakeKeep"] = first.into();
+                        data["plyKeep"] = first.into();
                     }
                 }
                 recorded = matches!(typ, "custom_message" | "branch_summary");
@@ -590,7 +689,7 @@ pub(super) fn journal(
     // but only replay the final leaf's ancestry, stopping at the last /clear.
     if branched {
         let mut cursor = prev;
-        let mut mark=db.prepare_cached("UPDATE events SET data=json_set(data,'$.plywakeInactive',json(?)) WHERE key=? AND coalesce(json_extract(data,'$.plywakeInactive'),0)<>?")?;
+        let mut mark=db.prepare_cached("UPDATE events SET data=json_set(data,'$.plyInactive',json(?)) WHERE key=? AND coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0)<>?")?;
         for node in tree.into_iter().rev() {
             let inactive = cursor.as_ref() != Some(&node.id);
             if !inactive {

@@ -19,7 +19,7 @@ pub(super) fn capabilities(mut req: Value) -> Value {
     req["dashboard_version"] = 1.into();
     #[cfg(feature = "plugins")]
     {
-        req["plugin_version"] = plywake_plugin::VERSION.into();
+        req["plugin_version"] = ply_plugin::VERSION.into();
     }
     req
 }

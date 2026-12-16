@@ -3,6 +3,7 @@ use commands::Page::*;
 use live::{rows, s, usage};
 
 mod accounts;
+mod analytics;
 mod filters;
 mod mcp;
 pub(super) mod models;
@@ -12,11 +13,48 @@ mod typography;
 pub(crate) use sessions::{SessionGroups, session_request};
 
 const PR_FILTERS: [&str; 6] = ["All", "Open", "Ready", "Merging", "Merged", "Closed"];
+const GRID_COLS: usize = 6;
+const INITIAL_GRID_ROWS: usize = 4;
+
+fn grid_size(index: usize) -> (usize, usize) {
+    (index % GRID_COLS + 1, index / GRID_COLS + 1)
+}
+
+fn grid_move(i: usize, rows: &mut usize, key: &str) -> usize {
+    match key {
+        "left" => i.saturating_sub(1),
+        "right" | "tab" => (i + 1) % (GRID_COLS * *rows),
+        "up" if i >= GRID_COLS => i - GRID_COLS,
+        "down" => {
+            let next = i + GRID_COLS;
+            *rows = (*rows).max(grid_size(next).1);
+            next
+        }
+        _ => i,
+    }
+}
+
+#[::core::prelude::v1::test]
+fn grid_expands_down_and_keeps_the_selected_column() {
+    let mut rows = INITIAL_GRID_ROWS;
+    let mut i = 2;
+    for row in 2..=6 {
+        i = grid_move(i, &mut rows, "down");
+        assert_eq!(grid_size(i), (3, row));
+        assert_eq!(rows, row.max(4));
+    }
+    assert_eq!(grid_size(grid_move(i, &mut rows, "up")), (3, 5));
+    assert_eq!(grid_move(2, &mut rows, "up"), 2);
+    assert_eq!(grid_move(23, &mut rows, "tab"), 24);
+    assert_eq!(grid_move(35, &mut rows, "right"), 0);
+}
+
 pub struct Palette {
     parent: Option<Box<Palette>>,
     pub page: Page,
     pub input: Entity<TextInput>,
     index: usize,
+    grid_rows: usize,
     scroll: ScrollHandle,
     session_scroll: UniformListScrollHandle,
     session: sessions::SessionState,
@@ -32,6 +70,7 @@ pub struct Palette {
     account: String,
     pr_filter: usize,
     breakdown: bool,
+    analytics: Option<analytics::State>,
     capture: Option<Capture>,
 }
 struct Capture {
@@ -56,6 +95,7 @@ enum Pick {
     Run(Action),
     Visibility(ToolView),
     Filter(crate::filters::FilterAction),
+    CompleteFilter(std::ops::Range<usize>, String),
     ToggleField(extensions::Field),
     Project(projects::ProjectAction),
     Session(String),
@@ -103,6 +143,14 @@ impl Entry {
     fn detail(mut self, value: impl Into<String>) -> Self {
         self.detail = value.into();
         self
+    }
+}
+fn completion_index(rows: &[Entry], selected: usize) -> Option<usize> {
+    let complete = |row: &Entry| matches!(row.pick, Pick::CompleteFilter(..));
+    if rows.get(selected).is_some_and(complete) {
+        Some(selected)
+    } else {
+        rows.iter().position(complete)
     }
 }
 fn host_entry(input: &str) -> Option<Entry> {
@@ -158,6 +206,7 @@ impl Preview {
                 .into(),
             Font => self.settings.font.to_string().into(),
             PreferredContext => format!("{}000", self.preferred_context).into(),
+            HardContext => format!("{}000", self.hard_context).into(),
             Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
             LineSpacing => format!("{:.2}", self.settings.spacing as f32 / 100.).into(),
             FilterTabs => self
@@ -230,6 +279,7 @@ impl Preview {
             page,
             input,
             index: 0,
+            grid_rows: INITIAL_GRID_ROWS,
             scroll: ScrollHandle::new(),
             session_scroll: Default::default(),
             session: Default::default(),
@@ -245,6 +295,7 @@ impl Preview {
             account: String::new(),
             pr_filter: 0,
             breakdown: false,
+            analytics: None,
             capture: None,
         });
         if matches!(page, Model | DefaultModel) {
@@ -269,6 +320,9 @@ impl Preview {
         }
         if page == Import {
             self.show_import(cx);
+        }
+        if page == Analytics {
+            self.load_analytics(cx);
         }
         if page.directory() {
             self.poll();
@@ -413,6 +467,11 @@ impl Preview {
                         format!("{}k tokens", self.preferred_context),
                         PreferredContext,
                     ),
+                    (
+                        HardContext.title(),
+                        format!("{}k tokens", self.hard_context),
+                        HardContext,
+                    ),
                     (Font.title(), format!("{} px", pref.font), Font),
                     (StatusBar.title(), "Customise".into(), StatusBar),
                     (Colours.title(), "Customise".into(), Colours),
@@ -426,6 +485,11 @@ impl Preview {
                 ] {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
                 }
+                out.push(Entry::new(
+                    "Waiting for you (Jev)",
+                    if self.jev_status { "On" } else { "Off" },
+                    Pick::Run(Action::ToggleJevStatus),
+                ));
                 out.push(Entry::new(
                     "Reopen workspace",
                     if pref.reopen { "On" } else { "Off" },
@@ -447,7 +511,8 @@ impl Preview {
                     return out;
                 }
             }
-            Grid | Model | DefaultModel | Font | LineSpacing | PreferredContext | Colour(_) => {}
+            Grid | Model | DefaultModel | Font | LineSpacing | PreferredContext | HardContext
+            | Colour(_) => {}
             Colours => {
                 for (i, &name) in colours::NAMES.iter().enumerate() {
                     out.push(Entry::new(
@@ -527,6 +592,7 @@ impl Preview {
             Subagents => {
                 for r in rows(&self.sessions) {
                     if r["parent"].is_null()
+                        || (input.is_empty() && r["state"] == "killed")
                         || menu
                             .session_parent
                             .as_deref()
@@ -714,8 +780,15 @@ impl Preview {
             Accounts | AddAccount | EditAccount => {
                 accounts::entries(&self.quota.data, &mut out, page, &menu.account, input)
             }
-            Usage | Import => {}
+            Usage | Import | Analytics => {}
             SessionUsage => {
+                if !p.agent.is_empty() {
+                    out.push(Entry::new(
+                        "Session analytics",
+                        "Context, spend and compactions",
+                        Pick::Run(Action::Show(Analytics)),
+                    ));
+                }
                 out.push(
                     Entry::new(
                         model_name(&p.model),
@@ -747,8 +820,14 @@ impl Preview {
         if !q.is_empty() && !page.editing() && !matches!(page, Find | Tools | Sessions) {
             out.retain(|e| {
                 let mut hay = format!("{} {} {}", e.title, e.detail, e.hint).to_lowercase();
+                if matches!(e.pick, Pick::Run(Action::Detach)) {
+                    hay.push_str(" detach from parent");
+                }
                 if matches!(e.pick, Pick::Run(Action::Show(Projects))) {
                     hay.push_str(" switch project set tab project");
+                }
+                if matches!(e.pick, Pick::Run(Action::Show(AddAccount))) {
+                    hay.push_str(" sign in login antigravity agy gemini claude codex");
                 }
                 q.split_whitespace().all(|word| {
                     hay.contains(word)
@@ -768,7 +847,8 @@ impl Preview {
         out
     }
     fn apply_grid(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
-        self.arrange_grid(i % 6 + 1, i / 6 + 1, cx);
+        let (cols, rows) = grid_size(i);
+        self.arrange_grid(cols, rows, cx);
         self.panel = None;
         self.refocus(w, cx);
     }
@@ -780,6 +860,11 @@ impl Preview {
         let mut save = false;
         match pick {
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
+            Pick::CompleteFilter(range, replacement) => {
+                menu.input
+                    .update(cx, |field, cx| field.complete(range, &replacement, w, cx));
+                self.panel = Some(menu);
+            }
             Pick::Filter(action) => {
                 let result = self.filter_action(action.clone()).and_then(|_| {
                     if let crate::filters::FilterAction::Save(name, _) = action {
@@ -814,7 +899,10 @@ impl Preview {
                     return;
                 }
                 self.run_action(action, w, cx);
-                if matches!(action, Action::ToggleReopen | Action::ToggleMetrics) {
+                if matches!(
+                    action,
+                    Action::ToggleReopen | Action::ToggleMetrics | Action::ToggleJevStatus
+                ) {
                     self.panel = Some(menu);
                 } else if let Some(child) = &mut self.panel {
                     child.parent = Some(Box::new(menu));
@@ -1074,6 +1162,9 @@ impl Preview {
         if menu.page == Import {
             return self.import_key(key, cmd, w, cx);
         }
+        if menu.page == Analytics && key != "escape" {
+            return self.analytics_key(key, cmd, cx);
+        }
         if menu.page == Usage && key != "escape" {
             match key {
                 "left" | "h" => self.quota.window = (self.quota.window + 2) % 3,
@@ -1114,13 +1205,9 @@ impl Preview {
                 self.apply_grid(i, w, cx);
                 return true;
             }
-            self.panel.as_mut().unwrap().index = match key {
-                "left" => i.saturating_sub(1),
-                "right" | "tab" => (i + 1) % 12,
-                "up" => i % 6,
-                "down" => i % 6 + 6,
-                _ => i,
-            };
+            let menu = self.panel.as_mut().unwrap();
+            menu.index = grid_move(i, &mut menu.grid_rows, key);
+            menu.scroll.scroll_to_item(menu.index / GRID_COLS);
             return true;
         }
         if menu.page == McpTool && menu.mcp_ready() {
@@ -1149,6 +1236,13 @@ impl Preview {
                     return true;
                 }
                 let list = self.entries(menu, cx);
+                if key == "tab"
+                    && menu.page == FilterTabs
+                    && let Some(i) = completion_index(&list, menu.index)
+                {
+                    self.pick(list[i].pick.clone(), w, cx);
+                    return true;
+                }
                 let len = menu.models.as_ref().map_or(list.len(), |m| m.ids.len());
                 if len == 0 {
                     return true;
@@ -1187,12 +1281,19 @@ impl Preview {
         if page == Usage {
             return self.overlay(self.quota_panel(w, cx), cx).items_center();
         }
+        if page == Analytics {
+            let card = self.analytics_panel(menu, w, cx);
+            return self.overlay(card, cx).items_center();
+        }
         if page == Import {
             let card = self.import_panel(menu, w, cx);
             return self.overlay(card, cx).items_center();
         }
         let rows = self.entries(menu, cx);
         let active = menu.index.min(rows.len().saturating_sub(1));
+        let completion = (page == FilterTabs)
+            .then(|| completion_index(&rows, active))
+            .flatten();
         let small = matches!(page, Effort | DefaultEffort);
         let height = f32::from(w.viewport_size().height);
         let max_h = (height * 0.8
@@ -1217,7 +1318,7 @@ impl Preview {
                     .child(if matches!(page, Find | Tools) && menu.search.is_some() {
                         "Searching…".to_owned()
                     } else if matches!(page, Folder | ProjectPath) {
-                        "Use an absolute path on scape-agent".to_owned()
+                        "Use an absolute path on the session host".to_owned()
                     } else if matches!(page, ProjectName | ProjectRename) {
                         "Enter a project name".into()
                     } else if menu.input.read(cx).value().is_empty() {
@@ -1310,6 +1411,18 @@ impl Preview {
                 .truncate()
                 .child(e.hint);
             line = line.child(label);
+            if completion == Some(i) {
+                line = line.child(
+                    div()
+                        .flex_none()
+                        .px(unit(6.))
+                        .rounded(unit(4.))
+                        .bg(rgba(0xffffff12))
+                        .text_size(unit(12.))
+                        .text_color(rgb(ACCENT))
+                        .child("Tab"),
+                );
+            }
             if selected
                 && page == Commands
                 && let Pick::Run(action) = e.pick
@@ -1377,7 +1490,7 @@ impl Preview {
                                 if page == Commands {
                                     "Search commands, shortcuts or projects…"
                                 } else if page == FilterTabs {
-                                    "project:work AND status:working"
+                                    "Type a filter or pick a field…"
                                 } else if page == FilterName {
                                     "Filter name…"
                                 } else if page == ProjectIcon {
@@ -1474,16 +1587,25 @@ impl Preview {
                 .into_any_element()
         } else if page == Grid {
             let i = menu.index;
-            let mut grid = div()
+            let (cols, rows) = grid_size(i);
+            let grid = div()
                 .p(unit(18.))
                 .flex()
                 .flex_col()
                 .gap(unit(7.))
-                .child(format!("{} columns × {} rows", i % 6 + 1, i / 6 + 1));
-            for y in 0..2 {
-                let mut line = div().flex().gap(unit(7.));
-                for x in 0..6 {
-                    let n = y * 6 + x;
+                .child(format!("{cols} columns × {rows} rows"));
+            let mut cells = div()
+                .id("grid-rows")
+                .flex()
+                .flex_col()
+                .gap(unit(7.))
+                .max_h(px((height * 0.8 - 94. * self.settings.scale()).max(48.)))
+                .overflow_y_scroll()
+                .track_scroll(&menu.scroll);
+            for y in 0..menu.grid_rows {
+                let mut line = div().flex_none().flex().gap(unit(7.));
+                for x in 0..GRID_COLS {
+                    let n = y * GRID_COLS + x;
                     line = line.child(
                         div()
                             .id(("cell", n))
@@ -1494,7 +1616,7 @@ impl Preview {
                             .border_1()
                             .border_color(rgb(RULE))
                             .bg(rgb(0x303030))
-                            .when(x <= i % 6 && y <= i / 6, |d| {
+                            .when(x < cols && y < rows, |d| {
                                 d.bg(rgb(0x424242)).border_color(rgb(ACCENT))
                             })
                             .on_hover(cx.listener(move |v, hover: &bool, _, cx| {
@@ -1506,9 +1628,10 @@ impl Preview {
                             .on_click(cx.listener(move |v, _, w, cx| v.apply_grid(n, w, cx))),
                     );
                 }
-                grid = grid.child(line);
+                cells = cells.child(line);
             }
-            let plan = self.plan_grid(i % 6 + 1, i / 6 + 1, cx);
+            let grid = grid.child(cells);
+            let plan = self.plan_grid(cols, rows, cx);
             let added = plan.cells.iter().filter(|id| id.is_none()).count();
             grid.child(div().text_color(rgb(DIM)).text_size(unit(13.)).child(
                 if !plan.overflow.is_empty() {

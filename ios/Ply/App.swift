@@ -1,13 +1,19 @@
 import SwiftUI
 
 extension Color {
-    static let ply = Color(red: 0.58, green: 0.86, blue: 0.60)
-    static let canvas = Color(white: 0.105)
-    static let surface = Color(white: 0.155)
+    init(rgb: Int) {
+        self.init(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+    }
+    static let ply = Color(rgb: 0x95dc99)
+    static let canvas = Color(rgb: 0x1c1c1c)
+    static let ink = Color(rgb: 0xdcdcdc)
+    static let dim = Color(rgb: 0xa3a3a3)
+    static let rule = Color(rgb: 0x404040)
+    static let surface = Color(rgb: 0x262626)
 }
 
 @main
-struct PlywakeApp: App {
+struct PlyApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var workspace = Workspace()
 
@@ -16,9 +22,11 @@ struct PlywakeApp: App {
             Group {
                 if workspace.hello != nil {
                     NavigationStack(path: $workspace.path) {
-                        Sessions(parent: nil)
+                        DesktopBrowser(tabID: nil)
                             .navigationDestination(for: Route.self) { route in
                                 switch route {
+                                case .sessions: Sessions(parent: nil)
+                                case .panes(let id): DesktopBrowser(tabID: id)
                                 case .chat(let session): Chat(session: session)
                                 case .children(let id): Sessions(parent: id)
                                 }
@@ -40,6 +48,8 @@ struct PlywakeApp: App {
 }
 
 enum Route: Hashable {
+    case sessions
+    case panes(Int)
     case chat(Session?)
     case children(String)
 }
@@ -50,6 +60,8 @@ final class Workspace {
     var hello: Hello?
     var path: [Route] = []
     var settings = false
+    var desktop: Desktop?
+    var projectFilter: String?
     var directories: [String] = []
     var seen: [String: Int64] = [:]
     private var seenKey: String { "seen:" + bridge.server.address }
@@ -66,6 +78,8 @@ final class Workspace {
         bridge.disconnect()
         bridge = candidate
         path = []
+        desktop = nil
+        projectFilter = nil
         directories = [info.cwd]
         hello = info
         settings = false
@@ -96,7 +110,7 @@ struct Setup: View {
                     HStack(spacing: 16) {
                         Image(systemName: "square.3.layers.3d").font(.largeTitle).foregroundStyle(Color.ply)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Plywake").font(.title.bold())
+                            Text("ply").font(.title.bold())
                             Text("Connect to your agent server over SSH.").foregroundStyle(.secondary).font(.subheadline)
                         }
                     }.padding(.vertical, 8)
@@ -124,7 +138,7 @@ struct Setup: View {
                         Label(copied ? "Public key copied" : "Copy device public key", systemImage: copied ? "checkmark" : "key")
                     }.disabled(publicKey.isEmpty)
                 } footer: {
-                    Text("Add this line to ~/.ssh/authorized_keys on the server. It allows this phone to use Plywake, including running agents. The private key stays in Keychain.")
+                    Text("Add this line to ~/.ssh/authorized_keys on the server. It allows this phone to use ply, including running agents. The private key stays in Keychain.")
                 }
                 if let error { Text(error).font(.callout).foregroundStyle(.orange) }
                 Button { Task { await connect() } } label: {
@@ -147,7 +161,7 @@ struct Setup: View {
                 do {
                     publicKey = try Identity.publicLine()
                     // Development installs can retrieve this public line with devicectl.
-                    try publicKey.write(to: URL.documentsDirectory.appending(path: "plywake.pub"), atomically: true, encoding: .utf8)
+                    try publicKey.write(to: URL.documentsDirectory.appending(path: "ply.pub"), atomically: true, encoding: .utf8)
                     if workspace.hello == nil && server.valid { await connect() }
                 } catch { self.error = error.localizedDescription }
             }

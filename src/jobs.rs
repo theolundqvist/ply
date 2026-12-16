@@ -89,7 +89,7 @@ fn resolve(db: &Connection, prefix: &str) -> Result<String> {
 
 fn list(db: &Connection, args: &[String]) -> Result<Value> {
     let creator = match args {
-        [] => env::var("PLYWAKE_AGENT").ok().filter(|s| !s.is_empty()),
+        [] => env::var("PLY_AGENT").ok().filter(|s| !s.is_empty()),
         [all] if all == "--all" => None,
         [by, creator] if by == "--by" => Some(crate::agents::resolve(db, creator)?),
         _ => return Err("usage: job list [--all | --by CREATOR]".into()),
@@ -248,7 +248,7 @@ fn size(value: &str) -> Result<u16> {
 }
 
 fn launch(db: &Connection, pty: bool, mut args: &[String]) -> Result<Value> {
-    let creator = env::var("PLYWAKE_AGENT").ok().filter(|s| !s.is_empty());
+    let creator = env::var("PLY_AGENT").ok().filter(|s| !s.is_empty());
     let mut requested_owner = None;
     let mut cwd = env::current_dir()?;
     let mut detached = false;
@@ -332,6 +332,11 @@ fn launch(db: &Connection, pty: bool, mut args: &[String]) -> Result<Value> {
         }
     }
     let start = || -> Result<_> {
+        if let Some(agent) = creator
+            && !pty
+        {
+            crate::cockpit::listen(db, agent, &command)?;
+        }
         let (caller, worker) = UnixStream::pair()?;
         let mut command = Command::new(env::current_exe()?);
         command

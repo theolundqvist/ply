@@ -143,12 +143,12 @@ pub fn shifted_digit(s: &Keystroke) -> Option<Keystroke> {
 // One-based tab number, with zero reserved for the last tab.
 pub fn tab_number(s: &Keystroke) -> Option<usize> {
     let m = s.modifiers;
-    if !primary(m) || m.alt || (m.platform && m.control) {
+    if !primary(m) || m.shift || (m.platform && m.control) {
         return None;
     }
     match s.key.as_bytes() {
-        [b'0'] if !m.shift => Some(0),
-        [d @ b'1'..=b'9'] => Some(usize::from(d - b'0') + if m.shift { 9 } else { 0 }),
+        [b'0'] if !m.alt => Some(0),
+        [d @ b'1'..=b'9'] => Some(usize::from(d - b'0') + if m.alt { 9 } else { 0 }),
         _ => None,
     }
 }
@@ -356,15 +356,17 @@ mod tests {
         for (stroke, number) in [
             ("cmd-0", 0),
             ("cmd-9", 9),
-            ("cmd-shift-1", 10),
-            ("cmd-shift-3", 12),
-            ("cmd-shift-9", 18),
+            ("cmd-alt-1", 10),
+            ("cmd-alt-3", 12),
+            ("cmd-alt-9", 18),
         ] {
             let stroke = key(stroke);
             assert_eq!(super::tab_number(&stroke), Some(number));
             assert!(p.binding(None, &stroke).is_none());
             assert!(p.rebind(command(New), None, &stroke).is_err());
         }
+        assert_eq!(super::tab_number(&key("cmd-shift-3")), None);
+        assert_eq!(super::tab_number(&key("cmd-alt-0")), None);
         assert_eq!(super::tab_number(&key("cmd-shift-0")), None);
         assert!(p.binding(None, &key("cmd-shift-0")) == Some(ResetZoom));
     }

@@ -8,6 +8,7 @@ pub(super) struct Meter {
     totals: [Option<u64>; 5],
     pub(super) window: Option<u64>,
     pub(super) preferred: u64,
+    pub(super) hard: u64,
     route_cost: Value,
     model: String,
     cost: Option<f64>,
@@ -19,9 +20,15 @@ const COUNTERS: [&str; 5] = ["input", "output", "cached", "cache_write", "reason
 
 impl Meter {
     pub(super) fn reminder(&self, usage: &Value) -> Option<String> {
-        (usage["input"].as_u64()? >= self.preferred * 9 / 10).then(||format!(
-            "Input at or above 90% of the {}-token preference (advisory). Cached context may cost less than compaction.", self.preferred
-        ))
+        let input = usage["input"].as_u64()?;
+        if input >= self.hard {
+            return Some(format!(
+                "Hard context limit reached ({input}/{} tokens). Compact now with context list, replace and drop before continuing. Preserve user requests, decisions and open work.",
+                self.hard
+            ));
+        }
+        (input >= self.preferred * 9 / 10)
+            .then(|| "do what is long term cheapest and best".to_owned())
     }
     pub fn new(db: &rusqlite::Connection, model: &str) -> crate::Result<Self> {
         let rates = match fs::read(home().join("pricing.json")) {
@@ -51,6 +58,7 @@ impl Meter {
         Ok(Self {
             window,
             preferred: preferred.min(window.unwrap_or(u64::MAX)),
+            hard: super::hard_limit(db, window)?,
             model: model.into(),
             route_cost,
             rates,
@@ -170,6 +178,7 @@ impl Meter {
             "elapsed_ms":now().saturating_sub(self.started),"context_window":self.window,
             "remaining_at_last_request":self.remaining()});
         report["preferred_max_context"] = self.preferred.into();
+        report["hard_context_limit"] = self.hard.into();
         if let Some(reminder) = self.reminder(&self.last) {
             report["last"]
                 .as_object_mut()

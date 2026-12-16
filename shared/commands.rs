@@ -1,4 +1,24 @@
 //! Public commands shared by the desktop and host. No GPUI or daemon dependencies.
+use std::borrow::Cow;
+
+pub(crate) fn agy_profile(name: &str) -> bool {
+    name == "agy"
+        || name
+            .strip_prefix("agy")
+            .is_some_and(|n| !n.starts_with(['0', '+']) && n.parse::<u32>().is_ok_and(|n| n >= 2))
+}
+
+pub(crate) fn model_id(id: &str) -> Cow<'_, str> {
+    match id.split_once('/') {
+        Some(("antigravity-cli", "gemini-4-neon")) => Cow::Borrowed("neon"),
+        Some((profile, model)) if agy_profile(profile) => match model {
+            "gemini-4-neon" => Cow::Borrowed("neon"),
+            _ => Cow::Owned(format!("antigravity-cli/{model}")),
+        },
+        _ => Cow::Borrowed(id),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Commands,
@@ -21,6 +41,7 @@ pub enum Page {
     Font,
     LineSpacing,
     PreferredContext,
+    HardContext,
     Colours,
     Colour(usize),
     FilterTabs,
@@ -34,6 +55,7 @@ pub enum Page {
     Usage,
     Import,
     SessionUsage,
+    Analytics,
     Accounts,
     AddAccount,
     EditAccount,
@@ -58,11 +80,13 @@ pub enum Action {
     ZoomOut,
     ResetZoom,
     ToggleReopen,
+    ToggleJevStatus,
     ToggleMetrics,
     Columns,
     Swap(bool),
     Direction(&'static str, bool),
     Close,
+    Clear,
     UndoClose,
     DetachTerminal,
     CheckUpdates,
@@ -122,6 +146,7 @@ commands![
     (Show(Crons), "View scheduled runs", "crons", ""),
     (Show(Usage), "Account usage", "usage", ""),
     (Show(Import), "Import", "import", ""),
+    (Show(Analytics), "Session analytics", "analytics", ""),
     (
         Show(SessionUsage),
         "Session context and cost",
@@ -129,7 +154,7 @@ commands![
         ""
     ),
     (Show(Accounts), "Manage accounts", "accounts", ""),
-    (Show(AddAccount), "Add account", "", ""),
+    (Show(AddAccount), "Add account", "add-account", ""),
     (Show(Settings), "Settings", "settings", "⌘,"),
     (Show(Mcp), "MCP servers", "mcp", ""),
     (Show(Grid), "Arrange pane grid", "grid", ""),
@@ -143,9 +168,10 @@ commands![
     (Stop, "Stop current turn", "stop", "Ctrl C"),
     (Kill, "Kill agent and subagents", "kill", ""),
     (Resume, "Resume stopped session", "resume", ""),
-    (Detach, "Detach from parent", "detach", ""),
+    // Keep the action ID for saved shortcuts and older desktop bridges.
+    (Detach, "Promote subagent to root", "promote", ""),
     (Show(FilterTabs), "Filter tabs", "filter", ""),
-    (Show(Tabs), "Switch tab", "tabs", "⌘1–9, ⌘⇧1–9, ⌘0"),
+    (Show(Tabs), "Switch tab", "tabs", "⌘1–9, ⌘⌥1–9, ⌘0"),
     (Show(MoveTab), "Move pane to tab", "move-tab", ""),
     (Rename, "Rename tab", "rename", "Ctrl B  ,"),
     (Switch(true), "Previous tab", "", "Ctrl ⇧ H"),
@@ -178,6 +204,7 @@ commands![
     (Jump(true), "Next user message", "next", "Ctrl D"),
     (Bottom, "Jump to latest message", "bottom", ""),
     (Close, "Close pane or tab", "close", "⌘W"),
+    (Clear, "Close session and start fresh here", "clear", ""),
     (UndoClose, "Reopen closed pane", "reopen", "⌘Z"),
     (CheckUpdates, "Check for updates", "", "Update now"),
     (
@@ -198,12 +225,14 @@ commands![
         "",
         "Settings"
     ),
+    (Show(HardContext), "Hard context limit", "", "Settings"),
     (Show(Folder), "Working directory", "", "Settings"),
     (Show(Font), "Font size", "", "Settings"),
     (Show(LineSpacing), "Line spacing", "", "Settings"),
     (Show(StatusBar), "Status bar", "", "Settings"),
     (Show(Colours), "Colours", "", "Settings"),
     (ToggleReopen, "Reopen workspace", "", "Settings"),
+    (ToggleJevStatus, "Waiting for you (Jev)", "", "Settings"),
     (ToggleMetrics, "Show context and cost", "", "Settings"),
 ];
 
@@ -219,6 +248,13 @@ impl Command {
 
     pub fn find(input: &str) -> Option<&'static Self> {
         let input = input.trim().trim_start_matches('/');
+        let input = if input.eq_ignore_ascii_case("detach")
+            || input.eq_ignore_ascii_case("detach from parent")
+        {
+            "promote"
+        } else {
+            input
+        };
         COMMANDS.iter().find(|c| {
             c.name().eq_ignore_ascii_case(input)
                 || c.label.eq_ignore_ascii_case(input)
@@ -265,8 +301,9 @@ macro_rules! host {
 // Executed by the same CLI binary whether launched from a terminal or the palette.
 host! {
     "agent help" => "[layout]  Desktop tabs, panes and tmux-style splits",
-    "agent commands" => "[QUERY]  Search all desktop and CLI commands",
-    "agent command" => "[--agent ID] NAME  Run a desktop command on a connected desktop",
+    "agent commands" => "[QUERY]  Search host commands",
+    "agent analytics" => "[ID]  Session timeline, token usage and compactions",
+    "agent usage" => "[ID]  Read session token counts and API-equivalent costs without opening a panel",
     "agent spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]",
     #[cfg(feature = "plugins")]
     "agent plugin" => "NAME [--right|--down] [--from ID]",
@@ -296,7 +333,8 @@ host! {
     "agent stop" => "ID",
     "agent kill" => "ID",
     "agent resume" => "ID",
-    "agent detach" => "ID",
+    "agent promote" => "ID  Make a subagent an independent root with its own pane lifetime",
+    "agent detach" => "ID  Alias for agent promote",
     "agent fork" => "ID [--title TITLE]",
     "agent compact" => "ID [manual|soft]",
     "agent title" => "[--agent ID] TITLE",
@@ -325,9 +363,11 @@ host! {
     "context replace" => "ID TEXT|-",
     "context restore" => "ID...",
     "context meter" => "",
-    "display" => "FILE... | --table JSON|-",
+    "inspect" => "IMAGE...  Read pixels into model context only",
+    "display" => "FILE... | --table FILE... | --table JSON|-  Show files to the user only",
     "mcp" => "[SERVICE [TOOL [JSON|--help]]]",
-    "ply import" => "[all|omp|claude|codex|agy|agy2|paseo] [PATH] | paseo --agent ID",
+    "login" => "agy|claude|codex  Add an account",
+    "ply import" => "[all|omp|claude|codex|agy|paseo] [PATH] | paseo --agent ID",
     "ply models" => "[--enable astra,opus,... --default astra]",
     "ply catalog" => "List available provider/model IDs",
     "ply costs" => "Auxiliary inference costs (24h, 7d, all recorded)",
@@ -340,25 +380,9 @@ host! {
     "ply shell" => "JSON|-",
 }
 
-#[allow(dead_code)] // Only the CLI and registry checks need the combined view.
-pub enum Entry {
-    Desktop(&'static Command),
-    Host(&'static HostCommand),
-}
-
-/// `agent commands` lists both sets. The palette searches desktop actions and
-/// accepts host commands only when the full command name has been entered.
-#[allow(dead_code)]
-pub fn all() -> impl Iterator<Item = Entry> {
-    COMMANDS
-        .iter()
-        .map(Entry::Desktop)
-        .chain(HOST.iter().map(Entry::Host))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Action, Command, Entry, Page, all};
+    use super::{Action, COMMANDS, Command, HOST, Page};
 
     #[test]
     fn subagents_defaults_to_the_current_session() {
@@ -369,16 +393,14 @@ mod tests {
     #[test]
     fn commands_have_unique_invocations_and_every_action_round_trips() {
         let mut names = std::collections::BTreeSet::new();
-        for entry in all() {
-            let invocation = match entry {
-                Entry::Desktop(action) => {
-                    for key in [action.name().as_str(), action.id, action.label] {
-                        assert_eq!(Command::find(key).unwrap().id, action.id, "{key}");
-                    }
-                    format!("agent command {}", action.name())
-                }
-                Entry::Host(cmd) => cmd.name.into(),
-            };
+        for cmd in HOST {
+            assert!(names.insert(cmd.name.to_owned()), "{}", cmd.name);
+        }
+        for action in COMMANDS {
+            for key in [action.name().as_str(), action.id, action.label] {
+                assert_eq!(Command::find(key).unwrap().id, action.id, "{key}");
+            }
+            let invocation = format!("ui {}", action.name());
             assert!(names.insert(invocation.clone()), "{invocation}");
         }
         for name in [

@@ -1,6 +1,6 @@
 //! A plugin is a trusted host executable. Only its view and pane-local state cross the bridge.
 use crate::{Connection, Result, agents, home};
-use plywake_plugin::{Request, VERSION, Value, View, json, validate_input};
+use ply_plugin::{Request, VERSION, Value, View, json, validate_input};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -24,7 +24,7 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 fn resolve(name: &str) -> Result<PathBuf> {
-    plywake_plugin::validate_name(name)?;
+    ply_plugin::validate_name(name)?;
     let dir = home().join("plugins");
     let path = dir.join(name);
     let uid = unsafe { libc::geteuid() };
@@ -201,9 +201,9 @@ fn invoke(path: &Path, input: Request) -> Result<Vec<u8>> {
     let mut process = Process(Some(
         cmd.current_dir(&cwd)
             .env("PWD", &cwd)
-            .env_remove("PLYWAKE_AGENT")
-            .env_remove("PLYWAKE_JOB")
-            .env_remove("PLYWAKE_DISPLAY_FILE")
+            .env_remove("PLY_AGENT")
+            .env_remove("PLY_JOB")
+            .env_remove("PLY_DISPLAY_FILE")
             .process_group(0)
             .stdin(OwnedFd::from(guest.try_clone()?))
             .stdout(OwnedFd::from(guest))

@@ -1,7 +1,7 @@
 use super::*;
 use std::{collections::BTreeSet, io::BufReader};
 
-pub(super) fn files(
+fn files(
     source: &str,
     home: &Path,
     path: Option<&Path>,
@@ -54,6 +54,31 @@ pub(super) fn files(
     files
 }
 
+pub(super) fn journals(
+    store: &mut Store,
+    source: &str,
+    home: &Path,
+    path: Option<&Path>,
+    explicit: bool,
+) -> BTreeSet<PathBuf> {
+    let mut paths = files(source, home, path, explicit, &mut store.report);
+    if path.is_none() {
+        for handle in store.meta.keys().filter_map(|key| {
+            let (provider, handle) = key.split_once(':')?;
+            (provider == source).then_some(Path::new(handle))
+        }) {
+            if handle.is_absolute()
+                && handle.extension().is_some_and(|x| x == "jsonl")
+                && !paths.contains(handle)
+                && handle.is_file()
+            {
+                paths.insert(handle.to_owned());
+            }
+        }
+    }
+    paths
+}
+
 pub(super) fn run(
     store: &mut Store,
     source: &'static str,
@@ -61,7 +86,7 @@ pub(super) fn run(
     path: Option<&Path>,
     explicit: bool,
 ) -> Result<()> {
-    let mut files = files(source, home, path, explicit, &mut store.report);
+    let mut files = journals(store, source, home, path, explicit);
     if store.paseo_only {
         files.retain(|path| {
             identity(source, path).is_ok_and(|(id, _)| store.owner(source, &id, path).is_some())
@@ -76,7 +101,7 @@ pub(super) fn run(
         let key = format!("{source}:{}", file.display());
         let result = (|| -> Result<()> {
             let signature = stamp(&file)?;
-            let version = format!("usage:{signature}");
+            let version = format!("usage2:{signature}");
             if !store.unchanged(&key, &version)? {
                 store.parse(file.metadata()?.len() >= 4 << 20, |s| {
                     journal(s, source, &file)
@@ -102,32 +127,54 @@ pub(super) fn identity(source: &str, path: &Path) -> Result<(String, Value)> {
     let mut reader = BufReader::new(fs::File::open(path)?);
     let (mut buf, mut line) = (Vec::new(), 0);
     while let Some(mut v) = omp::next(&mut reader, &mut buf, &mut line)? {
-        if source == "codex" {
-            if v["type"] != "session_meta" {
-                continue;
-            }
-            let meta = v["payload"].take();
-            let id = meta["id"]
-                .as_str()
-                .or_else(|| meta["session_id"].as_str())
-                .ok_or("Missing Codex session ID")?;
-            if !id.is_empty() {
-                return Ok((id.into(), meta));
-            }
-        } else if let Some(id) = v["sessionId"].as_str().filter(|s| !s.is_empty()) {
-            let external = if path
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|s| s == "subagents")
-            {
-                format!("{id}:{}", path.file_stem().unwrap().to_string_lossy())
+        if let Some(id) = external_id(source, path, &v) {
+            let header = if source == "codex" {
+                v["payload"].take()
             } else {
-                id.to_owned()
+                v
             };
-            return Ok((external, v));
+            return Ok((id, header));
         }
     }
     Err(format!("Missing {source} session metadata").into())
+}
+
+pub(super) fn external_id(source: &str, path: &Path, v: &Value) -> Option<String> {
+    if source == "codex" {
+        if v["type"] != "session_meta" {
+            return None;
+        }
+        let meta = &v["payload"];
+        return meta["id"]
+            .as_str()
+            .or_else(|| meta["session_id"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    let id = v["sessionId"].as_str().filter(|s| !s.is_empty())?;
+    if v["isSidechain"] == true
+        || path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|s| s == "subagents")
+    {
+        Some(format!("{id}:{}", path.file_stem()?.to_string_lossy()))
+    } else {
+        Some(id.to_owned())
+    }
+}
+
+pub(super) fn parent(source: &str, external: &str, header: &Value) -> String {
+    let id = if source == "claude" {
+        external.split_once(':').map(|(id, _)| id)
+    } else {
+        header
+            .pointer("/source/subagent/thread_spawn/parent_thread_id")
+            .and_then(Value::as_str)
+            .or_else(|| header["parent_thread_id"].as_str())
+    };
+    id.filter(|id| !id.is_empty())
+        .map_or_else(String::new, |id| format!("{source}:{id}"))
 }
 
 fn content(value: &Value, data: &mut Value) -> String {
@@ -205,7 +252,7 @@ pub(super) fn replacement(summary: &str, history: &Value, data: &mut Value) {
         if !has_summary {
             body.push_str(summary);
         }
-        data["plywakeReplacement"] = body.into();
+        data["plyReplacement"] = body.into();
     }
 }
 
@@ -218,7 +265,7 @@ fn codex_counts(u: &Value) -> Option<[u64; 4]> {
     ])
 }
 
-fn codex_usage(info: &Value, previous: &mut Option<[u64; 4]>) -> Option<Value> {
+pub(super) fn codex_usage(info: &Value, previous: &mut Option<[u64; 4]>) -> Option<Value> {
     let total = codex_counts(&info["total_token_usage"]);
     // Rate-limit updates can repeat the last completed request.
     if total.is_some() && total == *previous {
@@ -238,7 +285,11 @@ fn codex_usage(info: &Value, previous: &mut Option<[u64; 4]>) -> Option<Value> {
             }
             Some(delta)
         })?;
-    Some(json!({"input":input,"cached":cached,"output":output,"cache_write":written}))
+    let mut usage = json!({"input":input,"cached":cached,"output":output,"cache_write":written});
+    if let Some(window) = info["model_context_window"].as_u64() {
+        usage["context_window"] = window.into();
+    }
+    Some(usage)
 }
 
 pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> Result<()> {
@@ -249,16 +300,9 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let created = timestamp(&tx, &header["timestamp"])?.unwrap_or_else(|| modified(path));
     let mut session = Session::start(&tx, source, &id, text(&header, "cwd"), created)?;
+    session.parent = parent(source, &id, &header);
     if source == "claude" {
         session.model = "opus".into();
-        if let Some((parent, _)) = id.split_once(':') {
-            session.parent = format!("claude:{parent}");
-        }
-    } else if let Some(parent) = header
-        .pointer("/source/subagent/thread_spawn/parent_thread_id")
-        .and_then(Value::as_str)
-    {
-        session.parent = format!("codex:{parent}");
     }
     let (mut buf, mut line) = (Vec::new(), 0);
     let mut messages = 0;
@@ -314,6 +358,7 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
             "parentUuid",
             "requestId",
             "isSidechain",
+            "isCompactSummary",
             "gitBranch",
         ] {
             if let Some(value) = v.get(field) {
@@ -368,7 +413,7 @@ pub(super) fn journal(store: &mut Store, source: &'static str, path: &Path) -> R
                         &format!("{key}:boundary"),
                         "reset_boundary",
                         "",
-                        &json!({"source":source,"plywakeAfter":after}),
+                        &json!({"source":source,"plyAfter":after,"compactMetadata":v["compactMetadata"]}),
                         time,
                     )?;
                 }

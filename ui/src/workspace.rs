@@ -6,17 +6,32 @@ use std::{fs, io, ops::Range};
 pub const AGENTS: usize = usize::MAX - 14;
 pub const LOAD: usize = usize::MAX - 4;
 pub const SAVE: usize = usize::MAX - 5;
+// The updater installed before the rename still packages a Plywake.app.
+// Keep its preferences, SSH host and restart target together until migration.
+pub(crate) fn legacy_bundle() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::current_exe().is_ok_and(|p| p.ends_with("Contents/MacOS/Plywake"))
+}
+
 #[cfg(target_os = "macos")]
 fn installed_app() -> io::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(
         std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
     )
-    .join("Applications/Plywake.app"))
+    .join(if legacy_bundle() {
+        "Applications/Plywake.app"
+    } else {
+        "Applications/Ply.app"
+    }))
 }
 
 fn installed_exe() -> io::Result<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
-    return Ok(installed_app()?.join("Contents/MacOS/Plywake"));
+    return Ok(installed_app()?.join(if legacy_bundle() {
+        "Contents/MacOS/Plywake"
+    } else {
+        "Contents/MacOS/Ply"
+    }));
     #[cfg(not(target_os = "macos"))]
     {
         // After an atomic install Linux appends " (deleted)" to the running executable path.
@@ -38,7 +53,7 @@ fn relaunch(cx: &mut App) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let app = installed_app()?;
-        fs::metadata(app.join("Contents/MacOS/Plywake"))?;
+        fs::metadata(installed_exe()?)?;
         cx.set_restart_path(app);
         cx.set_restart_arguments(vec!["--relaunch".into()]);
         cx.restart();
@@ -93,6 +108,10 @@ pub struct Sync {
 }
 #[derive(Serialize, Deserialize)]
 struct Workspace {
+    // Publish the desktop project catalog alongside its tab assignments. The
+    // desktop still owns preferences; never replace them on workspace restore.
+    #[serde(skip_deserializing)]
+    projects: BTreeMap<std::path::PathBuf, palette::projects::Project>,
     #[serde(default)]
     placement: i64,
     #[serde(default)]
@@ -104,6 +123,9 @@ struct Workspace {
 #[derive(Serialize, Deserialize)]
 struct View {
     agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    import_source: Option<String>,
+    #[serde(deserialize_with = "commands::read_model")]
     model: String,
     effort: String,
     // Desktop defaults only. The session itself has its own cwd on the host.
@@ -143,6 +165,7 @@ impl View {
         let input = p.input.read(cx);
         Self {
             agent: p.agent.clone(),
+            import_source: p.import_source.clone(),
             model: p.model.clone(),
             effort: p.effort.clone(),
             cwd: tab.cwd.clone(),
@@ -160,7 +183,8 @@ impl View {
                 .map(|a| (a.token.clone(), a.span.clone(), a.name.clone()))
                 .collect(),
             offset: p.restore_offset.or_else(|| {
-                (!p.at_bottom() && p.smooth.is_none()).then(|| p.scroll.offset().y.into())
+                (!p.at_bottom() && p.smooth.is_none())
+                    .then(|| p.scroll.scroll_px_offset_for_scrollbar().y.into())
             }),
             anchor: p.history.restore.or_else(|| {
                 (!p.at_bottom() && p.smooth.is_none())
@@ -176,6 +200,10 @@ impl View {
     fn open(self, pref: &Preferences, cx: &mut App) -> io::Result<Pane> {
         let mut p = Pane::new(pref, cx);
         p.agent = self.agent;
+        p.import_source = self.import_source;
+        if p.import_source.is_some() {
+            p.title = "Import".into();
+        }
         p.agent_cwd = self.pane_cwd;
         p.model = self.model;
         p.effort = self.effort;
@@ -230,6 +258,12 @@ impl View {
 }
 impl Preview {
     pub fn close_pane(&mut self, id: usize, detach: bool, cx: &mut Context<Self>) {
+        self.close(id, detach, false, cx)
+    }
+    pub fn clear_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.close(id, false, true, cx)
+    }
+    fn close(&mut self, id: usize, detach: bool, replace: bool, cx: &mut Context<Self>) {
         let p = self.panes.get_mut(&id).unwrap();
         if let Some(t) = &mut p.term {
             if detach && !t.job.is_empty() && !t.closing {
@@ -261,7 +295,7 @@ impl Preview {
             })
             .unwrap();
         let tab = &self.tabs[index];
-        if ids.len() == 1 && self.tabs.len() == 1 && p.is_chat() && p.agent.is_empty() {
+        if !replace && ids.len() == 1 && self.tabs.len() == 1 && p.is_chat() && p.agent.is_empty() {
             return;
         }
         if p.pending() || p.term.as_ref().is_some_and(|t| t.job.is_empty()) {
@@ -274,9 +308,10 @@ impl Preview {
                 return;
             }
         }
-        if p.term.as_ref().is_none_or(|t| t.active()) {
+        if p.import_source.is_none() && p.term.as_ref().is_none_or(|t| t.active()) {
             self.closed.push(Closed {
-                placeholder: (ids.len() == 1 && self.tabs.len() == 1).then_some(self.next),
+                placeholder: (replace || ids.len() == 1 && self.tabs.len() == 1)
+                    .then_some(self.next),
                 tab: Tab {
                     focus: id,
                     ..tab.clone()
@@ -285,9 +320,23 @@ impl Preview {
                 pane: View::capture(p, tab, cx),
             });
         }
-        self.panes.remove(&id);
+        let previous = self.panes.remove(&id).unwrap();
         self.sync_agents();
-        if ids.len() == 1 && self.tabs.len() == 1 {
+        if replace {
+            let next = self.new_pane(cx);
+            let fresh = self.panes.get_mut(&next).unwrap();
+            fresh.agent_cwd = previous.agent_cwd;
+            fresh.tool_view = previous.tool_view;
+            fresh.model = previous.model;
+            fresh.effort = previous.effort;
+            let tab = &mut self.tabs[index];
+            tab.tree.swap(id, next);
+            tab.focus = next;
+            if ids.len() == 1 && tab.title == previous.title {
+                tab.title = "New tab".into();
+            }
+            self.refocus_needed = true;
+        } else if ids.len() == 1 && self.tabs.len() == 1 {
             let next = self.new_pane(cx);
             self.tabs[0] = self.tabs[0].sibling("New tab", next);
         } else {
@@ -340,14 +389,18 @@ impl Preview {
         };
         self.panes.insert(id, p);
         let mut remaining = tab.tree.clone();
-        if !remaining.close(id) {
-            if let Some(blank) = placeholder
-                && let Some(i) = self.tabs.iter().position(|t| t.tree == Layout::Pane(blank))
-                && self.panes[&blank].blank(cx)
-            {
-                self.tabs.remove(i);
-                self.panes.remove(&blank);
+        if let Some(blank) = placeholder
+            && let Some(i) = self.tabs.iter().position(|t| t.tree.contains(blank))
+            && self.panes[&blank].blank(cx)
+        {
+            self.panes.remove(&blank);
+            self.tabs[i].tree.swap(blank, id);
+            self.tabs[i].focus = id;
+            if self.tabs[i].tree == Layout::Pane(id) {
+                self.tabs[i].title = tab.title;
             }
+            self.select(i);
+        } else if !remaining.close(id) {
             let i = index.min(self.tabs.len());
             self.tabs.insert(i, tab);
             self.select(i);
@@ -573,6 +626,7 @@ impl Preview {
         }
         let placement = self.workspace.placement;
         let state = serde_json::to_string(&Workspace {
+            projects: self.settings.projects.clone(),
             placement,
             reads: self.workspace.reads.clone(),
             tabs: self
@@ -764,7 +818,7 @@ impl Preview {
                 fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(std::path::PathBuf::from(h).join("Library/Logs/Plywake-update.log"))
+                    .open(std::path::PathBuf::from(h).join("Library/Logs/Ply-update.log"))
                     .ok()
             });
             let mut cmd = std::process::Command::new(script);
@@ -781,7 +835,7 @@ impl Preview {
                         "Ply is up to date"
                     }
                 }
-                _ => "Update failed · check Plywake-update.log",
+                _ => "Update failed · check Ply-update.log",
             })
         });
         cx.spawn(async move |view, cx| {
@@ -992,6 +1046,20 @@ mod restore_tests {
             assert!(round_trip.panes[&1].plugin.is_none());
             assert_eq!(round_trip.panes[&2].plugin.as_ref().unwrap().get(), invalid);
         }
+    }
+
+    #[test]
+    fn publishes_project_metadata_without_importing_remote_preferences() {
+        let mut snapshot: Workspace = serde_json::from_value(json!({
+            "tabs": [], "panes": {}, "current": 0
+        }))
+        .unwrap();
+        let catalog = json!({"/repo":{"name":"Code","icon":"C"},"/other":{"name":"Docs","icon":"","logo":"png"}});
+        snapshot.projects = serde_json::from_value(catalog.clone()).unwrap();
+        let saved = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(saved["projects"], catalog);
+        let restored: Workspace = serde_json::from_value(saved).unwrap();
+        assert!(restored.projects.is_empty());
     }
 
     #[test]

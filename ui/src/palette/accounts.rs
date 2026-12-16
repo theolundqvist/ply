@@ -26,10 +26,9 @@ pub(super) fn entries(data: &Value, out: &mut Vec<Entry>, page: Page, id: &str, 
     }
     if page == AddAccount {
         for (name, cmd) in [
-            ("Claude", "omp login anthropic"),
-            ("Codex", "omp login openai-codex"),
-            ("AGY", "agy login --no-browser"),
-            ("AGY2", "agy2 login --no-browser"),
+            ("Antigravity", "ply login agy"),
+            ("Claude", "ply login claude"),
+            ("Codex", "ply login codex"),
         ] {
             out.push(Entry::new(
                 format!("Sign in to {name}"),
@@ -53,18 +52,15 @@ pub(super) fn entries(data: &Value, out: &mut Vec<Entry>, page: Page, id: &str, 
     ));
     out.push(Entry::new("Refresh accounts", "", Pick::RefreshAccounts));
     for item in accounts {
-        let source = match s(&item["provider"]) {
-            "agy" => "Antigravity · agy",
-            "agy2" => "Antigravity · agy2",
-            "claude" => "Claude",
-            "codex" => "Codex",
+        let mut hint = match s(&item["provider"]) {
+            profile if registry::agy_profile(profile) => format!("Antigravity · {profile}"),
+            "claude" => "Claude".into(),
+            "codex" => "Codex".into(),
             _ => continue,
         };
-        let hint = if item["enabled"] == true {
-            source.to_owned()
-        } else {
-            format!("{source} · Hidden")
-        };
+        if item["enabled"] != true {
+            hint.push_str(" · Hidden");
+        }
         out.push(Entry::new(
             s(&item["label"]),
             hint,
@@ -76,15 +72,16 @@ pub(super) fn entries(data: &Value, out: &mut Vec<Entry>, page: Page, id: &str, 
 // Keep interactive sign-in out of saved job logs and chat history.
 pub(super) fn sign_in(command: &'static str) -> std::io::Result<()> {
     use std::process::Command;
-    let line = format!("{command} && plywake refresh-usage");
+    let line = if let Some(host) = crate::remote::host()? {
+        format!("exec /usr/bin/ssh -t {host} '~/.local/bin/{command}'")
+    } else {
+        format!("exec {command}")
+    };
     if cfg!(target_os = "macos") {
         use std::{fs, os::unix::fs::PermissionsExt};
         let script = Preferences::path().with_file_name(format!("Sign in · {command}.command"));
         fs::create_dir_all(script.parent().unwrap())?;
-        fs::write(
-            &script,
-            format!("#!/bin/sh\nexec /usr/bin/ssh -t scape-agent '{line}'\n"),
-        )?;
+        fs::write(&script, format!("#!/bin/sh\n{line}\n"))?;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
         if !Command::new("/usr/bin/open")
             .arg("-a")

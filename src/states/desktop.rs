@@ -96,6 +96,7 @@ fn worker(rx: Receiver<Vec<String>>) {
         }
         if let (Some((key, reply)), Some(cache)) = (missing, cache.as_ref())
             && Instant::now() >= retry
+            && enabled(&db)
         {
             if let Some(label) = judge(&reply) {
                 let _ = cache.execute("INSERT OR REPLACE INTO verdict VALUES(?,?)", (key, label));

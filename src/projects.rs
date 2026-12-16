@@ -2,15 +2,15 @@ use crate::{Connection, Result, Value, agents, commands, json};
 use std::path::Path;
 
 pub const HELP: &str =
-    "Manage shortcuts on the connected desktop (plywake project or agent project):
-  plywake project list
-  plywake project create DIR [NAME]    Save a shortcut without switching tabs
-  plywake project rename PROJECT NAME
-  plywake project icon PROJECT SYMBOL  Use '' to restore the initial
-  plywake project forget PROJECT       Keep files and sessions
-  plywake project current [--agent ID]
-  plywake project select PROJECT [--agent ID]
-  plywake project clear [--agent ID]   Keep the tab directory
+    "Manage shortcuts on the connected desktop (ply project or agent project):
+  ply project list
+  ply project create DIR [NAME]    Save a shortcut without switching tabs
+  ply project rename PROJECT NAME
+  ply project icon PROJECT SYMBOL  Use '' to restore the initial
+  ply project forget PROJECT       Keep files and sessions
+  ply project current [--agent ID]
+  ply project select PROJECT [--agent ID]
+  ply project clear [--agent ID]   Keep the tab directory
 PROJECT is an absolute host path or unique name. Tab commands default to the caller's tab
 or the focused tab outside an agent. Existing agents keep their working directories.";
 

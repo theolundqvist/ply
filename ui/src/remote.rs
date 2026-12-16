@@ -25,8 +25,50 @@ impl Drop for Bridge {
         let _ = self.child.wait();
     }
 }
-fn host_command(program: &str) -> Command {
-    if cfg!(target_os = "macos") {
+pub fn host() -> io::Result<Option<String>> {
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
+    let path = std::path::PathBuf::from(home)
+        .join(if crate::workspace::legacy_bundle() {
+            ".config/plywake"
+        } else {
+            ".config/ply"
+        })
+        .join(if cfg!(target_os = "macos") {
+            "mac-host"
+        } else {
+            "host"
+        });
+    let value = match std::env::var("PLY_HOST") {
+        Ok(host) => host,
+        Err(_) => match std::fs::read_to_string(path) {
+            Ok(host) => host,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        },
+    };
+    let host = value.trim();
+    if host.is_empty() {
+        if cfg!(target_os = "macos") {
+            return Err(io::Error::other(
+                "Set a Linux SSH host with deploy/install-updates.sh --host HOST",
+            ));
+        }
+        return Ok(None);
+    }
+    if host.starts_with('-')
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.@:-".contains(&c))
+    {
+        return Err(io::Error::other(
+            "Invalid SSH host. Use a host name or SSH alias.",
+        ));
+    }
+    Ok(Some(host.to_owned()))
+}
+
+fn host_command(program: &str) -> io::Result<Command> {
+    if let Some(host) = host()? {
         let mut cmd = Command::new("/usr/bin/ssh");
         cmd.args([
             "-T",
@@ -34,17 +76,23 @@ fn host_command(program: &str) -> Command {
             "-oConnectTimeout=6",
             "-oServerAliveInterval=5",
             "-oServerAliveCountMax=2",
-            "scape-agent",
-            program,
+            &host,
+            if program == "ply" && crate::workspace::legacy_bundle() {
+                "~/.local/bin/plywake"
+            } else if program == "ply" {
+                "~/.local/bin/ply"
+            } else {
+                program
+            },
         ]);
-        cmd
+        Ok(cmd)
     } else {
-        Command::new(program)
+        Ok(Command::new(program))
     }
 }
 
 fn install_daemon(progress: &async_channel::Sender<String>) -> io::Result<()> {
-    let mut child = host_command("python3")
+    let mut child = host_command("python3")?
         .args(["-u", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -107,7 +155,7 @@ impl crate::Preview {
 
 impl Bridge {
     pub(super) fn connect() -> io::Result<Self> {
-        let mut child = host_command("plywake")
+        let mut child = host_command("ply")?
             .arg("bridge")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

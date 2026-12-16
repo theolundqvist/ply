@@ -1,6 +1,6 @@
-# Plywake for iPhone and iPad
+# Ply for iPhone and iPad
 
-This SwiftUI client uses the same `plywake bridge` over SSH as the Mac. It connects directly to the Linux host, not through the laptop. The existing Rust daemon runs the tools and models and stores sessions. Closing the app leaves agents running. The phone keeps its own drafts and read positions, and doesn't claim desktop commands or change the Mac's panes.
+This SwiftUI client uses the same `ply bridge` over SSH as the Mac. It connects directly to the Linux host, not through the laptop. The existing Rust daemon runs the tools and models and stores sessions. Closing the app leaves agents running. The phone keeps its own drafts and read positions, and doesn't claim desktop commands or change the Mac's panes.
 
 ## Build and pair
 
@@ -8,20 +8,51 @@ On a Mac with Xcode, Python 3 and [XcodeGen](https://github.com/yonaskolb/XcodeG
 
 ```sh
 cd ios
-python3 configure.py scape-agent
-open Plywake.xcodeproj
+python3 configure.py my-linux-host
+open Ply.xcodeproj
 ```
 
-The optional argument is an already trusted SSH alias. The script reads the user, host, port and **public** Ed25519 host key and writes `Plywake/Server.json` (ignored by Git). This file goes in the app bundle, so remove it and rerun `python3 configure.py` before sharing a generic build. Without a preset, enter these fields in the app. The phone must reach that host directly; SSH jump hosts and the Mac's SSH config are not used at runtime.
+The optional argument is an already trusted SSH alias. The script reads the user, host, port and **public** Ed25519 host key and writes `Ply/Server.json` (ignored by Git). This file goes in the app bundle, so remove it and rerun `python3 configure.py` before sharing a generic build. Without a preset, enter these fields in the app. The phone must reach that host directly; SSH jump hosts and the Mac's SSH config are not used at runtime.
 
-1. Select the Plywake scheme, a signing team you control and your device (iOS 18+). Change the bundle identifier if needed. Run in Xcode.
-2. Tap **Copy device public key**. Append that single line to `~/.ssh/authorized_keys` on the host using your trusted connection. For development installs you can also retrieve `Documents/plywake.pub` from the app container using Xcode. The private key stays in the device's Keychain. Each phone and simulator needs its own pairing.
+1. Select the Ply scheme, a signing team you control and your device (iOS 18+). Change the bundle identifier if needed. Run in Xcode.
+2. Tap **Copy device public key**. Append that single line to `~/.ssh/authorized_keys` on the host using your trusted connection. For development installs you can also retrieve `Documents/ply.pub` from the app container using Xcode. The private key stays in the device's Keychain. Each phone and simulator needs its own pairing.
 3. Tap **Connect**. The first attempt with a preset will be refused until step 2 is complete. If entering the host key manually, get the full public key from `/etc/ssh/ssh_host_ed25519_key.pub` via your trusted connection.
 
-The key line restricts SSH to `plywake bridge`. **This still grants access to sessions, files and arbitrary commands through agents.** Only authorize devices you trust. Remove the corresponding line on the server to revoke future connections.
+The key line restricts SSH to `ply bridge`. **This still grants access to sessions, files and arbitrary commands through agents.** Only authorize devices you trust. Remove the corresponding line on the server to revoke future connections.
 
 ## Use
 
-Search sessions, open a transcript, expand a command to fetch its output, or tap the compose icon to start an agent in a recent or custom server directory. The model menu uses the server catalog. During a turn tap **Steer** to switch to **Queue**. If the connection drops during submission, **Retry** reuses the saved request and receipt key. Files upload when selected. The native client doesn't implement desktop pane layouts, terminal or plugin views.
+The home screen shows the last workspace saved by the Mac, in desktop order. A single-session tab opens directly; split tabs show their panes first. Select a project to filter tabs and set the default directory for **+**. The desktop publishes its project names, icons and paths in the workspace snapshot. Until the updated Mac app saves once, iOS can only show projects attached to open tabs, using folder names. Viewing the layout never moves desktop focus or overwrites drafts. Sessions created on iOS are available through search, not inserted into the Mac layout.
 
-Run the Plywake scheme's tests with ⌘U. The optional live read test requires a paired SSH test server on `127.0.0.1` in the simulator's preset, with at least one non-empty session. It reads the directory, latest transcript, incremental updates and tool output without sending a prompt.
+Use the magnifying glass to search all sessions. Tool calls between messages collapse into one line; expand it and tap a command to fetch its output. The model menu uses the server catalog. During a turn tap **Steer** to switch to **Queue**. If the connection drops during submission, **Retry** reuses the saved request and receipt key. Files upload when selected. The native client lists desktop-only terminal, dashboard and plugin panes but doesn't run them.
+
+Run the Ply scheme's tests with ⌘U. The optional live read test requires a paired SSH test server on `127.0.0.1` in the simulator's preset, with at least one non-empty session. It reads the directory, latest transcript, incremental updates and tool output without sending a prompt.
+
+## Optional Mac build worker
+
+For a personal build Mac, `deploy/ply-mac.py` runs as a per-user LaunchAgent. It checks a single-user queue over outbound SSH every 30 seconds while logged in. Neither the desktop app nor Paseo needs to be running. Use one Mac per queue. No new listener or daemon restart is required.
+
+On the Linux host, from the repository root:
+
+```sh
+install -Dm755 deploy/ply-mac.py ~/.local/bin/ply-mac
+```
+
+On the Mac, use a trusted checkout, Xcode, XcodeGen, Python 3.9+, and an SSH alias already configured for Ply. Set `TEAM`, `BUNDLE`, `PHONE` and `SIM` to your signing team ID, app bundle ID, paired device UDID and installed simulator UUID (`xcrun devicectl list devices` and `xcrun simctl list devices available`). Use the existing bundle ID to update in place. The Mac must already be able to fetch the upstream repository and sign for this phone.
+
+```sh
+python3 deploy/ply-mac.py setup --host my-linux-host --team "$TEAM" \
+    --bundle "$BUNDLE" --device "$PHONE" --simulator "$SIM"
+```
+
+This authorizes **any process running as your Linux user**, including agents, to request the following operations for Ply. Only enable it if you trust that user and the repository's `main`: building and testing runs code from `main` on the Mac. The worker fetches from the fixed upstream on the Mac. It does not accept a branch, command, source URL, signing settings or device IDs from the queue. It does not request provisioning changes, launch the app, or change SSH access.
+
+On Linux, `ply-mac build` builds unsigned for iOS, `ply-mac test` runs simulator tests, and `ply-mac install` builds and installs the latest main using existing signing. `ply-mac status` reports the last contact and latest task. `ply-mac cancel` cancels a queued task only. Tasks expire after one hour in the queue or 45 minutes after claim. A lost claim is never automatically retried; check the device before queuing another install. Only a short error summary returns to the host. Full build output is in `~/Library/Application Support/Ply/iOS-worker/build.log`; connection errors go to `worker.log` there.
+
+To stop and unregister the worker on the Mac:
+
+```sh
+python3 "$HOME/Library/Application Support/Ply/iOS-worker/worker.py" uninstall
+```
+
+This leaves local logs, settings and build caches in that directory. Remove the directory after uninstall if no longer needed. Re-run setup to update the worker itself.

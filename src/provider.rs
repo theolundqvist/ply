@@ -11,8 +11,16 @@ mod agy;
 mod auto;
 pub use auto::auto_effort;
 mod gateway;
-pub(crate) use gateway::judge;
+pub(crate) use gateway::{ContextOverflow, judge};
 mod pipe;
+mod profiles;
+pub(crate) use profiles::{agy_command, agy_directory, agy_profiles, agy2_shared, login_agy};
+
+pub(crate) struct Session {
+    pub profile: String,
+    pub id: String,
+    pub imported: bool,
+}
 
 type Emit<'a> = dyn FnMut(&str, &str, Option<&Value>) -> Result<()> + 'a;
 
@@ -47,11 +55,21 @@ pub fn effort<'a>(requested: &str, levels: impl Iterator<Item = &'a str>) -> Opt
         .map(|(_, level)| level)
 }
 
-pub fn turn(req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
+pub fn turn(
+    db: &crate::Connection,
+    req: &Value,
+    session: Option<&Session>,
+    cancel: &AtomicBool,
+    emit: &mut Emit<'_>,
+) -> Result<Value> {
     check(cancel)?;
     let model = crate::catalog::route(field(req, "model")?);
     if let Some((profile, id)) = acp_route(model) {
-        return agy::turn(profile, id, req, cancel, emit);
+        let sticky = session
+            .map(|s| s.profile.as_str())
+            .or((profile == "agy2").then_some(profile));
+        let profiles = profiles::candidates(db, sticky)?;
+        return agy::turn(db, id, profiles, req, session, cancel, emit);
     }
     gateway::turn(model, req, cancel, emit)
 }
@@ -80,7 +98,7 @@ fn messages(req: &Value) -> Result<&[Value]> {
 fn previous_request(message: &Value) -> Option<Value> {
     message
         .get("previous_request")
-        .map(|usage| json!({"type":"text","text":format!("[Plywake previous request: {usage}]")}))
+        .map(|usage| json!({"type":"text","text":format!("[Ply previous request: {usage}]")}))
 }
 
 fn count(v: &Value) -> u64 {
@@ -107,7 +125,7 @@ fn media(item: &Value, acp: bool, cancel: &AtomicBool) -> Result<Value> {
         encode_file(field(item, "path")?, cancel)?
     };
     if kind == "resource" {
-        let uri = format!("plywake://attachments/{}", crate::id());
+        let uri = format!("ply://attachments/{}", crate::id());
         let mut block = json!({"type":"resource", "resource":{"uri":uri,"mimeType":mime}});
         block["resource"]["blob"] = Value::String(data);
         Ok(block)

@@ -5,8 +5,9 @@ mod control;
 mod native;
 mod omp;
 mod paseo;
+mod spend;
 
-pub(crate) use control::{handoff, notify_source, request};
+pub(crate) use control::{continue_children, request};
 
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -20,8 +21,9 @@ use std::{
 };
 
 const SOURCES: &[&str] = &["omp", "claude", "codex", "agy", "agy2", "paseo"];
+const PROVIDERS: &[&str] = &["omp", "claude", "codex", "agy", "paseo"];
 
-fn roots(path: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn roots(path: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME missing")?);
     let root = path.unwrap_or(&home);
     let paseo = env::var_os("PASEO_HOME")
@@ -42,7 +44,7 @@ pub fn run(args: &[String]) -> Result<Value> {
         && flag == "--agent"
     {
         let [id] = rest else {
-            return Err("usage: plywake import paseo --agent ID".into());
+            return Err("usage: ply import paseo --agent ID".into());
         };
         return paseo::import_agent(id);
     }
@@ -53,11 +55,16 @@ pub fn run(args: &[String]) -> Result<Value> {
         [p] if Path::new(p).exists() => ("all", Some(p)),
         [s, p] if known(s) => (s.as_str(), Some(p)),
         _ => {
-            return Err("usage: ply import [omp|claude|codex|agy|agy2|paseo|all] [PATH]".into());
+            return Err("usage: ply import [omp|claude|codex|agy|paseo|all] [PATH]".into());
         }
     };
     let path = path.map(fs::canonicalize).transpose()?;
-    let selected = if source == "all" { SOURCES } else { &[source] };
+    let source = if source == "agy2" { "agy" } else { source };
+    let selected = if source == "all" {
+        PROVIDERS
+    } else {
+        &[source]
+    };
     history(selected, path.as_deref(), false)
 }
 
@@ -78,28 +85,24 @@ fn history(selected: &[&str], path: Option<&Path>, desktop: bool) -> Result<Valu
                         .is_some_and(|(p, _)| p == catalog::provider(source))
                 }))
     };
-    let providers: Vec<_> = ["omp", "claude", "codex", "agy", "agy2"]
-        .into_iter()
-        .filter(|s| include(s))
+    let providers: Vec<_> = PROVIDERS
+        .iter()
+        .copied()
+        .filter(|s| *s != "paseo" && include(s))
         .collect();
     let mut result = json!({"omissions":std::mem::take(&mut store.report.errors)});
     if desktop {
         control::errors(&result["omissions"]);
     }
     let mut imported = 0;
-    let mut accounts = if paseo_selected && providers.contains(&"agy") {
-        agy::accounts(&mut store, &home, path, SOURCES)?
-    } else {
-        agy::accounts(&mut store, &home, path, selected)?
-    };
     for source in providers {
         store.paseo_only = !selected.contains(&source);
         store.progress(source, 0, 0)?;
         match source {
             "omp" => omp::run(&mut store, &home, &paseo, path)?,
             "claude" | "codex" => native::run(&mut store, source, &home, path, explicit)?,
-            _ => {
-                if let Some(mut account) = accounts.remove(source) {
+            "agy" => {
+                for mut account in agy::accounts(&mut store, &home, path, explicit)? {
                     if store.paseo_only {
                         account
                             .items
@@ -108,9 +111,10 @@ fn history(selected: &[&str], path: Option<&Path>, desktop: bool) -> Result<Valu
                             continue;
                         }
                     }
-                    agy::run(&mut store, &home, source, account)?;
+                    agy::run(&mut store, &home, account)?;
                 }
             }
+            _ => unreachable!(),
         }
         if desktop {
             control::report(&mut store.report);
@@ -281,6 +285,7 @@ struct Store {
     duplicates: HashSet<String>,
     report: Report,
     desktop: bool,
+    readers: agy::Readers,
 }
 impl Store {
     fn open() -> Result<Self> {
@@ -299,6 +304,7 @@ impl Store {
             duplicates: HashSet::new(),
             report: Report::default(),
             desktop: false,
+            readers: agy::Readers::default(),
         })
     }
 
@@ -344,8 +350,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        self.report.events +=
-            control::publish(&mut scratch.db, &staged, existing.as_deref(), None)?;
+        self.report.events += control::publish(&mut scratch.db, &staged, existing.as_deref())?;
         self.report.sessions += 1;
         Ok(())
     }
@@ -490,7 +495,7 @@ impl<'a> Session<'a> {
             db.prepare_cached(
                 "INSERT INTO events(agent,kind,body,data,time,key) VALUES(?,?,?,?,?,?)
                  ON CONFLICT(key) DO UPDATE SET body=excluded.body,data=excluded.data
-                 WHERE kind='compaction' AND excluded.kind='compaction'
+                 WHERE kind=excluded.kind AND kind IN ('compaction','import_usage','assistant')
                  AND (body<>excluded.body OR data IS NOT excluded.data)",
             )?
             .execute(params![self.id, kind, body, data.to_string(), time, key])? as u64;

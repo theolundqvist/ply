@@ -1,3 +1,4 @@
+mod complete;
 use super::*;
 use crate::filters::FilterAction::*;
 
@@ -24,6 +25,13 @@ impl Preview {
                 .detail(query),
             ];
         }
+        let field = menu.input.read(cx);
+        let (selection, _) = field.selection();
+        let suggestions = if selection.is_empty() && !field.composing() {
+            self.completions(field.value(), selection.start)
+        } else {
+            Vec::new()
+        };
         let mut out = Vec::new();
         if !input.is_empty() {
             match self.match_count(input) {
@@ -39,9 +47,11 @@ impl Preview {
                         Pick::Run(Action::Show(FilterName)),
                     ));
                 }
-                Err(error) => out.push(Entry::new(error, "", Pick::Info)),
+                Err(error) if suggestions.is_empty() => out.push(Entry::new(error, "", Pick::Info)),
+                Err(_) => (),
             }
         }
+        out.extend(suggestions);
         if self.filter.is_some() {
             out.push(Entry::new(
                 "Clear filter",
@@ -63,14 +73,13 @@ impl Preview {
                 }
             }
         }
-        out.push(
-            Entry::new("name:   cwd:   project:   status:", "", Pick::Info)
-                .detail(r#"(project:"My app" AND -status:idle) name:triage   ·   Spaces mean OR"#),
-        );
-        out.push(
-            Entry::new("Status values", "", Pick::Info)
-                .detail("waiting_user · errored · working · unread · waiting_other · idle"),
-        );
+        if input.is_empty() {
+            out.push(Entry::new(
+                "Spaces mean OR · Use AND to narrow · Prefix with - to exclude",
+                "",
+                Pick::Info,
+            ));
+        }
         out
     }
 }

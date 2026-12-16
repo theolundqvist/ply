@@ -6,8 +6,10 @@ mod tools;
 
 use crate::{Result, db, emit, home, id, provider};
 use bash::Batch;
-use history::{History, model_image};
+use history::History;
+pub(crate) use history::image_mime;
 pub use history::{context, fork};
+pub(crate) use history::{full_messages, replay_start};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 use std::{
@@ -21,6 +23,15 @@ use std::{
 
 pub(crate) fn preferred_context(db: &Connection) -> Result<u16> {
     Ok(db.query_row("SELECT coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key='preferred_context'),300)",[],|r|r.get(0))?)
+}
+
+pub(crate) fn hard_context(db: &Connection) -> Result<u16> {
+    Ok(db.query_row("SELECT coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key='hard_context'),600)",[],|r|r.get(0))?)
+}
+
+pub(crate) fn hard_limit(db: &Connection, window: Option<u64>) -> Result<u64> {
+    let configured = u64::from(hard_context(db)?) * 1000;
+    Ok(window.map_or(configured, |n| configured.min(n * 9 / 10)))
 }
 
 pub fn capacity(model: &str) -> Option<u64> {
@@ -53,7 +64,11 @@ impl DisplayFile {
     fn collect(&self, db: &Connection, agent: &str, media: &mut Vec<Value>) -> Result<()> {
         let file = fs::File::open(&self.path)?;
         for line in BufReader::new(file).lines() {
-            let item: Value = serde_json::from_str(&line?)?;
+            let mut item: Value = serde_json::from_str(&line?)?;
+            if let Some(image) = item.get_mut("inspect") {
+                media.push(image.take());
+                continue;
+            }
             if item["table"].is_array() {
                 emit(db, agent, "media", "", Some(&item))?;
                 continue;
@@ -62,9 +77,6 @@ impl DisplayFile {
                 .as_str()
                 .ok_or("display did not return a path")?;
             emit(db, agent, "media", path, Some(&item))?;
-            if model_image(&item) {
-                media.push(item);
-            }
         }
         Ok(())
     }
@@ -126,9 +138,9 @@ impl Stream<'_> {
 fn infer(
     db: &Connection,
     agent: &str,
-    req: &Value,
+    req: &mut Value,
     acp: bool,
-    meter: &meter::Meter,
+    history: &mut History,
     cancel: &AtomicBool,
 ) -> Result<Value> {
     let mut stream = Stream {
@@ -139,10 +151,16 @@ fn infer(
         flushed: Instant::now(),
         usage: None,
     };
+    req["messages"] = Value::Array(std::mem::take(&mut history.messages));
     let started = Instant::now();
-    let mut response = provider::turn(req, cancel, &mut |kind, body, data| {
-        stream.push(kind, body, data)
-    });
+    let mut response = provider::turn(
+        db,
+        req,
+        history.session.as_ref(),
+        cancel,
+        &mut |kind, body, data| stream.push(kind, body, data),
+    );
+    history.messages = std::mem::take(req["messages"].as_array_mut().unwrap());
     let elapsed = json!(started.elapsed().as_millis());
     if req["notification"] == true
         && let Ok(answer) = &mut response
@@ -158,7 +176,13 @@ fn infer(
     stream.flush()?;
     let mut usage = stream.usage.unwrap_or_else(|| json!({}));
     usage["model"] = req["model"].clone();
-    if let Some(reminder) = meter.reminder(&usage) {
+    history.meter.hard = hard_limit(db, history.meter.window)?;
+    history.meter.preferred =
+        (u64::from(preferred_context(db)?) * 1000).min(history.meter.window.unwrap_or(u64::MAX));
+    if let Some(window) = history.meter.window {
+        usage["context_window"] = window.into();
+    }
+    if let Some(reminder) = history.meter.reminder(&usage) {
         usage["context_reminder"] = reminder.into();
     }
     if let Some(source) = req.get("effort_source") {
@@ -179,6 +203,51 @@ fn infer(
     }
     emit(db, agent, "usage", "", Some(&usage))?;
     response
+}
+
+fn infer_with_recovery(
+    db: &mut Connection,
+    agent: &str,
+    req: &mut Value,
+    acp: bool,
+    history: &mut History,
+    cancel: &AtomicBool,
+) -> Result<Value> {
+    let error = match infer(db, agent, req, acp, history, cancel) {
+        Err(e) if e.is::<provider::ContextOverflow>() && !cancel.load(Ordering::Acquire) => e,
+        other => return other,
+    };
+    let cursor = history.cursor;
+    let ids = history.overflow_retry(db, agent)?;
+    if ids.is_empty() || history::changed(db, agent, cursor)? {
+        return Err(error);
+    }
+    emit(
+        db,
+        agent,
+        "activity",
+        "Context full; retrying without older tool exchanges",
+        None,
+    )?;
+    let notice = "Earlier tool exchanges omitted to fit the context window. Use context list/read for original evidence before repeating work.";
+    req["system"] = format!("{}\n{notice}", req["system"].as_str().unwrap_or_default()).into();
+    let answer = infer(db, agent, req, acp, history, cancel)?;
+
+    // Never persist a speculative reduction after another rejection, a stop,
+    // or a conflicting edit. Only the successful reply can trigger tools.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if cancel.load(Ordering::Acquire) || history::changed(&tx, agent, cursor)? {
+        return Err("Context recovery interrupted; original context retained.".into());
+    }
+    emit(
+        &tx,
+        agent,
+        "context",
+        "",
+        Some(&json!({"op":"drop","ids":ids,"reason":"context_length_exceeded"})),
+    )?;
+    tx.commit()?;
+    Ok(answer)
 }
 
 fn deliver(db: &Connection, agent: &str, seq: i64) -> Result<()> {
@@ -202,7 +271,6 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, notification: &mut bool)
          WHERE i.agent=?1 AND i.state='pending' AND (
              (i.mode='steer' AND ?2) OR
              (i.mode='queue' AND ?3 AND json_extract(e.data,'$.compact') IS NULL
-              AND json_extract(e.data,'$.paseoHandoff') IS NULL
               AND coalesce(json_extract(e.data,'$.sender') NOT LIKE 'schedule:%',?4))
          ) ORDER BY i.seq",
         )?
@@ -243,7 +311,6 @@ fn run_loop(
     let mut db = crate::daemon::worker_db()?;
     let mut history = History::new(&db, agent)?;
     deliver(&db, agent, seq)?;
-    crate::import::notify_source(&db, agent, seq)?;
     let acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"model":history.model});
     let mut automatic: Option<(Value, &str)> = None;
@@ -254,7 +321,7 @@ fn run_loop(
     };
     let (soft, mut notification): (bool,bool) = db.query_row(
         "SELECT json_extract(data,'$.compact') IS 'soft',
-         json_extract(data,'$.mode')='queue' AND json_extract(data,'$.compact') IS NULL
+            json_extract(data,'$.mode')='queue' AND (json_extract(data,'$.compact') IS NULL OR json_extract(data,'$.compact')='maintenance')
          AND coalesce(json_extract(data,'$.sender') NOT LIKE 'schedule:%',0) FROM events WHERE seq=?",
         [seq],
         |r| Ok((r.get(0)?,r.get(1)?)),
@@ -278,9 +345,14 @@ fn run_loop(
         )?;
         req["notification"] = notification.into();
         if req["cwd"] != cwd {
-            req["system"] =
-                prompt::system(agent, Path::new(&cwd), auto, &history.model, &history.meter)?
-                    .into();
+            req["system"] = prompt::system(
+                crate::agents::address(&db, agent)?,
+                Path::new(&cwd),
+                auto,
+                &history.model,
+                &history.meter,
+            )?
+            .into();
             req["cwd"] = cwd.into();
         }
         if effort == "auto" {
@@ -316,9 +388,7 @@ fn run_loop(
             return summarize(&mut db, agent, history, req, cancel);
         }
         history.refresh(&db, agent, false)?;
-        req["session"] = json!(history.session);
         req["new_messages"] = fresh.into();
-        req["messages"] = Value::Array(std::mem::take(&mut history.messages));
         let display = if acp {
             let file = DisplayFile::new()?;
             req["display_file"] = json!(file.path);
@@ -326,12 +396,11 @@ fn run_loop(
         } else {
             None
         };
-        let response = infer(&db, agent, &req, acp, &history.meter, cancel);
+        let response = infer_with_recovery(&mut db, agent, &mut req, acp, &mut history, cancel);
         if let Some(display) = display {
             display.collect(&db, agent, &mut Vec::new())?;
         }
         let mut assistant = response?;
-        history.messages = std::mem::take(req["messages"].as_array_mut().unwrap());
         let body = assistant["content"].take();
         let data = assistant
             .as_object_mut()
@@ -384,7 +453,7 @@ fn summarize(
     prefix.push(json!({"role":"user","content":"Requested summary: preceding history."}));
     req["messages"] = Value::Array(prefix);
     let mut metered = Value::Null;
-    let answer = provider::turn(&req, cancel, &mut |kind, _, data| {
+    let answer = provider::turn(db, &req, None, cancel, &mut |kind, _, data| {
         if kind == "usage" {
             metered = data.cloned().unwrap_or_default();
         }
@@ -411,7 +480,7 @@ fn summarize(
     }
     usage["model"] = history.model.as_str().into();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if cancel.load(Ordering::Acquire) || tx.prepare("SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('context','compaction','reset_boundary')")?.exists((agent,history.cursor))? {
+    if cancel.load(Ordering::Acquire) || history::changed(&tx, agent, history.cursor)? {
         return Err("Compaction interrupted; original context retained.".into());
     }
     emit(
@@ -440,7 +509,7 @@ extern "C" fn interrupt(_: libc::c_int) {
 
 pub fn shell(args: &[String]) -> Result<Value> {
     let [json] = args else {
-        return Err("plywake shell JSON|-".into());
+        return Err("ply shell JSON|-".into());
     };
     if matches!(json.as_str(), "help" | "-h" | "--help") {
         return Ok(bash::schema());
@@ -451,7 +520,7 @@ pub fn shell(args: &[String]) -> Result<Value> {
         serde_json::from_str(json)?
     };
     let db = db()?;
-    let agent = env::var("PLYWAKE_AGENT")?;
+    let agent = env::var("PLY_AGENT")?;
     let id = id();
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         unsafe {

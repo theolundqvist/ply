@@ -1,4 +1,5 @@
 mod attachments;
+mod charts;
 mod cockpit;
 mod colours;
 #[path = "../../shared/commands.rs"]
@@ -154,11 +155,12 @@ struct Pane {
     tool_view: ToolView,
     blocks: Vec<Block>,
     stream: transcript::Stream,
+    import_source: Option<String>,
     continuing: bool,
     outbox: outbox::Outbox,
     page: Option<i64>,
     input: Entity<TextInput>,
-    scroll: ScrollHandle,
+    scroll: ListState,
     last_reply: Option<String>,
     parent: Option<(String, SharedString)>,
     term: Option<terminal::Terminal>,
@@ -174,7 +176,7 @@ impl Pane {
         self.term.is_none() && !self.is_view()
     }
     fn is_view(&self) -> bool {
-        self.view.is_some()
+        self.view.is_some() || self.import_source.is_some()
     }
     fn pending(&self) -> bool {
         self.continuing || !self.outbox.is_empty()
@@ -232,6 +234,9 @@ impl Pane {
                     this.refocus(w, cx);
                 }),
             );
+        if self.import_source.is_some() {
+            return pane.child(view.import_progress(id, cx));
+        }
         if let Some(content) = &self.view {
             let title = view
                 .with_extensions(
@@ -285,8 +290,7 @@ impl Pane {
             .min_h_0()
             .px(unit(14.))
             .py(unit(6.))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .overflow_hidden()
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
                 v.scroll_chat(id, event, w, cx);
             }));
@@ -435,6 +439,8 @@ struct Preview {
     tx: std::sync::mpsc::Sender<remote::Request>,
     online: bool,
     preferred_context: u16,
+    hard_context: u16,
+    jev_status: bool,
     polling: bool,
     initial: bool,
     confirming: bool,
@@ -470,6 +476,8 @@ impl Preview {
             tx,
             online: false,
             preferred_context: 300,
+            hard_context: 600,
+            jev_status: false,
             polling: false,
             initial: true,
             workspace: Default::default(),
@@ -652,6 +660,14 @@ impl Preview {
         let is_view = self.panes[&id].is_view();
         self.moving = None;
         self.drag = None;
+        if cmd
+            && !m.shift
+            && !m.alt
+            && key == "p"
+            && self.panel.as_ref().is_some_and(|p| p.page == Page::Import)
+        {
+            return self.palette_key(key, cmd, w, cx);
+        }
         if let Some(action @ (ZoomIn | ZoomOut | ResetZoom | Quit)) = binding {
             self.run_action(action, w, cx);
             return true;
@@ -1159,22 +1175,6 @@ impl Render for Preview {
                     .reads
                     .mark(&pane.agent, pane.history.result_seq);
             }
-            if pane.is_chat()
-                && pane.history.anchor.get().is_none()
-                && pane.smooth.is_none()
-                && pane.restore_offset.is_none()
-                && !pane.blocks.is_empty()
-            {
-                if pane.at_bottom() {
-                    pane.scroll.scroll_to_bottom();
-                } else if pane.scroll.bounds().size.width > px(0.)
-                    && (f32::from(pane.scroll.bounds().size.width) - r.size()[0]).abs() > 1.
-                {
-                    pane.history
-                        .anchor
-                        .set(Some(pane.scroll.logical_scroll_top()));
-                }
-            }
             if let Some(term) = self.panes.get_mut(&id).unwrap().term.as_mut() {
                 root = root.child(term.render(id, r, id == tab.focus, &self.tx, window, cx));
             } else {
@@ -1217,7 +1217,7 @@ impl Render for Preview {
             .when_some(self.viewer.as_ref(), |d, viewer| d.child(viewer.draw(cx)))
     }
 }
-fn main() {
+pub fn run() {
     let Some(_lock) = workspace::instance().expect("Open workspace lock") else {
         return;
     };

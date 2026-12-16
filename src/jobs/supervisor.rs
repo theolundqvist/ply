@@ -548,9 +548,9 @@ fn execute(
     command.current_dir(job["cwd"].as_str().unwrap());
     if let Some(owner) = job["owner"].as_str() {
         crate::process_group::attach(&mut command, owner);
-        command.env("PLYWAKE_AGENT", owner);
+        command.env("PLY_AGENT", owner);
     } else {
-        command.env_remove("PLYWAKE_AGENT");
+        command.env_remove("PLY_AGENT");
     }
     let root = std::path::absolute(home())?;
     let bin = root.join("bin");
@@ -561,7 +561,7 @@ fn execute(
             env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?,
         );
     }
-    command.env("PLYWAKE_HOME", root).env("PLYWAKE_JOB", id);
+    command.env("PLY_HOME", root).env("PLY_JOB", id);
     let signals = Signals::new(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGCHLD])?;
     let listener = socket(id, |path| UnixListener::bind(path))?;
     listener.set_nonblocking(true)?;

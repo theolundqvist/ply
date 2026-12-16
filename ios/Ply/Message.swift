@@ -13,7 +13,7 @@ struct Message: View {
             if event.tool {
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(event.body).foregroundStyle(Color.ply)
+                        Text(event.body).foregroundStyle(Color(rgb: 0x00ff88))
                         Text(output ?? "Loading output…")
                     }.font(.caption.monospaced()).textSelection(.enabled)
                 } label: {
@@ -34,12 +34,14 @@ struct Message: View {
                 }
             } else if event.kind == "user" {
                 if let sender = event.sender { Text(sender).font(.caption).foregroundStyle(.secondary) }
-                Text(event.body).textSelection(.enabled).padding(12)
-                    .background(Color.ply.opacity(0.13), in: RoundedRectangle(cornerRadius: 16))
+                Text(event.body).textSelection(.enabled).foregroundStyle(Color.ink)
+                    .padding(.horizontal, 11).padding(.vertical, 6)
+                    .background(Color(rgb: 0x303030), in: RoundedRectangle(cornerRadius: 9))
+                    .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in width * 0.84 }
                     .frame(maxWidth: .infinity, alignment: .trailing)
             } else if !event.body.isEmpty {
                 Text((try? AttributedString(markdown: event.body, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(event.body))
-                    .foregroundStyle(event.kind == "error" ? Color.orange : .primary)
+                    .foregroundStyle(event.kind == "error" ? Color(rgb: 0xff9285) : Color.ink)
                     .textSelection(.enabled).lineSpacing(3)
             }
             if let rows = event.data?.rows, !rows.isEmpty {
@@ -95,5 +97,35 @@ struct ModelPicker: View {
                 }
             }
         }.presentationDetents([.medium, .large])
+    }
+}
+
+struct TranscriptRow: View {
+    let row: Transcript.Row
+    let agent: String
+    let bridge: SSHBridge
+    let open: (FileRef) -> Void
+    @State private var expanded = false
+
+    var body: some View {
+        if row.tools.isEmpty {
+            Message(event: row.event, agent: agent, bridge: bridge, open: open)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                Button { expanded.toggle() } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2)
+                        Text(row.tools.count == 1 ? "1 tool call" : "\(row.tools.count) tool calls")
+                        Spacer()
+                    }.font(.subheadline.monospaced()).foregroundStyle(Color.dim)
+                        .frame(minHeight: 32).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if expanded {
+                    ForEach(row.tools) { tool in
+                        Message(event: tool, agent: agent, bridge: bridge, open: open)
+                    }.padding(.leading, 14)
+                }
+            }
+        }
     }
 }

@@ -1,6 +1,18 @@
 use super::*;
 use std::process::Command;
 
+pub(super) fn parent(v: &Value) -> &str {
+    [
+        text(&v["labels"], "paseo.parent-agent-id"),
+        text(v, "parentAgentId"),
+        text(v, "ParentAgentId"),
+        text(v, "creatorAgentId"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default()
+}
+
 fn read(db: &Connection, path: &Path) -> Result<Meta> {
     let v: Value = serde_json::from_slice(&fs::read(path)?)?;
     let persistence = &v["persistence"];
@@ -9,7 +21,8 @@ fn read(db: &Connection, path: &Path) -> Result<Meta> {
     let source = match provider {
         "omp" | "claude" | "codex" => provider,
         "claude-code" => "claude",
-        "agy" | "agy2" | "antigravity" => "agy",
+        "antigravity" => "agy",
+        p if crate::registry::agy_profile(p) => "agy",
         _ => return Err(format!("Unsupported Paseo provider: {provider}").into()),
     };
     let handle = text(persistence, "nativeHandle");
@@ -22,14 +35,7 @@ fn read(db: &Connection, path: &Path) -> Result<Meta> {
     .into_iter()
     .find(|s| !s.is_empty())
     .ok_or("Missing provider handle")?;
-    let parent = [
-        text(&v["labels"], "paseo.parent-agent-id"),
-        text(&v, "parentAgentId"),
-        text(&v, "creatorAgentId"),
-    ]
-    .into_iter()
-    .find(|s| !s.is_empty())
-    .unwrap_or_default();
+    let parent = parent(&v);
     let id = text(&v, "id");
     if id.is_empty() || id.starts_with('-') || id.contains(char::is_whitespace) {
         return Err("Invalid Paseo agent ID".into());
@@ -54,14 +60,17 @@ fn read(db: &Connection, path: &Path) -> Result<Meta> {
 }
 
 impl Store {
-    pub(super) fn paseo(&mut self, root: &Path) {
+    pub(super) fn paseo(&mut self, root: &Path) -> usize {
         if !root.exists() {
-            return;
+            return 0;
         }
+        let mut count = 0;
+        let mut owners = HashSet::new();
         walk(root, &mut self.report, &mut |p, report| {
             if p.extension().is_none_or(|x| x != "json") {
                 return;
             }
+            count += 1;
             let m = match read(&self.db, p) {
                 Ok(m) => Arc::new(m),
                 Err(e) => {
@@ -69,6 +78,9 @@ impl Store {
                     return;
                 }
             };
+            if !m.archived && !owners.insert(m.id.clone()) {
+                self.duplicates.insert(format!("paseo:{}", m.id));
+            }
             let mut keys = vec![m.key.clone()];
             if m.handle.starts_with('/') {
                 keys.push(format!("{}:{}", m.key.split_once(':').unwrap().0, m.handle));
@@ -85,6 +97,7 @@ impl Store {
                 Arc::make_mut(&mut self.meta).insert(key, m.clone());
             }
         });
+        count
     }
 
     pub(super) fn apply_meta(&mut self) -> Result<()> {
@@ -178,7 +191,7 @@ pub(super) fn import_agent(id: &str) -> Result<Value> {
     {
         return Err("Paseo journal changed or does not match the requested agent".into());
     }
-    control::publish(&mut stage, &agent, None, None)?;
+    control::publish(&mut stage, &agent, None)?;
     store.link()?;
     Ok(json!({"id":agent,"imported":true}))
 }
@@ -190,15 +203,11 @@ fn journal(
     owner: &Arc<Meta>,
 ) -> Result<catalog::Item> {
     let (provider, id) = owner.key.split_once(':').unwrap();
-    let source = if owner.provider == "agy2" {
-        "agy2"
-    } else {
-        SOURCES
-            .iter()
-            .copied()
-            .find(|s| *s == provider)
-            .ok_or("Unsupported provider")?
-    };
+    let source = PROVIDERS
+        .iter()
+        .copied()
+        .find(|s| *s == provider)
+        .ok_or("Unsupported provider")?;
     let mut item = catalog::Item {
         source,
         external: id.into(),
@@ -206,12 +215,7 @@ fn journal(
         ..Default::default()
     };
     if provider == "agy" {
-        let accounts = agy::accounts(store, home, None, &[source])?;
-        let account = accounts
-            .get(source)
-            .filter(|a| a.items.contains_key(id))
-            .ok_or("Antigravity conversation not found")?;
-        item.path.clone_from(&account.root);
+        item.path = agy::owned_journal(home, owner, id)?;
         return Ok(item);
     }
     let identity = |path: &Path| -> Result<String> {
@@ -233,7 +237,7 @@ fn journal(
         let files = if source == "omp" {
             omp::files(store, home, paseo, None)?
         } else {
-            native::files(source, home, None, false, &mut store.report)
+            native::journals(store, source, home, None, false)
         };
         let mut matches = files.into_iter().filter(|p| {
             p.extension().is_some_and(|x| x == "jsonl") && identity(p).is_ok_and(|v| v == id)
@@ -267,17 +271,6 @@ fn cli(args: &[&str]) -> Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-pub(super) fn notify(id: &str, notice: &str) -> Result<()> {
-    if id.is_empty() {
-        return Err("Missing Paseo agent ID".into());
-    }
-    let receipt = cli(&["send", "--behavior", "queue", "--no-wait", id, notice])?;
-    if receipt["agentId"] != id || !matches!(text(&receipt, "status"), "sent" | "queued") {
-        return Err("Paseo did not confirm the handoff".into());
-    }
-    Ok(())
-}
-
 pub(super) fn list() -> Result<HashMap<String, Value>> {
     let Value::Array(rows) = cli(&["ls", "--global", "--background"])? else {
         return Err("Expected a list of Paseo agents".into());
@@ -292,7 +285,7 @@ fn field<'a>(v: &'a Value, upper: &str, lower: &str) -> &'a str {
     v[upper].as_str().unwrap_or_else(|| text(v, lower))
 }
 
-fn check_owner(db: &Connection, m: &Meta) -> Result<()> {
+pub(super) fn check_owner(db: &Connection, m: &Meta) -> Result<Meta> {
     let current = read(db, &m.path)?;
     if current.id != m.id
         || current.key != m.key
@@ -302,14 +295,23 @@ fn check_owner(db: &Connection, m: &Meta) -> Result<()> {
     {
         return Err("Paseo ownership changed. Check the source before retrying.".into());
     }
-    Ok(())
+    Ok(current)
 }
 
-pub(super) fn inspect(db: &Connection, m: &Meta) -> Result<Option<String>> {
-    check_owner(db, m)?;
-    let v = cli(&["inspect", &m.id])?;
-    if field(&v, "Id", "id") != m.id
-        || field(&v, "Provider", "provider").split('/').next() != Some(m.provider.as_str())
+pub(super) fn inspect(db: &Connection, m: &Meta) -> Result<bool> {
+    if check_owner(db, m)?.parent != m.parent {
+        return Err("Paseo parent changed. Rescan before moving.".into());
+    }
+    idle(m, &cli(&["inspect", &m.id])?)
+}
+
+pub(super) fn idle(m: &Meta, v: &Value) -> Result<bool> {
+    let reported_parent = parent(v);
+    if !reported_parent.is_empty() && reported_parent != m.parent {
+        return Err("Paseo reported a different parent. Rescan before moving.".into());
+    }
+    if field(v, "Id", "id") != m.id
+        || field(v, "Provider", "provider").split('/').next() != Some(m.provider.as_str())
         || v["Archived"] == true
         || v["archived"] == true
     {
@@ -322,14 +324,14 @@ pub(super) fn inspect(db: &Connection, m: &Meta) -> Result<Option<String>> {
     {
         return Err("Resolve pending permissions in Paseo before moving".into());
     }
-    match field(&v, "Status", "status") {
-        "idle" | "closed" => Ok(Some(field(&v, "UpdatedAt", "updatedAt").to_owned())),
-        "running" => Ok(None),
+    match field(v, "Status", "status") {
+        "idle" | "closed" => Ok(true),
+        "running" => Ok(false),
         state => Err(format!("Paseo did not confirm an idle session (state: {state})").into()),
     }
 }
 
-pub(super) fn stop(db: &Connection, m: &Meta) -> Result<String> {
+pub(super) fn stop(db: &Connection, m: &Meta) -> Result<()> {
     let stopped = cli(&["stop", &m.id])?;
     if stopped["agentIds"]
         .as_array()
@@ -341,5 +343,127 @@ pub(super) fn stop(db: &Connection, m: &Meta) -> Result<String> {
     if wait["status"].as_str().is_some_and(|state| state != "idle") {
         return Err(format!("Paseo did not become idle ({})", text(&wait, "status")).into());
     }
-    inspect(db, m)?.ok_or_else(|| "Paseo is still running after stop".into())
+    if !inspect(db, m)? {
+        return Err("Paseo is still running after stop".into());
+    }
+    Ok(())
+}
+
+fn identity(m: &Meta) -> Value {
+    json!({"id":m.id,"provider":m.provider,"key":m.key,"handle":m.handle,"parent":m.parent})
+}
+
+pub(super) fn archive_source(m: &Meta, item: &catalog::Item, version: &str) -> String {
+    json!({"owner":identity(m),"metadata":m.path,"source":item.source,"external":item.external,
+        "journal":item.path,"version":version})
+    .to_string()
+}
+
+fn archive_id(
+    db: &Connection,
+    source: &str,
+    live: &HashMap<String, Value>,
+    home: &Path,
+) -> Result<Option<String>> {
+    let source: Value = serde_json::from_str(source)?;
+    let path = Path::new(text(&source, "metadata"));
+    if !path.starts_with(home) {
+        return Err("Paseo home changed".into());
+    }
+    let m = read(db, path)?;
+    if identity(&m) != source["owner"] {
+        return Err("Paseo ownership changed after import".into());
+    }
+    let item = catalog::Item {
+        source: SOURCES
+            .iter()
+            .copied()
+            .find(|&s| s == source["source"])
+            .ok_or("Unknown journal source")?,
+        external: text(&source, "external").into(),
+        path: text(&source, "journal").into(),
+        ..Default::default()
+    };
+    if control::signature(&item)? != source["version"] {
+        return Err(format!("Journal changed after importing Paseo agent {}", m.id).into());
+    }
+    let Some(row) = live.get(&m.id) else {
+        // The daemon may have archived it just before Ply lost the receipt.
+        if m.archived {
+            return Ok(None);
+        }
+        return Err(format!("Paseo did not confirm agent {}", m.id).into());
+    };
+    if m.archived || !idle(&m, row)? {
+        return Err(format!("Paseo agent {} changed or is no longer idle", m.id).into());
+    }
+    Ok(Some(m.id))
+}
+
+fn archive(id: &str) -> Result<()> {
+    let receipt = cli(&["archive", id]).map_err(|e| format!("{id}: {e}"))?;
+    if receipt["agentId"] != id || receipt["status"] != "archived" {
+        return Err(format!("Paseo did not confirm archiving agent {id}").into());
+    }
+    Ok(())
+}
+
+pub(super) fn archive_tree(db: &Connection, root: &str) -> Result<()> {
+    let pending = db
+        .prepare(
+            "SELECT depth,agent,source FROM import_archives
+             WHERE root=? AND source IS NOT NULL ORDER BY depth DESC",
+        )?
+        .query_map([root], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let report = |done| {
+        control::progress(format!(
+            "Archiving Paseo agents · {done} of {}",
+            pending.len()
+        ))
+    };
+    if !pending.is_empty() {
+        report(0);
+        let live = list()?;
+        let (_, home) = roots(None)?;
+        let mut done = 0;
+        for level in pending.chunk_by(|a, b| a.0 == b.0) {
+            for batch in level.chunks(4) {
+                let ids = batch
+                    .iter()
+                    .map(|(_, _, source)| archive_id(db, source, &live, &home))
+                    .collect::<Result<Vec<_>>>()?;
+                std::thread::scope(|scope| -> Result<()> {
+                    let jobs: Vec<_> = ids
+                        .iter()
+                        .map(|id| id.as_ref().map(|id| scope.spawn(move || archive(id))))
+                        .collect();
+                    let mut failure = None;
+                    for ((_, agent, _), job) in batch.iter().zip(jobs) {
+                        if let Some(job) = job
+                            && let Err(e) = job.join().unwrap()
+                        {
+                            failure.get_or_insert(e);
+                            continue;
+                        }
+                        db.execute(
+                            "UPDATE import_archives SET source=NULL WHERE agent=?",
+                            [agent],
+                        )?;
+                        done += 1;
+                        report(done);
+                    }
+                    failure.map_or(Ok(()), Err)
+                })?;
+            }
+        }
+    }
+    db.execute("DELETE FROM import_archives WHERE root=?", [root])?;
+    Ok(())
 }

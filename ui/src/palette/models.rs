@@ -14,7 +14,7 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    pub(super) fn request(&mut self, tx: &std::sync::mpsc::Sender<remote::Request>) {
+    pub(crate) fn request(&mut self, tx: &std::sync::mpsc::Sender<remote::Request>) {
         if !self.loading {
             self.loading = tx.send((live::CATALOG, json!({"op":"catalog"}))).is_ok();
             if !self.loading {
@@ -40,7 +40,7 @@ impl Catalog {
     pub(crate) fn extend(&mut self, mut data: Value) {
         if let Value::Object(names) = data["models"].take() {
             for (id, name) in names {
-                let id = SharedString::from(id);
+                let id = SharedString::from(commands::model_id(id));
                 self.items.entry(id.clone()).or_insert_with(|| {
                     let route = data["routes"][id.as_str()].as_str().unwrap_or(&id);
                     let detail = if route == id.as_str() {

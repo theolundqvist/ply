@@ -1,5 +1,11 @@
 use super::meter::Meter;
-use crate::{Result, catalog::route, db, emit, provider::acp_profile};
+use crate::{
+    Result,
+    catalog::route,
+    db, emit,
+    provider::{Session, acp_profile},
+    registry::agy_profile,
+};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::{
@@ -18,13 +24,17 @@ const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind)
 
 const BOUNDARY: &str = "SELECT seq,seq,kind,body,data,time,
     CASE WHEN key IS NULL THEN json_extract(data,'$.keep_from')
-         WHEN kind='reset_boundary' THEN json_extract(data,'$.plywakeAfter')
-         ELSE coalesce(json_extract(data,'$.plywakeKeep'),json_extract(data,'$.firstKeptEntryId')) END
+         WHEN kind='reset_boundary' THEN coalesce(json_extract(data,'$.plyAfter'),json_extract(data,'$.plywakeAfter'))
+         ELSE coalesce(json_extract(data,'$.plyKeep'),json_extract(data,'$.plywakeKeep'),json_extract(data,'$.firstKeptEntryId')) END
     FROM events WHERE agent=? AND kind IN ('compaction','reset_boundary','context')
-    AND kind!='context' AND NOT coalesce(json_extract(data,'$.plywakeInactive'),0)
+    AND kind!='context' AND NOT coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0)
     ORDER BY seq DESC LIMIT 1";
 
-fn replay_start(db: &Connection, agent: &str, marker: &rusqlite::Row<'_>) -> Result<i64> {
+pub(crate) fn replay_start(
+    db: &Connection,
+    agent: &str,
+    marker: &rusqlite::Row<'_>,
+) -> Result<i64> {
     let end = marker.get(0)?;
     if let rusqlite::types::ValueRef::Integer(keep) = marker.get_ref(6)? {
         return Ok(keep - 1);
@@ -38,7 +48,7 @@ fn replay_start(db: &Connection, agent: &str, marker: &rusqlite::Row<'_>) -> Res
     };
     let lookup = |id: &str| {
         db.prepare_cached(
-            "SELECT seq,coalesce(json_extract(data,'$.plywakeInactive'),0) FROM events
+            "SELECT seq,coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0) FROM events
              WHERE agent=?1 AND seq=coalesce((SELECT seq FROM events WHERE key=?2),
                                               (SELECT seq FROM events WHERE key=?2||':1'))",
         )?
@@ -56,7 +66,7 @@ fn replay_start(db: &Connection, agent: &str, marker: &rusqlite::Row<'_>) -> Res
         && let Some(child) = db
             .prepare_cached(
                 "SELECT json_extract(data,'$.id') FROM events WHERE agent=?1 AND seq<?2
-                 AND json_extract(data,'$.parentId')=?3 AND NOT coalesce(json_extract(data,'$.plywakeInactive'),0)
+                 AND json_extract(data,'$.parentId')=?3 AND NOT coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0)
                  ORDER BY seq DESC LIMIT 1",
             )?
             .query_row((agent, end, id), |r| r.get::<_, String>(0))
@@ -70,18 +80,23 @@ fn replay_start(db: &Connection, agent: &str, marker: &rusqlite::Row<'_>) -> Res
     })
 }
 
-fn resume_start(db: &Connection, agent: &str, profile: &str) -> Result<i64> {
-    let Some(seq) = db
+fn resume_start(db: &Connection, agent: &str) -> Result<i64> {
+    let Some((seq, profile)) = db
         .prepare_cached(
-            "SELECT seq FROM events WHERE seq=(SELECT max(seq) FROM events WHERE agent=? AND kind='session')
-             AND key IS NULL AND body<>'' AND json_extract(data,'$.imported')=1
-             AND json_extract(data,'$.profile')=?",
+            "SELECT seq,coalesce(json_extract(data,'$.profile'),'agy') FROM events
+             WHERE seq=(SELECT max(seq) FROM events WHERE agent=? AND kind='session')
+             AND key IS NULL AND body<>'' AND json_extract(data,'$.imported')=1",
         )?
-        .query_row((agent, profile), |r| r.get::<_, i64>(0))
+        .query_row([agent], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
         .optional()?
     else {
         return Ok(0);
     };
+    if !agy_profile(&profile) {
+        return Ok(0);
+    }
     let mut changes = db.prepare_cached(
         "SELECT kind,json_extract(data,'$.model') FROM events
          WHERE agent=? AND seq>? AND kind IN ('context','usage','assistant')",
@@ -92,7 +107,7 @@ fn resume_start(db: &Connection, agent: &str, profile: &str) -> Result<i64> {
             || row
                 .get_ref(1)?
                 .as_str_or_null()?
-                .is_some_and(|m| acp_profile(m) != Some(profile))
+                .is_some_and(|m| acp_profile(m).is_none())
         {
             return Ok(0);
         }
@@ -151,7 +166,7 @@ struct Entry {
 pub(super) struct History {
     pub model: String,
     pub messages: Vec<Value>,
-    pub session: Option<String>,
+    pub session: Option<Session>,
     pub meter: Meter,
     pending_feedback: bool,
     recent_turn: Option<(i64, usize)>,
@@ -170,10 +185,10 @@ fn inline_image(mut item: Value) -> Option<Value> {
     Some(image)
 }
 
-pub(super) fn model_image(item: &Value) -> bool {
+pub(crate) fn image_mime(mime: &str) -> bool {
     matches!(
-        item["mime"].as_str(),
-        Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
     )
 }
 
@@ -209,7 +224,7 @@ fn attachments(data: &mut Value, body: &mut String) -> Vec<Value> {
                     item["mime"] = mime.into();
                 }
             }
-            if model_image(&item) {
+            if item["mime"].as_str().is_some_and(image_mime) {
                 media.push(item);
             } else if let Some(path) = item["path"].as_str() {
                 body.push_str(&format!("\n[Attachment: {path}]"));
@@ -226,6 +241,10 @@ fn attachments(data: &mut Value, body: &mut String) -> Vec<Value> {
         media.extend(inline_image(item.take()));
     }
     media
+}
+
+pub(super) fn changed(db: &Connection, agent: &str, cursor: i64) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('compaction','reset_boundary','context')")?.exists((agent, cursor))?)
 }
 
 impl History {
@@ -251,7 +270,7 @@ impl History {
         db: &Connection,
         agent: &str,
     ) -> Result<(i64, Vec<Value>)> {
-        self.replay(db, agent, false, None)?;
+        self.replay(db, agent, false, false, &[])?;
         let Some((keep, cut)) = self.recent_turn.filter(|(_, cut)| *cut > 0) else {
             return Err("No older turns to summarize. The latest turn is kept intact.".into());
         };
@@ -271,12 +290,47 @@ impl History {
     }
 
     pub fn refresh(&mut self, db: &Connection, agent: &str, inspect: bool) -> Result<()> {
-        let profile = if inspect {
-            None
-        } else {
-            acp_profile(&self.model)
+        let resume = !inspect && acp_profile(&self.model).is_some();
+        self.replay(db, agent, inspect, resume, &[])
+    }
+
+    // Stage a reversible context drop without touching the transcript. Rebuild
+    // through normal replay so interrupted calls and delivery ordering survive.
+    pub(super) fn overflow_retry(&mut self, db: &Connection, agent: &str) -> Result<Vec<i64>> {
+        let Some((_, cut)) = self.recent_turn else {
+            return Ok(Vec::new());
         };
-        self.replay(db, agent, inspect, profile)
+        let mut protected = HashSet::new();
+        for entry in &self.entries {
+            let m = &self.messages[entry.slot];
+            // Cross-provider tools are recorded as user-role messages. Never
+            // infer their type from the text, which a user can also supply.
+            let tool = matches!(
+                m["recorded_kind"].as_str(),
+                Some("tool" | "tool_call" | "tool_result")
+            ) || m["role"] == "tool"
+                || (m["role"] == "assistant"
+                    && m["content"] == ""
+                    && m["calls"].as_array().is_some_and(|c| !c.is_empty()));
+            if entry.slot >= cut || entry.edited || !tool {
+                protected.insert(entry.group);
+            }
+        }
+        let ids: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| !protected.contains(&e.group))
+            .map(|e| e.seq)
+            .collect();
+        if !ids.is_empty() {
+            let retry = Self::new(db, agent)?;
+            if retry.model != self.model {
+                return Ok(Vec::new());
+            }
+            *self = retry;
+            self.replay(db, agent, false, false, &ids)?;
+        }
+        Ok(ids)
     }
 
     fn replay(
@@ -284,20 +338,15 @@ impl History {
         db: &Connection,
         agent: &str,
         inspect: bool,
-        profile: Option<&str>,
+        resume: bool,
+        omit: &[i64],
     ) -> Result<()> {
         let tx = if db.is_autocommit() {
             Some(db.unchecked_transaction()?)
         } else {
             None
         };
-        if self.cursor > 0
-            && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('compaction','reset_boundary','context'))",
-                (agent, self.cursor),
-                |r| r.get::<_, bool>(0),
-            )?
-        {
+        if self.cursor > 0 && changed(db, agent, self.cursor)? {
             *self = Self::new(db, agent)?;
         }
         let (mut boundary, mut markers);
@@ -305,6 +354,7 @@ impl History {
         let mut start = self.cursor;
         if self.cursor == 0 {
             self.edits = Edits::load(db, agent)?;
+            self.edits.hidden.extend(omit);
             boundary = db.prepare_cached(BOUNDARY)?;
             markers = boundary.query([agent])?;
             if let Some(marker) = markers.next()? {
@@ -314,8 +364,8 @@ impl History {
                 } else {
                     self.cursor = marker.get(0)?;
                 }
-            } else if let Some(profile) = profile {
-                start = resume_start(db, agent, profile)?;
+            } else if resume {
+                start = resume_start(db, agent)?;
             }
         }
         let mut stmt = db.prepare_cached(EVENTS)?;
@@ -334,7 +384,7 @@ impl History {
                 None => Value::Null,
             };
             if (data["compact"] == "soft" && matches!(kind, "user" | "assistant"))
-                || data["plywakeInactive"] == true
+                || data.get("plyInactive").unwrap_or(&data["plywakeInactive"]) == true
                 || (kind == "custom_message"
                     && matches!(
                         data["customType"].as_str(),
@@ -347,7 +397,7 @@ impl History {
                 && matches!(kind, "usage" | "assistant")
                 && data["model"]
                     .as_str()
-                    .is_some_and(|m| acp_profile(m) != profile)
+                    .is_some_and(|m| acp_profile(m).is_none())
             {
                 self.session = None;
             }
@@ -357,10 +407,18 @@ impl History {
                     continue;
                 }
                 "session" => {
-                    self.session = if cursor == self.cursor
-                        && profile == Some(data["profile"].as_str().unwrap_or("agy"))
+                    let profile = data["profile"].as_str().unwrap_or("agy");
+                    let imported = data["imported"] == true;
+                    self.session = if resume
+                        && cursor == self.cursor
+                        && agy_profile(profile)
+                        && (imported || !row.get_ref(3)?.as_str()?.is_empty())
                     {
-                        Some(row.get(3)?)
+                        Some(Session {
+                            profile: profile.to_owned(),
+                            id: row.get(3)?,
+                            imported,
+                        })
                     } else {
                         None
                     };
@@ -389,7 +447,12 @@ impl History {
                 None => row.get(3)?,
             };
             if kind == "compaction" && !edited {
-                if let Some(Value::String(replacement)) = data.get_mut("plywakeReplacement") {
+                let key = if data.get("plyReplacement").is_some() {
+                    "plyReplacement"
+                } else {
+                    "plywakeReplacement"
+                };
+                if let Some(Value::String(replacement)) = data.get_mut(key) {
                     body = std::mem::take(replacement);
                 }
                 if body.is_empty() && !data["attachments"].is_array() {
@@ -475,15 +538,13 @@ impl History {
             }
             msg["timestamp"] = row.get::<_, i64>(5)?.into();
             msg["content"] = Value::String(body);
-            if inspect {
-                self.entries.push(Entry {
-                    seq,
-                    group,
-                    slot: self.messages.len(),
-                    edited,
-                    hidden,
-                });
-            }
+            self.entries.push(Entry {
+                seq,
+                group,
+                slot: self.messages.len(),
+                edited,
+                hidden,
+            });
             self.messages.push(msg);
         }
         drop(rows);
@@ -494,9 +555,15 @@ impl History {
     }
 }
 
+pub(crate) fn full_messages(db: &Connection, agent: &str) -> Result<Vec<Value>> {
+    let mut history = History::new(db, agent)?;
+    history.replay(db, agent, false, false, &[])?;
+    Ok(history.messages)
+}
+
 pub fn fork(db: &Connection, from: &str, to: &str) -> Result<()> {
     let mut history = History::new(db, from)?;
-    history.replay(db, from, false, None)?;
+    history.replay(db, from, false, false, &[])?;
     history.interrupted();
     let mut group = 0;
     for mut msg in history.messages {
@@ -564,7 +631,7 @@ pub fn context(args: &[String]) -> Result<Value> {
     if matches!(op.as_str(), "help" | "--help" | "-h") {
         return Ok(HELP.into());
     }
-    let agent = env::var("PLYWAKE_AGENT")?;
+    let agent = env::var("PLY_AGENT")?;
     let conn = db()?;
     let mut history = History::new(&conn, &agent)?;
     history.refresh(&conn, &agent, true)?;

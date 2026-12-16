@@ -64,9 +64,9 @@ fn running(root: &Path, id: &str) -> Result<bool> {
     Ok(account.items.get(id).ok_or("Missing conversation")?.running)
 }
 
-pub(in crate::import) fn pause(root: &Path, id: &str) -> Result<()> {
+pub(in crate::import) fn pause(root: &Path, id: &str) -> Result<bool> {
     if !running(root, id)? {
-        return Ok(());
+        return Ok(false);
     }
     if id.contains('/') || id.is_empty() {
         return Err("Invalid Antigravity conversation ID".into());
@@ -97,7 +97,7 @@ pub(in crate::import) fn pause(root: &Path, id: &str) -> Result<()> {
         })
         .ok_or("Cannot pause automatically: no matching Antigravity tmux pane")?;
     if !running(root, id)? {
-        return Ok(());
+        return Ok(false);
     }
     if foreground(&lock)? != target
         || !Command::new("tmux")
@@ -114,5 +114,5 @@ pub(in crate::import) fn pause(root: &Path, id: &str) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Ok(())
+    Ok(true)
 }

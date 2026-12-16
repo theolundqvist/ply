@@ -151,6 +151,19 @@ impl TextInput {
         cx.notify();
     }
 
+    pub fn complete(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.content.get(range.clone()).is_some() && !self.composing() {
+            self.replace(range, text);
+            self.text_changed(window, cx);
+        }
+    }
+
     pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.replace(self.selected_range.clone(), text);
         self.text_changed(window, cx);

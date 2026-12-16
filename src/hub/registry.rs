@@ -1,11 +1,6 @@
 use crate::Result;
 use serde_json::{Map, Value, json};
-use std::{
-    collections::BTreeMap,
-    env, fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink},
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, env, fs, os::unix::fs::MetadataExt, path::PathBuf};
 
 type Stamp = (u64, i64, i64);
 fn stamp(m: &fs::Metadata) -> Stamp {
@@ -14,9 +9,6 @@ fn stamp(m: &fs::Metadata) -> Stamp {
 
 #[derive(PartialEq)]
 pub(super) struct Source {
-    pub path: PathBuf,
-    script: Stamp,
-    registry: Option<Stamp>,
     configs: Vec<(&'static str, PathBuf, Stamp)>,
 }
 
@@ -27,30 +19,12 @@ impl Source {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
-        let path = env::var_os("PLYWAKE_MCP_HUB")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| xdg.join("omp/agent/mcp-hub/hub.ts"));
-        let script = fs::metadata(&path).map_err(|e| {
-            format!(
-                "MCP hub {}: {e}; set PLYWAKE_MCP_HUB to the installed hub executable",
-                path.display()
-            )
-        })?;
-        let registry = match fs::metadata(path.with_file_name("servers.json")) {
-            Ok(m) => Some(stamp(&m)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
         let mut source = Self {
-            path,
-            script: stamp(&script),
-            registry,
             configs: Vec::new(),
         };
-        if source.external() {
-            return Ok(source);
-        }
         for (name, root, file) in [
+            ("Ply", &xdg, "ply/servers.json"),
+            ("Ply", &xdg, "ply/mcp.json"),
             ("OMP", &xdg, "omp/agent/mcp.json"),
             ("OMP", &home, ".omp/agent/mcp.json"),
             ("Pi", &home, ".pi/agent/mcp.json"),
@@ -98,21 +72,16 @@ impl Source {
         Ok(source)
     }
 
-    pub fn external(&self) -> bool {
-        self.registry.is_none() && env::var_os("PLYWAKE_MCP_HUB").is_some()
-    }
-
-    fn catalog(&self) -> Result<Catalog> {
+    pub fn catalog(&self) -> Result<Catalog> {
         let mut catalog = Catalog::default();
-        if self.registry.is_some() {
-            let bytes = fs::read(self.path.with_file_name("servers.json"))?;
-            catalog.servers =
-                serde_json::from_slice(&bytes).map_err(|_| "Invalid OMP MCP registry")?;
-            for name in catalog.servers.keys() {
-                catalog.sources.insert(name.clone(), "OMP".into());
-            }
-        }
         for (source, path, _) in &self.configs {
+            if path.ends_with("ply/servers.json") {
+                let servers: Value = serde_json::from_slice(&fs::read(path)?)
+                    .map_err(|_| "Invalid Ply MCP registry")?;
+                catalog.add(source, &json!({"mcpServers": servers}), "mcpServers", false);
+                catalog.legacy.extend(catalog.servers.keys().cloned());
+                continue;
+            }
             let Ok(text) = fs::read_to_string(path) else {
                 continue;
             };
@@ -146,33 +115,13 @@ impl Source {
         }
         Ok(catalog)
     }
-
-    pub fn services(&self) -> Result<Value> {
-        Ok(self
-            .catalog()?
-            .sources
-            .into_iter()
-            .map(|(name, source)| json!({"name":name, "source":source}))
-            .collect())
-    }
-
-    pub fn overlay(&self) -> Result<Option<Overlay>> {
-        if self.configs.is_empty() {
-            return Ok(None);
-        }
-        let catalog = self.catalog()?;
-        if !catalog.changed {
-            return Ok(None);
-        }
-        Overlay::new(&self.path, &catalog.servers).map(Some)
-    }
 }
 
 #[derive(Default)]
-struct Catalog {
-    servers: Map<String, Value>,
-    sources: BTreeMap<String, String>,
-    changed: bool,
+pub(super) struct Catalog {
+    pub servers: Map<String, Value>,
+    pub sources: BTreeMap<String, String>,
+    pub legacy: std::collections::HashSet<String>,
 }
 
 impl Catalog {
@@ -214,7 +163,6 @@ impl Catalog {
             if !self.servers.contains_key(&key) {
                 self.sources.insert(key.clone(), source.into());
                 self.servers.insert(key, server);
-                self.changed = true;
             }
         }
     }
@@ -290,48 +238,4 @@ fn normalize(entry: &Value, remote_only: bool) -> Option<Value> {
         server["env"] = vars.clone().into();
     }
     Some(server)
-}
-
-// The installed gateway resolves servers.json relative to its entrypoint.
-// Give each generation a private snapshot only until it has initialized.
-pub(super) struct Overlay {
-    pub path: PathBuf,
-    registry: fs::File,
-}
-
-impl Overlay {
-    fn new(script: &Path, servers: &Map<String, Value>) -> Result<Self> {
-        let dir = crate::home().join(format!("mcp-{}", crate::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let target = dir.join("servers.json");
-        let registry = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&target)?;
-        let mut overlay = Self {
-            path: dir.join(script.file_name().unwrap()),
-            registry,
-        };
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            fs::remove_file(&target)?;
-            let fd = overlay.registry.as_raw_fd();
-            symlink(format!("/proc/{}/fd/{fd}", std::process::id()), &target)?;
-        }
-        serde_json::to_writer(&mut overlay.registry, servers)?;
-        fs::copy(script, &overlay.path)?;
-        for name in ["node_modules", "oauth.ts", "package.json"] {
-            symlink(script.with_file_name(name), dir.join(name))?;
-        }
-        Ok(overlay)
-    }
-}
-
-impl Drop for Overlay {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(self.path.parent().unwrap());
-    }
 }

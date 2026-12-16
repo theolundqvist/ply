@@ -13,7 +13,7 @@ impl Slider {
     pub fn new(page: Page) -> Option<Self> {
         let (min, max, step) = match page {
             Font => (12, 32, 1),
-            PreferredContext => (10, 1000, 10),
+            PreferredContext | HardContext => (10, 1000, 10),
             LineSpacing => (100, 250, 5),
             Colour(_) => (0, 255, 1),
             _ => return None,
@@ -56,7 +56,7 @@ impl Palette {
         let value = self.input.read(cx).value().trim();
         match self.page {
             Font => value.parse().ok().filter(|v| (1..=256).contains(v)),
-            PreferredContext => value
+            PreferredContext | HardContext => value
                 .strip_suffix(['k', 'K'])
                 .or_else(|| value.strip_suffix("000"))?
                 .parse()
@@ -77,7 +77,7 @@ impl Palette {
             let base = self.hex(cx).unwrap_or_else(|| Theme::current(cx).0[i]);
             let rgb = base & !(255 << shift) | ((value as u32) << shift);
             format!("#{rgb:06X}")
-        } else if self.page == PreferredContext {
+        } else if matches!(self.page, PreferredContext | HardContext) {
             format!("{value}000")
         } else if self.page == LineSpacing {
             format!("{:.2}", value as f32 / 100.)
@@ -97,7 +97,7 @@ impl Palette {
         let slider = self.slider.as_ref().unwrap();
         let value = self.typed(cx).unwrap_or_else(|| match self.page {
             Font => pref.font,
-            PreferredContext => slider.min,
+            PreferredContext | HardContext => slider.min,
             Colour(i) => ((pref.colours.0[i] >> slider.shift()) & 255) as u16,
             _ => pref.spacing,
         });
@@ -108,7 +108,7 @@ impl Palette {
         };
         if (self.page == Font && (1..=256).contains(&value))
             || (self.page == LineSpacing && (50..=1000).contains(&value))
-            || (self.page == PreferredContext && value > 0)
+            || (matches!(self.page, PreferredContext | HardContext) && value > 0)
             || (matches!(self.page, Colour(_)) && value <= 255)
         {
             self.set(value, cx);
@@ -160,15 +160,13 @@ impl Preview {
         match menu.page {
             Colour(_) => self.settings.colours = self.preview_colours(cx),
             Font => self.settings.font = n,
-            PreferredContext => {
-                if self
-                    .tx
-                    .send((
-                        live::CONTEXT_LIMIT,
-                        json!({"op":"preferred-context","thousands":n}),
-                    ))
-                    .is_err()
-                {
+            PreferredContext | HardContext => {
+                let (id, op) = if menu.page == HardContext {
+                    (live::HARD_CONTEXT, "hard-context")
+                } else {
+                    (live::CONTEXT_LIMIT, "preferred-context")
+                };
+                if self.tx.send((id, json!({"op":op,"thousands":n}))).is_err() {
                     self.error = Some("Server disconnected".into());
                     return;
                 }
@@ -267,12 +265,13 @@ impl Preview {
                     cx.stop_propagation();
                 }),
             );
+        let context = matches!(menu.page, PreferredContext | HardContext);
         let field = div()
             .flex()
             .gap(unit(4.))
             .px(unit(8.))
             .py(unit(4.))
-            .w(unit(if menu.page == PreferredContext {
+            .w(unit(if context {
                 128.
             } else if colour {
                 110.
@@ -293,7 +292,7 @@ impl Preview {
             )
             .child(div().text_color(rgb(DIM)).child(if colour {
                 ""
-            } else if menu.page == PreferredContext {
+            } else if context {
                 "tokens"
             } else if menu.page == Font {
                 "px"
@@ -304,7 +303,7 @@ impl Preview {
             .id("typography")
             .text_color(rgb(FG))
             .occlude()
-            .w(unit(if menu.page==PreferredContext {628.} else if colour { 556. } else { 502. }))
+            .w(unit(if context {628.} else if colour { 556. } else { 502. }))
             .max_w(relative(0.96))
             .bg(rgb(0x252525))
             .rounded(unit(11.))
@@ -362,8 +361,12 @@ impl Preview {
                     .child(track)
                     .child(field),
             )
-            .when(menu.page==PreferredContext, |d|d.child(div().text_size(unit(13.)).text_color(rgb(DIM)).child(
-                typed.map_or_else(||"Use multiples of 1,000 tokens, e.g. 300000 or 300k.".to_owned(),|v|format!("Advisory reminder at {} tokens. The goal is lower cost, not shorter context.",u32::from(v)*900))
+            .when(context, |d|d.child(div().text_size(unit(13.)).text_color(rgb(DIM)).child(
+                match typed {
+                    None=>"Use multiples of 1,000 tokens, e.g. 300000 or 300k.".to_owned(),
+                    Some(_) if menu.page==HardContext=>"Tells the agent to compact now. Earlier if the model has less room.".to_owned(),
+                    Some(v)=>format!("Reminder at {} tokens. Larger idle chats compact before estimated cache expiry.",u32::from(v)*900),
+                }
             )))
             .child(
                 div()
@@ -375,7 +378,7 @@ impl Preview {
                     .child(if typed.is_none() {
                         if colour {
                             "Enter #RRGGBB"
-                        } else if menu.page==PreferredContext {
+                        } else if context {
                             "Enter a whole number"
                         } else if menu.page == Font {
                             "Enter 1–256 px"

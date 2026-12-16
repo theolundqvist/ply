@@ -7,7 +7,7 @@ import subprocess
 
 root = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('alias', nargs='?', help='Existing SSH alias, e.g. scape-agent')
+parser.add_argument('alias', nargs='?', help='Existing SSH alias, e.g. my-linux-host')
 args = parser.parse_args()
 if args.alias:
     if args.alias.startswith('-'):
@@ -21,9 +21,9 @@ if args.alias:
     if not host_key.startswith('ssh-ed25519 '):
         parser.error('Expected an Ed25519 host public key')
     preset = dict(host=fields['hostname'], user=fields['user'], port=int(fields['port']), hostKey=host_key)
-    (root / 'Plywake/Server.json').write_text(json.dumps(preset))
+    (root / 'Ply/Server.json').write_text(json.dumps(preset))
 
 subprocess.run(['xcodegen', 'generate'], cwd=root, check=True)
-packages = root / 'Plywake.xcodeproj/project.xcworkspace/xcshareddata/swiftpm'
+packages = root / 'Ply.xcodeproj/project.xcworkspace/xcshareddata/swiftpm'
 packages.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(root / 'Package.resolved', packages / 'Package.resolved')

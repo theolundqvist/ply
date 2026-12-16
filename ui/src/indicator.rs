@@ -18,7 +18,7 @@ impl Indicator {
             (_, "waiting_user") => ("waiting_user", "Waiting for you", 0xffc15c),
             (_, "waiting_other") => ("waiting_other", "Waiting on something else", 0xc39aff),
             ("running", _) | (_, "working") => ("working", "Working", 0x64b5ff),
-            _ => ("done", "Done", 0x9299a4),
+            _ => ("done", "Idle", 0x9299a4),
         };
         Self {
             state,
@@ -41,16 +41,18 @@ impl Indicator {
 
     pub fn unread(mut self, unread: bool) -> Self {
         self.unread = unread;
-        if unread && self.state == "done" {
-            self.color = 0x64dc91;
+        // Keep the extension key stable; the desktop label follows read state.
+        if self.state == "done" {
+            self.label = if unread { "Done" } else { "Idle" };
+            self.color = if unread { 0x64dc91 } else { 0x9299a4 };
         }
         self
     }
 
     pub fn hint(self) -> &'static str {
         match self.label {
-            "Done" if self.unread => "Unread",
-            "Done" => "",
+            "Done" => "Unread",
+            "Idle" => "",
             "Waiting on something else" => "Waiting",
             other => other,
         }
@@ -98,6 +100,8 @@ mod tests {
         assert!(reads.unread("a", 12));
         assert!(!reads.unread("b", 20));
         let done = Indicator::new("idle", "done");
+        assert_eq!(done.unread(true).label, "Done");
+        assert_eq!(done.unread(true).unread(false).label, "Idle");
         assert_eq!(done.unread(true).hint(), "Unread");
         assert_ne!(done.unread(true).color, done.color);
         for state in ["waiting_user", "waiting_other", "erroring", "working"] {

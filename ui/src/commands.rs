@@ -37,6 +37,7 @@ impl Page {
             Font => "Font size",
             LineSpacing => "Line spacing",
             PreferredContext => "Preferred max context",
+            HardContext => "Hard context limit",
             Colours => "Colours",
             Colour(i) => colours::NAMES[i],
             FilterTabs => "Filter tabs",
@@ -50,6 +51,7 @@ impl Page {
             Usage => "Usage",
             Import => "Import",
             SessionUsage => "Session usage",
+            Analytics => "Session analytics",
             Accounts => "Accounts",
             AddAccount => "Add account",
             EditAccount => "Account name",
@@ -77,8 +79,9 @@ impl Page {
 pub struct Preferences {
     #[serde(default)]
     pub shortcuts: BTreeMap<String, String>,
+    #[serde(deserialize_with = "read_model")]
     pub model: String,
-    #[serde(default = "default_favorites")]
+    #[serde(default = "default_favorites", deserialize_with = "read_favorites")]
     pub favorites: Vec<SharedString>,
     pub effort: String,
     pub folder: String,
@@ -100,6 +103,28 @@ pub struct Preferences {
     #[serde(default)]
     pub session_groups: palette::SessionGroups,
 }
+pub(super) fn model_id(id: String) -> String {
+    let canonical = registry::model_id(&id);
+    if canonical == id {
+        id
+    } else {
+        canonical.into_owned()
+    }
+}
+pub(super) fn read_model<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    serde::Deserialize::deserialize(d).map(model_id)
+}
+fn read_favorites<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SharedString>, D::Error> {
+    let ids: Vec<String> = serde::Deserialize::deserialize(d)?;
+    let mut favorites = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = SharedString::from(model_id(id));
+        if !favorites.contains(&id) {
+            favorites.push(id);
+        }
+    }
+    Ok(favorites)
+}
 fn default_spacing() -> u16 {
     165
 }
@@ -115,10 +140,12 @@ impl Preferences {
     }
     pub(super) fn path() -> PathBuf {
         PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-            .join(if cfg!(target_os = "macos") {
+            .join(if crate::workspace::legacy_bundle() {
                 "Library/Application Support/Plywake"
+            } else if cfg!(target_os = "macos") {
+                "Library/Application Support/Ply"
             } else {
-                ".config/plywake"
+                ".config/ply"
             })
             .join("settings.json")
     }
@@ -130,7 +157,7 @@ impl Preferences {
                 model: "astra".into(),
                 favorites: default_favorites(),
                 effort: "high".into(),
-                folder: "/root/dev".into(),
+                folder: String::new(),
                 projects: BTreeMap::new(),
                 filters: Default::default(),
                 font: 18,
@@ -166,7 +193,7 @@ impl Preview {
             Show(Collapse) => p.is_chat(),
             Paste if p.is_view() => false,
             Show(Model | Effort | SessionUsage) if !p.is_chat() => false,
-            Show(Title) | Fork | CurrentSubagents => !p.agent.is_empty(),
+            Show(Title | Analytics) | Fork | CurrentSubagents => !p.agent.is_empty(),
             Compact(_) => !p.agent.is_empty() && !p.pending() && p.state != "killed",
             Show(Model) => p.state != "running" && !p.pending(),
             Show(Effort) => !p.pending(),
@@ -181,6 +208,7 @@ impl Preview {
             Show(Resize) => split && !t.zoom,
             Direction(key, _) => neighbor(&self.rects, t.focus, key).is_some(),
             Close => !p.agent.is_empty() || split || self.tabs.len() > 1 || !p.is_chat(),
+            Clear => p.is_chat() && !p.blank(cx) && !p.pending(),
             DetachTerminal => p.term.as_ref().is_some_and(|t| !t.closing && t.active()),
             UndoClose => !self.closed.is_empty(),
             CheckUpdates => self.running_revision.is_some(),
@@ -200,6 +228,12 @@ impl Preview {
                 self.show_scoped(Sessions, Some(self.panes[&focus].agent.clone()), cx)
             }
             Quit => self.quit(cx),
+            ToggleJevStatus => {
+                let _ = self.tx.send((
+                    live::JEV_STATUS,
+                    serde_json::json!({"op":"jev-status","enabled":!self.jev_status}),
+                ));
+            }
             ToggleReopen | ToggleMetrics => {
                 if a == ToggleReopen {
                     self.settings.reopen = !self.settings.reopen;
@@ -217,6 +251,7 @@ impl Preview {
             UpdateDaemon => self.update_daemon(cx),
             Restart => self.restart(cx),
             UndoClose => self.undo_close(cx),
+            Clear => self.clear_session(focus, cx),
             Close | DetachTerminal => self.close_pane(focus, matches!(a, DetachTerminal), cx),
             Send => self.submit(cx),
             Terminal => self.terminal(None, cx),
@@ -262,10 +297,8 @@ impl Preview {
                     if let Err(e) = self.settings.save() {
                         self.error = Some(e.to_string().into());
                     }
-                    for p in self.panes.values_mut() {
-                        if p.at_bottom() {
-                            p.scroll.scroll_to_bottom();
-                        }
+                    for p in self.panes.values() {
+                        p.scroll.remeasure();
                     }
                     w.refresh();
                 }

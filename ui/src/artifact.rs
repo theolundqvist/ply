@@ -328,7 +328,7 @@ impl Artifact {
 impl Media {
     fn load(&self, svg: SvgRenderer) -> io::Result<Loaded> {
         let mut file = tempfile::Builder::new()
-            .prefix("plywake-")
+            .prefix("ply-")
             .suffix(&format!(".{}", self.kind.extension()))
             .tempfile()?;
         let limit = match self.kind {

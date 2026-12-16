@@ -20,7 +20,7 @@ fn path(agent: &str) -> Option<PathBuf> {
         }
         Some(dir)
     });
-    if agent.len() != 32 || !agent.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !matches!(agent.len(), 8 | 32) || !agent.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     Some(BASE.as_ref()?.join(format!("ply-agent-{agent}")))

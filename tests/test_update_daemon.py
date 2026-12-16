@@ -18,7 +18,7 @@ class UpdateTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         updater.state = root = Path(tmp.name)
-        self.binary = root / 'plywake'
+        self.binary = root / 'ply'
         self.binary.write_text('old')
         self.built = root / 'new'
         self.built.write_text('new')
@@ -27,6 +27,17 @@ class UpdateTest(unittest.TestCase):
         self.db.executescript('''CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE events(seq INTEGER PRIMARY KEY);
             INSERT INTO events VALUES(11);''')
+
+    def test_legacy_service_uses_current_cargo_artifact(self):
+        cache = updater.state
+        release = cache / 'target/release'
+        release.mkdir(parents=True)
+        (release / 'plywake').write_text('stale')
+        with patch.object(updater, 'cache', cache, create=True), patch.object(updater, 'name', 'plywake'), \
+             patch.object(updater, 'run') as build:
+            self.assertEqual(updater.build_daemon(cache), release / 'ply')
+            args = build.call_args.args
+            self.assertEqual(args[args.index('--bin') + 1], 'ply')
 
     def test_waits_until_parked(self):
         replies = [{'ok': {'busy': n}} for n in (2, 1, 0)]
@@ -68,7 +79,7 @@ class UpdateTest(unittest.TestCase):
             if args[0] != 'fake-service':
                 self.assertIn(args[0], ('mktemp', 'install', 'ln', 'mv', 'rm', 'rmdir'))
                 return run(*args, **kwargs)
-            self.assertEqual(args[1:], ('restart', 'plywake.service'))
+            self.assertEqual(args[1:], ('restart', 'ply.service'))
             marker, = self.db.execute("SELECT value FROM settings WHERE key='update_after'").fetchone()
             restarts.append((self.binary.read_text(), marker))
             if len(restarts) == 1:

@@ -6,9 +6,19 @@ pub(crate) mod agy_usage;
 pub(crate) mod dashboard;
 mod transcript;
 pub(crate) use transcript::transcript;
-mod usage;
+pub(crate) mod analytics;
+pub(crate) mod usage;
 
 pub(crate) use usage::estimate_call;
+
+pub(super) fn session_usage(db: &Connection, id: &str) -> Result<Value> {
+    let tx = db.unchecked_transaction()?;
+    let model: String = tx.query_row("SELECT model FROM agents WHERE id=?", [id], |row| {
+        row.get(0)
+    })?;
+    let rows = usage::Usage::default().rows(&tx, &[json!({"id":id,"model":model})], true)?;
+    Ok(rows.expect("a forced usage refresh always returns rows"))
+}
 
 fn inline_small_media(item: &mut Value, budget: &mut usize) {
     if *budget == 0 || item["mime"] != "image/svg+xml" || item["data"].is_string() {
@@ -75,7 +85,11 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     let grouped = parent.is_none() && req["grouped"] == true;
     let scope = if parent.is_some() {
         args.push((":parent", &parent));
-        "a.parent=:parent AND a.source IS NULL"
+        if query.is_empty() {
+            "a.parent=:parent AND a.source IS NULL AND a.state!='killed'"
+        } else {
+            "a.parent=:parent AND a.source IS NULL"
+        }
     } else if grouped && query.is_empty() {
         // Match `agent states`: imported history only joins the inbox once
         // it has had a Ply turn. Search still reaches archived conversations.
@@ -147,6 +161,7 @@ const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' 
                     CASE WHEN json_extract(data,'$.sender') LIKE 'job:%' THEN 'Job'
                          WHEN json_extract(data,'$.sender') LIKE 'schedule:%' THEN 'Schedule'
                          WHEN json_extract(data,'$.sender')='server' THEN 'Server'
+                         WHEN json_extract(data,'$.sender')='cockpit' THEN 'PR Cockpit'
                          ELSE coalesce((SELECT title FROM agents WHERE id=json_extract(events.data,'$.sender')), 'Agent')
                     END END sender,
                 CASE WHEN kind='assistant' THEN json_array_length(data,'$.calls') END calls,
@@ -218,7 +233,7 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     if let Some(parents) = req["children"].as_array().filter(|ids| !ids.is_empty()) {
         let mut stmt = tx.prepare_cached(
             "SELECT parent,count(*),json_group_array(id) FILTER (WHERE state='running')
-             FROM agents WHERE parent IN (SELECT value FROM json_each(?)) AND source IS NULL
+             FROM agents WHERE parent IN (SELECT value FROM json_each(?)) AND source IS NULL AND state!='killed'
              GROUP BY parent",
         )?;
         let mut groups = stmt.query([serde_json::to_string(parents)?])?;

@@ -1,4 +1,5 @@
 use crate::*;
+mod compaction;
 use rusqlite::TransactionBehavior;
 use std::{
     collections::HashMap,
@@ -124,12 +125,18 @@ pub fn wait(c: &Connection, id: &str) -> Result<Value> {
 }
 fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) -> Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A restart must not turn a maintenance-only wake into a request to resume the user's work.
+    let maintenance = state=="interrupted" && tx.prepare_cached(
+        "SELECT 1 FROM events WHERE seq=?1 AND json_extract(data,'$.compact')='maintenance'
+         AND NOT EXISTS(SELECT 1 FROM events WHERE agent=?2 AND seq>?1 AND kind='delivery' AND json_extract(data,'$.seq')<>?1)"
+    )?.exists((seq,agent))?;
     let delivery = if state == "idle" { "done" } else { state };
-    tx.execute(
+    let claimed = tx.execute(
         "UPDATE inbox SET state=? WHERE seq=? AND state='running'",
         (delivery, seq),
     )?;
-    tx.execute("UPDATE agents SET state=?,updated=?,attention=max(attention,?) WHERE id=? AND state='running'",params![state,now(),state!="idle",agent])?;
+    let final_state = if maintenance { "idle" } else { state };
+    let running = tx.execute("UPDATE agents SET state=?,updated=?,attention=max(attention,?) WHERE id=? AND state='running'",params![final_state,now(),final_state!="idle",agent])?;
     // A user stop or explicit interrupt wins even if it races the restart.
     let stopped = tx.execute("DELETE FROM settings WHERE key='stop:' || ?", [seq])? != 0;
     let end = emit(
@@ -139,11 +146,23 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
         detail,
         Some(&json!({"seq":seq,"state":state,"stopped":stopped})),
     )?;
+    if maintenance {
+        tx.commit()?;
+        return Ok(());
+    }
+    if state == "idle" && !stopped && claimed == 1 && running == 1 {
+        compaction::arm(&tx, agent, seq, end)?;
+    }
     if state == "interrupted"
         && !stopped
-        && tx
-            .prepare("SELECT 1 FROM settings WHERE key='update_after'")?
-            .exists([])?
+        && claimed == 1
+        && running == 1
+        && tx.execute(
+            "INSERT OR REPLACE INTO settings(key,value)
+         SELECT 'restart:'||id,?2 FROM agents WHERE id=?1 AND state='interrupted'
+         AND (parent IS NOT NULL OR EXISTS (SELECT 1 FROM settings WHERE key='update_after'))",
+            (agent, end),
+        )? != 0
     {
         tx.commit()?;
         return Ok(());
@@ -157,10 +176,11 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
     for owner in owners {
         let title: String =
             tx.query_row("SELECT title FROM agents WHERE id=?", [agent], |r| r.get(0))?;
+        let address = agents::address(&tx, agent)?;
         enqueue(
             &tx,
             &owner,
-            &format!("{title} ({agent}) finished: {state}. Read with agent logs {agent}"),
+            &format!("{title} ({address}) finished: {state}. Read with agent logs {address}"),
             "queue",
             &format!("finish:{end}:{owner}"),
             Some(agent),
@@ -191,16 +211,31 @@ fn start_pending(c: &mut Connection) -> Result<()> {
         return Ok(());
     }
     let mut stmt=c.prepare_cached("SELECT i.agent FROM inbox i JOIN agents a ON a.id=i.agent WHERE i.state='pending' AND a.state NOT IN ('running','killed','killing') GROUP BY i.agent ORDER BY min(i.seq)")?;
-    let agents = stmt
+    let mut agents = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
+    let mut wakes =
+        c.prepare_cached("SELECT agent FROM context_wakes WHERE due<=? ORDER BY due")?;
+    for id in wakes.query_map([now()], |row| row.get::<_, String>(0))? {
+        agents.push(id?);
+    }
+    drop(wakes);
     for agent in agents {
         if STOP.load(Ordering::Relaxed) {
             break;
         }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(seq)=tx.query_row("SELECT seq FROM inbox WHERE agent=? AND state='pending' ORDER BY (mode='interrupt') DESC,(mode='steer') DESC,seq LIMIT 1",[&agent],|r|r.get::<_,i64>(0)).optional()? else{continue};
+        let seq=tx.query_row("SELECT seq FROM inbox WHERE agent=? AND state='pending' ORDER BY (mode='interrupt') DESC,(mode='steer') DESC,seq LIMIT 1",[&agent],|r|r.get::<_,i64>(0)).optional()?;
+        let seq = if let Some(seq) = seq {
+            tx.execute("DELETE FROM context_wakes WHERE agent=?", [&agent])?;
+            seq
+        } else if let Some(seq) = compaction::take(&tx, &agent)? {
+            seq
+        } else {
+            tx.commit()?;
+            continue;
+        };
         if !lifetime::ready(&tx, &agent)? {
             tx.commit()?;
             continue;
@@ -243,8 +278,10 @@ fn recover(c: &mut Connection) -> Result<()> {
         // the original input, not a continuation with no user request in context.
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if tx.execute("UPDATE inbox SET state='pending' WHERE seq=?1
-            AND EXISTS (SELECT 1 FROM settings WHERE key='update_after')
+            AND (EXISTS (SELECT 1 FROM settings WHERE key='update_after')
+                 OR EXISTS (SELECT 1 FROM agents WHERE id=?2 AND parent IS NOT NULL))
             AND NOT EXISTS (SELECT 1 FROM settings WHERE key='stop:' || ?1)
+            AND NOT EXISTS (SELECT 1 FROM events WHERE seq=?1 AND json_extract(data,'$.compact')='maintenance')
             AND EXISTS (SELECT 1 FROM agents WHERE id=?2 AND state='running')
             AND NOT EXISTS (SELECT 1 FROM events WHERE agent=?2 AND seq>?1 AND kind='delivery' AND json_extract(data,'$.seq')=?1)", (seq,&agent))? != 0 {
             tx.execute("UPDATE agents SET state='idle' WHERE id=?", [&agent])?;
@@ -262,26 +299,32 @@ fn recover(c: &mut Connection) -> Result<()> {
     }
     jobs::recover(c)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(after) = tx
-        .query_row(
-            "DELETE FROM settings WHERE key='update_after' RETURNING CAST(value AS INTEGER)",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
+    tx.execute("UPDATE agents SET state='killed' WHERE id IN (SELECT agent FROM import_moves WHERE acked=1)
+        AND parent IS NOT NULL AND state='idle'
+        AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=agents.id)
+        AND NOT EXISTS(SELECT 1 FROM import_continuations WHERE agent=agents.id)
+        AND NOT EXISTS(SELECT 1 FROM settings WHERE key='closed_imports')",[])?;
+    tx.execute(
+        "INSERT OR IGNORE INTO settings VALUES('closed_imports','1')",
+        [],
+    )?;
     {
+        // The retiring daemon may predate exact restart receipts.
         let mut stmt = tx.prepare(
-            "WITH latest AS (
-                SELECT agent,max(seq) seq FROM events WHERE seq>? AND kind='end' GROUP BY agent
-             )
-             SELECT e.agent,e.seq FROM latest l JOIN events e ON e.seq=l.seq JOIN agents a ON a.id=e.agent
-             WHERE a.state='interrupted' AND json_extract(e.data,'$.state')='interrupted'
-               AND coalesce(json_extract(e.data,'$.stopped'),0)=0
-               AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=e.agent AND state='pending' AND mode='interrupt')",
+            "SELECT a.id,e.seq FROM settings s JOIN agents a ON a.id=substr(s.key,9)
+             JOIN events e ON e.seq=CAST(s.value AS INTEGER) AND e.agent=a.id
+             WHERE s.key GLOB 'restart:*' AND a.state='interrupted'
+               AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=a.id AND state='pending' AND mode='interrupt')
+             UNION
+             SELECT e.agent,e.seq FROM settings s JOIN events e ON e.seq>CAST(s.value AS INTEGER)
+             JOIN agents a ON a.id=e.agent JOIN inbox i ON i.seq=json_extract(e.data,'$.seq') AND i.agent=a.id
+             WHERE s.key='update_after' AND e.kind='end' AND a.state='interrupted'
+               AND i.state='interrupted' AND json_extract(e.data,'$.state')='interrupted'
+               AND json_extract(e.data,'$.stopped')=0
+               AND NOT EXISTS (SELECT 1 FROM events n WHERE n.agent=e.agent AND n.kind='end' AND n.seq>e.seq)
+               AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=e.agent AND state='pending' AND mode='interrupt')"
         )?;
-        for row in stmt.query_map([after], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })? {
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
             let (id, seq) = row?;
             enqueue(
                 &tx,
@@ -293,6 +336,10 @@ fn recover(c: &mut Connection) -> Result<()> {
             )?;
         }
     }
+    tx.execute(
+        "DELETE FROM settings WHERE key='update_after' OR key GLOB 'restart:*'",
+        [],
+    )?;
     tx.commit()?;
     // Drop the read snapshot before stop_owned writes via another connection.
     let killing = c
@@ -319,16 +366,31 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
     match q["op"].as_str() {
         Some("prepare-update") => Ok(prepare_update()),
         Some("hello") => Ok(
-            json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
+            json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"hard_context":runtime::hard_context(c)?,"jev_status":states::enabled(c),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?}),
         ),
-        Some("preferred-context") => {
+        Some("jev-status") => {
+            let enabled = q["enabled"].as_bool().ok_or("Expected enabled")?;
+            c.execute(
+                "INSERT OR REPLACE INTO settings VALUES('jev_status',?)",
+                [if enabled { "1" } else { "0" }],
+            )?;
+            Ok(enabled.into())
+        }
+        Some(op @ ("preferred-context" | "hard-context")) => {
             let value = q["thousands"]
                 .as_u64()
                 .filter(|n| (1..=65535).contains(n))
                 .ok_or("Expected a positive context preference in thousands of tokens")?;
             c.execute(
-                "INSERT OR REPLACE INTO settings VALUES('preferred_context',?)",
-                [value.to_string()],
+                "INSERT OR REPLACE INTO settings VALUES(?,?)",
+                (
+                    if op == "hard-context" {
+                        "hard_context"
+                    } else {
+                        "preferred_context"
+                    },
+                    value.to_string(),
+                ),
             )?;
             Ok(value.into())
         }
@@ -360,7 +422,22 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
         Some("dashboard-read") => desktop::dashboard::read(&q),
         Some("filter" | "filters") => crate::filters::run(&args),
         Some("project" | "projects") => crate::projects::run(c, &q, &args),
-        Some("command") => crate::commands::run(c, q["caller"].as_str(), &args),
+        Some("ui") => crate::commands::run(c, q["caller"].as_str(), &args),
+        Some(op @ ("usage" | "analytics")) => {
+            let target = match args.as_slice() {
+                [] => q["caller"]
+                    .as_str()
+                    .ok_or_else(|| format!("usage: agent {op} ID"))?,
+                [id] => id,
+                _ => return Err(format!("usage: agent {op} [ID]").into()),
+            };
+            let id = agents::resolve(c, target)?;
+            if op == "analytics" {
+                desktop::analytics::session(c, &id)
+            } else {
+                desktop::session_usage(c, &id)
+            }
+        }
         Some("command-result") => crate::commands::finish(&q),
         Some("desktop") => {
             let mut snapshot = desktop::snapshot(c, &q, client)?;
@@ -483,6 +560,7 @@ pub fn serve() -> Result<()> {
         libc::signal(libc::SIGINT, shutdown as *const () as libc::sighandler_t);
     }
     quota::start();
+    cockpit::start();
     thread::Builder::new()
         .name("requests".into())
         .spawn(move || {
@@ -508,12 +586,23 @@ pub fn serve() -> Result<()> {
         })?;
     let mut seen = 0;
     let mut check = std::time::Instant::now();
+    let mut sweep = check;
     let mut next = 0;
     while !STOP.load(Ordering::Relaxed) {
         let rev = *REVISION.lock().unwrap();
         let pending = WORK.load(Ordering::Acquire);
         let due = now() >= next;
-        let tick = std::time::Instant::now() >= check;
+        let instant = Instant::now();
+        if instant >= sweep {
+            if let Err(e) = lifetime::close_idle_subagents(&mut c) {
+                eprintln!("Closing idle subagents: {e}");
+            }
+            sweep = instant + Duration::from_secs(60);
+        }
+        let tick = instant >= check;
+        if tick {
+            cockpit::tick(&c);
+        }
         if due || tick || pending != seen {
             match lifetime::expire(&mut c)
                 .and_then(|_| schedule::fire(&mut c))

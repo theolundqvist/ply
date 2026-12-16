@@ -273,7 +273,7 @@ impl Terminal {
                     } else if self.job.is_empty() {
                         "Terminal · starting…"
                     } else {
-                        "Terminal · scape-agent"
+                        "Terminal"
                     }),
             );
         let (height, cols) = screen.size();
@@ -403,7 +403,12 @@ impl Preview {
             if !agent.is_empty() {
                 args.extend(["--by", &agent]);
             }
-            args.extend(["--", "env", "TERM=xterm-256color", "/usr/bin/fish", "-i"]);
+            args.extend([
+                "--",
+                "sh",
+                "-c",
+                "export TERM=xterm-256color; exec \"${SHELL:-/bin/bash}\" -i",
+            ]);
             let _ = self.tx.send((id, json!({"op":"job","args":args})));
         }
         let p = self.panes.get_mut(&id).unwrap();
@@ -436,7 +441,7 @@ impl Preview {
 
 impl Preview {
     // Pass an argument vector, never a shell string. The job supervisor sets the
-    // same PLYWAKE_AGENT and cwd as a command run by the originating agent.
+    // same PLY_AGENT and cwd as a command run by the originating agent.
     pub(super) fn host_command(
         &mut self,
         command: &'static registry::HostCommand,

@@ -1,6 +1,7 @@
 use super::*;
 use catalog::{Index, Item, provider};
 use std::{
+    borrow::Cow,
     sync::{LazyLock, Mutex},
     thread,
     time::{Duration, Instant},
@@ -15,6 +16,46 @@ struct State {
     errors: Vec<String>,
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+
+#[derive(Default)]
+struct Spend {
+    running: bool,
+    completed: Option<Instant>,
+    revision: u64,
+    data: Value,
+}
+static SPEND: LazyLock<Mutex<Spend>> = LazyLock::new(Default::default);
+
+fn spending(req: &Value) -> Result<Value> {
+    let mut state = SPEND.lock().unwrap();
+    if !state.running
+        && (req["refresh"] == true
+            || state
+                .completed
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(300)))
+    {
+        thread::Builder::new()
+            .name("import-spend".into())
+            .spawn(|| {
+                let result = spend::scan(|partial| {
+                    let mut state = SPEND.lock().unwrap();
+                    state.revision += 1;
+                    state.data = partial;
+                });
+                let mut state = SPEND.lock().unwrap();
+                state.data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
+                state.revision += 1;
+                state.running = false;
+                state.completed = Some(Instant::now());
+            })?;
+        state.running = true;
+    }
+    let mut reply = json!({"busy":state.running,"revision":state.revision});
+    if req["since"].as_u64() != Some(state.revision) {
+        reply["data"] = state.data.clone();
+    }
+    Ok(reply)
+}
 
 pub(super) fn progress(message: String) {
     STATE.lock().unwrap().progress = message;
@@ -67,82 +108,33 @@ fn selection(req: &Value, key: &str) -> Result<Vec<String>> {
 const CONTINUE: &str = "Moved to Ply, continue.";
 const LEGACY_CONTINUE: &str = "Moved to Plywake, continue.";
 
-fn paseo_id(key: &str) -> Option<&str> {
-    key.strip_prefix("move:paseo:")?
-        .split_once(':')
-        .map(|(id, _)| id)
-}
-
-const PEERS: &str = "Identify the agents actively talking to you, including any active coordinator \
-    and subagents. Verify recipients first. Tell each to stop messaging the old Paseo session \
-    and use the Ply command below for future updates, even if they stay in Paseo. \
-    Use `paseo send --behavior queue --no-wait PEER_ID 'notice'` for Paseo peers or \
-    `plywake agent send PEER_ID -- 'notice'` for Ply peers. Do not broadcast, interrupt, \
-    close sessions or change automation.";
-
-pub(crate) fn handoff(
-    db: &Connection,
-    agent: &str,
-    key: &str,
-    body: &str,
-) -> Result<Option<String>> {
-    let Some(id) = paseo_id(key) else {
-        return Ok(None);
-    };
-    if !matches!(body, CONTINUE | LEGACY_CONTINUE)
-        || !db
-            .prepare("SELECT 1 FROM import_moves WHERE agent=? AND key=? AND acked=0")?
-            .exists((agent, key))?
-    {
-        return Ok(None);
-    }
-    Ok(Some(format!(
-        "You moved from Paseo {id} to Ply. You now own the task. Ply is asking the old \
-         session to forward follow-ups and notify active collaborators. Check its report and \
-         cover only missed contacts; do not duplicate notices or message the old session. \
-         For any gaps: {PEERS} Reply address on this host: `plywake agent send {agent} -- 'message'`. \
-         Report who was notified, any unreachable peers and routes still targeting Paseo. \
-         Continue your existing task under the same approval limits."
-    )))
-}
-
-// Only the first delivery runs this, never a replayed send, ack or transcript read.
-pub(crate) fn notify_source(db: &Connection, agent: &str, seq: i64) -> Result<()> {
-    let key: Option<String> = db
-        .query_row(
-            "SELECT m.key FROM import_moves m JOIN events e ON e.key=m.key AND e.agent=m.agent
-         WHERE m.agent=? AND e.seq=? AND json_extract(e.data,'$.paseoHandoff')=1",
-            (agent, seq),
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(id) = key.as_deref().and_then(paseo_id) else {
+pub(crate) fn continue_children(db: &Connection, agent: &str, key: &str, body: &str) -> Result<()> {
+    if !matches!(body, CONTINUE | LEGACY_CONTINUE) || !key.starts_with("move:") {
         return Ok(());
-    };
-    let notice = format!(
-        "Live handoff: this Paseo session {id} moved to Ply {agent}. Do not resume the task \
-         here. Forward any pending or future follow-ups to the new agent, preserving the sender \
-         and context, and redirect each sender there. {PEERS} Use this command on this host: \
-         `plywake agent send {agent} -- 'message'`. Send a brief handoff report there with \
-         contacts notified, misses and any fixed routes still pointing here. Then stay idle \
-         except to forward follow-ups."
-    );
-    if let Err(e) = paseo::notify(id, &notice) {
-        eprintln!("Paseo handoff {id} -> {agent}: {e}");
-        crate::emit(
-            db,
-            agent,
-            "user",
-            "Ply could not confirm delivery to the old Paseo session. Forwarding is unconfirmed. \
-             Tell the user, check for existing notices and redirect active collaborators yourself.",
-            None,
-        )?;
+    }
+    let mut pending = db.prepare_cached(
+        "DELETE FROM import_continuations WHERE root=?1 AND EXISTS(
+             SELECT 1 FROM import_moves WHERE agent=?1 AND key=?2 AND acked=0)
+         RETURNING agent,(SELECT m.key FROM import_moves m JOIN agents a ON a.id=m.agent
+             WHERE m.agent=import_continuations.agent AND a.state NOT IN ('killed','killing'))",
+    )?;
+    let mut rows = pending.query((agent, key))?;
+    while let Some(row) = rows.next()? {
+        let child = row.get_ref(0)?.as_str()?;
+        let Some(key) = row.get_ref(1)?.as_str_or_null()? else {
+            continue;
+        };
+        let data = json!({"mode":"queue","sender":null,"attachments":[]});
+        crate::deliver(db, child, CONTINUE, "queue", key, data)?;
     }
     Ok(())
 }
 
 pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
     let action = text(req, "action");
+    if action == "spend" {
+        return spending(req);
+    }
     if action == "preview" {
         let index = STATE
             .lock()
@@ -162,10 +154,17 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
             AND EXISTS(SELECT 1 FROM events e WHERE e.key=import_moves.key AND e.agent=import_moves.agent
                 AND e.kind='user' AND (e.body IN (?,?) OR json_extract(e.data,'$.paseoHandoff')=1))",
             params![serde_json::to_string(&keys)?, CONTINUE,LEGACY_CONTINUE])?;
+        crate::cockpit::moved(db)?;
     }
     let mut state = STATE.lock().unwrap();
     let job = match action {
-        "status" if req["recover"] != true && state.index.is_none() => "scan",
+        "status"
+            if state.index.is_none()
+                && (req["recover"] != true
+                    || db.prepare("SELECT 1 FROM import_archives")?.exists([])?) =>
+        {
+            "scan"
+        }
         "status" | "ack" => "",
         "scan" | "history" | "move" => action,
         _ => return Err("Unknown import action".into()),
@@ -174,11 +173,18 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
         let ids = match job {
             "history" => {
                 let selected = if req["sources"].is_null() {
-                    SOURCES.iter().map(|s| s.to_string()).collect()
+                    PROVIDERS.iter().map(|s| s.to_string()).collect()
                 } else {
-                    selection(req, "sources")?
+                    let mut sources = selection(req, "sources")?;
+                    if sources.iter().any(|s| s == "agy2") {
+                        sources.retain(|s| s != "agy2");
+                        if !sources.iter().any(|s| s == "agy") {
+                            sources.push("agy".into());
+                        }
+                    }
+                    sources
                 };
-                if selected.iter().any(|s| !SOURCES.contains(&s.as_str())) {
+                if selected.iter().any(|s| !PROVIDERS.contains(&s.as_str())) {
                     return Err("Unknown import source".into());
                 }
                 selected
@@ -240,7 +246,7 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
                 .selection
                 .iter()
                 .map(String::as_str)
-                .eq(SOURCES.iter().copied())
+                .eq(PROVIDERS.iter().copied())
         } else {
             let ids = selection(req, if job == "history" { "sources" } else { "ids" })?;
             ids.len() == state.selection.len() && ids.iter().all(|id| state.selection.contains(id))
@@ -255,9 +261,11 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
     if state.job != "move" {
         status["moved"] = crate::agents::rows(
             db,
-            "SELECT m.agent,a.title,a.cwd,m.key,coalesce(json_extract(r.request,'$[2][2]'),?1) AS message
+            "SELECT m.agent,a.source||':'||a.external_id AS id,a.title,a.cwd,m.key,
+                    coalesce(json_extract(r.request,'$[2][2]'),?1) AS message
              FROM import_moves m JOIN agents a ON a.id=m.agent LEFT JOIN receipts r ON r.key=m.key
-             WHERE m.acked=0 ORDER BY m.rowid",
+             WHERE m.acked=0 AND NOT EXISTS(SELECT 1 FROM import_archives WHERE root=m.agent)
+             ORDER BY m.rowid",
             [CONTINUE],
         )?;
     }
@@ -293,10 +301,28 @@ fn worker(action: &str, ids: &[String], index: Option<Arc<Index>>) -> Result<(Ar
                     item.title
                 ));
                 space()?;
-                match migrate(&dest, item) {
+                let children = index
+                    .children
+                    .get(id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                match migrate(&dest, item, children) {
                     Ok(()) => {
-                        moved += 1;
-                        if !item.imported {
+                        let root: Option<String> = dest
+                            .db
+                            .prepare_cached(
+                                "SELECT p.root FROM agents a JOIN import_archives p ON p.agent=a.id
+                                 WHERE a.source=? AND a.external_id=? AND p.agent=p.root",
+                            )?
+                            .query_row((provider(item.source), &item.external), |r| r.get(0))
+                            .optional()?;
+                        if root.is_none_or(|root| finish_archive(&dest.db, &root, &item.title)) {
+                            moved += 1;
+                        }
+                        for item in std::iter::once(item)
+                            .chain(children)
+                            .filter(|i| !i.imported)
+                        {
                             for row in &mut index.sources {
                                 let own = row["id"] == item.source;
                                 if own || (item.owner.is_some() && row["id"] == "paseo") {
@@ -311,6 +337,7 @@ fn worker(action: &str, ids: &[String], index: Option<Arc<Index>>) -> Result<(Ar
                             }
                         }
                         index.items.remove(id);
+                        index.children.remove(id);
                     }
                     Err(e) => error(format!("{}: {e}", item.title)),
                 }
@@ -321,19 +348,52 @@ fn worker(action: &str, ids: &[String], index: Option<Arc<Index>>) -> Result<(Ar
                 .retain(|row| index.items.contains_key(text(row, "id")));
             return Ok((current, format!("Moved {moved} of {} sessions", ids.len())));
         }
-        _ => "Scanned just now".into(),
+        _ => {
+            let db = crate::db()?;
+            let pending = db
+                .prepare(
+                    "SELECT p.root,a.title FROM import_archives p
+                     JOIN agents a ON a.id=p.root WHERE p.root=p.agent",
+                )?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !pending.is_empty() {
+                let _lock = import_lock()?;
+                for (root, title) in pending {
+                    finish_archive(&db, &root, &title);
+                }
+            }
+            "Scanned just now".into()
+        }
     };
     Ok((Arc::new(catalog::scan()?), message))
 }
 
+fn finish_archive(db: &Connection, root: &str, title: &str) -> bool {
+    if let Err(e) = paseo::archive_tree(db, root) {
+        error(format!(
+            "{title} was imported but could not be archived in Paseo: {e}. Rescan to retry without importing again."
+        ));
+        return false;
+    }
+    true
+}
+
 pub(super) fn stage(item: &Item) -> Result<(Connection, String)> {
     let mut store = Store::scratch()?;
+    let agent = stage_into(&mut store, item)?;
+    Ok((store.db, agent))
+}
+
+fn stage_into(store: &mut Store, item: &Item) -> Result<String> {
+    let meta = Arc::make_mut(&mut store.meta);
+    meta.clear();
     if let Some(m) = &item.owner {
-        Arc::make_mut(&mut store.meta).insert(m.key.clone(), m.clone());
+        meta.insert(m.key.clone(), m.clone());
     }
     match item.source {
         "omp" => omp::journal(
-            &mut store,
+            store,
             &item.path,
             false,
             modified(&item.path),
@@ -341,30 +401,32 @@ pub(super) fn stage(item: &Item) -> Result<(Connection, String)> {
         )?,
         "agy" | "agy2" => {
             let (home, _) = roots(None)?;
-            agy::run(
-                &mut store,
-                &home,
-                item.source,
-                agy::one(&item.path, &item.external)?,
-            )?;
+            agy::run(store, &home, agy::one(&item.path, &item.external)?)?;
         }
-        source => native::journal(&mut store, source, &item.path)?,
+        source => native::journal(store, source, &item.path)?,
     }
     if let Some(e) = store.report.errors.first() {
         return Err(text(e, "reason").to_owned().into());
     }
-    store.apply_meta()?;
+    if item.owner.is_some() {
+        store.apply_meta()?;
+    }
     let agent = store
         .db
         .query_row(
             "SELECT id FROM agents WHERE source=? AND external_id=? AND EXISTS(
-        SELECT 1 FROM events WHERE agent=agents.id AND kind IN ('user','assistant','tool_call'))",
-            params![provider(item.source), item.external],
+        SELECT 1 FROM events WHERE agent=agents.id AND (kind IN ('user','assistant','tool_call')
+            OR (?3 AND kind='session_init' AND body<>'')))",
+            params![
+                provider(item.source),
+                item.external,
+                !item.parent.is_empty() && !item.running
+            ],
             |r| r.get(0),
         )
         .optional()?
         .ok_or("Incomplete or changed session journal")?;
-    Ok((store.db, agent))
+    Ok(agent)
 }
 
 struct Preview {
@@ -430,99 +492,179 @@ pub(super) fn signature(item: &Item) -> Result<String> {
     }
 }
 
-fn migrate(dest: &Store, item: &Item) -> Result<()> {
+struct Member<'a> {
+    item: Cow<'a, Item>,
+    existing: Option<String>,
+    staged: Option<String>,
+    parent: Option<usize>,
+    running: bool,
+    version: String,
+}
+
+impl Member<'_> {
+    fn agent(&self) -> &str {
+        self.existing.as_deref().or(self.staged.as_deref()).unwrap()
+    }
+}
+
+fn references(db: &Connection, agent: &str, item: &Item) -> Result<Vec<String>> {
+    let parent: Option<String> = db
+        .prepare_cached("SELECT ref FROM import_parents WHERE agent=?")?
+        .query_row([agent], |r| r.get(0))
+        .optional()?;
+    if parent.as_deref().unwrap_or_default() != item.parent {
+        return Err("Session parent changed. Rescan before moving.".into());
+    }
+    let refs = db
+        .prepare_cached("SELECT ref FROM import_refs WHERE agent=?")?
+        .query_map([agent], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if !refs.contains(&item.key())
+        || item
+            .owner
+            .as_ref()
+            .is_some_and(|m| !refs.contains(&format!("paseo:{}", m.id)))
+    {
+        return Err("Session journal does not match the selected source".into());
+    }
+    Ok(refs)
+}
+
+type Roster = HashMap<String, Value>;
+
+fn roster(dest: &Store, root: &Item, children: &[Item]) -> Result<Roster> {
+    let owners: HashSet<_> = std::iter::once(root)
+        .chain(children)
+        .filter_map(|item| item.owner.as_ref().map(|m| m.id.as_str()))
+        .collect();
+    if owners.is_empty() {
+        return Ok(Roster::new());
+    }
+    let rows = paseo::list()?;
+    for (id, row) in &rows {
+        if !owners.contains(paseo::parent(row)) || owners.contains(id.as_str()) {
+            continue;
+        }
+        let independent = dest
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM import_refs r JOIN import_moves m ON m.agent=r.agent
+             JOIN agents a ON a.id=r.agent WHERE r.ref=?1 AND m.acked=1 AND a.parent IS NULL",
+            )?
+            .exists([format!("paseo:{id}")])?;
+        if !independent {
+            return Err("Paseo has another subagent. Rescan before moving.".into());
+        }
+    }
+    Ok(rows)
+}
+
+fn running_in_paseo(dest: &Store, m: &Meta, roster: &Roster) -> Result<bool> {
+    let current = paseo::check_owner(&dest.db, m)?;
+    let row = roster
+        .get(&m.id)
+        .ok_or("Paseo agent unavailable. Rescan before moving.")?;
+    if current.parent != m.parent {
+        return Err("Paseo ownership changed. Rescan before moving.".into());
+    }
+    Ok(!paseo::idle(m, row)?)
+}
+
+fn prepare<'a>(dest: &Store, item: &'a Item, roster: &Roster) -> Result<Member<'a>> {
+    if let Some(reason) = &item.blocked {
+        return Err(reason.clone().into());
+    }
+    if (item.parent.is_empty() || item.running) && !Path::new(&item.cwd).is_dir() {
+        return Err("Working directory no longer exists".into());
+    }
     let source = provider(item.source);
     let existing: Option<String> = dest
         .db
-        .query_row(
-            "SELECT id FROM agents WHERE source=? AND external_id=?",
-            params![source, item.external],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT id FROM agents WHERE source=? AND external_id=?")?
+        .query_row(params![source, item.external], |r| r.get(0))
         .optional()?;
     if let Some(id) = &existing {
         available(&dest.db, id)?;
     }
-    if !Path::new(&item.cwd).is_dir() {
-        return Err("Working directory no longer exists".into());
-    }
     let key = item.key();
     let path_key = format!("{source}:{}", item.path.display());
-    let owner = dest
-        .meta
-        .get(&key)
-        .or_else(|| dest.meta.get(&path_key))
-        .filter(|m| !m.archived);
-    if owner.map(|m| &m.id) != item.owner.as_ref().map(|m| &m.id)
+    let owner = item.owner.as_ref();
+    let owners = [dest.meta.get(&key), dest.meta.get(&path_key)];
+    if owners.into_iter().flatten().any(|m| {
+        m.archived || owner.is_none_or(|o| o.id != m.id || o.key != m.key || o.path != m.path)
+    }) || (owner.is_some() && owners.iter().all(Option::is_none))
         || dest.duplicates.contains(&key)
         || dest.duplicates.contains(&path_key)
+        || owner.is_some_and(|m| dest.duplicates.contains(&format!("paseo:{}", m.id)))
     {
         return Err("Source ownership changed. Rescan before moving.".into());
     }
+    let mut item = Cow::Borrowed(item);
+    let mut running = item.running;
     if source == "agy" {
         let path = agy::journal_path(&item.path, &item.external);
-        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         if !db.prepare("SELECT 1 FROM steps LIMIT 1")?.exists([])? {
             return Err("No transcript to move".into());
         }
-    }
-    let Some(owner) = owner else {
-        if source == "agy" {
-            let other = if item.source == "agy" { "agy2" } else { "agy" };
-            let root = item.path.with_file_name(if other == "agy2" {
-                "antigravity-cli-2"
-            } else {
-                "antigravity-cli"
-            });
+        if owner.is_none()
+            && let Some(sibling) = match item.path.file_name().and_then(|s| s.to_str()) {
+                Some("antigravity-cli") => Some("antigravity-cli-2"),
+                Some("antigravity-cli-2") => Some("antigravity-cli"),
+                _ => None,
+            }
+        {
+            let root = item.path.with_file_name(sibling);
             if root.join("conversation_summaries.db").is_file()
-                && agy::journal_path(&root, &item.external)
-                    == agy::journal_path(&item.path, &item.external)
+                && agy::journal_path(&root, &item.external) == path
                 && agy::one(&root, &item.external)?.items[&item.external].running
             {
-                let mut live = item.clone();
-                live.path = root;
-                live.source = other;
-                agy::pause(&live.path, &live.external)?;
-                return finish_move(dest, &live, existing.as_deref(), None);
+                item.to_mut().path = root;
             }
-            agy::pause(&item.path, &item.external)?;
-        } else if item.running {
-            return Err("Pause the source first and rescan".into());
         }
-        return finish_move(dest, item, existing.as_deref(), None);
-    };
-    let idle = paseo::inspect(&dest.db, owner)?;
-    let stopped = idle.is_none();
-    let paused = if let Some(stamp) = idle {
-        stamp
-    } else {
-        if source != "agy" {
-            // Validate the full journal and its referenced blobs before interrupting the source.
-            drop(stage(item)?);
+        let account = agy::one(&item.path, &item.external)?;
+        let current = &account.items[&item.external];
+        let parent = match owner.filter(|m| !m.parent.is_empty()) {
+            Some(m) => format!("paseo:{}", m.parent),
+            None if !current.parent.is_empty() => format!("agy:{}", current.parent),
+            _ => String::new(),
+        };
+        if parent != item.parent {
+            return Err("Antigravity parent changed. Rescan before moving.".into());
         }
-        paseo::stop(&dest.db, owner)?
-    };
-    let result = finish_move(dest, item, existing.as_deref(), Some(paused));
-    match result {
-        Err(e) if stopped => {
-            Err(format!("Paseo paused, but the session was not moved: {e}").into())
-        }
-        other => other,
+        running = current.running;
     }
+    if let Some(m) = owner {
+        let active = running_in_paseo(dest, m, roster)?;
+        if source == "agy" && running && !active {
+            return Err("Antigravity still reports activity".into());
+        }
+        running = active;
+    } else if running && source != "agy" {
+        return Err("Pause the source first and rescan".into());
+    }
+    if running && !item.running && !item.parent.is_empty() {
+        return Err("Session started after scanning. Rescan before moving.".into());
+    }
+    Ok(Member {
+        item,
+        existing,
+        staged: None,
+        parent: None,
+        running,
+        version: String::new(),
+    })
 }
 
-fn finish_move(
-    dest: &Store,
-    item: &Item,
-    existing: Option<&str>,
-    paused: Option<String>,
-) -> Result<()> {
+fn sync(dest: &Store, stage: &mut Store, member: &mut Member) -> Result<Vec<String>> {
+    let item = &member.item;
     let source = provider(item.source);
-    let version = signature(item)?;
-    if paused.is_none() && source != "agy" && version != item.version {
+    member.version = signature(item)?;
+    let version = &member.version;
+    if item.owner.is_none() && source != "agy" && *version != item.version {
         return Err("Session changed after scanning. Rescan before moving.".into());
     }
-    let cached = if let Some(id) = existing.filter(|_| item.owner.is_none()) {
+    if let Some(id) = member.existing.as_deref().filter(|_| item.owner.is_none()) {
         let (key, stamp) = match source {
             "agy" => (
                 format!("agy:{}:{}", item.path.display(), item.external),
@@ -530,49 +672,222 @@ fn finish_move(
             ),
             "omp" => (
                 item.path.to_string_lossy().into_owned(),
-                format!("usage:{version}"),
+                format!("usage2:{version}"),
             ),
             _ => (
                 format!("{source}:{}", item.path.display()),
-                format!("usage:{version}"),
+                format!("usage2:{version}"),
             ),
         };
-        dest.db
+        if dest
+            .db
             .prepare_cached(
                 "SELECT 1 FROM import_files WHERE path=? AND stamp=? AND EXISTS(
-             SELECT 1 FROM events WHERE agent=? AND kind IN ('user','assistant','tool_call'))",
+                 SELECT 1 FROM events WHERE agent=? AND kind IN ('user','assistant','tool_call'))",
             )?
             .exists((key, stamp, id))?
-    } else {
-        false
-    };
-    if cached {
-        let id = existing.unwrap();
-        let mut db = crate::db()?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        available(&tx, id)?;
-        claim(&tx, "", id, item, &version)?;
-        tx.commit()?;
-        return Ok(());
+        {
+            return references(&dest.db, id, item);
+        }
     }
-    let (mut stage, staged) = stage(item)?;
-    if signature(item)? != version {
+    let agent = stage_into(stage, item)?;
+    let refs = references(&stage.db, &agent, item)?;
+    member.staged = Some(agent);
+    Ok(refs)
+}
+
+fn check_idle(dest: &Store, member: &Member, roster: &Roster) -> Result<()> {
+    if let Some(m) = &member.item.owner
+        && running_in_paseo(dest, m, roster)?
+    {
+        return Err("Paseo resumed work. Pause the session and rescan.".into());
+    }
+    if signature(&member.item)? != member.version {
         return Err("Source changed during final sync. Rescan and retry.".into());
     }
-    if let Some(m) = &item.owner
-        && paseo::inspect(&dest.db, m)? != paused
-    {
-        return Err("Paseo activity changed during final sync".into());
-    }
-    publish(&mut stage, &staged, existing, Some((item, &version)))?;
     Ok(())
 }
 
-pub(super) fn publish(
+fn migrate(dest: &Store, root: &Item, children: &[Item]) -> Result<()> {
+    let mut scratch = Store::scratch()?;
+    let mut members: Vec<Member> = Vec::with_capacity(children.len() + 1);
+    let mut aliases = HashMap::new();
+    let total = children.len() + 1;
+    progress(format!("Checking {total} sessions · {}", root.title));
+    let initial = roster(dest, root, children)?;
+    for item in std::iter::once(root).chain(children) {
+        progress(format!(
+            "Reading {} of {total} · {}",
+            members.len() + 1,
+            item.title
+        ));
+        let mut member = prepare(dest, item, &initial)?;
+        if members.is_empty() != item.parent.is_empty() {
+            return Err("Invalid session tree. Rescan before moving.".into());
+        }
+        if !item.parent.is_empty() {
+            member.parent = Some(*aliases.get(&item.parent).ok_or("Missing session parent")?);
+        }
+        if let Some(id) = &member.existing {
+            let (parent, creator, proposed): (Option<String>, Option<String>, bool) = dest
+                .db
+                .prepare_cached(
+                    "SELECT parent,creator,EXISTS(SELECT 1 FROM import_parents WHERE agent=?1)
+                     FROM agents WHERE id=?1",
+                )?
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let expected = member.parent.and_then(|p| members[p].existing.as_ref());
+            if parent != creator
+                || parent.is_some() && parent.as_ref() != expected
+                || member.parent.is_none() && proposed
+            {
+                return Err("Session already belongs to a different tree in Ply".into());
+            }
+        }
+        let refs = if !member.running {
+            sync(dest, &mut scratch, &mut member)?
+        } else if provider(item.source) == "agy" {
+            let mut refs = vec![item.key()];
+            if let Some(m) = &item.owner {
+                refs.push(format!("paseo:{}", m.id));
+            }
+            refs
+        } else {
+            let (journal, agent) = stage(item)?;
+            references(&journal, &agent, item)?
+        };
+        for alias in refs {
+            if dest
+                .db
+                .prepare_cached("SELECT 1 FROM import_refs WHERE ref=? AND agent IS NOT ?")?
+                .exists((&alias, member.existing.as_deref()))?
+                || aliases.insert(alias, members.len()).is_some()
+            {
+                return Err("Multiple sessions claim the same source".into());
+            }
+        }
+        members.push(member);
+    }
+    if !catalog::task_leases(children.iter())?.is_empty() {
+        return Err("An OMP task has a writer. Pause it and rescan.".into());
+    }
+    if members.iter().any(|m| m.running) && members.iter().any(|m| !m.running) {
+        progress(format!("Checking {total} sessions before pausing"));
+        let before = roster(dest, root, children)?;
+        for member in members.iter().filter(|m| !m.running) {
+            check_idle(dest, member, &before)?;
+        }
+    }
+    space()?;
+    let mut pausing = false;
+    let result = (|| -> Result<()> {
+        for (index, member) in members.iter_mut().enumerate().filter(|(_, m)| m.running) {
+            let item = &member.item;
+            progress(format!("Pausing · {}", item.title));
+            if let Some(m) = &item.owner {
+                if paseo::inspect(&dest.db, m)? {
+                    member.running = false;
+                } else {
+                    pausing = true;
+                    paseo::stop(&dest.db, m)?;
+                }
+            } else {
+                pausing = true;
+                member.running = agy::pause(&item.path, &item.external)?;
+            }
+            progress(format!("Syncing · {}", item.title));
+            let refs = sync(dest, &mut scratch, member)?;
+            if refs.iter().any(|r| aliases.get(r) != Some(&index)) {
+                return Err("Session references changed while pausing".into());
+            }
+        }
+        progress(format!("Verifying {total} sessions"));
+        let final_state = roster(dest, root, children)?;
+        for member in &members {
+            check_idle(dest, member, &final_state)?;
+        }
+        progress(format!(
+            "Saving {} events · {total} sessions",
+            scratch.report.events
+        ));
+        publish_with(&mut scratch.db, |tx| publish_tree(tx, &members))?;
+        Ok(())
+    })();
+    match result {
+        Err(e) if pausing => {
+            Err(format!("A source may be paused. The session tree was not moved: {e}").into())
+        }
+        other => other,
+    }
+}
+
+fn publish_tree(tx: &Connection, members: &[Member]) -> Result<u64> {
+    let mut events = 0;
+    let retiring = members.iter().any(|m| m.item.owner.is_some());
+    for member in members {
+        let agent = member.agent();
+        if let Some(staged) = &member.staged {
+            events += copy_session(tx, staged, member.existing.as_deref(), true)?;
+        } else {
+            check_available(tx, agent)?;
+        }
+        if let Some(parent) = member.parent {
+            let linked = tx.execute(
+                "UPDATE ply.agents SET parent=?1,creator=?1,state=?4 WHERE id=?2
+                 AND ((parent IS NULL AND creator IS NULL) OR (parent=?1 AND creator=?1))
+                 AND EXISTS(SELECT 1 FROM ply.import_parents p JOIN ply.import_refs r ON r.ref=p.ref
+                     WHERE p.agent=?2 AND p.ref=?3 AND r.agent=?1)",
+                params![
+                    members[parent].agent(),
+                    agent,
+                    member.item.parent,
+                    if member.running { "idle" } else { "killed" }
+                ],
+            )?;
+            if linked != 1 {
+                return Err("Could not verify the imported session parent".into());
+            }
+            if member.running {
+                tx.execute(
+                    "INSERT INTO ply.import_continuations VALUES(?,?)",
+                    (members[0].agent(), agent),
+                )?;
+            }
+        }
+        claim(tx, agent, &member.item)?;
+        if retiring {
+            let source = member
+                .item
+                .owner
+                .as_ref()
+                .map(|m| paseo::archive_source(m, &member.item, &member.version));
+            tx.prepare_cached(
+                "INSERT INTO ply.import_archives(root,agent,depth,source)
+                 VALUES(?1,?2,coalesce((SELECT depth+1 FROM ply.import_archives WHERE agent=?3),0),?4)",
+            )?
+            .execute(params![
+                members[0].agent(),
+                agent,
+                member.parent.map(|p| members[p].agent()),
+                source
+            ])?;
+        }
+    }
+    for member in members {
+        if signature(&member.item)? != member.version {
+            return Err("Source changed during final sync. Rescan and retry.".into());
+        }
+    }
+    Ok(events)
+}
+
+pub(super) fn publish(stage: &mut Connection, staged: &str, existing: Option<&str>) -> Result<u64> {
+    publish_with(stage, |tx| copy_session(tx, staged, existing, false))
+}
+
+fn publish_with(
     stage: &mut Connection,
-    staged: &str,
-    existing: Option<&str>,
-    movement: Option<(&Item, &str)>,
+    copy: impl FnOnce(&Connection) -> Result<u64>,
 ) -> Result<u64> {
     space()?;
     stage.busy_timeout(Duration::from_secs(10))?;
@@ -583,9 +898,7 @@ pub(super) fn publish(
     stage.execute_batch("PRAGMA ply.synchronous=FULL; PRAGMA foreign_keys=ON")?;
     // Parsing is offline. Bound the atomic copy and FTS indexing, which
     // monopolize the live database's only writer even in WAL mode.
-    publish_transaction(stage, Duration::from_secs(120), |tx| {
-        copy_session(tx, staged, existing, movement)
-    })
+    publish_transaction(stage, Duration::from_secs(120), copy)
 }
 
 fn publish_transaction(
@@ -606,16 +919,9 @@ fn publish_transaction(
     Ok(count)
 }
 
-fn copy_session(
-    tx: &Connection,
-    staged: &str,
-    existing: Option<&str>,
-    movement: Option<(&Item, &str)>,
-) -> Result<u64> {
-    let agent = existing.unwrap_or(staged);
-    // Ownership, the final transcript, and the delivery key must commit together.
+fn check_available(tx: &Connection, agent: &str) -> Result<()> {
     if tx
-        .prepare(
+        .prepare_cached(
             "SELECT 1 FROM ply.agents WHERE id=?1 AND (state!='idle'
         OR EXISTS(SELECT 1 FROM ply.inbox WHERE agent=?1)
         OR EXISTS(SELECT 1 FROM ply.import_moves WHERE agent=?1)
@@ -625,11 +931,22 @@ fn copy_session(
     {
         return Err("Session is already active in Ply".into());
     }
+    Ok(())
+}
+
+fn copy_session(
+    tx: &Connection,
+    staged: &str,
+    existing: Option<&str>,
+    movement: bool,
+) -> Result<u64> {
+    let agent = existing.unwrap_or(staged);
+    check_available(tx, agent)?;
     tx.execute("INSERT INTO ply.agents(id,title,title_source,cwd,model,effort,source,external_id,created,updated)
         SELECT ?1,title,title_source,cwd,model,effort,source,external_id,created,updated FROM main.agents WHERE id=?2
         ON CONFLICT(id) DO UPDATE SET title=CASE WHEN title_source='import' THEN excluded.title ELSE title END,
         cwd=excluded.cwd,model=excluded.model,effort=excluded.effort,created=min(created,excluded.created),updated=excluded.updated", params![agent,staged])?;
-    if movement.is_some() && existing.is_some() {
+    if movement && existing.is_some() {
         tx.execute(
             "DELETE FROM ply.events WHERE agent=?1 AND NOT EXISTS(SELECT 1 FROM main.events s
             WHERE s.key='i:'||?2||substr(ply.events.key,3+length(?1)))",
@@ -641,59 +958,40 @@ fn copy_session(
         ON CONFLICT(key) DO UPDATE SET kind=excluded.kind,body=excluded.body,data=excluded.data,time=excluded.time
         WHERE kind<>excluded.kind OR body<>excluded.body OR data IS NOT excluded.data OR time<>excluded.time", params![agent,staged])?;
     tx.execute(
-        "INSERT OR REPLACE INTO ply.import_refs SELECT ref,? FROM main.import_refs",
-        [agent],
+        "INSERT OR REPLACE INTO ply.import_refs SELECT ref,? FROM main.import_refs WHERE agent=?",
+        (agent, staged),
     )?;
     tx.execute(
-        "INSERT OR REPLACE INTO ply.import_parents SELECT ?,ref FROM main.import_parents",
-        [agent],
+        "INSERT OR REPLACE INTO ply.import_parents SELECT ?,ref FROM main.import_parents WHERE agent=?",
+        (agent, staged),
     )?;
-    if let Some((item, version)) = movement {
-        claim(tx, "ply.", agent, item, version)?;
-    }
     space()?;
     Ok(count as u64)
 }
 
-fn claim(tx: &Connection, schema: &str, agent: &str, item: &Item, version: &str) -> Result<()> {
-    if provider(item.source) == "agy"
-        && (item.source != "agy2"
-            || !agy::journal_path(&item.path, &item.external).starts_with(&item.path))
-    {
-        let profile = item.source;
-        if profile == "agy2" {
-            tx.execute(
-                    &format!("UPDATE {schema}agents SET model='agy2/gemini-4-neon' WHERE id=? AND model='neon'"),
-                    [agent],
-                )?;
-        }
-        // The Paseo relay still writes to the original Antigravity conversation.
-        if item.owner.is_none() {
-            tx.execute(
-                    &format!("INSERT INTO {schema}events(agent,kind,body,time,data)
-                    SELECT id,'session',external_id,?2,json_object('profile',?3,'imported',json('true'))
-                    FROM {schema}agents WHERE id=?1 AND (model='neon' OR model='agy2/gemini-4-neon')"),
-                    params![agent, crate::now(), profile],
-                )?;
-        }
+fn claim(tx: &Connection, agent: &str, item: &Item) -> Result<()> {
+    if provider(item.source) == "agy" {
+        let profile = agy::profile(&item.path);
+        // An empty session ID keeps the account preference without resuming in a different store.
+        let native = if profile == "agy2" {
+            let shared = !agy::journal_path(&item.path, &item.external).starts_with(&item.path);
+            shared == crate::provider::agy2_shared()
+        } else {
+            true
+        };
+        tx.execute(
+            "INSERT INTO ply.events(agent,kind,body,time,data)
+             SELECT id,'session',CASE WHEN ?4 THEN external_id ELSE '' END,?2,
+                json_object('profile',?3,'imported',json('true'))
+             FROM ply.agents WHERE id=?1 AND (model='neon' OR model='agy2/gemini-4-neon')",
+            params![agent, crate::now(), profile, native],
+        )?;
     }
-    let key = match &item.owner {
-        Some(owner) => {
-            let id = owner.id.as_str();
-            let safe = id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-            format!("move:paseo:{}:{}", if safe { id } else { "" }, crate::id())
-        }
-        None => format!("move:{}", crate::id()),
-    };
+    let key = format!("move:{}", crate::id());
     tx.execute(
-        &format!("INSERT INTO {schema}import_moves(agent,key) VALUES(?,?)"),
-        params![agent, key],
+        "INSERT INTO ply.import_moves(agent,key,acked) VALUES(?,?,?)",
+        params![agent, key, !item.parent.is_empty()],
     )?;
-    if signature(item)? != version {
-        return Err("Source changed during final sync. Rescan and retry.".into());
-    }
     Ok(())
 }
 

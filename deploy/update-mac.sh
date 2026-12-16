@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" GIT_TERMINAL_PROMPT=0
-cache="$HOME/Library/Caches/Plywake"
-app="$HOME/Applications/Plywake.app"
+cache="$HOME/Library/Caches/Ply"
+app="$HOME/Applications/Ply.app"
 mkdir -p "$cache" "$HOME/Applications"
 if [[ ${1:-} != --locked ]]; then
     exec /usr/bin/lockf "$cache/update.lock" "$0" --locked
@@ -13,22 +13,25 @@ fi
 cd "$cache/source"
 git fetch --quiet --depth=1 origin refs/heads/main
 rev=$(git rev-parse FETCH_HEAD)
-if [[ -f "$app/Contents/Resources/revision" && $(<"$app/Contents/Resources/revision") == "$rev" ]]; then exit 0; fi
+if [[ -x "$app/Contents/MacOS/ply-mcp" && -f "$app/Contents/Resources/revision" && $(<"$app/Contents/Resources/revision") == "$rev" ]]; then exit 0; fi
 git checkout --quiet --detach "$rev"
 cd ui
 export CARGO_TARGET_DIR="$cache/target"
-nice -n 12 cargo +1.100.1 build --locked -j 3
-stage=$(mktemp -d "$HOME/Applications/.plywake.XXXXXXXX")
+nice -n 12 cargo +1.100.1 build --locked --bin ply-ui -j 3
+nice -n 12 cargo +1.100.1 build --locked --manifest-path ../Cargo.toml --bin ply-mcp -j 3
+stage=$(mktemp -d "$HOME/Applications/.ply.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
-bundle="$stage/Plywake.app"
+bundle="$stage/Ply.app"
 mkdir -p "$bundle/Contents/"{MacOS,Resources}
-cp "$cache/target/debug/plywake-ui" "$bundle/Contents/MacOS/Plywake"
+cp "$cache/target/debug/ply-ui" "$bundle/Contents/MacOS/Ply"
+cp "$cache/target/debug/ply-mcp" "$bundle/Contents/MacOS/ply-mcp"
+codesign -fs - "$bundle/Contents/MacOS/ply-mcp"
 cp LICENSE-GPUI "$bundle/Contents/Resources/"
 printf '%s\n' "$rev" > "$bundle/Contents/Resources/revision"
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>Plywake</string>
-<key>CFBundleIdentifier</key><string>com.theolundqvist.plywake</string>
+<key>CFBundleExecutable</key><string>Ply</string>
+<key>CFBundleIdentifier</key><string>com.theolundqvist.ply</string>
 <key>CFBundleName</key><string>Ply</string>
 <key>CFBundleDisplayName</key><string>Ply</string>
 <key>CFBundlePackageType</key><string>APPL</string>
@@ -46,4 +49,6 @@ if ! mv "$bundle" "$app"; then
     if [[ -d "$stage/previous.app" ]]; then mv "$stage/previous.app" "$app"; fi
     exit 1
 fi
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$app/Contents/MacOS/ply-mcp" "$HOME/.local/bin/ply-mcp"
 printf 'Installed %s\n' "$rev"

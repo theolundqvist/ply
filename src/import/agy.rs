@@ -110,7 +110,7 @@ fn location(home: &Path, path: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
     (root.to_owned(), None)
 }
 pub(super) fn signature(c: &Conversation) -> Result<String> {
-    let mut s = format!("{:?}:{}", c.steps, c.updated);
+    let mut s = format!("usage2:{:?}:{}", c.steps, c.updated);
     if let Some(p) = &c.file {
         s.push(':');
         s.push_str(&stamp(p)?);
@@ -123,65 +123,141 @@ pub(super) fn signature(c: &Conversation) -> Result<String> {
     Ok(s)
 }
 
+fn secondary(root: &Path) -> Option<String> {
+    let name = root.file_name()?.to_str()?;
+    let profile = if let Some(n) = name.strip_prefix("antigravity-cli-") {
+        format!("agy{n}")
+    } else if name.starts_with("agy") {
+        name.to_owned()
+    } else {
+        return None;
+    };
+    (profile != "agy" && crate::registry::agy_profile(&profile)).then_some(profile)
+}
+
+pub(super) fn profile(root: &Path) -> String {
+    secondary(root).unwrap_or_else(|| "agy".into())
+}
+
+fn secondary_archive(home: &Path) -> Option<PathBuf> {
+    ["antigravity-cli-2", "agy2"]
+        .map(|dir| home.join(dir))
+        .into_iter()
+        .find(|root| root.is_dir())
+}
+
+pub(super) fn owned_journal(home: &Path, owner: &Meta, id: &str) -> Result<PathBuf> {
+    if id.is_empty() || id.contains('/') {
+        return Err("Invalid Antigravity conversation ID".into());
+    }
+    let profile = match owner.provider.as_str() {
+        "antigravity" => "agy",
+        profile => profile,
+    };
+    let mut root = home
+        .join(".gemini")
+        .join(crate::provider::agy_directory(profile));
+    if profile == "agy2"
+        && !root.is_dir()
+        && let Some(archive) = secondary_archive(home)
+    {
+        root = archive;
+    }
+    if !root
+        .join("conversations")
+        .join(format!("{id}.db"))
+        .is_file()
+    {
+        let mut items = BTreeMap::new();
+        summaries(
+            &root.join("conversation_summaries.db"),
+            &mut items,
+            Some(id),
+        )?;
+        if !items.contains_key(id) {
+            return Err("Antigravity conversation not found".into());
+        }
+    }
+    Ok(root)
+}
+
 pub(super) fn accounts(
     store: &mut Store,
     home: &Path,
     path: Option<&Path>,
-    selected: &[&str],
-) -> Result<HashMap<&'static str, Account>> {
-    let mut out = HashMap::new();
-    let both = store.desktop && (selected.contains(&"agy") || selected.contains(&"agy2"));
-    if selected.contains(&"agy") || both {
-        let (root, single) = location(home, path);
-        if let Some(account) = collect(root, single, &mut store.report, selected.len() <= 2)? {
-            out.insert("agy", account);
+    explicit: bool,
+) -> Result<Vec<Account>> {
+    let (root, single) = location(home, path);
+    let mut out = Vec::new();
+    if let Some(account) = collect(root, single, &mut store.report, false)? {
+        out.push(account);
+    }
+    let base = path.unwrap_or(home);
+    let mut roots = Vec::new();
+    for dir in std::iter::once(base.join(".gemini")).chain(path.map(Path::to_owned)) {
+        if !dir.is_dir() || dir.ends_with("conversations") {
+            continue;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                store.report.error(dir.display(), e);
+                continue;
+            }
+        };
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    let root = entry.path();
+                    if let Some(slot) = secondary(&root)
+                        && root.is_dir()
+                    {
+                        roots.push((root, slot));
+                    }
+                }
+                Err(e) => store.report.error(dir.display(), e),
+            }
         }
     }
-    if selected.contains(&"agy2") || both {
-        let base = path.unwrap_or(home);
-        let mut root = [".gemini/antigravity-cli-2", "antigravity-cli-2", "agy2"]
-            .map(|s| base.join(s))
-            .into_iter()
-            .find(|p| p.is_dir());
-        if root.is_none() && !selected.contains(&"agy") && path.is_some() {
-            root = Some(base.to_owned());
+    if path.is_none()
+        && !roots.iter().any(|(_, slot)| slot == "agy2")
+        && let Some(root) = secondary_archive(home)
+    {
+        roots.push((root, "agy2".into()));
+    }
+    roots.sort_unstable();
+    for (root, slot) in roots {
+        let Some(mut account) = collect(root, None, &mut store.report, false)? else {
+            continue;
+        };
+        for prior in &mut out {
+            account.items.retain(|id, item| {
+                let Some(other) = prior.items.get(id) else {
+                    return true;
+                };
+                let preferred = store
+                    .meta
+                    .get(&format!("agy:{id}"))
+                    .is_some_and(|m| m.provider == slot);
+                if (item.file.is_some(), item.updated, item.running, preferred)
+                    > (other.file.is_some(), other.updated, other.running, false)
+                {
+                    prior.items.remove(id);
+                    true
+                } else {
+                    false
+                }
+            });
         }
-        if let Some(root) = root
-            && let Some(mut other) = collect(root, None, &mut store.report, true)?
-        {
-            if let Some(first) = out.get_mut("agy") {
-                other.items.retain(|id, item| {
-                    let Some(original) = first.items.get(id) else {
-                        return true;
-                    };
-                    let secondary = store
-                        .meta
-                        .get(&format!("agy:{id}"))
-                        .is_some_and(|m| m.provider == "agy2");
-                    if (item.file.is_some(), item.updated, item.running, secondary)
-                        > (
-                            original.file.is_some(),
-                            original.updated,
-                            original.running,
-                            false,
-                        )
-                    {
-                        first.items.remove(id);
-                        true
-                    } else {
-                        false
-                    }
-                });
-            }
-            out.insert("agy2", other);
-        } else if !selected.contains(&"agy") {
-            store
-                .report
-                .error(base.display(), "AGY2 conversation store not found");
-        }
+        out.push(account);
+    }
+    if explicit && out.is_empty() {
+        store
+            .report
+            .error(base.display(), "Antigravity conversation store not found");
     }
     if store.desktop || out.len() > 1 {
-        out.retain(|_, account| !account.items.is_empty());
+        out.retain(|account| !account.items.is_empty());
     }
     Ok(out)
 }
@@ -253,13 +329,14 @@ fn collect(
 
 pub(super) fn journal_path(root: &Path, id: &str) -> PathBuf {
     let path = Path::new("conversations").join(format!("{id}.db"));
+    let local = root.join(&path);
     if root.file_name().is_some_and(|s| s == "antigravity-cli-2") {
-        let shared = root.with_file_name("antigravity-cli").join(&path);
-        if shared.is_file() {
+        let shared = root.with_file_name("antigravity-cli").join(path);
+        if shared.is_file() && (!local.is_file() || crate::provider::agy2_shared()) {
             return shared;
         }
     }
-    root.join(path)
+    local
 }
 
 pub(super) fn one(root: &Path, id: &str) -> Result<Account> {
@@ -273,15 +350,14 @@ pub(super) fn one(root: &Path, id: &str) -> Result<Account> {
     Ok(account)
 }
 
-pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account) -> Result<()> {
+pub(super) fn run(store: &mut Store, home: &Path, account: Account) -> Result<()> {
     let Account {
         root,
         mut items,
         single,
     } = account;
     let discover = items.is_empty();
-    let shared = source == "agy2"
-        && root == home.join(".gemini/antigravity-cli-2")
+    let shared = root == home.join(".gemini/antigravity-cli-2")
         && items
             .values()
             .any(|c| c.file.as_ref().is_some_and(|f| !f.starts_with(&root)));
@@ -298,7 +374,6 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
         run(
             store,
             home,
-            source,
             Account {
                 root: root.clone(),
                 items: local,
@@ -306,16 +381,12 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
             },
         )?;
     }
-    let mut acp = match Acp::start(home, &root, shared) {
-        Ok(a) => Some(a),
-        Err(e) => {
-            store.report.error(root.display(), e);
-            None
-        }
-    };
+    let profile = (root.clone(), shared);
     if !single
-        && let Some(client) = &mut acp
-        && let Err(e) = client.list(&store.db, &mut items, discover)
+        && let Err(e) = store
+            .readers
+            .client(home, &profile)
+            .and_then(|client| client.list(&store.db, &mut items, discover))
     {
         store.report.error(root.display(), e);
     }
@@ -328,11 +399,12 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
     // ACP replays the whole transcript over stdio. Stage on disk so a slow load
     // doesn't hold the writer lock or buffer the entire conversation in RAM.
     store.db.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS replay(kind TEXT,body TEXT,data TEXT,time INTEGER)",
+        "CREATE TEMP TABLE IF NOT EXISTS replay(kind TEXT,body TEXT,data TEXT,time INTEGER);
+         CREATE TEMP TABLE IF NOT EXISTS replay_usage(data TEXT,time INTEGER)",
     )?;
     let total = items.len();
     for (n, (id, mut item)) in items.into_iter().enumerate() {
-        store.progress(source, n + 1, total)?;
+        store.progress("agy", n + 1, total)?;
         let key = format!("agy:{}:{id}", root.display());
         let stamp = match signature(&item) {
             Ok(s) => s,
@@ -370,7 +442,8 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
         }
         let mut replay = Replay::default();
         if item.steps != Some(0) {
-            let load = if let Some(client) = &mut acp {
+            let load = {
+                let client = store.readers.client(home, &profile)?;
                 let cwd = if Path::new(&item.cwd).is_dir() {
                     Path::new(&item.cwd)
                 } else {
@@ -378,13 +451,23 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
                 };
                 let tx = store.db.unchecked_transaction()?;
                 tx.execute("DELETE FROM replay", [])?;
-                let result = client.load(&id, cwd, |update| replay.update(&tx, update));
+                let result = client.load(&id, cwd, |update| {
+                    let before = replay.events;
+                    replay.update(&tx, update)?;
+                    if single && replay.events != before && replay.events.is_multiple_of(250) {
+                        control::progress(format!(
+                            "Reading {} events · {}",
+                            replay.events, item.title
+                        ));
+                    }
+                    Ok(())
+                });
                 if result.is_ok() {
                     tx.commit()?;
+                } else {
+                    store.readers.0.remove(&profile);
                 }
                 result
-            } else {
-                Err("ACP unavailable".into())
             };
             match load {
                 Ok(result) if replay.events > 0 => {
@@ -410,7 +493,18 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
             }
         }
         let usage = if let Some(path) = &item.file {
-            crate::desktop::agy_usage::from_file(path, i64::MAX)?
+            let tx = store.db.unchecked_transaction()?;
+            tx.execute("DELETE FROM replay_usage", [])?;
+            let usage =
+                crate::desktop::agy_usage::collect(path, i64::MAX, |time, model, counts| {
+                    let usage = crate::desktop::agy_usage::usage(model, counts);
+                    let data = json!({"source":"agy","model":model,"usage":usage});
+                    tx.prepare_cached("INSERT INTO replay_usage VALUES(?,?)")?
+                        .execute(params![data.to_string(), time])?;
+                    Ok(())
+                })?;
+            tx.commit()?;
+            usage
         } else {
             None
         };
@@ -442,6 +536,18 @@ pub(super) fn run(store: &mut Store, home: &Path, source: &str, account: Account
         }
         if item.steps != Some(0) {
             session.events=tx.prepare_cached("INSERT INTO events(agent,kind,body,data,time,key) SELECT ?1,kind,body,data,coalesce(time,?2),'i:'||?1||':agy:'||rowid FROM replay WHERE true ORDER BY rowid ON CONFLICT(key) DO NOTHING")?.execute(params![session.id,item.updated])? as u64;
+        }
+        if item.file.is_some() {
+            // ACP transcript chunks and billable steps have no shared ordinal.
+            session.events += tx
+                .prepare_cached(
+                    "INSERT INTO events(agent,kind,body,time,data,key)
+                 SELECT ?1,'import_usage','',coalesce(time,?2),data,'i:'||?1||':agy:call:'||rowid
+                 FROM replay_usage WHERE true ORDER BY rowid
+                 ON CONFLICT(key) DO UPDATE SET time=excluded.time,data=excluded.data
+                 WHERE time<>excluded.time OR data IS NOT excluded.data",
+                )?
+                .execute(params![session.id, item.updated])? as u64;
         }
         if let Some(usage) = usage {
             let data =
@@ -608,6 +714,20 @@ impl Replay {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Readers(HashMap<(PathBuf, bool), Acp>);
+
+impl Readers {
+    fn client(&mut self, home: &Path, profile: &(PathBuf, bool)) -> Result<&mut Acp> {
+        Ok(match self.0.entry(profile.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(Acp::start(home, &profile.0, profile.1)?)
+            }
+        })
+    }
+}
+
 struct Acp {
     child: Child,
     input: ChildStdin,
@@ -618,7 +738,14 @@ struct Acp {
 }
 impl Acp {
     fn start(home: &Path, root: &Path, shared: bool) -> Result<Self> {
-        let mut cmd = Command::new(if shared { "agy2" } else { "agy" });
+        let mut cmd = if shared {
+            if !crate::provider::agy2_shared() {
+                return Err("Shared Antigravity journal requires the agy2 launcher".into());
+            }
+            crate::provider::agy_command("agy2")
+        } else {
+            Command::new("agy")
+        };
         cmd.args([
             "acp",
             "--stdio",
@@ -646,7 +773,7 @@ impl Acp {
             close: false,
             buffer: Vec::new(),
         };
-        let result=client.request("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"plywake","version":env!("CARGO_PKG_VERSION")}}),|_|Ok(()))?;
+        let result=client.request("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"ply","version":env!("CARGO_PKG_VERSION")}}),|_|Ok(()))?;
         let caps = &result["agentCapabilities"];
         client.close = caps["sessionCapabilities"].get("close").is_some();
         Ok(client)
