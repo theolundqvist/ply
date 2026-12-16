@@ -22,7 +22,7 @@ struct CockpitMedia: View {
 
     static func markdown(_ body: String) -> String {
         var fence: Substring?
-        return body.split(separator: "\n", omittingEmptySubsequences: false).map { raw in
+        return body.replacing(#/<!--[\s\S]*?-->/#, with: "").split(separator: "\n", omittingEmptySubsequences: false).map { raw in
             let start = raw.drop { $0 == " " }
             if let open = fence {
                 if start.hasPrefix(open) { fence = nil }
@@ -45,7 +45,7 @@ struct CockpitMedia: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button { Task { if still == nil { await load() } else { await open() } } } label: {
+            Button { Task { await open() } } label: {
                 ZStack {
                     if let still {
                         Image(uiImage: still).resizable().scaledToFit()
@@ -55,13 +55,13 @@ struct CockpitMedia: View {
                         }
                     } else {
                         Color.white.opacity(0.06).frame(idealWidth: 320, maxWidth: 320).frame(height: 180)
-                            .overlay { if problem == nil { ProgressView() } else { Image(systemName: "arrow.clockwise") } }
+                            .overlay { if problem == nil { ProgressView() } else { Label("Open original", systemImage: "arrow.up.right.square") } }
                     }
                     if opening { ProgressView().padding(10).background(Color.black.opacity(0.55), in: Circle()) }
                 }.clipShape(RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain).disabled(opening || (still == nil && problem == nil))
-            .accessibilityLabel(kind == "video" ? "Play video" : "Open image")
+            .accessibilityLabel(still == nil ? "Open original" : kind == "video" ? "Play video" : "Open image")
             if let problem { Text(verbatim: problem).font(.caption).foregroundStyle(.secondary) }
         }
         .task(id: url) { if still == nil { await load() } }
@@ -79,7 +79,7 @@ struct CockpitMedia: View {
             kind = result.kind
             still = image
         } catch {
-            if !Task.isCancelled { problem = error.localizedDescription }
+            if !Task.isCancelled { problem = "Preview unavailable." }
         }
     }
 
@@ -90,12 +90,14 @@ struct CockpitMedia: View {
             var request: [String: Any] = ["op": "pull-request-media", "url": url.absoluteString]
             if kind == "video" { request["as"] = "video" }
             let file = try await bridge.chunks(request, limitMB: 64)
-            let ext = file.mime.flatMap { UTType(mimeType: $0)?.preferredFilenameExtension } ?? "bin"
+            guard let mime = file.mime, let type = UTType(mimeType: mime),
+                  type.conforms(to: .image) || type.conforms(to: .movie),
+                  let ext = type.preferredFilenameExtension else { throw Problem("Unsupported media.") }
             let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             let target = directory.appending(component: "media.\(ext)")
             try file.data.write(to: target, options: .completeFileProtection)
-            problem = nil
+            if still != nil { problem = nil }
             preview = target
         } catch {
             if !Task.isCancelled { problem = error.localizedDescription }

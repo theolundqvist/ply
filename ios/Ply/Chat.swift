@@ -375,7 +375,7 @@ struct Chat: View {
     }
 
     private func send() {
-        let project = chosenProject == cwd && pane == nil
+        let project = chosenProject == cwd
         let delivery = pending ?? Delivery(key: UUID().uuidString, agent: agent, pane: pane, project: project, text: text, cwd: cwd,
                                           model: model, effort: effort, steer: steer, attachments: files)
         pending = delivery
@@ -386,6 +386,9 @@ struct Chat: View {
             do {
                 UserDefaults.standard.set(try JSONEncoder().encode(delivery), forKey: storage + ":pending")
                 let id = try delivery.validate(await bridge.call(delivery.request))
+                if delivery.agent == nil && workspace.projectFilter != nil && delivery.cwd != workspace.projectFilter {
+                    workspace.projectFilter = delivery.project == true ? delivery.cwd : nil
+                }
                 clearPending()
                 UserDefaults.standard.removeObject(forKey: storage)
                 text = ""; files = []; follow = true; agent = id; refresh = UUID()

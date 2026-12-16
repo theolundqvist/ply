@@ -152,6 +152,7 @@ extension ProtocolTests {
 
     func testCockpitMediaMarkdown() throws {
         let body = """
+        <!-- ![hidden](https://github.com/user-attachments/assets/aa-22) -->
         <p align="center"><img width="400" alt="x" src="https://github.com/user-attachments/assets/aa-11"></p>
 
         | Before | After |
