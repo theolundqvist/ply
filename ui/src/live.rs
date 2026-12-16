@@ -856,12 +856,7 @@ impl Preview {
             Ok(files) if files.is_empty() => {
                 p.input.update(cx, |field, cx| field.paste_text(w, cx))
             }
-            Ok(mut files) => p.input.update(cx, |field, cx| {
-                for file in &mut files {
-                    file.prepare(cx);
-                }
-                field.attach(files, w, cx);
-            }),
+            Ok(files) => p.input.update(cx, |field, cx| field.attach(files, w, cx)),
             Err(e) => self.error = Some(e.into()),
         }
     }

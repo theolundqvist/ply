@@ -355,6 +355,22 @@ pub(super) fn pasteboard(board: &objc2_app_kit::NSPasteboard) -> Result<Vec<Atta
     Ok(files)
 }
 
+pub(super) fn dropped(paths: &gpui::ExternalPaths) -> Result<Vec<Attachment>, String> {
+    paths
+        .0
+        .iter()
+        .map(|path| {
+            if !path.is_file() {
+                return Err(format!(
+                    "Cannot attach {}: expected a readable file",
+                    path.display()
+                ));
+            }
+            Attachment::file(path.clone())
+        })
+        .collect()
+}
+
 pub fn paste(cx: &mut App) -> Result<Vec<Attachment>, String> {
     #[cfg(target_os = "macos")]
     {
@@ -380,4 +396,26 @@ pub fn paste(cx: &mut App) -> Result<Vec<Attachment>, String> {
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_preserves_media_order_and_rejects_mixed_directory_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("Screen Recording.mov");
+        let image = dir.path().join("photo.png");
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(&image, b"image").unwrap();
+        let mut paths = gpui::ExternalPaths([video, image].into_iter().collect());
+        let files = dropped(&paths).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].name, "Screen Recording.mov");
+        assert_eq!(files[1].name, "photo.png");
+        assert_ne!(files[0].token, files[1].token);
+        paths.0.push(dir.path().to_owned());
+        assert!(dropped(&paths).is_err());
+    }
 }

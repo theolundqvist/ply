@@ -185,6 +185,8 @@ The daemon saves your keyboard shortcuts, projects and icons, saved filters, mod
 
 When upgrading, run **Update daemon** and restart Ply on your usual laptop first. If the daemon has no preferences yet, Ply imports that laptop’s `settings.json` and custom `extensions.json` once. The original files stay untouched. Changes made offline wait in memory until you reconnect.
 
+Drag images, videos or other files from Finder anywhere onto a chat pane to attach them to its draft. Files upload only when you send.
+
 The SSH host, updater and unsent attachment files stay on the laptop. Draft text follows the workspace. On another laptop, remove or reattach missing files before sending.
 
 `ply commands [QUERY]` searches host commands. `ply usage [ID]` returns session token counts and API-equivalent costs as JSON without touching the desktop. In ⌘K, type a full host command such as `ply logs ID --limit 5` to run it in a terminal tab using the originating pane’s directory and agent identity.

@@ -258,12 +258,29 @@ impl Pane {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, w, cx| {
-                    this.apply_name(cx);
-                    this.panel = None;
-                    this.tabs[this.current].focus = id;
-                    this.refocus(w, cx);
+                    this.focus_pane(id, w, cx);
                 }),
             )
+            .when(self.is_chat(), |pane| {
+                pane.drag_over::<gpui::ExternalPaths>(|d, _, _, _| d.bg(rgb(RULE)))
+                    .on_drop(
+                        cx.listener(move |this, paths: &gpui::ExternalPaths, w, cx| {
+                            match attachments::dropped(paths) {
+                                Ok(files) if !files.is_empty() => {
+                                    this.focus_pane(id, w, cx);
+                                    this.panes[&id]
+                                        .input
+                                        .update(cx, |field, cx| field.attach(files, w, cx));
+                                }
+                                Ok(_) => (),
+                                Err(e) => {
+                                    this.error = Some(e.into());
+                                    cx.notify();
+                                }
+                            }
+                        }),
+                    )
+            })
             .child(title);
         if self.import_source.is_some() {
             return pane.child(view.import_progress(id, cx));
@@ -568,6 +585,12 @@ impl Preview {
         .detach();
         view.refocus(window, cx);
         view
+    }
+    fn focus_pane(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_name(cx);
+        self.panel = None;
+        self.tabs[self.current].focus = id;
+        self.refocus(window, cx);
     }
     fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = &self.instructions {

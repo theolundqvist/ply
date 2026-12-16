@@ -294,6 +294,7 @@ impl TextInput {
             text.push(' ');
         }
         for (i, file) in files.iter_mut().enumerate() {
+            file.prepare(cx);
             let start = range.start + text.len();
             text.push_str(&file.marker(index + i));
             file.span = start..range.start + text.len();
