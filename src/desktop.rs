@@ -170,7 +170,11 @@ const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' 
                      WHEN kind='tool_result' THEN json_extract(data,'$.observed_tool_ms') END tool_ms,
                 CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.id')
                      WHEN kind IN ('tool_call','tool_result','tool') THEN json_extract(data,'$.toolCallId') END tool_id,
-                CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.index') END tool_index";
+                CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.index') END tool_index,
+                CASE WHEN kind='end' AND json_extract(data,'$.state')='idle' AND NOT coalesce(json_extract(data,'$.stopped'),0) THEN
+                    time-coalesce((SELECT d.time FROM events d WHERE d.agent=events.agent AND d.kind='delivery' AND d.seq<events.seq
+                        AND json_extract(d.data,'$.seq')=json_extract(events.data,'$.seq') ORDER BY d.seq DESC LIMIT 1),
+                        (SELECT u.time FROM events u WHERE u.seq=json_extract(events.data,'$.seq'))) END worked_ms";
 
 fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> {
     let order = if older {

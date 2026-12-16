@@ -264,7 +264,14 @@ impl Pane {
                     }
                     self.stream.push_str(body);
                 }
-                "end" if tail => self.stream.clear(),
+                "end" => {
+                    if tail {
+                        self.stream.clear();
+                    }
+                    if let Some(ms) = e["worked_ms"].as_i64() {
+                        self.blocks.push(Block::worked(ms));
+                    }
+                }
                 "media" => self.blocks.push(Block::media(&e["data"], false)),
                 "shell" | "tool_call" => {
                     if tail {

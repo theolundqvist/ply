@@ -4,7 +4,7 @@ use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 
 const PAGE: usize = 100;
-const VISIBLE: &str = "(kind IN ('user','shell','error','tool_call','media') OR (kind='assistant' AND body<>'') OR seq=?3)";
+const VISIBLE: &str = "(kind IN ('user','shell','error','tool_call','media','end') OR (kind='assistant' AND body<>'') OR seq=?3)";
 
 pub(crate) fn transcript(db: &Connection, req: &Value) -> Result<Value> {
     let id = req["agent"].as_str().ok_or("Missing session")?;

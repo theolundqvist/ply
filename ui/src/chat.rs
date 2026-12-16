@@ -958,6 +958,26 @@ impl Block {
         }
     }
 
+    pub fn worked(ms: i64) -> Self {
+        let s = ms.max(0) / 1000;
+        let text = match s {
+            0..60 => format!("Worked for {s}s"),
+            60..3600 => format!("Worked for {}m {}s", s / 60, s % 60),
+            _ => format!("Worked for {}h {}m", s / 3600, s / 60 % 60),
+        };
+        let mut draft = Draft::default();
+        draft.literal(&text, &style(UI, super::rail::FAINT));
+        Self {
+            seq: 0,
+            bytes: text.len(),
+            user: false,
+            work: false,
+            background: false,
+            body: Body::Message(vec![Section::Text(draft.finish())]),
+            prs: OnceCell::new(),
+        }
+    }
+
     pub fn media(data: &serde_json::Value, sent: bool) -> Self {
         if !sent
             && let Some(rows) = data["table"].as_array()
