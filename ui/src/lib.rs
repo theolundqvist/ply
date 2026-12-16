@@ -551,7 +551,7 @@ impl Preview {
         .detach();
         view.alerts.active = window.is_window_active();
         if view.settings.notify {
-            view.listen_notifications(window, cx);
+            view.enable_notifications(false, window, cx);
         }
         view.refocus(window, cx);
         view

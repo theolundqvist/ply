@@ -118,36 +118,58 @@ impl Preview {
         self.alerts = alerts;
     }
 
-    // Registering touches the notification center. Only do so once opted in.
-    pub(super) fn listen_notifications(&mut self, w: &Window, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.alerts.listening, true) {
-            return;
-        }
-        let view = cx.weak_entity();
-        let window = w.window_handle();
-        cx.on_system_notification_response(move |response, cx| {
-            cx.activate(true);
-            let _ = window.update(cx, |_, w, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    if this.chat(&response.tag).is_some() {
-                        this.open(&response.tag, w, cx);
-                    }
+    // Touches the notification center, so only once opted in. `confirm` is
+    // set when the user has just turned notifications on.
+    pub(super) fn enable_notifications(
+        &mut self,
+        confirm: bool,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !std::mem::replace(&mut self.alerts.listening, true) {
+            let view = cx.weak_entity();
+            let window = w.window_handle();
+            cx.on_system_notification_response(move |response, cx| {
+                cx.activate(true);
+                let _ = window.update(cx, |_, w, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.chat(&response.tag).is_some() {
+                            this.open(&response.tag, w, cx);
+                        }
+                    });
                 });
             });
-        });
+        }
+        let granted = authorize();
+        cx.spawn(async move |view, cx| {
+            // macOS drops notifications posted before the user answers.
+            let Ok(granted) = granted.recv().await else {
+                return;
+            };
+            if !confirm {
+                return;
+            }
+            let _ = view.update(cx, |this, cx| {
+                if granted {
+                    cx.show_system_notification(SystemNotification {
+                        tag: "notifications".into(),
+                        title: "Notifications on".into(),
+                        body: "Ply will tell you when a chat has an unread reply.".into(),
+                        actions: vec![],
+                    });
+                } else {
+                    this.error = Some("Allow Ply in System Settings → Notifications".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn toggle_notify(&mut self, w: &Window, cx: &mut Context<Self>) {
         self.settings.notify = !self.settings.notify;
         if self.settings.notify {
-            self.listen_notifications(w, cx);
-            // Ask for permission now, while the user expects the prompt.
-            cx.show_system_notification(SystemNotification {
-                tag: "notifications".into(),
-                title: "Notifications on".into(),
-                body: "Ply will tell you when a chat has an unread reply.".into(),
-                actions: vec![],
-            });
+            self.enable_notifications(true, w, cx);
         } else {
             for id in std::mem::take(&mut self.alerts.posted) {
                 cx.dismiss_system_notification(&id).detach();
@@ -155,6 +177,41 @@ impl Preview {
             cx.dismiss_system_notification("notifications").detach();
         }
     }
+}
+
+// GPUI asks for alerts and sounds only, and macOS hides the Dock badge of an
+// app whose notification permission lacks badges. Ask for all three first.
+// The channel closes unanswered where notifications are unavailable.
+#[cfg(target_os = "macos")]
+fn authorize() -> async_channel::Receiver<bool> {
+    use objc2_user_notifications::{UNAuthorizationOptions as Options, UNUserNotificationCenter};
+    let (tx, rx) = async_channel::bounded(1);
+    // The notification center aborts outside an app bundle.
+    if objc2_foundation::NSBundle::mainBundle()
+        .bundleIdentifier()
+        .is_none()
+    {
+        return rx;
+    }
+    // The request can wait on the notification service. Keep it off the UI.
+    std::thread::spawn(move || {
+        let done = block2::RcBlock::new(
+            move |granted: objc2::runtime::Bool, _: *mut objc2_foundation::NSError| {
+                let _ = tx.try_send(granted.as_bool());
+            },
+        );
+        UNUserNotificationCenter::currentNotificationCenter()
+            .requestAuthorizationWithOptions_completionHandler(
+                Options::Badge | Options::Alert | Options::Sound,
+                &done,
+            );
+    });
+    rx
+}
+
+#[cfg(not(target_os = "macos"))]
+fn authorize() -> async_channel::Receiver<bool> {
+    async_channel::bounded(1).1
 }
 
 #[cfg(target_os = "macos")]
