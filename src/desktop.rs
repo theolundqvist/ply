@@ -206,6 +206,11 @@ const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' 
                      WHEN kind IN ('tool_call','tool_result','tool') THEN json_extract(data,'$.toolCallId') END tool_id,
                 CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.index') END tool_index";
 
+// Only a clean end confirms an answer. A tool-free response can still be
+// followed by another model request when a steer or background result arrives.
+const SUCCESSFUL_END: &str = "kind='end' AND json_extract(data,'$.state')='idle'
+    AND NOT coalesce(json_extract(data,'$.stopped'),0)";
+
 fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> {
     let order = if older {
         "<? ORDER BY seq DESC LIMIT 101"
@@ -215,7 +220,13 @@ fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> 
     rows(
         db,
         &format!(
-            "{EVENT_FIELDS},revision,folded FROM desktop_events AS events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
+            "{EVENT_FIELDS},revision,folded,
+             CASE WHEN (kind='assistant' AND key IS NULL) OR ({SUCCESSFUL_END}) THEN (
+                 SELECT CASE WHEN b.kind='assistant' AND b.key IS NULL THEN b.seq END FROM events b
+                 WHERE b.agent=events.agent AND b.seq<events.seq AND b.kind IN ('assistant','error','end')
+                 ORDER BY b.seq DESC LIMIT 1
+             ) END previous_reply
+             FROM desktop_events AS events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
              OR (kind='tool' AND key GLOB 'i:*')) AND seq{order}"
         ),
         (id, cursor),
@@ -426,6 +437,53 @@ fn inline_media(events: &mut [Value], budget: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::{Client, Connection, json, notice, snapshot};
+
+    #[test]
+    fn final_answer_requires_a_clean_end_in_live_and_windowed_history() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','','',1,1);
+        INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','assistant','Checking',1,'{"calls":[{}]}'),
+         ('a','assistant','First attempt',2,'{"calls":[]}'),
+         ('a','user','More work',3,'{"sender":"job:1"}'),
+         ('a','assistant','Answer',4,NULL);"#).unwrap();
+        let req = json!({"agent":"a"});
+        let page = || super::transcript(&db, &req).unwrap()["events"].take();
+        assert!(page()[3]["reply_phase"].is_null());
+        db.execute_batch(
+            r#"INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','end','',5,'{"state":"idle","stopped":false}'),
+         ('a','assistant','Stopped',6,NULL),
+         ('a','end','',7,'{"state":"idle","stopped":true}'),
+         ('a','assistant','Interrupted',8,NULL),
+         ('a','end','',9,'{"state":"interrupted"}'),
+         ('a','assistant','Failed',10,NULL),
+         ('a','error','Failure',11,NULL);"#,
+        )
+        .unwrap();
+        let live = super::events(&db, "a", 3, false).unwrap();
+        assert_eq!(live[0]["kind"], "assistant");
+        assert_eq!(live[0]["previous_reply"], 2);
+        assert_eq!(live[1]["kind"], "end");
+        assert_eq!(live[1]["previous_reply"], 4);
+        assert!(
+            live.as_array().unwrap()[2..]
+                .iter()
+                .all(|e| e["previous_reply"].is_null())
+        );
+        let history = page();
+        assert_eq!(history[0]["reply_phase"], "progress");
+        assert_eq!(history[1]["reply_phase"], "progress");
+        assert_eq!(history[3]["reply_phase"], "final");
+        assert!(
+            history.as_array().unwrap()[4..]
+                .iter()
+                .all(|e| e["reply_phase"].is_null())
+        );
+        let before = super::transcript(&db, &json!({"agent":"a","before":5})).unwrap();
+        assert_eq!(before["events"][3]["reply_phase"], "final");
+    }
 
     #[test]
     fn broad_session_search_matches_sparse_path_across_pages() {

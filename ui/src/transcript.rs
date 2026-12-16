@@ -39,6 +39,15 @@ pub(super) enum Row {
     },
 }
 
+// A notice or displayed artifact doesn't separate work from its answer.
+fn after_work(before: &[Block]) -> bool {
+    before
+        .iter()
+        .rev()
+        .find(|b| !b.background && !b.is_media())
+        .is_some_and(|b| b.work || b.reply == chat::Reply::Progress)
+}
+
 impl Pane {
     pub(super) fn at_bottom(&self) -> bool {
         self.following && self.page.is_none() && !self.history.newer
@@ -194,9 +203,10 @@ impl Pane {
             list(
                 self.scroll.clone(),
                 cx.processor(move |view, position: usize, _, cx| {
+                    let emphasize = view.settings.emphasize_final_answers;
                     let pane = view.transcript_pane(id);
                     if let Some(&row) = rows.get(position) {
-                        return pane.draw_row(row, id, cx).into_any_element();
+                        return pane.draw_row(row, id, emphasize, cx).into_any_element();
                     }
                     if stream && position == rows.len() {
                         return pane
@@ -227,13 +237,36 @@ impl Pane {
         viewport::observe(id, output, cx)
     }
 
-    pub(super) fn draw_row(&self, row: Row, id: usize, cx: &mut Context<Preview>) -> Div {
+    pub(super) fn draw_row(
+        &self,
+        row: Row,
+        id: usize,
+        emphasize: bool,
+        cx: &mut Context<Preview>,
+    ) -> Div {
         match row {
-            Row::Block(i) => self
-                .revision_row(i, id, cx)
-                .when(self.page == Some(self.blocks[i].seq), |d| {
-                    d.bg(rgb(0x303030))
-                }),
+            Row::Block(i) => {
+                let block = &self.blocks[i];
+                let row = self
+                    .revision_row(i, id, cx)
+                    .when(self.page == Some(block.seq), |d| d.bg(rgb(0x303030)));
+                if !emphasize || self.is_folded(block.seq) {
+                    return row;
+                }
+                match block.reply {
+                    chat::Reply::Progress => row.opacity(0.75),
+                    chat::Reply::Final if after_work(&self.blocks[..i]) => {
+                        div().pt(unit(8.)).child(
+                            div()
+                                .border_t_1()
+                                .border_color(rgb(RULE))
+                                .pt(unit(6.))
+                                .child(row),
+                        )
+                    }
+                    _ => row,
+                }
+            }
             Row::Work { start, end, open } => {
                 let first = self.blocks[start].seq;
                 let last = self.blocks[end - 1].seq;
@@ -317,5 +350,27 @@ impl Preview {
                 cx.notify();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Block, after_work};
+    use serde_json::json;
+
+    #[test]
+    fn divider_skips_notices_but_never_crosses_a_prompt_or_answer() {
+        let mut blocks = vec![Block::new("user", "Please check")];
+        assert!(!after_work(&blocks));
+        blocks.push(Block::tool(&json!({"kind":"tool_call"}), "check"));
+        let mut notice = Block::tool(&json!({"sender":"Job"}), "done");
+        notice.background = true;
+        blocks.push(notice);
+        assert!(after_work(&blocks));
+        blocks.push(Block::new("assistant", "All good"));
+        assert!(!after_work(&blocks));
+        blocks.push(Block::tool(&json!({"kind":"shell"}), "check"));
+        blocks.push(Block::new("user", "Something else"));
+        assert!(!after_work(&blocks));
     }
 }

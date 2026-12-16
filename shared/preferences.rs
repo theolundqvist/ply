@@ -51,6 +51,9 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
                 Some("Full" | "Inputs" | "Calls" | "Grouped" | "Quiet")
             )
         })
+        || data
+            .get("emphasize_final_answers")
+            .is_some_and(|v| !v.is_boolean())
         || !data["reopen"].is_boolean()
         || !data["metrics"].is_boolean()
         || data.get("favorites").is_some_and(|v| {

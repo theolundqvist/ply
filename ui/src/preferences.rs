@@ -245,6 +245,7 @@ mod tests {
         .unwrap();
         let (old, migrate) = legacy(&path, &projects).unwrap();
         assert!(migrate);
+        assert!(!old.emphasize_final_answers);
         let (tx, rx) = std::sync::mpsc::channel();
         let mut prefs = Preferences::default();
         let mut sync = Sync::new(&prefs);

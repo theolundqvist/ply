@@ -95,6 +95,7 @@ enum Pick {
     Host(&'static registry::HostCommand, Vec<String>),
     Run(Action),
     Visibility(ToolView),
+    ToggleFinalAnswers,
     Filter(crate::filters::FilterAction),
     CompleteFilter(std::ops::Range<usize>, String, Option<Indicator>),
     ToggleField(extensions::Field),
@@ -492,6 +493,15 @@ impl Preview {
                 ] {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
                 }
+                out.push(Entry::new(
+                    "Emphasize final answers",
+                    if pref.emphasize_final_answers {
+                        "On"
+                    } else {
+                        "Off"
+                    },
+                    Pick::ToggleFinalAnswers,
+                ));
                 out.push(Entry::new(
                     "Waiting for you (Jev)",
                     if self.jev_status { "On" } else { "Off" },
@@ -922,6 +932,11 @@ impl Preview {
                         actions: vec![],
                     });
                 }
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::ToggleFinalAnswers => {
+                self.settings.emphasize_final_answers = !self.settings.emphasize_final_answers;
                 self.panel = Some(menu);
                 save = true;
             }

@@ -101,6 +101,8 @@ pub struct Preferences {
     #[serde(default)]
     pub(super) tool_view: ToolView,
     #[serde(default)]
+    pub emphasize_final_answers: bool,
+    #[serde(default)]
     pub colours: colours::Colours,
     #[serde(default)]
     zoom_steps: i8,
@@ -176,6 +178,7 @@ impl Default for Preferences {
             spacing: default_spacing(),
             status_bar_scale: default_bar_scale(),
             tool_view: ToolView::default(),
+            emphasize_final_answers: false,
             colours: Default::default(),
             zoom_steps: 0,
             reopen: true,

@@ -969,7 +969,15 @@ enum Body {
     Tool(Tool),
     Media(super::artifact::Artifact, bool),
 }
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Reply {
+    Plain,
+    Progress,
+    Final,
+}
+
 pub struct Block {
+    pub(super) reply: Reply,
     pub seq: i64,
     pub bytes: usize,
     pub user: bool,
@@ -1044,6 +1052,7 @@ impl Block {
             user: kind == "user",
             work: false,
             background: false,
+            reply: Reply::Plain,
             prose: matches!(kind, "user" | "assistant"),
             body: Body::Message(sections),
             prs: OnceCell::new(),
@@ -1063,6 +1072,7 @@ impl Block {
             user: false,
             work: false,
             background: false,
+            reply: Reply::Plain,
             prose: false,
             body: Body::Media(super::artifact::Artifact::new(data), sent),
             prs: OnceCell::new(),
@@ -1111,6 +1121,7 @@ impl Block {
             user: false,
             work: false,
             background: false,
+            reply: Reply::Plain,
             prose: false,
             body: Body::Message(vec![Section::Table(table)]),
             prs: OnceCell::new(),
@@ -1133,6 +1144,7 @@ impl Block {
             user: false,
             work: !matches!(kind, ToolKind::Notice { .. }),
             background: false,
+            reply: Reply::Plain,
             prose: false,
             body: Body::Tool(Tool {
                 kind,
