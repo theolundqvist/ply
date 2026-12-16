@@ -1,11 +1,14 @@
+import json
 from pathlib import Path
+import tempfile
 import plistlib
 import runpy
 import subprocess
 import unittest
 from unittest.mock import patch
 
-entitlements = runpy.run_path(str(Path(__file__).parents[1] / 'ios/enable-push.py'))['entitlements']
+setup = runpy.run_path(str(Path(__file__).parents[1] / 'ios/enable-push.py'))
+entitlements = setup['entitlements']
 
 
 class PushSigning(unittest.TestCase):
@@ -20,3 +23,14 @@ class PushSigning(unittest.TestCase):
             with self.subTest(raw=raw), patch.object(subprocess, 'check_output', return_value=raw):
                 with self.assertRaisesRegex(SystemExit, 'Nothing installed'):
                     entitlements('Ply.app')
+
+    def test_bundle_change_preserves_enrollment_and_refuses_stale_config(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'config.json'
+            original = {'bundle': 'com.example.old', 'devices': {'owner': 'a', 'guest': 'b'}}
+            path.write_text(json.dumps(original))
+            setup['save_bundle'](path, original, 'com.scape.ply')
+            with self.assertRaises(SystemExit):
+                setup['save_bundle'](path, original, 'com.example.stale')
+            self.assertEqual(json.loads(path.read_text()), dict(original, bundle='com.scape.ply'))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)

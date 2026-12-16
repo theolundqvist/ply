@@ -52,6 +52,8 @@ Push works even when Ply isn't running on the phone. Tapping the generic alert o
 python3 "$HOME/Library/Application Support/Ply/iOS-worker/source/ios/enable-push.py"
 ```
 
+To migrate the worker to a new app ID, append `--bundle com.scape.ply`. This installs a separate app on the owner’s phone. After a successful install the new ID applies to **all** enrolled phones on their next update. Pair each new app before removing its predecessor. Use the new ID for the provider certificate and APNs topic.
+
 This interactive shortcut replaces step 1 below. Confirm the team and bundle ID before approving Xcode provisioning changes. It builds in a temporary directory, verifies the development push entitlement, team and bundle ID, installs on the owner’s phone only, then enables push signing on future worker builds. No Apple login or provisioning operation is available to the remote queue. If the team does not allow automatic provisioning, use step 1 manually. You still need the provider certificate in steps 2–3.
 
 1. Use an Apple Developer Program team and enable **Push Notifications** for the app's explicit bundle ID. Refresh its provisioning profile in Xcode. Build with `python3 configure.py --push my-linux-host` and select that team and ID. Ordinary builds omit the entitlement so existing teams without push can still install. For the optional worker below, after preparing the profile on the Mac, create `~/Library/Application Support/Ply/Push.enabled` there and queue a new `ply-mac install`. This applies to subsequent builds on that Mac. Remove the file to go back.
