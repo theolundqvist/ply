@@ -96,6 +96,7 @@ impl Pane {
             };
             let mut next = Block::new("assistant", body);
             next.seq = seq;
+            next.reply = previous.reply;
             if visible.is_some() && update["folded"] != true {
                 next.flash_changes(previous, now);
                 flash = true;

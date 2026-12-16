@@ -259,6 +259,18 @@ impl Pane {
             let start = self.blocks.len();
             let body = s(&e["body"]);
             let kind = s(&e["kind"]);
+            // The next live reply or clean end settles the preceding reply,
+            // even across polls. History already has the phase on each row.
+            if let Some(seq) = e["previous_reply"].as_i64()
+                && let Some(i) = self.index(seq)
+                && self.blocks[i].reply == chat::Reply::Plain
+            {
+                self.blocks[i].reply = if kind == "end" {
+                    chat::Reply::Final
+                } else {
+                    chat::Reply::Progress
+                };
+            }
             match kind {
                 "delta" if tail => {
                     if self.stream.working && self.tool_view.grouped() {
@@ -310,7 +322,13 @@ impl Pane {
                     }
                     if visible {
                         self.history.edits.observe(e);
-                        self.blocks.push(Block::new(kind, body));
+                        let mut block = Block::new(kind, body);
+                        if work || e["reply_phase"] == "progress" {
+                            block.reply = chat::Reply::Progress;
+                        } else if e["reply_phase"] == "final" {
+                            block.reply = chat::Reply::Final;
+                        }
+                        self.blocks.push(block);
                     }
                 }
                 _ => (),

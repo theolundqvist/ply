@@ -1,4 +1,4 @@
-use super::{Connection, EVENT_FIELDS, Result, Value, json, revisions};
+use super::{Connection, EVENT_FIELDS, Result, SUCCESSFUL_END, Value, json, revisions};
 use crate::agents::row_value;
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
@@ -49,8 +49,16 @@ fn slice(
     } else {
         ">?2 ORDER BY seq"
     };
+    // Windowed history omits end events. Use the completed_streams index
+    // to check the next boundary even when it's outside the requested page.
     let mut stmt = db.prepare_cached(&format!(
-        "{EVENT_FIELDS},revision,folded FROM desktop_events AS events WHERE agent=?1 AND {VISIBLE} AND seq{ordering} LIMIT ?4"
+        "{EVENT_FIELDS},revision,folded,
+         CASE WHEN kind='assistant' AND key IS NULL AND body<>'' THEN (
+             SELECT CASE WHEN {SUCCESSFUL_END} THEN 'final' WHEN b.kind='assistant' THEN 'progress' END FROM events b
+             WHERE b.agent=events.agent AND b.seq>events.seq AND b.kind IN ('assistant','error','end')
+             ORDER BY b.seq LIMIT 1
+         ) END reply_phase
+         FROM desktop_events AS events WHERE agent=?1 AND {VISIBLE} AND seq{ordering} LIMIT ?4"
     ))?;
     let mut rows = stmt.query((id, cursor, delta, limit + 1))?;
     let mut out = Vec::new();
