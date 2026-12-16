@@ -68,3 +68,17 @@ python3 deploy/ply-mac.py enroll owner teammate1 teammate2
 The first name labels the existing phone. Pick each additional paired iPhone by number and confirm the list. This replaces the approved list and upgrades the worker. To drop all guests, run `enroll owner`. Device IDs stay in the local configuration. The server sees names, not availability; `ply-mac status` shows them after the next poll. Any process with access to that queue can request an install on those approved devices.
 
 Use `ply-mac install teammate1` for one phone, `ply-mac install all` for everyone, or plain `ply-mac install` for the owner only. Guest builds use separate build products and no server preset. Each guest pairs with their own host. Keep devices connected over USB or reachable through Xcode wireless pairing. Check the per-phone results before retrying only failed devices.
+
+### Watch main for iOS updates
+
+After enrollment, install the current `ply-mac` on the Linux host and opt in specific aliases there (with each owner's permission):
+
+```sh
+mkdir -p ~/.config/systemd/user
+install -m644 deploy/ply-ios-watch.{service,timer} ~/.config/systemd/user/
+printf 'TARGETS=owner teammate1\n' > ~/.config/ply-ios-watch
+systemctl --user daemon-reload
+systemctl --user enable --now ply-ios-watch.timer
+```
+
+The timer checks `main` about once a minute when the Mac worker is online and idle. The first run queues the current version. Later runs compare app sources, assets, project settings, configuration script and package lockfile. Only listed, enrolled aliases qualify. Each phone gets a separate job; manual jobs take precedence over new watch requests. Explicit failures back off up to an hour. Cancelled or already claimed jobs with unknown results are not retried for that version. Check `ply-mac status` and `journalctl --user -u ply-ios-watch.service`. Remove a name from the file to stop future requests, or disable all with `systemctl --user disable --now ply-ios-watch.timer`. Cancel any already queued job separately.

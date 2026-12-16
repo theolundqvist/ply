@@ -1,0 +1,8 @@
+[Unit]
+Description=Queue new Ply iOS builds for selected phones
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/ply-ios-watch
+ExecStart=%h/.local/bin/ply-mac watch $TARGETS
+TimeoutStartSec=120

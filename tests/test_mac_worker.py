@@ -146,3 +146,55 @@ class MacWorker(unittest.TestCase):
             setup.assert_not_called()
             worker.enroll(['owner', 'guest', 'third'])
             self.assertEqual(setup.call_args.args[1], {'owner': 'primary', 'guest': 'b'*24, 'third': 'c'*24})
+
+    def test_watch_independent_targets_retry_and_no_implicit_guests(self):
+        names = {'targets': ['guest', 'owner', 'other']}
+        with patch.object(worker, 'ios_version', return_value='v1') as version, patch.object(worker, 'now') as clock:
+            clock.return_value = 100
+            def tick(name):
+                worker.watch(self.db, [name])
+                return self.run_job('poll', names)
+            worker.watch(self.db, ['owner'])
+            version.assert_not_called()
+            self.run_job('poll', names)
+            with self.assertRaises(ValueError):
+                tick('all')
+            self.assertEqual(tick('absent'), {})
+            first = tick('owner')
+            self.assertEqual(first['action'], 'install:owner')
+            self.assertEqual(tick('guest'), {})
+            self.run_job('poll', dict(id=first['id'], state='failed', result='unreachable'))
+            self.assertEqual(tick('owner'), {})
+            second = tick('guest')
+            self.assertEqual(second['action'], 'install:guest')
+            self.run_job('poll', dict(id=second['id'], state='ok', result='Installed'))
+            clock.return_value += 120
+            self.assertEqual(tick('guest'), {})
+            self.assertEqual(tick('owner')['action'], 'install:owner')
+            clock.return_value += 3000
+            self.run_job('poll', names)
+            self.assertEqual(tick('owner'), {})  # ambiguous completion
+            version.return_value = 'v2'
+            self.assertEqual(tick('guest')['action'], 'install:guest')
+            self.assertEqual(self.run_job('status')['last_auto_install'], {'owner': 'expired', 'guest': 'running'})
+
+    def test_fingerprint_ignores_non_shipping_changes(self):
+        origin = worker.HOST_DIR / 'origin'
+        subprocess.run(['git', 'init', '-q', '-b', 'main', origin], check=True)
+        subprocess.run(['git', 'config', 'uploadpack.allowFilter', 'true'], cwd=origin, check=True)
+
+        def commit(path):
+            file = origin / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text('change')
+            subprocess.run(['git', 'add', '.'], cwd=origin, check=True)
+            subprocess.run(['git', '-c', 'user.name=Unit', '-c', 'user.email=test@example.com',
+                            'commit', '-qm', 'change'], cwd=origin, check=True)
+        for path in ('ios/project.yml', 'ios/Package.resolved', 'ios/configure.py', 'ios/Ply/App.swift'):
+            commit(path)
+        with patch.object(worker, 'REPO', str(origin)):
+            first = worker.ios_version()
+            commit('ios/README.md')
+            self.assertEqual(first, worker.ios_version())
+            commit('ios/Ply/Chat.swift')
+            self.assertNotEqual(first, worker.ios_version())

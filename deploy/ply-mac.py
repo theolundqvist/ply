@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One opt-in Mac per Ply host. Only named Ply iOS tasks cross the SSH link."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -42,12 +43,75 @@ def database():
     db = sqlite3.connect(HOST_DIR / 'ios.db', timeout=5)
     db.row_factory = sqlite3.Row
     db.executescript('''
+        CREATE TABLE IF NOT EXISTS watch (name TEXT PRIMARY KEY, version TEXT, job TEXT, attempts INTEGER);
         CREATE TABLE IF NOT EXISTS targets (name TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS worker (id INTEGER PRIMARY KEY, seen INTEGER);
         CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, action TEXT, state TEXT,
             created INTEGER, started INTEGER, finished INTEGER, result TEXT);
     ''')
     return db
+
+
+def enqueue(db, command, t):
+    job = uuid.uuid4().hex
+    db.execute("INSERT INTO jobs(id,action,state,created) VALUES(?,?,'queued',?)", (job, command, t))
+    db.execute('DELETE FROM jobs WHERE id NOT IN (SELECT job FROM watch) AND rowid NOT IN (SELECT rowid FROM jobs ORDER BY rowid DESC LIMIT 20)')
+    return job
+
+
+def ios_version():
+    # Separate bare cache: never check out files or alter a developer's worktree.
+    cache = HOST_DIR / 'watch.git'
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=cache, timeout=40, env=env).strip()
+
+    cache.mkdir(exist_ok=True)
+    if not (cache / 'HEAD').exists():
+        git('init', '--bare', '--quiet')
+    git('config', 'remote.origin.url', REPO)
+    revision = git('ls-remote', '--exit-code', REPO, 'refs/heads/main').split()[0]
+    if not (cache / 'refs/heads/main').exists() or git('rev-parse', 'refs/heads/main') != revision:
+        git('fetch', '--quiet', '--depth=1', '--filter=blob:none', '--no-tags', 'origin',
+            '+refs/heads/main:refs/heads/main')
+    # Fingerprint actual app inputs, not tests, documentation or desktop commits.
+    inputs = git('rev-parse', 'refs/heads/main:ios/Ply', 'refs/heads/main:ios/project.yml',
+                 'refs/heads/main:ios/configure.py', 'refs/heads/main:ios/Package.resolved')
+    return hashlib.sha256(inputs).hexdigest()
+
+
+def watch(db, targets):
+    if not targets or not all(map(alias, targets)):
+        raise ValueError('Specify individual enrolled aliases, not all')
+    status = transaction(db, 'status')
+    seen = status['last_seen_seconds_ago']
+    if seen is None or seen > 120 or (status['job'] or {}).get('state') in ('queued', 'running'):
+        return 'Waiting for an idle Mac'
+    version = ios_version()
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute("SELECT 1 FROM jobs WHERE state IN ('queued','running')").fetchone():
+            return 'Queue busy'
+        enrolled = {row[0] for row in db.execute('SELECT name FROM targets')}
+        # Never fan out to all devices. A newly paired phone is not a subscription.
+        for name in targets:
+            if name not in enrolled:
+                continue
+            previous = db.execute('SELECT * FROM watch WHERE name=?', (name,)).fetchone()
+            attempts = 0
+            if previous and previous['version'] == version:
+                job = db.execute('SELECT * FROM jobs WHERE id=?', (previous['job'],)).fetchone()
+                if not job or job['state'] in ('ok', 'cancelled') or (job['state'] == 'expired' and job['started']):
+                    continue
+                attempts = previous['attempts']
+                delay = min(3600, 60 * 2**min(attempts, 6))
+                if job['state'] == 'failed' and now() - job['finished'] < delay:
+                    continue
+            job_id = enqueue(db, 'install:' + name, now())
+            db.execute('INSERT OR REPLACE INTO watch VALUES(?,?,?,?)', (name, version, job_id, attempts + 1))
+            return f'Queued {name} install {job_id}'
+        return 'No installs due'
 
 
 def transaction(db, command, report=None):
@@ -64,9 +128,7 @@ def transaction(db, command, report=None):
                 raise ValueError('Not enrolled. Check ply-mac status and enroll on the Mac first.')
             if db.execute("SELECT 1 FROM jobs WHERE state IN ('queued','running')").fetchone():
                 raise ValueError('Another task is pending. Check ply-mac status.')
-            job = uuid.uuid4().hex
-            db.execute("INSERT INTO jobs(id,action,state,created) VALUES(?,?,'queued',?)", (job, command, t))
-            db.execute('DELETE FROM jobs WHERE rowid NOT IN (SELECT rowid FROM jobs ORDER BY rowid DESC LIMIT 20)')
+            enqueue(db, command, t)
         elif command == 'cancel':
             db.execute("UPDATE jobs SET state='cancelled', finished=? WHERE state='queued'", (t,))
         elif command == 'poll':
@@ -93,7 +155,8 @@ def transaction(db, command, report=None):
             return {}
         seen = db.execute('SELECT seen FROM worker').fetchone()
         last = db.execute('SELECT * FROM jobs ORDER BY rowid DESC LIMIT 1').fetchone()
-        return {'targets': names, 'last_seen_seconds_ago': t - seen[0] if seen else None, 'job': dict(last) if last else None}
+        watched = dict(db.execute('SELECT name, state FROM watch JOIN jobs ON watch.job=jobs.id'))
+        return {'targets': names, 'last_auto_install': watched, 'last_seen_seconds_ago': t - seen[0] if seen else None, 'job': dict(last) if last else None}
 
 
 def exchange(host, report=None):
@@ -321,8 +384,10 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    for command in (*ACTIONS, 'status', 'cancel', 'poll', 'tick', 'uninstall'):
+    for command in (*ACTIONS, 'watch', 'status', 'cancel', 'poll', 'tick', 'uninstall'):
         sub = commands.add_parser(command)
+        if command == 'watch':
+            sub.add_argument('targets', nargs='+', help='specific enrolled aliases to update')
         if command == 'install':
             sub.add_argument('target', nargs='?', help='Mac-approved name or all; default: owner only')
     commands.add_parser('enroll').add_argument('names', nargs='+', help='owner first, then guests')
@@ -330,7 +395,9 @@ def main():
     for key in ('host', 'team', 'bundle', 'device', 'simulator'):
         install.add_argument('--' + key, required=True)
     args = parser.parse_args()
-    if args.command == 'enroll':
+    if args.command == 'watch':
+        print(watch(database(), args.targets))
+    elif args.command == 'enroll':
         enroll(args.names)
     elif args.command == 'setup':
         setup(args)
