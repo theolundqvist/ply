@@ -190,7 +190,8 @@ class MacWorker(unittest.TestCase):
             subprocess.run(['git', 'add', '.'], cwd=origin, check=True)
             subprocess.run(['git', '-c', 'user.name=Unit', '-c', 'user.email=test@example.com',
                             'commit', '-qm', 'change'], cwd=origin, check=True)
-        for path in ('ios/project.yml', 'ios/Package.resolved', 'ios/configure.py', 'ios/Ply/App.swift'):
+        for path in ('ios/project.yml', 'ios/project-push.yml', 'ios/Ply.entitlements',
+                     'ios/Package.resolved', 'ios/configure.py', 'ios/Ply/App.swift'):
             commit(path)
         with patch.object(worker, 'REPO', str(origin)):
             first = worker.ios_version()

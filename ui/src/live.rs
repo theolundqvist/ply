@@ -2,6 +2,24 @@ use super::*;
 use extensions::Field;
 use remote::Update;
 use std::time::Duration;
+
+// Only a recent-input bit leaves the Mac. Unlike window focus this includes
+// typing or moving the pointer in other applications. No event tap needed.
+#[cfg(target_os = "macos")]
+fn recent_input() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
+    }
+    // kCGEventSourceStateHIDSystemState, kCGAnyInputEventType
+    unsafe { CGEventSourceSecondsSinceLastEventType(1, u32::MAX) < 5.0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn recent_input() -> bool {
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Poll {
     Visible,
@@ -442,7 +460,7 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                views::capabilities(json!({"op":"desktop","commands":true,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
+                views::capabilities(json!({"op":"desktop","commands":true,"recent_input":self.report_activity && recent_input(),"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
                     "directory_children":children_only,"directory_parent":parent,
                     "defer_usage":poll != Poll::Live || self.initial})),
             ))
@@ -455,6 +473,7 @@ impl Preview {
                     launch.mark("connected");
                 }
                 self.online = true;
+                self.report_activity = false;
                 self.workspace.agents = None;
                 self.error = None;
                 if let Err(e) = self.load_preferences(&mut info) {
@@ -672,6 +691,7 @@ impl Preview {
                 if self.workspace.reads.baseline.is_none() {
                     self.workspace.reads.baseline = data["read_baseline"].as_i64();
                 }
+                self.report_activity = data["report_activity"] == true;
                 self.indicators = data["indicators"].take();
                 // Keep the last observation when a session moves out of view
                 // (including into a collapsed group) instead of bouncing back.

@@ -2810,3 +2810,41 @@ fn desktop_instructions_follow_session_scope_and_reject_stale_writes() {
     assert!(h.request(&request)["error"].is_string());
     assert_eq!(fs::read_to_string(&global).unwrap(), "global\n");
 }
+
+#[test]
+fn ios_notification_settings_require_a_matching_provider_and_survive_restart() {
+    let mut host = Host::new("ios-notifications");
+    let mut q = json!({"op":"ios-notifications","device":"b".repeat(32),"topic":"test.ply","action":"status"});
+    assert_eq!(
+        host.request(&q)["ok"],
+        json!({"available":false,"minutes":null})
+    );
+    q["action"] = "enable".into();
+    q["token"] = "a".repeat(64).into();
+    q["minutes"] = 2.into();
+    assert!(host.request(&q)["error"].is_string());
+    fs::write(
+        host.dir.join("apns.json"),
+        r#"{"topic":"test.ply","production":false}"#,
+    )
+    .unwrap();
+    fs::write(host.dir.join("apns.pem"), "fixture").unwrap();
+    let saved = json!({"available":true,"minutes":2});
+    assert_eq!(host.request(&q)["ok"], saved);
+    host.crash();
+    fs::remove_file(host.dir.join("server.sock")).unwrap();
+    host.start();
+    q["action"] = "status".into();
+    assert_eq!(host.request(&q)["ok"], saved);
+    let desktop = json!({"op":"desktop","opened":{},"commands":true,"recent_input":true});
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while host.request(&desktop)["ok"]["report_activity"] != true {
+        assert!(Instant::now() < deadline, "Mac heartbeat not requested");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    q["action"] = "disable".into();
+    assert_eq!(
+        host.request(&q)["ok"],
+        json!({"available":true,"minutes":null})
+    );
+}

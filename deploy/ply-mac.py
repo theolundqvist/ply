@@ -77,6 +77,7 @@ def ios_version():
             '+refs/heads/main:refs/heads/main')
     # Fingerprint actual app inputs, not tests, documentation or desktop commits.
     inputs = git('rev-parse', 'refs/heads/main:ios/Ply', 'refs/heads/main:ios/project.yml',
+                 'refs/heads/main:ios/project-push.yml', 'refs/heads/main:ios/Ply.entitlements',
                  'refs/heads/main:ios/configure.py', 'refs/heads/main:ios/Package.resolved')
     return hashlib.sha256(inputs).hexdigest()
 

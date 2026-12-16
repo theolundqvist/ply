@@ -17,6 +17,7 @@ extension Color {
 struct PlyApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var workspace = Workspace()
+    @UIApplicationDelegateAdaptor(NotificationDelegate.self) private var notifications
 
     var body: some Scene {
         WindowGroup {
@@ -46,6 +47,13 @@ struct PlyApp: App {
                 }
             }
             .environment(workspace)
+            .environment(notifications.alerts)
+            .onChange(of: ObjectIdentifier(workspace.bridge), initial: true) { _, _ in
+                notifications.alerts.attach(workspace)
+            }
+            .onChange(of: workspace.settings) { _, open in
+                if open { notifications.alerts.refresh() }
+            }
             .environment(\.openURL, OpenURLAction { url in
                 guard let key = PullRequestView.key(from: url) else { return .systemAction }
                 workspace.openPR(key)
@@ -58,6 +66,7 @@ struct PlyApp: App {
             .tint(.ply)
             .onChange(of: phase) { _, value in
                 if value == .background { workspace.bridge.disconnect() }
+                if value == .active && notifications.alerts.denied { notifications.alerts.refresh() }
             }
         }
     }
@@ -163,6 +172,7 @@ struct Setup: View {
                 if let error { Text(error).font(.callout).foregroundStyle(.orange) }
                 switch step {
                 case .setup:
+                    if workspace.hello != nil { WaitingAlertSettings() }
                     if !advanced && workspace.bridge.server.valid {
                         Section {
                             LabeledContent("Server", value: workspace.bridge.server.address)

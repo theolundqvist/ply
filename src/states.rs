@@ -123,6 +123,36 @@ pub(crate) fn enabled(c: &Connection) -> bool {
         .unwrap_or(false)
 }
 
+fn final_reply(c: &Connection, id: &str) -> Result<Option<(i64, String)>> {
+    // Only classify a successful Ply turn, not an imported transcript,
+    // partial tool response, or a stale answer before a failed turn.
+    let reply: Option<(i64, String)> = c
+        .query_row(
+            "SELECT r.seq,CASE WHEN length(r.body)>4096
+                            THEN substr(r.body,1,2048)||'…'||substr(r.body,-2048) ELSE r.body END
+                     FROM events e JOIN events r ON r.seq=(SELECT max(seq) FROM events
+                         WHERE agent=?1 AND kind='assistant' AND seq<e.seq)
+                     WHERE e.seq=(SELECT max(seq) FROM events WHERE agent=?1
+                         AND kind IN ('assistant','error','end'))
+                       AND e.kind='end' AND json_extract(e.data,'$.state')='idle'
+                       AND r.seq>json_extract(e.data,'$.seq')",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(reply.filter(|(_, t)| !matches!(t.trim(), "" | "NO_REPLY")))
+}
+
+// Phone alerts also work without Jev, using only the local fallback in that
+// case. Never send replies to the gateway on the strength of push opt-in.
+pub(crate) fn waiting_for_user(c: &Connection, id: &str) -> Result<bool> {
+    if !enabled(c) {
+        return Ok(final_reply(c, id)?.is_some_and(|(_, text)| fallback(&text) == "waiting_user"));
+    }
+    let rows = observe(c, cache_db().as_ref(), Some(id), 1, judge)?;
+    Ok(rows[0]["state"] == "waiting_user")
+}
+
 fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<Snapshot> {
     let tx = c.unchecked_transaction()?;
     let mut out = Snapshot {
@@ -152,25 +182,7 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
             "interrupted" | "killing" | "killed" => ("done", "stopped"),
             _ if !classify => ("done", "idle"),
             _ => {
-                // Only classify a successful Ply turn, not an imported transcript,
-                // partial tool response, or a stale answer before a failed turn.
-                let reply: Option<(i64, String)> = tx
-                    .query_row(
-                        "SELECT r.seq,CASE WHEN length(r.body)>4096
-                            THEN substr(r.body,1,2048)||'…'||substr(r.body,-2048) ELSE r.body END
-                     FROM events e JOIN events r ON r.seq=(SELECT max(seq) FROM events
-                         WHERE agent=?1 AND kind='assistant' AND seq<e.seq)
-                     WHERE e.seq=(SELECT max(seq) FROM events WHERE agent=?1
-                         AND kind IN ('assistant','error','end'))
-                       AND e.kind='end' AND json_extract(e.data,'$.state')='idle'
-                       AND r.seq>json_extract(e.data,'$.seq')",
-                        [&id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                if let Some((seq, text)) =
-                    reply.filter(|(_, t)| !matches!(t.trim(), "" | "NO_REPLY"))
-                {
+                if let Some((seq, text)) = final_reply(&tx, &id)? {
                     entry["reply_seq"] = seq.into();
                     let key = format!("{:x}", Sha256::digest(text.as_bytes()));
                     entry["key"] = key.clone().into();

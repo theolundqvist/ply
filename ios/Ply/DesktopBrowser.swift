@@ -78,7 +78,7 @@ struct DesktopBrowser: View {
         .toolbar {
             if tabID == nil {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Server", systemImage: "server.rack") { workspace.settings = true }
+                    Button("Settings", systemImage: "gearshape") { workspace.settings = true }
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {

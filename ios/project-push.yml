@@ -1,0 +1,7 @@
+include: [project.yml]
+targets:
+  Ply:
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: Ply.entitlements
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) PLY_PUSH

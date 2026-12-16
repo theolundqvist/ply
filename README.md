@@ -315,6 +315,8 @@ This installs Ply at `~/Applications/Ply.app` and builds updates from `main`. Ch
 
 Open `/connect-phone` and scan the QR in Ply on your iPhone. Copy the phone’s public pairing code, paste it in Ply on the Mac and compare the fingerprints before approving. The phone connects directly to the Linux host over SSH. Your Mac never listens for connections. If your server uses Twingate, sign in on the phone first.
 
+On iPhone, **Settings → Notifications → Waiting for you** can send a push when a top-level agent needs input for more than a minute and your Mac is idle. Set the delay to 1–60 minutes. [Apple push setup and activity detection](ios/README.md#waiting-for-you-notifications).
+
 ### Measuring desktop startup
 
 Ply replaces `~/Library/Application Support/Ply/startup.json` on macOS (`~/.config/ply/startup.json` on Linux) after each launch. `at_ms` gives milestones in milliseconds since the app entered `run()`. `elapsed_ms` ends at the frame after the restored panes are drawn, or at a 30-second timeout. Hidden chats and terminal replay count toward readiness. Hidden dashboards and plugins load when shown and count as `deferred_views` instead.

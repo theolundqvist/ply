@@ -2,6 +2,26 @@ import XCTest
 @testable import Ply
 
 final class ProtocolTests: XCTestCase {
+    func testWaitingAlertSettingsAreScopedToTheTrustedServer() throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        var server = Server()
+        server.host = "example.test"
+        server.hostKey = "first"
+        let device = AlertSettings.installation(for: server, defaults: store)
+        XCTAssertEqual(device.count, 32)
+        XCTAssertTrue(device.allSatisfy { $0.isHexDigit })
+        XCTAssertEqual(device, AlertSettings.installation(for: server, defaults: store))
+        server.hostKey = "second"
+        XCTAssertNotEqual(device, AlertSettings.installation(for: server, defaults: store))
+        let enabled = try JSONDecoder().decode(AlertSettings.self, from: Data(#"{"available":true,"minutes":5}"#.utf8))
+        XCTAssertEqual(enabled.minutes, 5)
+        let off = try JSONDecoder().decode(AlertSettings.self, from: Data(#"{"available":false,"minutes":null}"#.utf8))
+        XCTAssertNil(off.minutes)
+        XCTAssertFalse(off.available)
+    }
+
     func testWindowAndLiveTail() throws {
         let initial = #"{"sessions":[],"head":{"a":15},"older":{"a":true},"events":{"a":[{"seq":8,"kind":"user","body":"hello","data":[]},{"seq":9,"kind":"shell","body":"pwd","tool_id":"t"},{"seq":12,"kind":"delta","body":"One"}]}}"#
         let tail = #"{"sessions":[],"events":{"a":[{"seq":15,"kind":"delta","body":"duplicate"},{"seq":16,"kind":"delta","body":" two"},{"seq":18,"kind":"shell_end","body":"","tool_id":"t","tool_ms":45}]}}"#

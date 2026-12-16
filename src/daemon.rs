@@ -1,6 +1,7 @@
 use crate::*;
 mod compaction;
 mod preferences;
+mod push;
 use rusqlite::TransactionBehavior;
 use std::{
     collections::HashMap,
@@ -153,6 +154,9 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
     }
     if state == "idle" && !stopped && claimed == 1 && running == 1 {
         compaction::arm(&tx, agent, seq, end)?;
+        if let Err(e) = push::queue(&tx, agent, end) {
+            eprintln!("Queueing iOS notification: {e}");
+        }
     }
     if state == "interrupted"
         && !stopped
@@ -377,6 +381,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
             }
             Ok(info)
         }
+        Some("ios-notifications") => push::settings(c, &q),
         Some("desktop-instructions") => runtime::prompt::desktop(c, &q),
         Some("desktop-preferences") => preferences::save(c, q),
         Some("jev-status") => {
@@ -456,10 +461,11 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
         Some("command-result") => crate::commands::finish(&q),
         Some("desktop") => {
             let mut snapshot = desktop::snapshot(c, &q, client)?;
-            if q["commands"] == true
-                && let Some(request) = crate::commands::claim()
-            {
-                snapshot["command"] = request;
+            if q["commands"] == true {
+                push::activity(&q, &mut snapshot);
+                if let Some(request) = crate::commands::claim() {
+                    snapshot["command"] = request;
+                }
             }
             Ok(snapshot)
         }
@@ -580,6 +586,7 @@ pub fn serve() -> Result<()> {
     }
     quota::start();
     cockpit::start();
+    push::start();
     thread::Builder::new()
         .name("requests".into())
         .spawn(move || {
