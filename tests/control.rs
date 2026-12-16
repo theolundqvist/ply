@@ -2032,6 +2032,75 @@ echo '{"error":"local failure"}'
 }
 
 #[test]
+fn idle_subagents_close_individually_without_losing_work_or_history() {
+    let mut h = Host::new("idle-children");
+    let root = h.root();
+    let spawn = |parent: &str| {
+        h.call(&["spawn", "-m", "astra", "-e", "high"], Some(parent))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let stale = spawn(&root);
+    let visible = spawn(&stale);
+    let scheduled = spawn(&root);
+    let owner = spawn(&root);
+    let recent = spawn(&root);
+    let working = spawn(&root);
+    let held = spawn(&root);
+    assert_eq!(
+        h.request(&json!({"op":"agent-panes","opened":[visible]})),
+        json!({"ok":true})
+    );
+    h.call(
+        &[
+            "schedule",
+            "--cron",
+            "0 0 1 1 *",
+            "--agent",
+            &scheduled,
+            "annual",
+        ],
+        Some(&owner),
+    );
+    let job = h.call(&["job", "run", "sleep 60"], Some(&working));
+    let job = job["id"].as_str().unwrap();
+    h.crash();
+    let db = h.db();
+    db.execute(
+        "INSERT INTO events(agent,kind,body,time) VALUES(?,'user','old request',1)",
+        [&stale],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO events(agent,kind,body,time) VALUES(?,'user','on hold',1)",
+        [&held],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO inbox(seq,agent,mode,state) VALUES(last_insert_rowid(),?,'queue','held')",
+        [&held],
+    )
+    .unwrap();
+    db.execute("UPDATE agents SET updated=unixepoch('now')*1000-CASE WHEN id=? THEN 10740000 ELSE 10800000 END",[&recent]).unwrap();
+    h.start();
+    let until = Instant::now() + Duration::from_secs(5);
+    while h.call(&["show", &stale], None)["state"] != "killed" {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for id in [
+        &root, &visible, &scheduled, &owner, &recent, &working, &held,
+    ] {
+        assert_eq!(h.call(&["show", id], None)["state"], "idle", "{id}");
+    }
+    assert_eq!(h.call(&["job", "status", job], None)["state"], "running");
+    h.call(&["job", "stop", job], None);
+    h.call(&["resume", &stale], None);
+    assert_eq!(h.call(&["logs", &stale], None)[0]["body"], "old request");
+}
+
+#[test]
 fn pane_lifetime_is_durable_and_only_the_root_owns_the_tree() {
     let mut h = Host::new("pane-life");
     let root = h.root();

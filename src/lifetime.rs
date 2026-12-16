@@ -4,6 +4,33 @@ use crate::{Connection, Result, Value, agents, daemon, now};
 use rusqlite::TransactionBehavior;
 
 const UNDO_MS: i64 = 30_000;
+const SUBAGENT_IDLE_MS: i64 = 3 * 60 * 60 * 1000;
+
+pub(super) fn close_idle_subagents(c: &mut Connection) -> Result<()> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Close only this session: a nested worker may still have its own pane or schedule.
+    let closed = tx.execute(
+        "UPDATE agents AS a SET state='killed'
+         WHERE a.parent IS NOT NULL AND a.state IN ('idle','interrupted','error') AND a.updated<=?1
+           AND NOT EXISTS (SELECT 1 FROM agent_panes WHERE agent=a.id)
+           AND NOT EXISTS (SELECT 1 FROM placements p,json_each(p.data,'$.agents') j WHERE j.value=a.id)
+           AND NOT EXISTS (SELECT 1 FROM automations WHERE next IS NOT NULL AND (owner=a.id OR target=a.id OR creator=a.id))
+           AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=a.id AND state IN ('running','pending','held'))
+           AND NOT EXISTS (SELECT 1 FROM jobs WHERE (owner=a.id OR creator=a.id) AND (ended IS NULL OR ended>?1 OR notified=0))
+           AND NOT EXISTS (SELECT 1 FROM subscriptions s JOIN agents t ON t.id=s.target WHERE s.owner=a.id AND t.state='running')
+           AND NOT EXISTS (SELECT 1 FROM import_moves WHERE agent=a.id AND acked=0)
+           AND NOT EXISTS (SELECT 1 FROM import_continuations WHERE agent=a.id)",
+        [now() - SUBAGENT_IDLE_MS],
+    )?;
+    if closed > 0 {
+        tx.execute("DELETE FROM subscriptions WHERE EXISTS (SELECT 1 FROM agents WHERE id=owner AND state='killed')", [])?;
+    }
+    tx.commit()?;
+    if closed > 0 {
+        daemon::wake();
+    }
+    Ok(())
+}
 
 pub fn sync(c: &mut Connection, opened: &Value) -> Result<Value> {
     let ids: Vec<String> = serde_json::from_value(opened.clone())?;

@@ -586,12 +586,20 @@ pub fn serve() -> Result<()> {
         })?;
     let mut seen = 0;
     let mut check = std::time::Instant::now();
+    let mut sweep = check;
     let mut next = 0;
     while !STOP.load(Ordering::Relaxed) {
         let rev = *REVISION.lock().unwrap();
         let pending = WORK.load(Ordering::Acquire);
         let due = now() >= next;
-        let tick = std::time::Instant::now() >= check;
+        let instant = Instant::now();
+        if instant >= sweep {
+            if let Err(e) = lifetime::close_idle_subagents(&mut c) {
+                eprintln!("Closing idle subagents: {e}");
+            }
+            sweep = instant + Duration::from_secs(60);
+        }
+        let tick = instant >= check;
         if tick {
             cockpit::tick(&c);
         }
