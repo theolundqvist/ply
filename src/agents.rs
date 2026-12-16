@@ -510,6 +510,30 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let op = req["op"].as_str().ok_or("missing operation")?;
     let a = Args::parse(raw)?;
     let caller = req["caller"].as_str();
+    if matches!(op, "spawn" | "send") {
+        for flag in a.flags.keys() {
+            let valid = match flag.as_str() {
+                "key" | "image" => true,
+                "queue" | "steer" | "interrupt" => op == "send",
+                "model" | "effort" | "cwd" | "title" | "root" | "detach" | "notify" | "pane"
+                | "right" | "down" | "from" => op == "spawn",
+                _ => false,
+            };
+            if !valid {
+                return Err(
+                    format!("--{flag} is not valid for ply {op}; see ply {op} --help").into(),
+                );
+            }
+        }
+        if ["queue", "steer", "interrupt"]
+            .iter()
+            .filter(|flag| a.has(flag))
+            .count()
+            > 1
+        {
+            return Err("choose one of --queue, --steer or --interrupt".into());
+        }
+    }
     if a.has("root") && op != "spawn" {
         return Err("--root requires ply spawn".into());
     }
@@ -526,6 +550,9 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     }
     if (direction.is_some() || a.has("from") || a.has("pane")) && !matches!(op, "spawn" | "pane") {
         return Err("pane placement requires ply spawn or ply pane".into());
+    }
+    if a.has("pane") && (direction.is_some() || op == "pane") {
+        return Err("use --pane alone or choose a split direction".into());
     }
     if a.has("from") && direction.is_none() {
         return Err("--from requires --right or --down".into());
@@ -684,7 +711,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                     direction,
                     None,
                 )?;
-            } else if root && (req["desktop_pane"] == false || req.get("mobile_tab").is_some()) {
+            } else if root && req["desktop_pane"] != true {
                 c.execute("INSERT INTO background_roots VALUES(?)", [&id])?;
             }
             if a.has("notify") {

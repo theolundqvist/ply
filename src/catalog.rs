@@ -13,6 +13,21 @@ pub fn route(id: &str) -> &str {
     ALIASES.iter().find(|a| a.0 == id).map_or(id, |a| a.1)
 }
 
+const CODEX_THRESHOLD: u64 = 272_000;
+
+pub(crate) fn api_threshold(model: &str, cost: &Value) -> Option<u64> {
+    if cost.is_object() {
+        return cost["longContext"]["inputThreshold"].as_u64();
+    }
+    match route(model) {
+        "openai/gpt-6.3-astra"
+        | "openai-codex/gpt-6.3-astra"
+        | "openai/gpt-6.2-sol"
+        | "openai-codex/gpt-6.2-sol" => Some(CODEX_THRESHOLD),
+        _ => None,
+    }
+}
+
 pub fn api_rates(model: &str, cost: &Value, input: u64) -> Option<[f64; 4]> {
     let long = &cost["longContext"];
     let rates = if long["inputThreshold"].as_u64().is_some_and(|n| input > n) {
@@ -30,11 +45,11 @@ pub fn api_rates(model: &str, cost: &Value, input: u64) -> Option<[f64; 4]> {
     }
     // Built-in routes also work before the first OMP catalog refresh.
     match route(&crate::registry::model_id(model)) {
-        "openai/gpt-6.3-astra" | "openai-codex/gpt-6.3-astra" if input > 272_000 => {
+        "openai/gpt-6.3-astra" | "openai-codex/gpt-6.3-astra" if input > CODEX_THRESHOLD => {
             Some([16., 0.8, 60., 20.])
         }
         "openai/gpt-6.3-astra" | "openai-codex/gpt-6.3-astra" => Some([8., 0.4, 40., 10.]),
-        "openai/gpt-6.2-sol" | "openai-codex/gpt-6.2-sol" if input > 272_000 => {
+        "openai/gpt-6.2-sol" | "openai-codex/gpt-6.2-sol" if input > CODEX_THRESHOLD => {
             Some([4., 0.2, 15., 5.])
         }
         "openai/gpt-6.2-sol" | "openai-codex/gpt-6.2-sol" => Some([2., 0.1, 10., 2.5]),

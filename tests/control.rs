@@ -216,6 +216,19 @@ fn spawn_help_and_discovery_explain_parentage_without_spawning() {
         assert!(help.as_str().unwrap().contains(term), "{term}");
     }
     assert!(!usage.contains("--detach"));
+    assert_eq!(
+        host.call(&["send", "--help"], None),
+        host.call(&["help", "send"], None)
+    );
+    for (op, args) in [
+        ("spawn", vec!["--pane", "--right"]),
+        ("spawn", vec!["--queue"]),
+        ("spawn", vec!["--from", "self"]),
+        ("send", vec!["self", "--queue", "--interrupt", "hello"]),
+    ] {
+        let reply = host.request(&json!({"op":op,"args":args,"key":"invalid"}));
+        assert!(reply["error"].as_str().unwrap().contains("--"));
+    }
     let layout = host.call(&["help", "tab"], None);
     assert_eq!(layout, host.call(&["tab", "--help"], None));
     assert!(
@@ -2758,6 +2771,13 @@ cat >/dev/null
 echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done [STOP]"}]}}'
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let raw = h.call(&["rpc", &json!({"op":"spawn","key":"hidden-rpc","cwd":h.dir,"args":["-m","astra","-e","high","--","review"]}).to_string()], None);
+    let id = raw["id"].as_str().unwrap();
+    assert_eq!(h.call(&["wait", id], None)["state"], "idle");
+    assert_eq!(
+        h.request(&json!({"op":"desktop","opened":{},"placement_after":0}))["ok"]["placements"],
+        json!([])
+    );
     for (owner, flag) in [
         (None, "--"),
         (Some(caller.as_str()), "--root"),
@@ -3077,6 +3097,92 @@ echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP
             .to_string()
             .contains("Use south instead.")
     );
+}
+
+#[test]
+fn model_switch_refreshes_pricing_without_repeating_advice() {
+    let host = Host::new("switch-rates");
+    let agent = host.root();
+    host.db()
+        .execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('preferred_context','350')",
+            [],
+        )
+        .unwrap();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > request
+printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}],"usage":{"input":%s,"cacheRead":0,"cacheWrite":0,"output":1}}}\n' "$(cat input)"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let step = |tokens: usize| {
+        fs::write(host.dir.join("input"), tokens.to_string()).unwrap();
+        host.call(&["send", &agent, "continue"], None);
+        assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+        let body = fs::read(host.dir.join("request")).unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["context"].take()
+    };
+    let first = step(249_999);
+    let system = &first["systemPrompt"];
+    assert!(
+        system[0]
+            .as_str()
+            .unwrap()
+            .contains("openai-codex/gpt-6.3-astra")
+    );
+    assert!(
+        system[0]
+            .as_str()
+            .unwrap()
+            .contains("Above 272000 input tokens")
+    );
+    assert!(
+        system[0]
+            .as_str()
+            .unwrap()
+            .contains("cached reads 2×, output 1.5×")
+    );
+    for (input, notices) in [
+        (250_000, 0),
+        (272_000, 1),
+        (272_001, 1),
+        (315_000, 1),
+        (350_000, 1),
+        (365_000, 2),
+        (400_000, 2),
+    ] {
+        let turn = step(input);
+        assert_eq!(&turn["systemPrompt"], system);
+        assert_eq!(
+            turn["messages"]
+                .to_string()
+                .matches("context_reminder")
+                .count(),
+            notices
+        );
+    }
+    host.call(&["model", &agent, "-m", "opus", "-e", "high"], None);
+    let flat = step(10_000);
+    let header = flat["systemPrompt"][0].as_str().unwrap();
+    let transition = "Ply model switch: openai-codex/gpt-6.3-astra → anthropic/claude-opus-5-5";
+    assert!(flat["messages"].to_string().contains(transition));
+    assert_eq!(
+        step(11_000)["messages"]
+            .to_string()
+            .matches(transition)
+            .count(),
+        1
+    );
+    let page = host.request(&json!({"op":"transcript","agent":agent}));
+    assert!(!page["ok"]["events"].to_string().contains(transition));
+    assert!(header.contains("anthropic/claude-opus-5-5"));
+    assert!(!header.contains("272000"));
+    host.call(&["model", &agent, "-m", "sol", "-e", "high"], None);
+    let sol = step(10_000);
+    let header = sol["systemPrompt"][0].as_str().unwrap();
+    assert!(header.contains("openai-codex/gpt-6.2-sol") && header.contains("272000"));
 }
 
 #[test]

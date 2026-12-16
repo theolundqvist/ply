@@ -449,7 +449,8 @@ fn run() -> Result<Value> {
             Some("inspect") => Ok(INSPECT_HELP.into()),
             Some("filter" | "filters") => Ok(filters::HELP.into()),
             Some("project" | "projects") => Ok(projects::HELP.into()),
-            _ => Ok(commands::help()),
+            Some(topic) => Ok(commands::usage(topic).unwrap_or_else(commands::help)),
+            None => Ok(commands::help()),
         },
         "project" | "projects" if wants_help => Ok(projects::HELP.into()),
         "filter" | "filters" if wants_help => Ok(filters::HELP.into()),
@@ -559,6 +560,11 @@ fn run() -> Result<Value> {
             Ok(answer)
         }
         _ => {
+            if matches!(rest, [flag] if matches!(flag.as_str(), "--help" | "-h"))
+                && let Some(usage) = commands::usage(op)
+            {
+                return Ok(usage);
+            }
             let mut q = json!({"op":op,"args":rest,"caller":env::var("PLY_AGENT").ok(),"cwd":env::current_dir()?});
             if matches!(
                 op.as_str(),
@@ -573,9 +579,6 @@ fn run() -> Result<Value> {
                     | "compact"
             ) {
                 q["key"] = id().into();
-            }
-            if op == "spawn" {
-                q["desktop_pane"] = false.into();
             }
             let mut answer = rpc(&q)?;
             if matches!(

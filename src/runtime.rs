@@ -297,11 +297,6 @@ fn infer_with_recovery(
     Ok(answer)
 }
 
-fn deliver(db: &Connection, agent: &str, seq: i64) -> Result<()> {
-    emit(db, agent, "delivery", "", Some(&json!({"seq":seq})))?;
-    Ok(())
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Drain {
     Notifications,
@@ -334,7 +329,7 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, notification: &mut bool)
     for &(seq, needs_reply) in &inputs {
         tx.prepare_cached("UPDATE inbox SET state='done' WHERE seq=?")?
             .execute([seq])?;
-        deliver(&tx, agent, seq)?;
+        emit(&tx, agent, "delivery", "", Some(&json!({"seq":seq})))?;
         *notification &= !needs_reply;
     }
     tx.commit()?;
@@ -357,7 +352,13 @@ fn run_loop(
 ) -> Result<()> {
     let mut db = crate::daemon::worker_db()?;
     let mut history = History::new(&db, agent)?;
-    deliver(&db, agent, seq)?;
+    emit(
+        &db,
+        agent,
+        "delivery",
+        "",
+        Some(&json!({"seq":seq,"model":history.model})),
+    )?;
     let acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"model":history.model});
     let mut automatic: Option<(Value, &str)> = None;
@@ -526,7 +527,7 @@ fn summarize(
     cancel: &AtomicBool,
 ) -> Result<()> {
     let (keep, mut prefix) = history.older_turns(db, agent)?;
-    req["system"]="Soft compaction. Input: historical conversation. Output: plain-text handoff summary only. Advisory priority: continuity of goals, constraints, decisions, open work, key evidence and paths.".into();
+    req["system"] = format!("{}\nSoft compaction. Input: historical conversation. Output: plain-text handoff summary only. Advisory priority: continuity of goals, constraints, decisions, open work, key evidence and paths.", history.meter.model_context()).into();
     req["tools"] = json!([]);
     prefix.push(json!({"role":"user","content":"Requested summary: preceding history."}));
     req["messages"] = Value::Array(prefix);

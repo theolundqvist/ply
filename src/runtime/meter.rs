@@ -19,6 +19,41 @@ pub(super) struct Meter {
 const COUNTERS: [&str; 5] = ["input", "output", "cached", "cache_write", "reasoning"];
 
 impl Meter {
+    fn api_cost(&self) -> &Value {
+        let (provider, id) = crate::catalog::route(&self.model)
+            .split_once('/')
+            .unwrap_or_default();
+        let provider = match provider {
+            "openai-codex" => "openai",
+            p if crate::registry::agy_profile(p) => "antigravity-cli",
+            p => p,
+        };
+        &self.pricing[provider][id]["cost"]
+    }
+
+    fn threshold(&self) -> Option<u64> {
+        crate::catalog::api_threshold(&self.model, self.api_cost())
+    }
+
+    pub(super) fn model_context(&self) -> String {
+        let route = crate::catalog::route(&self.model);
+        let mut text = format!("Model: {route}");
+        if self.model != route {
+            text.push_str(&format!(" ({})", self.model));
+        }
+        if let Some(limit) = self.threshold()
+            && let Some(base) = crate::catalog::api_rates(&self.model, self.api_cost(), limit)
+            && let Some(long) = crate::catalog::api_rates(&self.model, self.api_cost(), limit + 1)
+            && base[..3].iter().all(|n| *n > 0.)
+        {
+            text.push_str(&format!(
+                ". Above {limit} input tokens, API rates per turn: input {}×, cached reads {}×, output {}×.",
+                long[0] / base[0], long[1] / base[1], long[2] / base[2]
+            ));
+        }
+        text
+    }
+
     pub(super) fn reminder(&self, usage: &Value) -> Option<String> {
         let input = usage["input"].as_u64()?;
         if input >= self.hard {
@@ -27,8 +62,18 @@ impl Meter {
                 self.hard
             ));
         }
-        (input >= self.preferred * 9 / 10)
-            .then(|| "do what is long term cheapest and best".to_owned())
+        let previous = if self.last["model"] == usage["model"] {
+            self.last["input"].as_u64().unwrap_or_default()
+        } else {
+            0
+        };
+        let advisory = self.preferred * 9 / 10;
+        let first = self
+            .threshold()
+            .map_or(advisory, |limit| advisory.min(limit.min(250_000)));
+        let crossed = |n| previous < n && input >= n;
+        (crossed(first) || (first < advisory && crossed(self.preferred)))
+            .then(|| "do what is long term cheapest and best: if many turns remain, drop stale tool results together at a natural pause. Keep working evidence.".to_owned())
     }
     pub fn new(db: &rusqlite::Connection, model: &str) -> crate::Result<Self> {
         let rates = match fs::read(home().join("pricing.json")) {
@@ -117,7 +162,7 @@ impl Meter {
         if let Some(notice) = self.last["cache_notice"].as_str() {
             result["cache_notice"] = notice.into();
         }
-        if let Some(reminder) = self.reminder(&self.last) {
+        if let Some(reminder) = self.last["context_reminder"].as_str() {
             result["context_reminder"] = reminder.into();
         }
         result
@@ -241,12 +286,11 @@ impl Meter {
             "remaining_at_last_request":self.remaining()});
         report["preferred_max_context"] = self.preferred.into();
         report["hard_context_limit"] = self.hard.into();
-        if let Some(reminder) = self.reminder(&self.last) {
-            report["last"]
-                .as_object_mut()
-                .unwrap()
-                .remove("context_reminder");
-            report["context_reminder"] = reminder.into();
+        if let Some(reminder) = report["last"]
+            .as_object_mut()
+            .and_then(|last| last.remove("context_reminder"))
+        {
+            report["context_reminder"] = reminder;
         }
         if let Some(price) = self.cache_price() {
             report["cache_price"] = price.into();

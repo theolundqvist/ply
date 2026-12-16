@@ -7,24 +7,15 @@ use std::{
     time::Duration,
 };
 
-pub const SPAWN_HELP: &str =
-    "ply spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify]
-            [--pane | --right | --down] [--from ID] [PROMPT]
+pub const SPAWN_HELP: &str = "ply spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify]
+          [--pane | --right | --down] [--from ID] [--] [PROMPT]
 
-Spawn returns immediately. From an agent, the default is a background subagent
-in the caller’s tree. Killing the parent also kills its subagents.
-  --notify  Notify the calling agent when the work finishes.
-  --root    Create an independent root with no parent. The caller remains its creator.
-            The legacy --detach alias also means --root.
-Outside an agent, spawn creates a root by default and -m and -e are optional.
+Returns an ID and stays hidden. Visibility is separate from parentage.
+From an agent: starts a background subagent. --notify reports completion. --root creates an independent root.
+From a terminal: starts an independent root. Model and effort are optional.
+Show it with --pane, or split with --right or --down. --from ID selects the split target.
 
-Desktop placement is separate from parentage. All CLI spawns stay hidden by default, including roots.
-Only request a pane when the user wants to see the work. --cwd selects a directory, not a tab.
-  --pane             Request a desktop pane for the agent.
-  --right | --down   Split beside or below the caller’s pane.
-  --from ID          Anchor that split to another pane without changing the parent.
-
-Example: ply spawn -m astra -e high --notify 'Review the changes.'";
+Example: ply spawn -m astra -e high --notify -- 'Review the changes.'";
 
 pub const NOTIFY_HELP: &str = "ply notify [\"Short reason\"]   Ping this chat. One line, max 100 characters. Visible on lock screens and sent to Apple for iOS. Omit for a generic ping.
 Only for a running top-level agent when the user requested a ping or must act now. Explain why in chat first.
@@ -66,6 +57,12 @@ pub const UI_HELP: &str = "ply ui commands [QUERY]   List desktop actions withou
 ply ui [--agent ID] NAME  Run an action on the user’s screen (connected desktop required)
 Target the caller’s pane, or the focused pane outside an agent. --agent selects another pane.
 Example: ply ui session-usage opens a panel. For usage data only, use ply usage [ID].";
+
+pub fn usage(topic: &str) -> Option<Value> {
+    HOST.iter()
+        .find(|cmd| cmd.name.strip_prefix("ply ") == Some(topic))
+        .map(|cmd| format!("{} {}", cmd.name, cmd.usage).into())
+}
 
 pub fn help() -> Value {
     let mut lines: Vec<_> = HOST

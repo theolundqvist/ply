@@ -16,7 +16,8 @@ use std::{
 
 // A queued input belongs where it was delivered, not where it was enqueued.
 const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind),coalesce(u.body,e.body),
-    CASE WHEN u.seq IS NULL THEN e.data ELSE u.data END,e.time
+    CASE WHEN u.seq IS NULL THEN e.data ELSE u.data END,e.time,
+    CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.model') END
     FROM events e LEFT JOIN events u ON u.seq=CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.seq') END AND u.agent=e.agent
     WHERE e.agent=?1 AND e.seq>?2 AND e.kind IN ('delivery','user','assistant','tool_call','tool_result','tool','session','usage','context','branch_summary','custom_message')
     AND (e.kind!='session' OR e.key IS NULL)
@@ -543,6 +544,22 @@ impl History {
                         };
                     } else if let Some(feedback) = data.get_mut("previous_request") {
                         msg["previous_request"] = feedback.take();
+                    }
+                    if let Some(next) = row.get_ref(6)?.as_str_or_null()?
+                        && let Some(previous) = self.meter.last["model"].as_str()
+                        && route(previous) != route(next)
+                    {
+                        if let Some(feedback) = msg["previous_request"].as_object_mut() {
+                            feedback.remove("context_reminder");
+                        }
+                        body.insert_str(
+                            0,
+                            &format!(
+                                "[Ply model switch: {} → {}]\n",
+                                route(previous),
+                                route(next)
+                            ),
+                        );
                     }
                     if let Some(sender) = data["sender"].as_str() {
                         body.insert_str(0, &format!("[From {sender}]\n"));
