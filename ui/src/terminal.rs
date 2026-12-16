@@ -148,6 +148,9 @@ impl Terminal {
         self.closing = false;
         self.reading = false;
     }
+    pub fn replaying(&self) -> bool {
+        self.replay && !self.done
+    }
     pub fn active(&self) -> bool {
         !self.done
     }

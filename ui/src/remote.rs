@@ -1,17 +1,17 @@
-use crate::attachments::Attachment;
+use crate::{attachments::Attachment, startup::Transfer};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     process::{Child, ChildStdout, Command, Stdio},
     sync::mpsc::{self, RecvTimeoutError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub type Request = (usize, Value);
 pub enum Update {
     Connected(Value),
     Offline(String),
-    Reply(usize, Value),
+    Reply(usize, Value, Option<Transfer>),
     Delivery(usize, Value, Value),
 }
 pub(super) struct Bridge {
@@ -179,12 +179,27 @@ impl Bridge {
     }
 
     pub(super) fn call_bounded(&mut self, q: &Value, limit: u64) -> io::Result<Value> {
+        self.call_measured(q, limit, None)
+    }
+
+    fn call_measured(
+        &mut self,
+        q: &Value,
+        limit: u64,
+        timing: Option<&mut Transfer>,
+    ) -> io::Result<Value> {
         let _timing = crate::telemetry::Request::start(q);
+        let mut timing = timing.map(|stats| (stats, Instant::now()));
         let input = self.child.stdin.as_mut().unwrap();
         self.buf.clear();
         serde_json::to_writer(&mut self.buf, q)?;
         self.buf.push(b'\n');
         input.write_all(&self.buf)?;
+        if let Some((stats, start)) = &mut timing {
+            // fill_buf waits for the first chunk without consuming the reply.
+            self.out.fill_buf()?;
+            stats.first_byte_ms = start.elapsed().as_millis();
+        }
         self.buf.clear();
         if self
             .out
@@ -200,6 +215,14 @@ impl Bridge {
         }
         if self.buf.last() != Some(&b'\n') {
             return Err(io::Error::other("Bridge response truncated or too large"));
+        }
+        if let Some((stats, start)) = timing {
+            let received = Instant::now();
+            let reply = serde_json::from_slice(&self.buf)?;
+            stats.bytes = self.buf.len();
+            stats.request_ms = (received - start).as_millis();
+            stats.decode_ms = received.elapsed().as_millis();
+            return Ok(reply);
         }
         Ok(serde_json::from_slice(&self.buf)?)
     }
@@ -389,7 +412,7 @@ fn search_worker(updates: async_channel::Sender<Update>) -> mpsc::Sender<Value> 
                 reply["ok"]["next"] = Value::Null;
             }
             if updates
-                .send_blocking(Update::Reply(crate::live::SESSIONS, reply))
+                .send_blocking(Update::Reply(crate::live::SESSIONS, reply, None))
                 .is_err()
             {
                 break;
@@ -406,6 +429,7 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
         let titles = search_worker(send.clone());
         let messages = search_worker(send.clone());
         let mut pending = None;
+        let mut first_snapshot = true;
         while !send.is_closed() {
             let result = (|| -> io::Result<()> {
                 let mut bridge = Bridge::connect()?;
@@ -435,7 +459,7 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                                 std::thread::spawn(move || {
                                     let reply = discover(&request)
                                         .unwrap_or_else(|e| json!({"error":e.to_string()}));
-                                    let _ = updates.send_blocking(Update::Reply(id, reply));
+                                    let _ = updates.send_blocking(Update::Reply(id, reply, None));
                                 });
                                 continue;
                             }
@@ -450,10 +474,12 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                         });
                     }
                     let (pane, request) = pending.as_ref().unwrap();
+                    let mut timing =
+                        (first_snapshot && *pane == crate::live::SNAPSHOT).then(Transfer::default);
                     let result = if request["error"].is_string() {
                         Ok(json!({"error":request["error"]}))
                     } else {
-                        bridge.call(request)
+                        bridge.call_measured(request, u64::MAX, timing.as_mut())
                     };
                     let reply = match result {
                         Ok(v) => v,
@@ -462,6 +488,7 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                                 let _ = send.send_blocking(Update::Reply(
                                     *pane,
                                     json!({"error":e.to_string()}),
+                                    None,
                                 ));
                                 pending = None;
                             }
@@ -474,7 +501,10 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                     {
                         Update::Delivery(pane, request, reply)
                     } else {
-                        Update::Reply(pane, reply)
+                        if timing.is_some() && reply["ok"].is_object() {
+                            first_snapshot = false;
+                        }
+                        Update::Reply(pane, reply, timing)
                     };
                     if send.send_blocking(update).is_err() {
                         return Ok(());

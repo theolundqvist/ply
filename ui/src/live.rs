@@ -3,7 +3,7 @@ use extensions::Field;
 use remote::Update;
 use std::time::Duration;
 pub const COMMAND_RESULT: usize = usize::MAX - 13;
-const SNAPSHOT: usize = usize::MAX;
+pub(super) const SNAPSHOT: usize = usize::MAX;
 pub const FORK: usize = usize::MAX - 1;
 pub const JOBS: usize = usize::MAX - 2;
 pub const SESSIONS: usize = usize::MAX - 7;
@@ -208,8 +208,8 @@ impl Preview {
     ) {
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(mut update) = rx.recv().await {
-                if let Update::Reply(COMMAND_RESULT,_) = &update { continue; }
-                if let Update::Reply(SNAPSHOT,reply) = &mut update && reply["ok"]["command"].is_object() {
+                if let Update::Reply(COMMAND_RESULT,_,_) = &update { continue; }
+                if let Update::Reply(SNAPSHOT,reply,_) = &mut update && reply["ok"]["command"].is_object() {
                     let command = reply["ok"]["command"].take();
                     if view.update_in(cx, |v,w,cx| {
                         v.update_live(update,cx);
@@ -220,7 +220,7 @@ impl Preview {
                 }
                 if view
                     .update(cx, |v, cx| {
-                        let empty_read=matches!(&update,Update::Reply(_,r) if r["ok"]["base64"]=="" && r["ok"]["eof"]==false);
+                        let empty_read=matches!(&update,Update::Reply(_,r,_) if r["ok"]["base64"]=="" && r["ok"]["eof"]==false);
                         v.update_live(update, cx);
                         if !empty_read{cx.notify();}
                     })
@@ -366,6 +366,9 @@ impl Preview {
         let directory = self.initial
             || (!children.is_empty() && self.children.refresh_due())
             || self.panel.as_ref().is_some_and(|p| p.page.directory());
+        if let Some(launch) = &mut self.startup {
+            launch.mark("snapshot_queued");
+        }
         self.polling = self
             .tx
             .send((
@@ -377,6 +380,9 @@ impl Preview {
     fn update_live(&mut self, u: Update, cx: &mut Context<Self>) {
         match u {
             Update::Connected(mut info) => {
+                if let Some(launch) = &mut self.startup {
+                    launch.mark("connected");
+                }
                 self.online = true;
                 self.workspace.agents = None;
                 self.error = None;
@@ -397,10 +403,16 @@ impl Preview {
                     self.poll();
                     self.recover_import();
                 } else {
+                    if let Some(launch) = &mut self.startup {
+                        launch.mark("workspace_queued");
+                    }
                     let _ = self.tx.send((workspace::LOAD, json!({"op":"workspace"})));
                 }
             }
             Update::Offline(e) => {
+                if let Some(launch) = &mut self.startup {
+                    launch.disconnects += 1;
+                }
                 self.online = false;
                 self.preferences.offline();
                 for dashboard in self.panes.values_mut().filter_map(Pane::dashboard_mut) {
@@ -419,7 +431,23 @@ impl Preview {
                     self.poll();
                 }
             }
-            Update::Reply(id, mut reply) => {
+            Update::Reply(id, mut reply, timing) => {
+                if let Some(launch) = &mut self.startup {
+                    if reply["error"].is_string() {
+                        launch.errors += 1;
+                    } else if id == workspace::LOAD {
+                        launch.mark("workspace_received");
+                    } else if let Some(timing) = timing {
+                        launch.mark("snapshot_received");
+                        launch.snapshot = Some(timing);
+                        launch.events = reply["ok"]["events"]
+                            .as_object()
+                            .into_iter()
+                            .flat_map(|map| map.values())
+                            .map(|batch| rows(batch).len())
+                            .sum();
+                    }
+                }
                 if let Some(p) = self.panes.get_mut(&id)
                     && let Some(dashboard) = p.dashboard_mut()
                 {
@@ -668,6 +696,9 @@ impl Preview {
                 if data["crons"].is_array() {
                     self.crons = data["crons"].take();
                     self.sessions = data["sessions"].take();
+                }
+                if let Some(launch) = &mut self.startup {
+                    launch.mark("snapshot_applied");
                 }
                 if self.apply_placements(rows(&data["placements"]), cx)
                     || first

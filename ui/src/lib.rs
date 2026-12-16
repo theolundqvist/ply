@@ -31,6 +31,7 @@ mod quota;
 mod remote;
 mod selection;
 mod shortcuts;
+mod startup;
 mod subagents;
 use selection::Selection;
 mod transcript;
@@ -444,6 +445,7 @@ struct Preview {
     jev_status: bool,
     polling: bool,
     initial: bool,
+    startup: Option<startup::Startup>,
     confirming: bool,
     refocus_needed: bool,
     panel: Option<palette::Palette>,
@@ -464,7 +466,8 @@ struct Preview {
     usage: Value,
 }
 impl Preview {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, start: std::time::Instant) -> Self {
+        let startup = Some(startup::Startup::new(start, cx));
         let (tx, rx) = remote::start();
         Self::listen(rx, window, cx);
         Self::track_quit(window, cx);
@@ -482,6 +485,7 @@ impl Preview {
             jev_status: false,
             polling: false,
             initial: true,
+            startup,
             workspace: Default::default(),
             closed: Vec::new(),
             update_status: None,
@@ -1190,6 +1194,7 @@ impl Render for Preview {
                     ),
             );
         }
+        self.startup_frame(window, cx);
         root.child(self.strip(window, cx))
             .when_some(self.drop_preview(), |d, r| {
                 d.child(
@@ -1225,6 +1230,7 @@ fn install_dock_icon() {
 }
 
 pub fn run() {
+    let start = std::time::Instant::now();
     let Some(_lock) = workspace::instance().expect("Open workspace lock") else {
         return;
     };
@@ -1267,7 +1273,7 @@ pub fn run() {
         };
         let opening = cx.open_window(options, move |w, cx| {
             w.set_window_title("Ply");
-            cx.new(|cx| Preview::new(w, cx))
+            cx.new(|cx| Preview::new(w, cx, start))
         });
         cx.spawn(async move |cx| {
             if let Err(e) = opening.await {

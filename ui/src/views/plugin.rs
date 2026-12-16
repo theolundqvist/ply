@@ -68,6 +68,10 @@ impl Pane {
 }
 
 impl Plugin {
+    pub fn waiting_for_content(&self) -> bool {
+        self.root.is_none() && self.error.is_none()
+    }
+
     pub(super) fn restore(raw: &str) -> Option<Self> {
         let source: Source = serde_json::from_str(raw).ok()?;
         ply_plugin::validate_name(&source.name).ok()?;
@@ -145,6 +149,11 @@ impl Plugin {
                 .await
                 .unwrap_or_else(|_| Err("Plugin worker stopped".into()));
             let _ = view.update(cx, |v, cx| {
+                if reply.is_err()
+                    && let Some(launch) = &mut v.startup
+                {
+                    launch.errors += 1;
+                }
                 let Some(pane) = v.panes.get_mut(&id) else {
                     return;
                 };
