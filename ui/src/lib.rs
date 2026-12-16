@@ -53,33 +53,16 @@ const ACCENT: u32 = 0x95dc99;
 const ROW: f32 = 21.;
 const BASE_REM: f32 = 16.;
 
-fn spinner(id: (&'static str, usize), size: f32, ink: u32) -> impl IntoElement {
-    div().size(unit(size)).flex_none().with_animation(
-        id,
-        Animation::new(std::time::Duration::from_millis(950)).repeat(),
-        move |d, phase| {
-            d.child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, w, _| {
-                        let r = f32::from(bounds.size.width) / 2.;
-                        let center = bounds.origin + point(px(r), px(r));
-                        let mut arc = PathBuilder::stroke(px(r * 0.21));
-                        let at = |j| {
-                            let angle = std::f32::consts::TAU * (phase + j as f32 / 32.);
-                            center + point(px(r * 0.86 * angle.cos()), px(r * 0.86 * angle.sin()))
-                        };
-                        arc.move_to(at(0));
-                        for j in 1..=24 {
-                            arc.line_to(at(j));
-                        }
-                        w.paint_path(arc.build().unwrap(), rgb(ink));
-                    },
-                )
-                .size_full(),
-            )
-        },
-    )
+fn spinner(size: f32, ink: u32) -> impl IntoElement {
+    svg()
+        .data(br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M12 2a10 10 0 1 1-10 10" fill="none" stroke="black" stroke-width="2.5" stroke-linecap="round"/></svg>"#)
+        .size(unit(size))
+        .flex_none()
+        .text_color(rgb(ink))
+        .with_timed_transformation(TimedTransformation::rotation(
+            std::time::Duration::from_millis(950),
+            Transformation::default(),
+        ))
 }
 fn unit(n: f32) -> Rems {
     rems(n / BASE_REM)
@@ -1136,6 +1119,13 @@ impl Render for Preview {
                     this.finish_drag(cx);
                 }),
             );
+        // Chart cursor frames shouldn't lay out and paint the transcripts behind the modal.
+        if let Some(menu) = &self.panel
+            && menu.page == Page::Analytics
+            && self.viewer.is_none()
+        {
+            return root.child(self.palette(menu, window, cx));
+        }
         let bar_scale = self.bar_scale(cx);
         for &(id, r) in &self.rects {
             let pane = &self.panes[&id];

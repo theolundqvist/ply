@@ -80,7 +80,7 @@ pub(super) fn scan() -> Result<Index> {
     let mut store = Store::new(crate::db()?)?;
     control::progress("Reading Paseo agents…".into());
     store.paseo(&paseo.join("agents"));
-    let statuses = if store.meta.is_empty() {
+    let statuses = if store.meta.is_empty() || !paseo.join("paseo.pid").try_exists()? {
         HashMap::new()
     } else {
         paseo::list().unwrap_or_else(|e| {

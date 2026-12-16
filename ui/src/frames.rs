@@ -88,6 +88,9 @@ impl Overruns {
 #[derive(Default)]
 struct Animation {
     dips: Overruns,
+    frames: u64,
+    draws: u64,
+    elapsed: Duration,
     draw: Duration,
     submit: Duration,
     blocked: Duration,
@@ -154,6 +157,9 @@ impl Monitor {
         }
         if let Some(interval) = timing.animation_interval {
             let animation = &mut self.animation.pending;
+            animation.frames += 1;
+            animation.draws += u64::from(frame.is_some());
+            animation.elapsed += interval;
             if interval > FRAME_BUDGET_FLOOR && interval > animation.dips.worst {
                 animation.draw = frame.map(FrameTiming::draw_duration).unwrap_or_default();
                 animation.submit = submit;
@@ -173,6 +179,9 @@ impl Monitor {
                 "UI animation below 120 FPS",
                 json!({
                     "dips": a.dips.count,
+                    "active_intervals": a.frames,
+                    "redrawn_frames": a.draws,
+                    "mean_submission_fps": a.frames as f64 / a.elapsed.as_secs_f64(),
                     "worst_interval_ms": ms(a.dips.worst),
                     "lowest_fps": 1.0 / a.dips.worst.as_secs_f64(),
                     "draw_ms": ms(a.draw),

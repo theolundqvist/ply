@@ -216,9 +216,7 @@ impl Pane {
                         .text_size(unit(16.))
                         .line_height(unit(22.))
                         .text_color(rgb(status.color))
-                        .when(animate, |d| {
-                            d.child(spinner(("thinking", id), 14., status.color))
-                        })
+                        .when(animate, |d| d.child(spinner(14., status.color)))
                         .child(div().truncate().child(label))
                         .into_any_element()
                 }),

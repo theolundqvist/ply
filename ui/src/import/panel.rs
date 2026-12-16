@@ -836,7 +836,7 @@ impl Preview {
                         })),
                 );
         }
-        body.child(crate::spinner(("import-spinner", id), 24., ACCENT))
+        body.child(crate::spinner(24., ACCENT))
             .child(div().w_full().max_w(unit(540.)).child(if self.online {
                 i.progress().to_owned()
             } else {
