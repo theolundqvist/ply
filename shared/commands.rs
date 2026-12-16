@@ -55,6 +55,7 @@ pub enum Page {
     Usage,
     Import,
     SessionUsage,
+    Analytics,
     Accounts,
     AddAccount,
     EditAccount,
@@ -145,6 +146,7 @@ commands![
     (Show(Crons), "View scheduled runs", "crons", ""),
     (Show(Usage), "Account usage", "usage", ""),
     (Show(Import), "Import", "import", ""),
+    (Show(Analytics), "Session analytics", "analytics", ""),
     (
         Show(SessionUsage),
         "Session context and cost",
@@ -292,6 +294,7 @@ macro_rules! host {
 host! {
     "agent help" => "[layout]  Desktop tabs, panes and tmux-style splits",
     "agent commands" => "[QUERY]  Search host commands",
+    "agent analytics" => "[ID]  Session timeline, token usage and compactions",
     "agent usage" => "[ID]  Read session token counts and API-equivalent costs without opening a panel",
     "agent spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]",
     #[cfg(feature = "plugins")]

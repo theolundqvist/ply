@@ -30,7 +30,11 @@ const BOUNDARY: &str = "SELECT seq,seq,kind,body,data,time,
     AND kind!='context' AND NOT coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0)
     ORDER BY seq DESC LIMIT 1";
 
-fn replay_start(db: &Connection, agent: &str, marker: &rusqlite::Row<'_>) -> Result<i64> {
+pub(crate) fn replay_start(
+    db: &Connection,
+    agent: &str,
+    marker: &rusqlite::Row<'_>,
+) -> Result<i64> {
     let end = marker.get(0)?;
     if let rusqlite::types::ValueRef::Integer(keep) = marker.get_ref(6)? {
         return Ok(keep - 1);

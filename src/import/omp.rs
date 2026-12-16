@@ -73,10 +73,22 @@ fn defaults(
     }
     for profiles in [xdg.join("profiles"), home.join(".omp/profiles")] {
         if profiles.exists() {
-            for entry in fs::read_dir(profiles)? {
-                let p = entry?.path();
-                bases.push(p.join("agent"));
-                bases.push(p);
+            let entries = match fs::read_dir(&profiles) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    report.error(profiles.display(), e);
+                    continue;
+                }
+            };
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let p = entry.path();
+                        bases.push(p.join("agent"));
+                        bases.push(p);
+                    }
+                    Err(e) => report.error(profiles.display(), e),
+                }
             }
         }
     }
@@ -164,7 +176,7 @@ pub(super) fn run(store: &mut Store, home: &Path, paseo: &Path, root: Option<&Pa
                 continue;
             }
         };
-        let version = format!("usage:{signature}");
+        let version = format!("usage2:{signature}");
         if store.unchanged(&key, &version)? {
             continue;
         }
@@ -222,11 +234,14 @@ pub(super) fn member_path(file: &Path, member: &Path, raw: bool) -> Result<Optio
             .join(member.strip_prefix(".").unwrap_or(member)),
     ))
 }
-fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
-    let raw = file
-        .with_extension("")
+pub(super) fn raw_archive(file: &Path) -> bool {
+    file.with_extension("")
         .extension()
-        .is_some_and(|x| x == "jsonl");
+        .is_some_and(|x| x == "jsonl")
+}
+
+fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
+    let raw = raw_archive(file);
     let mut archive = api.open(file, raw)?;
     let mut found = false;
     let mtime = modified(file);
@@ -256,7 +271,7 @@ fn bundle(store: &mut Store, api: &archive::Api, file: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn record(buf: &mut [u8]) -> serde_json::Result<Value> {
+pub(super) fn record<T: serde::de::DeserializeOwned>(buf: &mut [u8]) -> serde_json::Result<T> {
     let result = serde_json::from_slice(buf);
     if result.is_ok() || !buf.windows(2).any(|s| s == b"\\u") {
         return result;
@@ -397,6 +412,23 @@ pub(super) fn parent(header: &Value, path: &Path, nested: bool) -> String {
     }
 }
 
+pub(super) fn repeated_compaction(v: &Value, previous: &mut Option<(bool, Value)>) -> bool {
+    let last = previous.take();
+    if !v["usage"].is_object() {
+        return false;
+    }
+    let auxiliary = match text(v, "type") {
+        "compaction" => false,
+        "model_usage" if matches!(text(v, "purpose"), "compact" | "compaction") => true,
+        _ => return false,
+    };
+    if last.is_some_and(|(other, usage)| auxiliary != other && usage == v["usage"]) {
+        return true;
+    }
+    *previous = Some((auxiliary, v["usage"].clone()));
+    false
+}
+
 pub(super) fn journal(
     store: &mut Store,
     path: &Path,
@@ -427,8 +459,10 @@ pub(super) fn journal(
     let mut tree: Vec<Node> = Vec::new();
     let mut branched = false;
     let mut prev: Option<String> = None;
+    let mut compact_usage = None;
     while let Some(v) = next(&mut reader, &mut buf, &mut line)? {
         let typ = text(&v, "type");
+        let duplicate = repeated_compaction(&v, &mut compact_usage);
         if typ == "session" || typ.is_empty() {
             return Err(format!("line {line}: invalid session entry").into());
         }
@@ -552,9 +586,10 @@ pub(super) fn journal(
                     )?;
                 }
             }
-            "model_usage" if v["usage"].is_object() => {
+            "model_usage" if v["usage"].is_object() && !duplicate => {
+                let compact = matches!(text(&v, "purpose"), "compact" | "compaction");
                 let data = json!({"model":v["model"],"provider":v["provider"],
-                    "usage":v["usage"],"auxiliary":true});
+                    "usage":v["usage"],"auxiliary":true,"compact":compact});
                 session.event(
                     &db,
                     &format!("{key}:usage"),
@@ -608,6 +643,14 @@ pub(super) fn journal(
                     }
                 }
                 if typ == "compaction" {
+                    for field in ["tokensBefore", "tokensAfter", "model", "provider"] {
+                        if let Some(value) = v.get(field) {
+                            data[field] = value.clone();
+                        }
+                    }
+                    if !duplicate && v["usage"].is_object() {
+                        data["usage"] = v["usage"].clone();
+                    }
                     if !data["firstKeptEntryId"].is_string()
                         && let Some(entry) = v["firstKeptEntryIndex"]
                             .as_u64()

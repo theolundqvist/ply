@@ -431,7 +431,7 @@ impl Preview {
                     p.title = dashboard.receive(reply);
                     return;
                 }
-                if matches!(id, import::STATUS | import::CONTINUE) {
+                if matches!(id, import::STATUS | import::CONTINUE | import::SPEND) {
                     self.import_reply(id, reply, cx);
                     return;
                 }

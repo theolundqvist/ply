@@ -1,5 +1,8 @@
 use crate::{Connection, OptionalExtension, Result, Value, catalog::route, json, runtime};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 // A bridge polls repeatedly; fold the imported prefix once and only append new live replies.
 #[derive(Default)]
@@ -69,7 +72,26 @@ fn provider_model(model: &str) -> Option<(&str, &str)> {
     ))
 }
 
-fn capacity(pricing: &Value, model: &str) -> Option<u64> {
+pub(crate) fn qualified_model<'a>(source: &str, provider: &str, model: &'a str) -> Cow<'a, str> {
+    let provider = match (provider, source) {
+        ("", _) if route(model).contains('/') => "",
+        ("", "claude") => "anthropic",
+        ("", "codex") => "openai-codex",
+        ("", _) if model.starts_with("claude-") => "anthropic",
+        ("", _) if model.starts_with("gpt-") => "openai",
+        _ => provider,
+    };
+    if provider.is_empty()
+        || route(model) != model
+        || model.split_once('/').is_some_and(|(p, _)| p == provider)
+    {
+        Cow::Borrowed(model)
+    } else {
+        Cow::Owned(format!("{provider}/{model}"))
+    }
+}
+
+pub(super) fn capacity(pricing: &Value, model: &str) -> Option<u64> {
     let (provider, id) = provider_model(model)?;
     pricing[provider][id]["capacity"]
         .as_u64()
@@ -114,7 +136,7 @@ fn estimate(
     )
 }
 
-fn counts(u: &Value) -> [Option<u64>; 4] {
+pub(super) fn counts(u: &Value) -> [Option<u64>; 4] {
     if u["tokensMissing"] == true {
         return [None; 4];
     }
@@ -189,10 +211,31 @@ fn recorded(u: &Value) -> Option<(f64, Option<[f64; 4]>)> {
     ))
 }
 
+pub(super) fn charge(
+    pricing: &Value,
+    model: &str,
+    u: &Value,
+    counts: [Option<u64>; 4],
+) -> Option<(f64, Option<[f64; 4]>)> {
+    recorded(u)
+        .or_else(|| {
+            let one_hour = u["cttl"]["ephemeral1h"]
+                .as_u64()
+                .or_else(|| u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64())
+                .unwrap_or_default();
+            let parts = estimate(pricing, model, counts, one_hour)?;
+            Some((parts.iter().sum(), Some(parts)))
+        })
+        .or_else(|| {
+            u["gateway_estimate_usd"]
+                .as_f64()
+                .filter(|n| *n > 0.)
+                .map(|n| (n, None))
+        })
+}
+
 pub(crate) fn estimate_call(pricing: &Value, model: &str, usage: &Value) -> Option<f64> {
-    let mut totals = EMPTY;
-    totals.add(0, model, usage, pricing);
-    (totals.unpriced == 0).then_some(totals.priced)
+    charge(pricing, model, usage, counts(usage)).map(|(usd, _)| usd)
 }
 
 impl Totals {
@@ -205,22 +248,7 @@ impl Totals {
         for (total, count) in self.counts.iter_mut().zip(counts) {
             *total = total.and_then(|n| n.checked_add(count?));
         }
-        let charge = recorded(u)
-            .or_else(|| {
-                let one_hour = u["cttl"]["ephemeral1h"]
-                    .as_u64()
-                    .or_else(|| u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64())
-                    .unwrap_or_default();
-                let parts = estimate(pricing, model, counts, one_hour)?;
-                Some((parts.iter().sum(), Some(parts)))
-            })
-            .or_else(|| {
-                u["gateway_estimate_usd"]
-                    .as_f64()
-                    .filter(|n| *n > 0.)
-                    .map(|n| (n, None))
-            });
-        if let Some((price, parts)) = charge {
+        if let Some((price, parts)) = charge(pricing, model, u, counts) {
             self.priced += price;
             self.parts = self.parts.zip(parts).map(|(mut totals, parts)| {
                 for (total, amount) in totals.iter_mut().zip(parts) {
@@ -294,7 +322,7 @@ impl Imported {
         } else {
             self.replies(db, id, pricing, &mut totals)?;
         }
-        if let Some(usd) = v.paseo.filter(|n| *n > 0. && *n >= totals.priced)
+        if let Some(usd) = v.paseo.filter(|n| *n > totals.priced)
             && (totals.missing_history || totals.unpriced > 0 || totals.priced == 0.)
         {
             totals.priced = usd;
@@ -318,7 +346,10 @@ impl Imported {
                 json_extract(data,'$.usage'),coalesce(json_extract(data,'$.id'),json_extract(data,'$.requestId')),
                 coalesce(json_extract(data,'$.auxiliary'),0)
              FROM (SELECT seq,data FROM events WHERE agent=?1 AND kind='assistant' AND key IS NOT NULL AND ?2
-                   UNION ALL SELECT seq,data FROM events WHERE agent=?1 AND kind='import_usage')
+                   UNION ALL SELECT seq,data FROM events WHERE agent=?1 AND kind='import_usage'
+                   UNION ALL SELECT seq,json_set(data,'$.auxiliary',1) FROM events
+                     WHERE agent=?1 AND kind IN ('compaction','reset_boundary','context')
+                     AND kind='compaction' AND key IS NOT NULL AND json_type(data,'$.usage')='object')
              ORDER BY seq DESC",
         )?;
         let codex = self.source == "codex";
@@ -346,30 +377,13 @@ impl Imported {
                 continue;
             }
             let provider = row.get_ref(2)?.as_str_or_null()?.unwrap_or_default();
-            let provider = match (provider, self.source.as_str()) {
-                ("", _) if route(model).contains('/') => "",
-                ("", "claude") => "anthropic",
-                ("", "codex") => "openai-codex",
-                ("", _) if model.starts_with("claude-") => "anthropic",
-                ("", _) if model.starts_with("gpt-") => "openai",
-                _ => provider,
-            };
-            let qualified;
-            let model = if provider.is_empty()
-                || route(model) != model
-                || model.split_once('/').is_some_and(|(p, _)| p == provider)
-            {
-                model
-            } else {
-                qualified = format!("{provider}/{model}");
-                &qualified
-            };
+            let model = qualified_model(&self.source, provider, model);
             let seq = if row.get::<_, bool>(5)? {
                 0
             } else {
                 row.get(0)?
             };
-            totals.add(seq, model, &usage, pricing);
+            totals.add(seq, &model, &usage, pricing);
         }
         if codex && self.version.reply > 0 && totals.last == 0 {
             totals.missing_history = true;
@@ -417,7 +431,10 @@ impl Usage {
                 let version = db.prepare_cached(
                     "SELECT coalesce((SELECT seq FROM events WHERE agent=?1 AND kind='assistant'
                          AND key IS NOT NULL ORDER BY seq DESC LIMIT 1),0),
-                        coalesce((SELECT max(seq) FROM events WHERE agent=?1 AND kind='import_usage'),0),
+                        max(coalesce((SELECT max(seq) FROM events WHERE agent=?1 AND kind='import_usage'),0),
+                            coalesce((SELECT max(seq) FROM events WHERE agent=?1 AND ?2='omp'
+                                AND kind IN ('compaction','reset_boundary','context') AND kind='compaction'
+                                AND key IS NOT NULL AND json_type(data,'$.usage')='object'),0)),
                         CASE WHEN ?2='agy' THEN (SELECT time FROM events WHERE key='i:'||?1||':agy:usage'
                          AND agent=?1 AND kind='import_usage') END,
                         CASE WHEN ?2='agy' THEN (SELECT time FROM events WHERE agent=?1 AND kind='session'

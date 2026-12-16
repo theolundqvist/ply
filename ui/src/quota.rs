@@ -224,7 +224,7 @@ fn auxiliary(usage: &Usage, width: f32, cx: &Context<Preview>) -> Div {
     section
 }
 
-fn stamp(ms: i64, format: &str) -> String {
+pub(super) fn stamp(ms: i64, format: &str) -> String {
     Timestamp::from_millisecond(ms)
         .map(|t| t.to_zoned(TimeZone::system()).strftime(format).to_string())
         .unwrap_or_else(|_| "—".into())

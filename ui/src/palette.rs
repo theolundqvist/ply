@@ -3,6 +3,7 @@ use commands::Page::*;
 use live::{rows, s, usage};
 
 mod accounts;
+mod analytics;
 mod filters;
 mod mcp;
 pub(super) mod models;
@@ -32,6 +33,7 @@ pub struct Palette {
     account: String,
     pr_filter: usize,
     breakdown: bool,
+    analytics: Option<analytics::State>,
     capture: Option<Capture>,
 }
 struct Capture {
@@ -246,6 +248,7 @@ impl Preview {
             account: String::new(),
             pr_filter: 0,
             breakdown: false,
+            analytics: None,
             capture: None,
         });
         if matches!(page, Model | DefaultModel) {
@@ -270,6 +273,9 @@ impl Preview {
         }
         if page == Import {
             self.show_import(cx);
+        }
+        if page == Analytics {
+            self.load_analytics(cx);
         }
         if page.directory() {
             self.poll();
@@ -726,8 +732,15 @@ impl Preview {
             Accounts | AddAccount | EditAccount => {
                 accounts::entries(&self.quota.data, &mut out, page, &menu.account, input)
             }
-            Usage | Import => {}
+            Usage | Import | Analytics => {}
             SessionUsage => {
+                if !p.agent.is_empty() {
+                    out.push(Entry::new(
+                        "Session analytics",
+                        "Context, spend and compactions",
+                        Pick::Run(Action::Show(Analytics)),
+                    ));
+                }
                 out.push(
                     Entry::new(
                         model_name(&p.model),
@@ -1092,6 +1105,9 @@ impl Preview {
         if menu.page == Import {
             return self.import_key(key, cmd, w, cx);
         }
+        if menu.page == Analytics && key != "escape" {
+            return self.analytics_key(key, cmd, cx);
+        }
         if menu.page == Usage && key != "escape" {
             match key {
                 "left" | "h" => self.quota.window = (self.quota.window + 2) % 3,
@@ -1204,6 +1220,10 @@ impl Preview {
         }
         if page == Usage {
             return self.overlay(self.quota_panel(w, cx), cx).items_center();
+        }
+        if page == Analytics {
+            let card = self.analytics_panel(menu, w, cx);
+            return self.overlay(card, cx).items_center();
         }
         if page == Import {
             let card = self.import_panel(menu, w, cx);

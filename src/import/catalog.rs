@@ -123,7 +123,7 @@ pub(super) fn scan() -> Result<Index> {
         let files = if source == "omp" {
             omp::files(&mut store, &home, &paseo, None)?
         } else {
-            native::files(source, &home, None, false, &mut store.report)
+            native::journals(&mut store, source, &home, None, false)
         };
         for (n, file) in files.into_iter().enumerate() {
             if n % 1000 == 999 {

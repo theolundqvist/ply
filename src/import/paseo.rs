@@ -60,15 +60,17 @@ fn read(db: &Connection, path: &Path) -> Result<Meta> {
 }
 
 impl Store {
-    pub(super) fn paseo(&mut self, root: &Path) {
+    pub(super) fn paseo(&mut self, root: &Path) -> usize {
         if !root.exists() {
-            return;
+            return 0;
         }
+        let mut count = 0;
         let mut owners = HashSet::new();
         walk(root, &mut self.report, &mut |p, report| {
             if p.extension().is_none_or(|x| x != "json") {
                 return;
             }
+            count += 1;
             let m = match read(&self.db, p) {
                 Ok(m) => Arc::new(m),
                 Err(e) => {
@@ -95,6 +97,7 @@ impl Store {
                 Arc::make_mut(&mut self.meta).insert(key, m.clone());
             }
         });
+        count
     }
 
     pub(super) fn apply_meta(&mut self) -> Result<()> {
@@ -234,7 +237,7 @@ fn journal(
         let files = if source == "omp" {
             omp::files(store, home, paseo, None)?
         } else {
-            native::files(source, home, None, false, &mut store.report)
+            native::journals(store, source, home, None, false)
         };
         let mut matches = files.into_iter().filter(|p| {
             p.extension().is_some_and(|x| x == "jsonl") && identity(p).is_ok_and(|v| v == id)

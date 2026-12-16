@@ -7,9 +7,9 @@ mod tools;
 use crate::{Result, db, emit, home, id, provider};
 use bash::Batch;
 use history::History;
-pub(crate) use history::full_messages;
 pub(crate) use history::image_mime;
 pub use history::{context, fork};
+pub(crate) use history::{full_messages, replay_start};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 use std::{

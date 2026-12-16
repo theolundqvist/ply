@@ -8,6 +8,7 @@ mod panel;
 pub(super) const STATUS: usize = usize::MAX - 9;
 pub(super) const PREVIEW: usize = usize::MAX - 10;
 pub(super) const CONTINUE: usize = usize::MAX - 11;
+pub(super) const SPEND: usize = usize::MAX - 17;
 
 #[derive(Deserialize)]
 struct Source {
@@ -71,6 +72,9 @@ struct Status {
 #[derive(Default)]
 pub(super) struct Imports {
     status: Status,
+    pub(super) spend: charts::Spend,
+    spend_request: bool,
+    spend_refresh: bool,
     request: Option<&'static str>,
     checked: Option<Instant>,
     error: Option<String>,
@@ -196,6 +200,7 @@ impl Preview {
     }
     pub(super) fn show_import(&mut self, cx: &App) {
         self.imports.opened = true;
+        self.imports.spend_refresh = true;
         self.filter_import(cx);
         self.poll_import();
     }
@@ -207,6 +212,16 @@ impl Preview {
         self.import_request("status");
     }
     pub(super) fn poll_import(&mut self) {
+        if self.online
+            && self.importing()
+            && !self.imports.live
+            && !self.imports.spend_request
+            && (self.imports.spend_refresh || self.imports.spend.busy)
+        {
+            let i = &mut self.imports;
+            let refresh = std::mem::take(&mut i.spend_refresh);
+            i.spend_request=self.tx.send((SPEND,json!({"op":"import","action":"spend","since":i.spend.revision,"refresh":refresh && !i.spend.busy && i.spend.revision>0}))).is_ok();
+        }
         let i = &self.imports;
         if self.online
             && self.workspace.loaded
@@ -247,6 +262,9 @@ impl Preview {
         if self.tx.send((STATUS, q)).is_err() {
             i.error = Some("Import connection closed. Restart Ply to reconnect.".into());
             return false;
+        }
+        if action == "scan" {
+            i.spend_refresh = true;
         }
         if matches!(action, "scan" | "history" | "move") {
             i.history = action == "history";
@@ -338,6 +356,11 @@ impl Preview {
         i.focus = i.focus.filter(|&n| n < i.visible.len());
     }
     pub(super) fn import_reply(&mut self, id: usize, mut reply: Value, cx: &mut Context<Self>) {
+        if id == SPEND {
+            self.imports.spend_request = false;
+            self.imports.spend.receive(reply);
+            return;
+        }
         if id == CONTINUE {
             self.continued(reply, cx);
             return;
@@ -497,10 +520,7 @@ impl Preview {
                 ));
                 continue;
             }
-            let message = item
-                .message
-                .as_deref()
-                .unwrap_or("Moved to Ply, continue.");
+            let message = item.message.as_deref().unwrap_or("Moved to Ply, continue.");
             let q = json!({"op":"send","key":item.key,"args":[p.agent,"--",message]});
             match remote::send(&self.tx, CONTINUE, q, &[]) {
                 Ok(()) => {

@@ -236,6 +236,10 @@ On the host, `ply import paseo --agent ID` copies one unarchived session by its 
 
 `/usage` shows how much you have left across accounts and when each limit resets.
 
+`/analytics` plots the current session’s context and per-request tokens or cost on the same timeline. The total input comes from usage records; the split by role is estimated. Hover a drop for the edits, the whole turn’s cost and the next request’s cost. Use ←/→ to step through compactions and Tab to switch units. `agent analytics [ID]` returns the data without opening the desktop.
+
+`/import` shows daily or cumulative API-equivalent spend across local histories before you import anything. It counts overlapping records once and flags missing prices and unreadable files.
+
 **Auxiliary costs** in `/usage` separates Jev API spend from subscriptions. `ply costs` reports the last 24 hours, seven days and all recorded calls by purpose and model. Status checks and Auto effort use Jev ($0.042 per million reported input tokens, free output). Cache hits and local checks make no request. Missing usage, including timeouts, is flagged as unpriced rather than assumed free. Titles are generated within the main turn, with no separate inference. Compaction is shown at API-equivalent prices; successful summaries already count toward session costs.
 
 Tracking starts with the updated host. `~/.ply/costs.db` stores timestamps, purpose, model, token counts, estimated USD and failure flags, never prompts or replies.

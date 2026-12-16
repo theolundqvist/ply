@@ -471,12 +471,11 @@ impl Imports {
                 self.editable() && total > 0,
                 cx,
             ));
-        col().h(unit(height)).w_full()
-            .child(col().h(unit(if compact { 93. } else { 83. })).flex_none().justify_center().gap(unit(4.))
-                .child(heading("Import session history"))
-                .child(div().text_color(rgb(TEXT)).text_size(unit(14.)).child(
-                    "↑↓ Navigate    ↵ Toggle source    ⌘A All / none    ·    History leaves running sessions alone.")))
-            .child(header).child(rule()).child(list).child(rule()).child(footer)
+        col().h(unit(height.max(432.))).w_full()
+            .child(self.spend.panel(width,if height<550. {92.}else{132.},cx))
+            .child(rule()).child(header).child(rule()).child(list).child(rule())
+            .child(small("↑↓ Navigate    ↵ Toggle source    ⌘A All / none    ·    History leaves running sessions alone.",DIM).truncate().mt(unit(9.)))
+            .child(footer)
     }
     fn session_row(
         &self,
@@ -964,7 +963,8 @@ impl Preview {
         let scale = self.settings.scale();
         let viewport = w.viewport_size();
         let width = (f32::from(viewport.width) / scale - 24.).min(1072.);
-        let height = (f32::from(viewport.height) / scale - 24. - 2. / scale).min(670.);
+        let height = (f32::from(viewport.height) / scale - 24. - 2. / scale)
+            .min(if self.imports.live { 670. } else { 776. });
         let pad = if width < 540. { 12. } else { 22. };
         let inner = width - 2. * pad - 2. / scale;
         let i = &self.imports;

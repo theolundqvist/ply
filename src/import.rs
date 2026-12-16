@@ -5,6 +5,7 @@ mod control;
 mod native;
 mod omp;
 mod paseo;
+mod spend;
 
 pub(crate) use control::{continue_children, request};
 
@@ -494,7 +495,7 @@ impl<'a> Session<'a> {
             db.prepare_cached(
                 "INSERT INTO events(agent,kind,body,data,time,key) VALUES(?,?,?,?,?,?)
                  ON CONFLICT(key) DO UPDATE SET body=excluded.body,data=excluded.data
-                 WHERE kind='compaction' AND excluded.kind='compaction'
+                 WHERE kind=excluded.kind AND kind IN ('compaction','import_usage','assistant')
                  AND (body<>excluded.body OR data IS NOT excluded.data)",
             )?
             .execute(params![self.id, kind, body, data.to_string(), time, key])? as u64;

@@ -1,4 +1,5 @@
 mod attachments;
+mod charts;
 mod cockpit;
 mod colours;
 #[path = "../../shared/commands.rs"]

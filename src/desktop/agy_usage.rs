@@ -108,82 +108,115 @@ pub(super) fn imported(
     Ok(None)
 }
 
-pub(crate) fn from_file(path: &Path, before_ms: i64) -> Result<Option<Value>> {
-    let Ok(db) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return Ok(None);
-    };
-    db.busy_timeout(std::time::Duration::ZERO)?;
-    // Planner steps mirror gen_metadata usage; checkpoints have their own billable responses.
-    let Ok(mut steps) = db.prepare("SELECT metadata FROM steps WHERE step_type IN (15,23)") else {
-        return Ok(None);
-    };
-    let Ok(mut generations) = db.prepare("SELECT data FROM gen_metadata WHERE idx=?") else {
-        return Ok(None);
-    };
-    let mut rows = steps.query([])?;
-    let mut models = std::collections::BTreeMap::new();
-    while let Some(row) = rows.next()? {
-        let Some((_, [created, usage, source])) =
-            fields(row.get_ref(0)?.as_blob()?, [], [1, 9, 20])
-        else {
-            return Ok(None);
+fn from_file(path: &Path, before_ms: i64) -> Result<Option<Value>> {
+    collect(path, before_ms, |_, _, _| Ok(()))
+}
+
+pub(crate) fn usage(model: &str, [input, cached, cache_write, output]: [u64; 4]) -> Value {
+    json!({"input":input,"cached":cached,"cache_write":cache_write,"output":output,"model":model})
+}
+
+pub(crate) fn collect(
+    path: &Path,
+    before_ms: i64,
+    mut receive: impl FnMut(Option<i64>, &str, [u64; 4]) -> Result<()>,
+) -> Result<Option<Value>> {
+    let mut models = std::collections::BTreeMap::<String, [u64; 4]>::new();
+    let complete = calls(path, before_ms, |time, model, counts| {
+        let totals = match models.get_mut(model) {
+            Some(totals) => totals,
+            None => models.entry(model.into()).or_default(),
         };
-        if usage.is_empty() {
-            continue;
-        }
-        if before_ms != i64::MAX {
-            let Some(([seconds, nanos], _)) = fields(created, [1, 2], []) else {
-                return Ok(None);
-            };
-            if seconds == 0 {
-                return Ok(None);
-            }
-            let time = seconds
-                .saturating_mul(1000)
-                .saturating_add(nanos / 1_000_000);
-            if time >= before_ms as u64 {
-                continue;
-            }
-        }
-        let Some(([id, input, output, write, read], _)) = fields(usage, [1, 2, 3, 4, 5], []) else {
-            return Ok(None);
-        };
-        if [input, read, write, output] == [0; 4] {
-            continue;
-        }
-        if id == 0 {
-            return Ok(None);
-        }
-        let totals = match models.entry(id) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                let Some(([index], _)) = fields(source, [3], []) else {
-                    return Ok(None);
-                };
-                let mut generation = generations.query([index])?;
-                let Some(row) = generation.next()? else {
-                    return Ok(None);
-                };
-                let Some(name) = response_model(row.get_ref(0)?.as_blob()?, id) else {
-                    return Ok(None);
-                };
-                e.insert((format!("antigravity-cli/{name}"), [0u64; 4]))
-            }
-        };
-        for (total, count) in totals.1.iter_mut().zip([input, read, write, output]) {
+        for (total, count) in totals.iter_mut().zip(counts) {
             *total = total.checked_add(count).ok_or("AGY usage overflow")?;
         }
+        receive(time, model, counts)
+    })?;
+    if !complete && models.is_empty() {
+        return Ok(None);
     }
-    let mut groups = Vec::with_capacity(models.len());
-    for (model, [fresh, cached, cache_write, output]) in models.into_values() {
-        let input = fresh
-            .checked_add(cached)
-            .and_then(|n| n.checked_add(cache_write))
-            .ok_or("AGY usage overflow")?;
-        groups.push(json!({"input":input,"cached":cached,"cache_write":cache_write,"output":output,"model":model}));
+    let mut groups: Vec<_> = models
+        .into_iter()
+        .map(|(model, counts)| usage(&model, counts))
+        .collect();
+    if !complete {
+        groups.push(json!({"tokensMissing":true}));
     }
     if groups.len() <= 1 {
         return Ok(groups.pop());
     }
     Ok(Some(json!({"by_model":groups})))
+}
+
+pub(crate) fn calls(
+    path: &Path,
+    before_ms: i64,
+    mut receive: impl FnMut(Option<i64>, &str, [u64; 4]) -> Result<()>,
+) -> Result<bool> {
+    let Ok(db) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return Ok(false);
+    };
+    db.busy_timeout(std::time::Duration::ZERO)?;
+    // Planner steps mirror gen_metadata usage; checkpoints have their own billable responses.
+    let sql = if db.column_exists(None, "steps", "idx").unwrap_or(false) {
+        "SELECT metadata FROM steps WHERE step_type IN (15,23) ORDER BY idx"
+    } else {
+        "SELECT metadata FROM steps WHERE step_type IN (15,23)"
+    };
+    let Ok(mut steps) = db.prepare(sql) else {
+        return Ok(false);
+    };
+    let mut generations = db.prepare("SELECT data FROM gen_metadata WHERE idx=?").ok();
+    let mut rows = steps.query([])?;
+    let mut names = std::collections::HashMap::<u64, String>::new();
+    let mut complete = true;
+    while let Some(row) = rows.next()? {
+        let Some((_, [created, usage, source])) = row
+            .get_ref(0)?
+            .as_blob_or_null()?
+            .and_then(|bytes| fields(bytes, [], [1, 9, 20]))
+        else {
+            complete = false;
+            continue;
+        };
+        if usage.is_empty() {
+            continue;
+        }
+        let time = fields(created, [1, 2], []).and_then(|([seconds, nanos], _)| {
+            let ms = seconds.checked_mul(1000)?.checked_add(nanos / 1_000_000)?;
+            i64::try_from(ms).ok().filter(|t| *t > 0)
+        });
+        if before_ms != i64::MAX {
+            let Some(time) = time else {
+                complete = false;
+                continue;
+            };
+            if time >= before_ms {
+                continue;
+            }
+        }
+        let Some(([id, fresh, output, write, read], _)) = fields(usage, [1, 2, 3, 4, 5], []) else {
+            complete = false;
+            continue;
+        };
+        if [fresh, read, write, output] == [0; 4] {
+            continue;
+        }
+        let input = fresh
+            .checked_add(read)
+            .and_then(|n| n.checked_add(write))
+            .ok_or("AGY usage overflow")?;
+        if id != 0
+            && let std::collections::hash_map::Entry::Vacant(entry) = names.entry(id)
+            && let Some(query) = &mut generations
+            && let Some(([index], _)) = fields(source, [3], [])
+            && let Some(row) = query.query([index])?.next()?
+            && let Some(model) = response_model(row.get_ref(0)?.as_blob()?, id)
+        {
+            entry.insert(format!("antigravity-cli/{model}"));
+        }
+        let model = names.get(&id).map_or("", String::as_str);
+        receive(time, model, [input, read, write, output])?;
+    }
+    Ok(complete)
 }

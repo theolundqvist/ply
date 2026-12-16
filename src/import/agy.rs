@@ -110,7 +110,7 @@ fn location(home: &Path, path: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
     (root.to_owned(), None)
 }
 pub(super) fn signature(c: &Conversation) -> Result<String> {
-    let mut s = format!("{:?}:{}", c.steps, c.updated);
+    let mut s = format!("usage2:{:?}:{}", c.steps, c.updated);
     if let Some(p) = &c.file {
         s.push(':');
         s.push_str(&stamp(p)?);
@@ -399,7 +399,8 @@ pub(super) fn run(store: &mut Store, home: &Path, account: Account) -> Result<()
     // ACP replays the whole transcript over stdio. Stage on disk so a slow load
     // doesn't hold the writer lock or buffer the entire conversation in RAM.
     store.db.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS replay(kind TEXT,body TEXT,data TEXT,time INTEGER)",
+        "CREATE TEMP TABLE IF NOT EXISTS replay(kind TEXT,body TEXT,data TEXT,time INTEGER);
+         CREATE TEMP TABLE IF NOT EXISTS replay_usage(data TEXT,time INTEGER)",
     )?;
     let total = items.len();
     for (n, (id, mut item)) in items.into_iter().enumerate() {
@@ -492,7 +493,18 @@ pub(super) fn run(store: &mut Store, home: &Path, account: Account) -> Result<()
             }
         }
         let usage = if let Some(path) = &item.file {
-            crate::desktop::agy_usage::from_file(path, i64::MAX)?
+            let tx = store.db.unchecked_transaction()?;
+            tx.execute("DELETE FROM replay_usage", [])?;
+            let usage =
+                crate::desktop::agy_usage::collect(path, i64::MAX, |time, model, counts| {
+                    let usage = crate::desktop::agy_usage::usage(model, counts);
+                    let data = json!({"source":"agy","model":model,"usage":usage});
+                    tx.prepare_cached("INSERT INTO replay_usage VALUES(?,?)")?
+                        .execute(params![data.to_string(), time])?;
+                    Ok(())
+                })?;
+            tx.commit()?;
+            usage
         } else {
             None
         };
@@ -524,6 +536,18 @@ pub(super) fn run(store: &mut Store, home: &Path, account: Account) -> Result<()
         }
         if item.steps != Some(0) {
             session.events=tx.prepare_cached("INSERT INTO events(agent,kind,body,data,time,key) SELECT ?1,kind,body,data,coalesce(time,?2),'i:'||?1||':agy:'||rowid FROM replay WHERE true ORDER BY rowid ON CONFLICT(key) DO NOTHING")?.execute(params![session.id,item.updated])? as u64;
+        }
+        if item.file.is_some() {
+            // ACP transcript chunks and billable steps have no shared ordinal.
+            session.events += tx
+                .prepare_cached(
+                    "INSERT INTO events(agent,kind,body,time,data,key)
+                 SELECT ?1,'import_usage','',coalesce(time,?2),data,'i:'||?1||':agy:call:'||rowid
+                 FROM replay_usage WHERE true ORDER BY rowid
+                 ON CONFLICT(key) DO UPDATE SET time=excluded.time,data=excluded.data
+                 WHERE time<>excluded.time OR data IS NOT excluded.data",
+                )?
+                .execute(params![session.id, item.updated])? as u64;
         }
         if let Some(usage) = usage {
             let data =

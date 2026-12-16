@@ -6,7 +6,8 @@ pub(crate) mod agy_usage;
 pub(crate) mod dashboard;
 mod transcript;
 pub(crate) use transcript::transcript;
-mod usage;
+pub(crate) mod analytics;
+pub(crate) mod usage;
 
 pub(crate) use usage::estimate_call;
 

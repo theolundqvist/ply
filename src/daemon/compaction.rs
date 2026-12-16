@@ -59,14 +59,14 @@ pub(super) fn take(db: &Connection, agent: &str) -> Result<Option<i64>> {
         AND NOT EXISTS(SELECT 1 FROM events WHERE agent=?1 AND seq>?3)
         AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=?1 AND state IN ('pending','held','running'))")?.exists((agent,model,end))?{return Ok(None)}
     let reason = if input >= runtime::hard_limit(db, window)? {
-        "Hard context limit reached."
+        "Hard context limit reached. Compact now."
     } else if input >= u64::from(runtime::preferred_context(db)?) * 1000 {
-        "This chat is idle and the prompt cache may expire soon."
+        "This chat is idle and the prompt cache may expire soon. Compact stale context while it is still cached."
     } else {
         return Ok(None);
     };
     let prompt = format!(
-        "{reason} Compact now using context list, replace and drop. Preserve user requests, decisions and open work. Only manage context, then reply NO_REPLY."
+        "{reason} Use context list, replace and drop. Preserve user requests, decisions and open work. Only manage context, then reply NO_REPLY."
     );
     Ok(Some(deliver(
         db,

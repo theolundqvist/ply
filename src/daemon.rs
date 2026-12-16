@@ -423,13 +423,20 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
         Some("filter" | "filters") => crate::filters::run(&args),
         Some("project" | "projects") => crate::projects::run(c, &q, &args),
         Some("ui") => crate::commands::run(c, q["caller"].as_str(), &args),
-        Some("usage") => {
+        Some(op @ ("usage" | "analytics")) => {
             let target = match args.as_slice() {
-                [] => q["caller"].as_str().ok_or("usage: agent usage ID")?,
+                [] => q["caller"]
+                    .as_str()
+                    .ok_or_else(|| format!("usage: agent {op} ID"))?,
                 [id] => id,
-                _ => return Err("usage: agent usage [ID]".into()),
+                _ => return Err(format!("usage: agent {op} [ID]").into()),
             };
-            desktop::session_usage(c, &agents::resolve(c, target)?)
+            let id = agents::resolve(c, target)?;
+            if op == "analytics" {
+                desktop::analytics::session(c, &id)
+            } else {
+                desktop::session_usage(c, &id)
+            }
         }
         Some("command-result") => crate::commands::finish(&q),
         Some("desktop") => {

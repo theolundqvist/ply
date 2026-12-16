@@ -17,6 +17,46 @@ struct State {
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 
+#[derive(Default)]
+struct Spend {
+    running: bool,
+    completed: Option<Instant>,
+    revision: u64,
+    data: Value,
+}
+static SPEND: LazyLock<Mutex<Spend>> = LazyLock::new(Default::default);
+
+fn spending(req: &Value) -> Result<Value> {
+    let mut state = SPEND.lock().unwrap();
+    if !state.running
+        && (req["refresh"] == true
+            || state
+                .completed
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(300)))
+    {
+        thread::Builder::new()
+            .name("import-spend".into())
+            .spawn(|| {
+                let result = spend::scan(|partial| {
+                    let mut state = SPEND.lock().unwrap();
+                    state.revision += 1;
+                    state.data = partial;
+                });
+                let mut state = SPEND.lock().unwrap();
+                state.data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
+                state.revision += 1;
+                state.running = false;
+                state.completed = Some(Instant::now());
+            })?;
+        state.running = true;
+    }
+    let mut reply = json!({"busy":state.running,"revision":state.revision});
+    if req["since"].as_u64() != Some(state.revision) {
+        reply["data"] = state.data.clone();
+    }
+    Ok(reply)
+}
+
 pub(super) fn progress(message: String) {
     STATE.lock().unwrap().progress = message;
 }
@@ -92,6 +132,9 @@ pub(crate) fn continue_children(db: &Connection, agent: &str, key: &str, body: &
 
 pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
     let action = text(req, "action");
+    if action == "spend" {
+        return spending(req);
+    }
     if action == "preview" {
         let index = STATE
             .lock()
@@ -629,11 +672,11 @@ fn sync(dest: &Store, stage: &mut Store, member: &mut Member) -> Result<Vec<Stri
             ),
             "omp" => (
                 item.path.to_string_lossy().into_owned(),
-                format!("usage:{version}"),
+                format!("usage2:{version}"),
             ),
             _ => (
                 format!("{source}:{}", item.path.display()),
-                format!("usage:{version}"),
+                format!("usage2:{version}"),
             ),
         };
         if dest
