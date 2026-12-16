@@ -21,7 +21,7 @@ ply tree
 
 Use `-m neon`, `-m astra`, `-m fable`, `-m opus` or `-m sol` for both agents and subagents. Ply stores the alias and resolves it through the [model catalog](src/catalog.rs) at request time, so a model upgrade does not require changing spawn commands.
 
-`ply spawn` returns immediately. From an agent, it starts a background subagent by default. `--notify` tells the caller when the review finishes. Killing the parent also kills its subagents. Use `--root` only for an independent agent with no parent. The old `--detach` spelling means `--root`, not “run in the background.” Outside an agent, spawn creates a root by default. See `ply spawn --help`.
+`ply spawn` runs in the background. Add `--pane`, `--right` or `--down` to show the session. From an agent it starts a subagent that stops with its parent; `--notify` reports completion. A terminal launch or `--root` (formerly `--detach`) creates an independent session. It stays hidden until you open it. See `ply spawn --help`.
 
 You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for the current batch of tools to finish and joins the next model request without interrupting those tools. If the agent finishes its reply first, the message starts a new turn. Scheduled prompts and compaction requests always get their own turn.
 

@@ -15,10 +15,10 @@ Spawn returns immediately. From an agent, the default is a background subagent
 in the caller’s tree. Killing the parent also kills its subagents.
   --notify  Notify the calling agent when the work finishes.
   --root    Create an independent root with no parent. The caller remains its creator.
-            The legacy --detach alias also means --root, not background execution.
+            The legacy --detach alias also means --root.
 Outside an agent, spawn creates a root by default and -m and -e are optional.
 
-Desktop placement is separate from parentage. Subagents stay hidden by default.
+Desktop placement is separate from parentage. All CLI spawns stay hidden by default, including roots.
 Only request a pane when the user wants to see the work. --cwd selects a directory, not a tab.
   --pane             Request a desktop pane for the agent.
   --right | --down   Split beside or below the caller’s pane.

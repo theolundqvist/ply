@@ -322,6 +322,7 @@ fn launch(db: &Connection, pty: bool, mut args: &[String]) -> Result<Value> {
         AND EXISTS (SELECT 1 FROM agents WHERE id=?9 AND state NOT IN ('killed','killing'))
         AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id IN (?2,?9) AND a.parent IS NULL
           AND EXISTS (SELECT 1 FROM settings WHERE key='pane_lifetime')
+          AND NOT EXISTS (SELECT 1 FROM background_roots WHERE agent=a.id)
           AND NOT EXISTS (SELECT 1 FROM agent_panes WHERE agent=a.id)))",
         params![id,owner,command,cwd,pty,detached,now(),owner.is_none() || detached,creator]) {
         Ok(1) => (),

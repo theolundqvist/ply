@@ -566,6 +566,9 @@ fn run() -> Result<Value> {
             ) {
                 q["key"] = id().into();
             }
+            if op == "spawn" {
+                q["desktop_pane"] = false.into();
+            }
             let mut answer = rpc(&q)?;
             if matches!(
                 op.as_str(),

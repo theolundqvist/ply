@@ -655,15 +655,8 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                 return Err("--detach is an alias for --root; specify only --root".into());
             }
             let (model, effort) = selection(c, &a, caller.is_some())?;
-            let id = create(
-                c,
-                caller,
-                cwd,
-                &model,
-                &effort,
-                a.get("title"),
-                a.has("root") || a.has("detach"),
-            )?;
+            let root = caller.is_none() || a.has("root") || a.has("detach");
+            let id = create(c, caller, cwd, &model, &effort, a.get("title"), root)?;
             if req["desktop_pane"] == true {
                 crate::lifetime::spawning(c, &id)?;
             }
@@ -677,6 +670,8 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                     direction,
                     None,
                 )?;
+            } else if root && req["desktop_pane"] == false {
+                c.execute("INSERT INTO background_roots VALUES(?)", [&id])?;
             }
             if a.has("notify") {
                 subscribe(c, caller.ok_or("--notify requires a calling agent")?, &id)?;
@@ -712,10 +707,12 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             let id = target()?;
             // Only a new user message can wake a stopped session. Keep this
             // after receipt lookup and in the same transaction as delivery.
-            if caller.is_none() {
+            if let Some(sender) = caller {
+                if lifetime::dormant_root(c, &id, sender)? {
+                    return Err("Cannot message a dormant session. Read its history with ply logs or ask the user to reopen it.".into());
+                }
+            } else {
                 resume(c, &id)?;
-            } else if lifetime::dormant_root(c, &id)? {
-                return Err("Cannot message a dormant session. Read its history with ply logs or ask the user to reopen it.".into());
             }
             if a.has("interrupt") {
                 interrupt = Some(id.clone());

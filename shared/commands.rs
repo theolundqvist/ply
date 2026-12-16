@@ -322,7 +322,7 @@ host! {
     "ply unfold" => "SEQ...  Expand previously folded replies",
     "ply analytics" => "[ID]  Session timeline, token usage and compactions",
     "ply usage" => "[ID]  Read session token counts and API-equivalent costs without opening a panel",
-    "ply spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]  From an agent: background subagent by default, hidden from the desktop; --root creates an independent root. Pane placement does not change parentage. See ply spawn --help",
+    "ply spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]  Stays hidden unless a pane is requested. From an agent: background subagent by default; --root creates an independent root. Visibility is separate from parentage. See ply spawn --help",
     #[cfg(feature = "plugins")]
     "ply plugin" => "NAME [--right|--down] [--from ID]",
     "ply dashboard" => "/absolute/path.json",

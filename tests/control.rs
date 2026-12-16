@@ -594,11 +594,14 @@ fn peer_send_cannot_reactivate_dormant_history() {
 #[test]
 fn only_a_new_user_send_resumes_a_killed_session() {
     let h = Host::new("resume-on-send");
-    let root = h.root();
+    let root = h.call(&["spawn", "--pane"], None)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let other = h.root();
     let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&root));
     let child = child["id"].as_str().unwrap();
-    // Leave the root without a pane so accepted messages stay pending.
+    // Leave the requested pane unacknowledged so accepted messages stay pending.
     assert_eq!(
         h.request(&json!({"op":"agent-panes","opened":[]}))["ok"],
         true
@@ -2504,9 +2507,69 @@ fn promoted_subtree_follows_its_own_pane_instead_of_the_old_root() {
 }
 
 #[test]
-fn hidden_root_waits_for_a_pane_but_child_runs_and_kill_stops_its_shell() {
+fn cli_roots_run_without_opening_a_tab_until_placed() {
+    let h = Host::new("background-roots");
+    let caller = h.root();
+    let sync = |ids: &[&str]| {
+        assert_eq!(
+            h.request(&json!({"op":"agent-panes","opened":ids}))["ok"],
+            true
+        );
+    };
+    sync(&[&caller]);
+    let curl = h.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+cat >/dev/null
+echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}'
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    for (owner, flag) in [
+        (None, "--"),
+        (Some(caller.as_str()), "--root"),
+        (None, "--detach"),
+    ] {
+        let root = h.call(&["spawn", "-m", "sol", "-e", "medium", flag, "go"], owner);
+        let id = root["id"].as_str().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let poll = h.request(&json!({"op":"desktop","opened":{},"placement_after":0}));
+            assert_eq!(poll["ok"]["placements"], json!([]));
+            let logs = h.call(&["logs", id], None);
+            if logs.as_array().unwrap().iter().any(|e| e["kind"] == "end") {
+                break;
+            }
+            assert!(Instant::now() < until, "hidden root did not finish: {logs}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(h.call(&["wait", id], None)["state"], "idle");
+        if let Some(creator) = owner {
+            h.call(&["send", id, "again"], Some(creator));
+            assert_eq!(h.call(&["wait", id], None)["state"], "idle");
+        }
+        let job = h.call(&["job", "run", "--detach", "true"], Some(id));
+        assert_eq!(
+            h.call(&["job", "wait", job["id"].as_str().unwrap()], None)["code"],
+            0
+        );
+        sync(&[&caller, id]);
+        sync(&[&caller]);
+        assert!(
+            h.db()
+                .prepare("SELECT 1 FROM agent_panes WHERE agent=? AND deadline IS NOT NULL")
+                .unwrap()
+                .exists([id])
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn explicit_pane_root_waits_for_placement_but_child_runs_and_kill_stops_its_shell() {
     let h = Host::new("pane-start");
-    let root = h.root();
+    let root = h.call(&["spawn", "--pane"], None)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&root));
     let child = child["id"].as_str().unwrap();
     let curl = h.dir.join("curl");
