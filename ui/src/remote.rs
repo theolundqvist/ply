@@ -66,7 +66,18 @@ pub fn host() -> io::Result<Option<String>> {
 
 fn host_command(program: &str) -> io::Result<Command> {
     if let Some(host) = host()? {
+        use std::os::unix::fs::DirBuilderExt;
+        let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
+        let sockets = std::path::PathBuf::from(home).join(".cache/ply/ssh");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&sockets)?;
         let mut cmd = Command::new("/usr/bin/ssh");
+        cmd.arg("-oControlMaster=auto")
+            .arg("-oControlPersist=30s")
+            .arg("-S")
+            .arg(sockets.join("%C"));
         cmd.args([
             "-T",
             "-oBatchMode=yes",
@@ -363,7 +374,9 @@ fn page_worker() -> mpsc::Sender<PageRequest> {
 pub(super) async fn metadata(request: Value) -> Result<Value, String> {
     let (send, recv) = async_channel::bounded(1);
     if request["op"] == "plugin-catalog"
-        || (request["op"] == "transcript" && request["query"].is_null() && request["tool"].is_null())
+        || (request["op"] == "transcript"
+            && request["query"].is_null()
+            && request["tool"].is_null())
     {
         static PAGES: std::sync::LazyLock<mpsc::Sender<PageRequest>> =
             std::sync::LazyLock::new(page_worker);
