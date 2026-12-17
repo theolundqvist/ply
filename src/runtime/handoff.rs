@@ -133,7 +133,7 @@ pub(crate) fn prepare_handoff(
         &effort
     };
     let mut req = json!({"agent":agent,"model":history.model,"effort":effort,"handoff":true,
-        "system":prompt::saved(&tx, agent)?,"tools":[bash::schema()]});
+        "system":prompt::saved(&tx, agent)?,"tools":[bash::schema(true)]});
     tx.commit()?;
     let eligible = if ids.len() <= 100 {
         format!(" Eligible older message IDs: {ids:?}.")

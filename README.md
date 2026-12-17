@@ -55,7 +55,7 @@ ply join-pane -v  -s D  -t C
 
 The desktop keeps your focused pane and moves open panes with their drafts intact. Requests wait for the desktop if it’s offline. Moving a session doesn't restart it or change its parent.
 
-Each Bash command can set `limit` in characters per stream (stdout and stderr separately). The default is 16,384; `null` uses the default and `0` is unlimited. A truncated preview includes the omitted character count and a path to the full output on the host.
+Parallel Bash commands return individual results to the agent as they finish, with each command’s original index and the number still outstanding. Sequential batches stop on failure. Each Bash command can set `limit` in characters per stream (stdout and stderr separately). The default is 16,384; `null` uses the default and `0` is unlimited. A truncated preview includes the omitted character count and a path to the full output on the host.
 
 `inspect 01.png 02.png` lets the model read images without putting them in chat. It recognizes PNG, JPEG, GIF and WebP by their contents, even if the filename is wrong. Antigravity uses its native image reader. `display result.png` shows you the file without adding its pixels to model context.
 

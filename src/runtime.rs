@@ -347,7 +347,7 @@ fn run_loop(
             json_extract(data,'$.mode')='queue' AND (json_extract(data,'$.compact') IS NULL OR json_extract(data,'$.compact')='maintenance')
          AND coalesce(json_extract(data,'$.sender') NOT LIKE 'schedule:%',0)
          FROM events WHERE seq=?", [seq], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-    req["tools"] = Value::Array(vec![bash::schema()]);
+    req["tools"] = Value::Array(vec![bash::schema(true)]);
     let mut fresh = 1;
     let mut checking: Option<&str> = None;
     let mut worked = false;
@@ -583,7 +583,7 @@ pub fn shell(args: &[String]) -> Result<Value> {
         return Err("ply shell JSON|-".into());
     };
     if matches!(json.as_str(), "help" | "-h" | "--help") {
-        return Ok(bash::schema());
+        return Ok(bash::schema(false));
     }
     let args: Value = if json == "-" {
         serde_json::from_reader(io::stdin().lock())?
@@ -607,7 +607,7 @@ pub fn shell(args: &[String]) -> Result<Value> {
         handoff: None,
     };
     let started = Instant::now();
-    let mut result = batch.run(&args, &mut media)?;
+    let mut result = batch.run(&args, &mut media, None)?;
     result["tool_ms"] = json!(started.elapsed().as_millis());
     if !media.is_empty() {
         result["media"] = Value::Array(media);

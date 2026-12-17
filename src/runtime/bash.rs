@@ -11,10 +11,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-pub(super) fn schema() -> Value {
+pub(super) fn schema(streaming: bool) -> Value {
+    let parallel = if streaming {
+        "Parallel results arrive individually as commands finish, with original index and remaining count. Pending results arrive automatically. Continue independent work; if only waiting for results, send <stop/> alone to resume on completion."
+    } else {
+        "Parallel commands run independently. Results follow input order."
+    };
     json!({
         "name":"shell", "strict":true,
-        "description":"Fresh Bash (-eo pipefail). Timeout in seconds; 0 is unlimited. Sequential batches stop on failure. Parallel commands run independently. Results follow input order.",
+        "description":format!("Fresh Bash (-eo pipefail). Timeout in seconds; 0 is unlimited. Sequential batches stop on failure. {parallel}"),
         "parameters":{
             "type":"object", "additionalProperties":false, "required":["commands","parallel"],
             "properties":{
@@ -424,6 +429,10 @@ fn specification(item: &Value) -> Result<(&str, Option<Duration>, usize)> {
     Ok((cmd, timeout, limit))
 }
 
+fn failed_command(result: &Value) -> bool {
+    result["exit"] != 0 || result["status"] != "exited"
+}
+
 impl Batch<'_> {
     fn finished(&self, index: usize, elapsed: &Value) -> Result<()> {
         emit(
@@ -435,7 +444,12 @@ impl Batch<'_> {
         )?;
         Ok(())
     }
-    pub fn run(&self, args: &Value, media: &mut Vec<Value>) -> Result<Value> {
+    pub fn run(
+        &self,
+        args: &Value,
+        media: &mut Vec<Value>,
+        partial: Option<&dyn Fn(Value, Vec<Value>)>,
+    ) -> Result<Value> {
         let parallel = match args.get("parallel") {
             Some(v) => v.as_bool().ok_or("parallel must be boolean")?,
             None => false,
@@ -452,14 +466,32 @@ impl Batch<'_> {
             .iter()
             .map(specification)
             .collect::<Result<Vec<_>>>()?;
-        let mut results = Vec::with_capacity(specs.len());
+        let partial = partial.filter(|_| parallel && specs.len() > 1);
+        let mut remaining = specs.len();
+        let mut results = vec![Value::Null; if partial.is_some() { 1 } else { remaining }];
+        let mut finish = |index: usize, result: Value, media: &mut Vec<Value>| {
+            remaining -= 1;
+            if let Some(send) = partial
+                && remaining > 0
+            {
+                let mut value = json!({"isError":failed_command(&result),"remaining":remaining});
+                value["results"] = Value::Array(vec![result]);
+                send(value, std::mem::take(media));
+            } else {
+                results[if partial.is_some() { 0 } else { index }] = result;
+            }
+        };
         let mut running = Vec::new();
         let mut fds = Vec::new();
         let mut buf = [0; 65536];
         let mut failed = false;
         for (index, (command, timeout, limit)) in specs.into_iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) || (failed && !parallel) {
-                results.push(json!({"index":index,"status":"skipped","exit":null,"signal":null,"stderr":"","stdout":""}));
+                finish(
+                    index,
+                    json!({"index":index,"status":"skipped","exit":null,"signal":null,"stderr":"","stdout":""}),
+                    media,
+                );
                 failed = true;
             } else {
                 let seq = emit(
@@ -474,12 +506,15 @@ impl Batch<'_> {
                 match Running::spawn(self, seq, index, command, timeout, limit) {
                     Ok(child) => {
                         running.push(child);
-                        results.push(Value::Null);
                     }
                     Err(err) => {
                         failed = true;
-                        results.push(json!({"index":index,"status":"spawn_error","exit":null,"signal":null,"stderr":err.to_string(),"stdout":""}));
                         self.finished(index, &Value::Null)?;
+                        finish(
+                            index,
+                            json!({"index":index,"status":"spawn_error","exit":null,"signal":null,"stderr":err.to_string(),"stdout":""}),
+                            media,
+                        );
                     }
                 }
             }
@@ -521,15 +556,19 @@ impl Batch<'_> {
                 }
                 for pos in (0..running.len()).rev() {
                     if let Some(res) = running[pos].tick(self, &mut buf, media)? {
-                        failed |= res["exit"] != 0 || res["status"] != "exited";
+                        failed |= failed_command(&res);
                         let index = running.swap_remove(pos).index;
                         self.finished(index, &res["elapsed_ms"])?;
-                        results[index] = res;
+                        finish(index, res, media);
                     }
                 }
             }
         }
-        let mut value = json!({"isError":failed});
+        let mut value = if partial.is_some() {
+            json!({"isError":failed_command(&results[0]),"remaining":0})
+        } else {
+            json!({"isError":failed})
+        };
         value["results"] = Value::Array(results);
         Ok(value)
     }

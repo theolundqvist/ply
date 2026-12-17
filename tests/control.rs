@@ -2017,6 +2017,55 @@ fi
 }
 
 #[test]
+fn parallel_commands_reach_the_model_as_they_finish() {
+    let host = Host::new("parallel-results");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat >> requests
+echo >> requests
+case $(wc -l < requests) in
+  1) echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"batch","name":"shell","arguments":{"parallel":true,"commands":[{"command":"while [ ! -f last ]; do sleep .01; done; printf THIRD","timeout":4},{"command":"printf FIRST; exit 7","timeout":4},{"command":"while [ ! -f next ]; do sleep .01; done; printf SECOND","timeout":4}]}}]}}' ;;
+  2) touch next ;;
+  3) touch last ;;
+esac
+if [ "$(wc -l < requests)" -gt 1 ]; then
+    printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<reply>\nReceived\n</reply>\n<stop/>"}]}}'
+fi
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(&["send", &agent, "start"], None);
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    let requests = fs::read_to_string(host.dir.join("requests")).unwrap();
+    let mut turns = requests.lines().skip(1);
+    for (index, text, left) in [(1, "FIRST", 2), (2, "SECOND", 1), (0, "THIRD", 0)] {
+        let request: Value = serde_json::from_str(turns.next().unwrap()).unwrap();
+        let messages = request["context"]["messages"].as_array().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m["toolCallId"] == "batch")
+                .count(),
+            1
+        );
+        let last = messages.last().unwrap();
+        let text_block = last["content"][0]["text"].as_str().unwrap();
+        let result: Value = serde_json::from_str(text_block.lines().last().unwrap()).unwrap();
+        assert_eq!(result["remaining"], left);
+        assert_eq!(result["isError"], index == 1);
+        assert_eq!(result["results"].as_array().unwrap().len(), 1);
+        assert_eq!(result["results"][0]["index"], index);
+        assert_eq!(result["results"][0]["stdout"], text);
+        if left < 2 {
+            assert_eq!(result["background_call"], "batch");
+        }
+    }
+    assert!(turns.next().is_none());
+}
+
+#[test]
 fn queued_messages_reach_the_next_model_step_without_interrupting_a_running_tool() {
     let host = Host::new("queued-at-tool");
     let agent = host.root();

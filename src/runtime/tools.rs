@@ -15,6 +15,12 @@ struct Output {
     result: Value,
     media: Vec<Value>,
 }
+impl Output {
+    fn more(&self) -> bool {
+        self.result["remaining"].as_u64().is_some_and(|n| n > 0)
+    }
+}
+
 struct Pending {
     id: String,
     group: i64,
@@ -86,6 +92,9 @@ impl<'s, 'env> Tools<'s, 'env> {
             .spawn_scoped(self.scope, move || {
                 let start = Instant::now();
                 let mut media = Vec::new();
+                let partial = |result, media| {
+                    let _ = tx.send(Output { result, media });
+                };
                 let mut result = daemon::worker_db()
                     .and_then(|db| {
                         Batch {
@@ -95,7 +104,11 @@ impl<'s, 'env> Tools<'s, 'env> {
                             id: &call_id,
                             handoff,
                         }
-                        .run(&args, &mut media)
+                        .run(
+                            &args,
+                            &mut media,
+                            handoff.is_none().then_some(&partial),
+                        )
                     })
                     .unwrap_or_else(|e| json!({"isError":true,"error":e.to_string()}));
                 result["tool_ms"] = json!(start.elapsed().as_millis());
@@ -127,6 +140,10 @@ impl<'s, 'env> Tools<'s, 'env> {
                 loop {
                     match worker.rx.recv_timeout(Duration::from_millis(30)) {
                         Ok(out) => {
+                            if out.more() {
+                                daemon::activity::background(self.agent, &worker.id, group);
+                                self.pending.push(worker);
+                            }
                             if !out.media.is_empty() {
                                 data["media"] = Value::Array(out.media);
                             }
@@ -182,29 +199,36 @@ impl<'s, 'env> Tools<'s, 'env> {
         }
         loop {
             for i in (0..self.pending.len()).rev() {
-                let mut out = match self.pending[i].rx.try_recv() {
-                    Ok(output) => output,
-                    Err(TryRecvError::Disconnected) => {
-                        return Err("background shell worker exited".into());
+                let call = &self.pending[i];
+                loop {
+                    let mut out = match call.rx.try_recv() {
+                        Ok(output) => output,
+                        Err(TryRecvError::Disconnected) => {
+                            return Err("background shell worker exited".into());
+                        }
+                        Err(TryRecvError::Empty) => break,
+                    };
+                    let more = out.more();
+                    out.result["background_call"] = call.id.clone().into();
+                    let mut data = json!({"group":call.group,"preview":true});
+                    if !out.media.is_empty() {
+                        data["attachments"] = Value::Array(out.media);
                     }
-                    Err(TryRecvError::Empty) => continue,
-                };
-                let call = self.pending.remove(i);
-                daemon::activity::collected(self.agent, &call.id);
-                out.result["background_call"] = call.id.into();
-                let mut data = json!({"group":call.group,"preview":true});
-                if !out.media.is_empty() {
-                    data["attachments"] = Value::Array(out.media);
+                    // The first result or a steer already answered the provider's tool ID.
+                    emit(
+                        c,
+                        self.agent,
+                        "tool_result",
+                        &out.result.to_string(),
+                        Some(&data),
+                    )?;
+                    completed = true;
+                    if !more {
+                        daemon::activity::collected(self.agent, &call.id);
+                        self.pending.swap_remove(i);
+                        break;
+                    }
                 }
-                // The original tool ID was already answered before the steer.
-                emit(
-                    c,
-                    self.agent,
-                    "tool_result",
-                    &out.result.to_string(),
-                    Some(&data),
-                )?;
-                completed = true;
             }
             if completed || !wait || self.pending.is_empty() || self.steering(c)? {
                 return Ok(completed);
