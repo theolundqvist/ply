@@ -165,9 +165,11 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     sql.push_str(" AND a.updated<=:updated AND (a.updated<:updated OR a.id>:id)
         ORDER BY a.updated DESC,a.id LIMIT :limit)
         SELECT a.id,a.title,a.cwd,a.state,a.updated,a.model,a.effort,a.resolved_effort,
+            h.target handoff,h.effort handoff_effort,h.seq handoff_seq,
             (SELECT count(*) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error')) steps,
             substr(e.body,max(1,instr(lower(e.body),lower(:term))-44),140) snippet
-        FROM page a LEFT JOIN events e ON e.seq=a.seq ORDER BY a.updated DESC,a.id");
+        FROM page a LEFT JOIN model_handoffs h ON h.agent=a.id
+        LEFT JOIN events e ON e.seq=a.seq ORDER BY a.updated DESC,a.id");
     let mut result = rows(db, &sql, args.as_slice())?;
     let items = result.as_array_mut().unwrap();
     let mut next = Value::Null;
@@ -310,8 +312,9 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     reply["sessions"] = rows(
         &tx,
         "SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.updated,
+            h.target handoff,h.effort handoff_effort,h.seq handoff_seq,
             (SELECT title FROM agents WHERE id=a.parent) parent_title,
-            CASE WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
+            CASE WHEN h.seq IS NOT NULL THEN a.updated WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
             CASE WHEN a.state='running' THEN coalesce((
                 SELECT CASE
                     WHEN e.kind IN ('shell','output','shell_end','tool_call') THEN 'Running tool'
@@ -330,7 +333,7 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
             ),'Thinking')
             WHEN EXISTS(SELECT 1 FROM inbox WHERE agent=a.id AND state='pending') THEN 'Queued'
             END activity
-         FROM agents a
+         FROM agents a LEFT JOIN model_handoffs h ON h.agent=a.id
          LEFT JOIN events d ON d.seq=CASE WHEN a.state='running' THEN (
              SELECT t.seq FROM inbox i CROSS JOIN events t
              WHERE i.agent=a.id AND i.state='running'

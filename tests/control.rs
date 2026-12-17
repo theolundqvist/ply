@@ -3152,6 +3152,85 @@ echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP
 }
 
 #[test]
+fn model_handoff_preserves_the_prefix_and_delivers_new_work_to_the_destination() {
+    let host = Host::new("model-handoff");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > request
+if grep -q 'Private model handoff' request; then
+    mv request preparing
+    for attempt in $(seq 1 800); do test -f proceed && break; sleep .01; done
+    test -f proceed
+    text='North Ridge verified. Remaining work: compare the lake trail.'
+elif ! test -f first; then
+    touch first
+    text=$(awk 'BEGIN { for (i=0;i<35000;i++) printf "obsolete track data " }')
+elif ! test -f latest; then
+    cp request latest
+    text='Keep this exact build reference: 71f3ad.'
+else
+    text='Finished.'
+fi
+printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"%s [STOP]"}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}\n' "$text"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    for message in ["Preserve all trail names.", "Check the latest build."] {
+        host.call(&["send", &agent, message], None);
+        assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    }
+    let switch = host.call(&["model", &agent, "-m", "opus", "-e", "high"], None);
+    assert_eq!(switch["handoff"], "opus", "{switch}");
+    host.wait_for_file("preparing");
+    let read = |file: &str| -> Value {
+        serde_json::from_slice(&fs::read(host.dir.join(file)).unwrap()).unwrap()
+    };
+    let latest = read("latest");
+    let prep = read("preparing");
+    assert_eq!(prep["modelId"], latest["modelId"]);
+    for key in ["systemPrompt", "tools"] {
+        assert_eq!(prep["context"][key], latest["context"][key]);
+    }
+    let prefix = latest["context"]["messages"].as_array().unwrap();
+    let preparing = prep["context"]["messages"].as_array().unwrap();
+    assert!(preparing.starts_with(prefix));
+    assert!(
+        preparing
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("Private model handoff")
+    );
+    host.call(
+        &["send", &agent, "--steer", "--", "Compare the lake trail."],
+        None,
+    );
+    fs::write(host.dir.join("proceed"), "").unwrap();
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    let next = read("request");
+    assert_eq!(next["modelId"], "anthropic/claude-opus-5-5");
+    let replay = next["context"]["messages"].to_string();
+    for expected in [
+        "Preserve all trail names.",
+        "North Ridge verified.",
+        "71f3ad",
+        "Compare the lake trail.",
+    ] {
+        assert!(replay.contains(expected), "missing {expected}");
+    }
+    assert_eq!(replay.matches("Compare the lake trail.").count(), 1);
+    assert!(!replay.contains("obsolete track data") && !replay.contains("Private model handoff"));
+    let page = host.request(&json!({"op":"transcript","agent":agent}));
+    let visible = page["ok"]["events"].to_string();
+    assert!(visible.contains("obsolete track data"));
+    assert!(
+        !visible.contains("North Ridge verified.") && !visible.contains("Private model handoff")
+    );
+}
+
+#[test]
 fn model_switch_refreshes_pricing_without_repeating_advice() {
     let host = Host::new("switch-rates");
     let agent = host.root();

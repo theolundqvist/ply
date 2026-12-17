@@ -1,5 +1,6 @@
 use crate::*;
 mod compaction;
+mod handoff;
 mod preferences;
 mod push;
 use rusqlite::TransactionBehavior;
@@ -115,7 +116,12 @@ fn changed(rev: u64, duration: Duration) {
 pub fn wait(c: &Connection, id: &str) -> Result<Value> {
     loop {
         let rev = *REVISION.lock().unwrap();
-        let (state,busy):(String,bool)=c.query_row("SELECT state, EXISTS(SELECT 1 FROM inbox WHERE agent=?1 AND state IN ('running','pending')) FROM agents WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (state, busy): (String, bool) = c.query_row(
+            "SELECT state, EXISTS(SELECT 1 FROM inbox WHERE agent=?1 AND state IN ('running','pending'))
+             OR EXISTS(SELECT 1 FROM model_handoffs WHERE agent=?1) FROM agents WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         if !busy {
             return Ok(json!({"id":id,"state":state}));
         }
@@ -211,11 +217,34 @@ fn run_turn(agent: String, seq: i64, cancel: Arc<AtomicBool>) {
     ACTIVE.lock().unwrap().turns.remove(&agent);
     dispatch();
 }
+fn register(tx: rusqlite::Transaction<'_>, agent: &str) -> Result<Option<Arc<AtomicBool>>> {
+    let mut active = ACTIVE.lock().unwrap();
+    if active.draining() {
+        return Ok(None);
+    }
+    tx.commit()?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    active.turns.insert(
+        agent.to_owned(),
+        Turn {
+            cancel: cancel.clone(),
+            parked: false,
+        },
+    );
+    Ok(Some(cancel))
+}
+
 fn start_pending(c: &mut Connection) -> Result<()> {
     if ACTIVE.lock().unwrap().draining() {
         return Ok(());
     }
-    let mut stmt=c.prepare_cached("SELECT i.agent FROM inbox i JOIN agents a ON a.id=i.agent WHERE i.state='pending' AND a.state NOT IN ('running','killed','killing') GROUP BY i.agent ORDER BY min(i.seq)")?;
+    let mut stmt = c.prepare_cached(
+        "SELECT agent FROM (
+             SELECT i.agent,min(i.seq) seq FROM inbox i JOIN agents a ON a.id=i.agent
+             WHERE i.state='pending' AND a.state NOT IN ('running','killed','killing') GROUP BY i.agent
+             UNION ALL SELECT agent,NULL FROM model_handoffs
+         ) ORDER BY seq",
+    )?;
     let mut agents = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -230,7 +259,21 @@ fn start_pending(c: &mut Connection) -> Result<()> {
         if STOP.load(Ordering::Relaxed) {
             break;
         }
+        if ACTIVE.lock().unwrap().turns.contains_key(&agent) {
+            continue;
+        }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A switch can arrive after the scan. Claim it before inbox work or pane placement.
+        let pending = tx
+            .prepare_cached("SELECT seq,target FROM model_handoffs WHERE agent=?")?
+            .query_row([&agent], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((seq, target)) = pending {
+            if let Some(cancel) = register(tx, &agent)? {
+                handoff::start(c, agent, seq, target, cancel)?;
+            }
+            continue;
+        }
         let seq=tx.query_row("SELECT seq FROM inbox WHERE agent=? AND state='pending' ORDER BY (mode='interrupt') DESC,(mode='steer') DESC,seq LIMIT 1",[&agent],|r|r.get::<_,i64>(0)).optional()?;
         let seq = if let Some(seq) = seq {
             tx.execute("DELETE FROM context_wakes WHERE agent=?", [&agent])?;
@@ -247,20 +290,9 @@ fn start_pending(c: &mut Connection) -> Result<()> {
         }
         if tx.execute("UPDATE agents SET state='running',resolved_effort=NULL,updated=? WHERE id=? AND state NOT IN ('running','killed','killing')",(now(),&agent))?==0{continue}
         tx.execute("UPDATE inbox SET state='running' WHERE seq=?", [seq])?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut active = ACTIVE.lock().unwrap();
-        if active.draining() || active.turns.contains_key(&agent) {
+        let Some(cancel) = register(tx, &agent)? else {
             continue;
-        }
-        tx.commit()?;
-        active.turns.insert(
-            agent.clone(),
-            Turn {
-                cancel: cancel.clone(),
-                parked: false,
-            },
-        );
-        drop(active);
+        };
         let name = agent.clone();
         if let Err(e) = thread::Builder::new()
             .name(format!("turn-{seq}"))
@@ -304,6 +336,12 @@ fn recover(c: &mut Connection) -> Result<()> {
     }
     jobs::recover(c)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE agents SET model=h.target,effort=h.effort,resolved_effort=NULL
+         FROM model_handoffs h WHERE agents.id=h.agent",
+        [],
+    )?;
+    tx.execute("DELETE FROM model_handoffs", [])?;
     tx.execute("UPDATE agents SET state='killed' WHERE id IN (SELECT agent FROM import_moves WHERE acked=1)
         AND parent IS NOT NULL AND state='idle'
         AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=agents.id)

@@ -478,7 +478,11 @@ impl Usage {
                     THEN substr(json_extract(u.data,'$.sender'),10) END
                  FROM events d JOIN events u ON u.seq=json_extract(d.data,'$.seq')
                  WHERE d.agent=e.agent AND d.kind='delivery' AND d.seq<e.seq ORDER BY d.seq DESC LIMIT 1)
-             FROM events e WHERE e.agent=? AND e.kind='assistant' AND e.seq>? ORDER BY e.seq",
+             FROM events e WHERE e.agent=?1 AND e.kind='assistant' AND e.seq>?2
+             UNION ALL
+             SELECT seq,json_extract(data,'$.usage.model'),json_extract(data,'$.usage'),NULL
+             FROM events WHERE agent=?1 AND seq>?2 AND kind IN ('compaction','reset_boundary','context')
+                 AND kind='context' AND json_extract(data,'$.reason')='model_switch' ORDER BY 1",
         )?;
         let mut result = Vec::with_capacity(sessions.len());
         for session in sessions {

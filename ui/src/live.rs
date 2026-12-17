@@ -180,6 +180,102 @@ pub fn usage(data: &Value, id: &str, cron: bool) -> String {
     }
 }
 
+pub(super) struct Handoff {
+    seq: i64,
+    pub(super) target: String,
+    effort: String,
+}
+
+impl Handoff {
+    fn read(row: &Value) -> Option<Self> {
+        Some(Self {
+            seq: row["handoff_seq"].as_i64()?,
+            target: row["handoff"].as_str()?.into(),
+            effort: row["handoff_effort"].as_str()?.into(),
+        })
+    }
+
+    pub(super) fn bar(
+        &self,
+        id: usize,
+        view: &Preview,
+        width: f32,
+        cx: &mut Context<Preview>,
+    ) -> Div {
+        let wide = width / view.settings.scale() > 560.;
+        let target = view.models.name(&self.target);
+        let label = if wide {
+            format!("Switching to {target} · New messages will wait")
+        } else {
+            format!("→ {target}")
+        };
+        let mut bar = div()
+            .flex_none()
+            .flex()
+            .gap(unit(10.))
+            .items_center()
+            .text_size(unit(14.))
+            .line_height(unit(24.))
+            .bg(rgb(0x242424))
+            .border_t_1()
+            .border_color(rgb(RULE))
+            .px(unit(12.))
+            .py(unit(6.))
+            .child(div().flex_1().min_w_0().truncate().child(label));
+        for (now, action, shortcut) in [
+            (
+                true,
+                "Switch now",
+                if cfg!(target_os = "macos") {
+                    "⌥↵"
+                } else {
+                    "Alt+Enter"
+                },
+            ),
+            (false, "Cancel", "Esc"),
+        ] {
+            bar = bar.child(
+                div()
+                    .id((action, id))
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(rgb(if now { ACCENT } else { DIM }))
+                    .hover(|d| d.text_color(rgb(FG)))
+                    .child(action)
+                    .when(wide, |d| {
+                        d.child(
+                            div()
+                                .ml(unit(5.))
+                                .text_size(unit(12.))
+                                .text_color(rgb(DIM))
+                                .child(shortcut),
+                        )
+                        .flex()
+                        .items_center()
+                    })
+                    .on_click(cx.listener(move |v, _, _, _| v.finish_handoff(id, now))),
+            );
+        }
+        bar
+    }
+}
+
+impl Preview {
+    pub(super) fn finish_handoff(&mut self, id: usize, now: bool) {
+        let Some(p) = self.panes.get(&id) else { return };
+        let Some(h) = &p.handoff else { return };
+        let (model, effort) = if now {
+            (&h.target, &h.effort)
+        } else {
+            (&p.model, &p.effort)
+        };
+        let q = json!({"op":"model","args":[p.agent,"-m",model,"-e",effort],"instant":true,"handoff_seq":h.seq});
+        if self.tx.send((id, q)).is_err() {
+            self.error = Some("Bridge stopped".into());
+        }
+    }
+}
+
 fn usage_parts(data: &Value, id: &str, cron: bool) -> (String, String) {
     let mut cost = Price::default();
     let mut last = 0;
@@ -231,6 +327,7 @@ impl Pane {
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             resolved_effort: None,
+            handoff: None,
             cursor: 0,
             history: Default::default(),
             tool_view: settings.tool_view(),
@@ -686,6 +783,7 @@ impl Preview {
                         }
                         if let Some(m) = data["model"].as_str() {
                             p.model = registry::model_id(m).into_owned();
+                            p.handoff = Handoff::read(data);
                         }
                         if let Some(e) = data["effort"].as_str() {
                             p.effort = e.to_owned();
@@ -749,6 +847,10 @@ impl Preview {
                         p.indicator = Indicator::session(&p.state, &row["updated"], info);
                         p.started = row["started"].as_u64();
                         p.activity = s(&row["activity"]).into();
+                        p.handoff = Handoff::read(row);
+                        if p.handoff.is_some() {
+                            p.indicator = Indicator::new("running", "working");
+                        }
                         let waiting = rows(&data["queued"][&p.agent]);
                         let ids = rows(&data["queue_seqs"][&p.agent]);
                         let messages = waiting

@@ -36,7 +36,7 @@ pub(super) struct Batch<'a> {
     pub id: &'a str,
 }
 
-const PREVIEW: usize = 16 * 1024;
+pub(super) const PREVIEW: usize = 16 * 1024;
 
 fn notice(count: usize, path: &Path) -> String {
     format!("\n[… {count} more chars in {}]\n", path.display())

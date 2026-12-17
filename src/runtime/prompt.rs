@@ -189,6 +189,24 @@ impl Prompt {
     }
 }
 
+pub(super) fn saved(db: &Connection, agent: &str) -> Result<String> {
+    let mut stmt = db.prepare_cached(
+        "SELECT original,header,tail,marker,files FROM agent_prompts WHERE agent=?",
+    )?;
+    let mut rows = stmt.query([agent])?;
+    let row = rows.next()?.ok_or("Missing outgoing prompt")?;
+    if let Some(original) = row.get::<_, Option<String>>(0)? {
+        return Ok(original);
+    }
+    Prompt {
+        header: row.get(1)?,
+        tail: row.get(2)?,
+        marker: row.get(3)?,
+        files: serde_json::from_slice(row.get_ref(4)?.as_bytes()?)?,
+    }
+    .current()
+}
+
 fn marker(db: &Connection, agent: &str) -> Result<String> {
     Ok(db
         .query_row(

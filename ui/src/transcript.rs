@@ -193,7 +193,7 @@ impl Pane {
     }
 
     fn progress(&self, status: Indicator) -> Option<(String, bool)> {
-        if self.state != "running" {
+        if self.handoff.is_none() && self.state != "running" {
             return if self.pending() {
                 Some(("Sending…".into(), false))
             } else if self.activity == "Queued" {
@@ -203,7 +203,12 @@ impl Pane {
                     .then(|| (status.label.into(), false))
             };
         }
+        let handoff;
         let label = match (status.state, self.activity.as_str()) {
+            _ if self.handoff.is_some() => {
+                handoff = format!("{} · Compacting context", self.model);
+                &handoff
+            }
             ("waiting_user" | "waiting_other", _) => status.label,
             (_, "Running tool" | "Background tool") => "Working",
             (_, "" | "Queued" | "Thinking")
@@ -239,6 +244,11 @@ impl Pane {
     ) -> impl IntoElement + use<> {
         let rows: Vec<_> = self.visible_rows().collect();
         let latest = !self.history.newer && id != import::PREVIEW;
+        let status = if self.handoff.is_some() {
+            Indicator::new("running", "working")
+        } else {
+            status
+        };
         let progress = latest.then(|| self.progress(status)).flatten();
         let stream = self.streaming_text();
         let queue_start = rows.len() + usize::from(stream) + usize::from(progress.is_some());

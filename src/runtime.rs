@@ -1,4 +1,5 @@
 mod bash;
+mod handoff;
 mod history;
 mod meter;
 pub(crate) mod prompt;
@@ -6,6 +7,7 @@ mod tools;
 
 use crate::{Result, db, emit, home, id, provider};
 use bash::Batch;
+pub(crate) use handoff::{apply_handoff, cache_minutes, prepare_handoff, should_handoff};
 use history::History;
 pub(crate) use history::image_mime;
 pub use history::{context, fork};

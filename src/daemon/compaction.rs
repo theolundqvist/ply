@@ -2,16 +2,6 @@ use super::*;
 
 const MINUTE: i64 = 60_000;
 
-fn cache_minutes(model: &str, usage: &Value) -> Option<i64> {
-    match catalog::route(model).split_once('/')? {
-        ("anthropic", _) if usage["cttl"]["ephemeral1h"].as_u64().unwrap_or(0) > 0 => Some(60),
-        ("anthropic", _) => Some(5),
-        ("openai-codex" | "openai", id) if id.starts_with("gpt-6") => Some(30),
-        _ if usage["cached"].as_u64().unwrap_or(0) > 0 => Some(5),
-        _ => None,
-    }
-}
-
 pub(super) fn arm(db: &Connection, agent: &str, turn: i64, end: i64) -> Result<()> {
     let last=db.prepare_cached("SELECT time,data FROM events WHERE agent=?1 AND seq>?2 AND kind='usage'
         AND NOT EXISTS(SELECT 1 FROM events WHERE seq=?2 AND json_extract(data,'$.compact') IS NOT NULL)
@@ -31,7 +21,7 @@ pub(super) fn arm(db: &Connection, agent: &str, turn: i64, end: i64) -> Result<(
     if !hard && input < u64::from(runtime::preferred_context(db)?) * 1000 {
         return Ok(());
     }
-    let minutes = match cache_minutes(model, &usage) {
+    let minutes = match runtime::cache_minutes(model, &usage) {
         Some(n) => n,
         None if hard => 5,
         None => return Ok(()),

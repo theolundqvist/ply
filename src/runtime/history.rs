@@ -257,6 +257,73 @@ pub(super) fn changed(db: &Connection, agent: &str, cursor: i64) -> Result<bool>
     Ok(db.prepare_cached("SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('compaction','reset_boundary','context')")?.exists((agent, cursor))?)
 }
 
+pub(super) fn handoff_stale(db: &Connection, agent: &str, cursor: i64) -> Result<bool> {
+    Ok(changed(db, agent, cursor)? || db.prepare_cached(EVENTS)?.exists((agent, cursor))?)
+}
+
+pub(super) fn handoff_candidates(db: &Connection, agent: &str) -> Result<(Vec<i64>, u64)> {
+    let mut boundary = db.prepare_cached(BOUNDARY)?;
+    let mut markers = boundary.query([agent])?;
+    let start = match markers.next()? {
+        Some(marker) => replay_start(db, agent, marker)?,
+        None => 0,
+    };
+    let edits = Edits::load(db, agent)?;
+    let mut stmt = db.prepare_cached(
+        "SELECT seq,kind,CASE WHEN kind IN ('tool','tool_result','tool_call')
+             THEN coalesce(json_extract(data,'$.group'),seq) ELSE seq END,length(CAST(body AS BLOB)),
+             CASE WHEN kind IN ('tool','tool_result') THEN json_extract(data,'$.preview') IS 1 ELSE 1 END
+         FROM events e WHERE agent=? AND seq>?
+           AND (kind IN ('assistant','tool','tool_result','tool_call')
+                OR (kind='delivery' AND json_extract(data,'$.model') IS NOT NULL)
+                OR (kind='user' AND NOT EXISTS (SELECT 1 FROM inbox WHERE seq=e.seq)
+                    AND json_extract(data,'$.mode') IS NOT 'steer'))
+           AND (key IS NULL OR NOT coalesce(json_extract(data,'$.plyInactive'),0))
+         ORDER BY seq DESC",
+    )?;
+    let mut rows = stmt.query((agent, start))?;
+    let mut protected = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut recent = true;
+    let mut replies = 0;
+    while let Some(row) = rows.next()? {
+        let kind = row.get_ref(1)?.as_str()?;
+        if matches!(kind, "delivery" | "user") {
+            recent = false;
+            continue;
+        }
+        let seq = row.get(0)?;
+        let group = row.get::<_, i64>(2)?;
+        if edits.hidden.contains(&group) {
+            continue;
+        }
+        // A single user task can span the whole window. Always keep its last exchanges intact.
+        if (recent && replies < 3) || edits.text.contains_key(&seq) {
+            protected.insert(group);
+        } else {
+            let mut size = row.get::<_, u64>(3)?;
+            if !row.get::<_, bool>(4)? && size > 2 * super::bash::PREVIEW as u64 {
+                size = super::bash::PREVIEW as u64;
+            }
+            candidates.push((seq, group, size));
+        }
+        replies += usize::from(kind == "assistant");
+    }
+    let mut bytes = 0;
+    let ids = candidates
+        .into_iter()
+        .rev()
+        .filter_map(|(seq, group, size)| {
+            if protected.contains(&group) {
+                return None;
+            }
+            bytes += size;
+            Some(seq)
+        })
+        .collect();
+    Ok((ids, bytes))
+}
+
 impl History {
     pub fn new(db: &Connection, agent: &str) -> Result<Self> {
         let model: String =
@@ -274,6 +341,13 @@ impl History {
             pending_feedback: false,
             recent_turn: None,
         })
+    }
+
+    pub(super) fn handoff_messages(&mut self) -> Result<Vec<Value>> {
+        if !self.calls.is_empty() {
+            return Err("Incomplete tool exchange".into());
+        }
+        Ok(std::mem::take(&mut self.messages))
     }
 
     pub(super) fn older_turns(

@@ -138,6 +138,9 @@ fn history(m: &Value, model: &str, cancel: &AtomicBool) -> Result<Value> {
 fn request(model: &str, req: &Value, cancel: &AtomicBool) -> Result<Vec<u8>> {
     let agent = field(req, "agent")?;
     let mut options = json!({"sessionId":agent,"promptCacheKey":agent});
+    if req["handoff"] == true {
+        options["maxTokens"] = 2048.into();
+    }
     if let Some(effort) = req["effort"].as_str() {
         options["reasoning"] = effort.into();
     }
@@ -303,6 +306,9 @@ pub(super) fn turn(
     cancel: &AtomicBool,
     emit: &mut Emit<'_>,
 ) -> Result<Value> {
+    if req["handoff"] == true {
+        return attempt(model, req, cancel, emit);
+    }
     let mut retries = 0;
     let mut stalls = 0;
     let mut replacing = false;
@@ -370,6 +376,9 @@ pub(super) fn turn(
 fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
     let body = request(model, req, cancel)?;
     let mut cmd = gateway("/v1/pi/stream", "Accept: text/event-stream")?;
+    if req["handoff"] == true {
+        cmd.args(["--max-time", "18"]);
+    }
     cmd.args([
         "--write-out",
         "\nply-http:%{http_code}:%{exitcode}:%{errormsg}\n",

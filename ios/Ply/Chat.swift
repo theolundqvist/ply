@@ -134,7 +134,9 @@ struct Chat: View {
                     let page = try await bridge.snapshot(agent, after: transcript.cursor, editHead: transcript.editHead)
                     try Task.checkCancellation()
                     guard let info = page.sessions.first else { throw Problem("Session not found.") }
-                    current = info; model = info.model ?? model; effort = info.effort ?? effort
+                    current = info
+                    model = info.handoff ?? info.model ?? model
+                    effort = info.handoff_effort ?? info.effort ?? effort
                     queued = page.queued?[agent] ?? []
                     queueSeqs = page.queue_seqs?[agent] ?? []
                     children = page.children?[agent]?.count ?? 0
@@ -146,7 +148,7 @@ struct Chat: View {
                     offline = nil
                     if page.events[agent]?.count == 200 { continue }
                 } catch { if Task.isCancelled { return }; offline = "\(error.localizedDescription) Retrying…" }
-                try? await Task.sleep(for: .milliseconds(offline != nil ? 4000 : running ? 600 : 2500))
+                try? await Task.sleep(for: .milliseconds(offline != nil ? 4000 : running || current?.handoff != nil ? 600 : 2500))
             }
         }
     }
@@ -206,7 +208,13 @@ struct Chat: View {
                 if !transcript.stream.isEmpty {
                     readingRow(0) { RichText(source: transcript.stream).equatable() }
                 }
-                if running {
+                if let session = current, session.handoff != nil {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("\(session.model?.capitalized ?? "Agent") is compacting context…")
+                        Text(session.date, style: .timer)
+                    }.font(.footnote).foregroundStyle(.secondary)
+                } else if running {
                     HStack { ProgressView().controlSize(.small); Text(current?.activity ?? "Working") }
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -321,6 +329,14 @@ struct Chat: View {
             if let error {
                 Button { self.error = nil } label: { Text(error).font(.footnote).foregroundStyle(.orange) }
             }
+            if let session = current, let target = session.handoff, let seq = session.handoff_seq {
+                HStack {
+                    Text("Switching to \(target.capitalized)…").lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("Switch now") { finishSwitch(session, seq, now: true) }
+                    Button("Cancel") { finishSwitch(session, seq, now: false) }
+                }.font(.footnote)
+            }
             if let pending = draft.pending {
                 HStack {
                     VStack(alignment: .leading) {
@@ -393,6 +409,19 @@ struct Chat: View {
                 let (name, data) = try await read()
                 guard data.count <= 32 * 1024 * 1024 else { throw Problem("Attachments must be under 32 MB.") }
                 draft.files.append(try await bridge.upload(name: name, bytes: data))
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func finishSwitch(_ session: Session, _ seq: Int64, now: Bool) {
+        guard let target = now ? session.handoff : session.model,
+              let level = now ? session.handoff_effort : session.effort else { return }
+        Task {
+            do {
+                struct Reply: Decodable {}
+                let _: Reply = try await bridge.call(["op": "model", "instant": true, "handoff_seq": seq,
+                    "args": [session.id, "-m", target, "-e", level]])
+                refresh = UUID()
             } catch { self.error = error.localizedDescription }
         }
     }

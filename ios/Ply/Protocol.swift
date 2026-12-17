@@ -21,6 +21,8 @@ struct Session: Decodable, Identifiable, Hashable {
     let state: String
     let updated: Int64
     let model, effort, resolved_effort, activity, snippet: String?
+    let handoff, handoff_effort: String?
+    let handoff_seq: Int64?
     let notice: Int64?
     let inferred: String?
     var running: Bool { state == "running" }

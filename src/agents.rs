@@ -305,6 +305,65 @@ pub fn selection(c: &Connection, a: &Args, explicit: bool) -> Result<(String, St
     }
     Ok((model, effort.into()))
 }
+fn model_reply(c: &Connection, id: &str) -> Result<Value> {
+    let mut stmt = c.prepare_cached(
+        "SELECT a.id,a.model,a.effort,h.target handoff,h.effort handoff_effort,h.seq handoff_seq
+         FROM agents a LEFT JOIN model_handoffs h ON h.agent=a.id WHERE a.id=?",
+    )?;
+    let mut rows = stmt.query([id])?;
+    row_value(rows.next()?.ok_or("agent not found")?)
+}
+
+fn change_model(c: &Connection, id: &str, a: &Args, req: &Value) -> Result<Value> {
+    let (current, state, seq, pending): (String, String, Option<i64>, Option<String>) = c.query_row(
+        "SELECT a.model,a.state,h.seq,h.target FROM agents a
+         LEFT JOIN model_handoffs h ON h.agent=a.id WHERE a.id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if let Some(expected) = req.get("handoff_seq")
+        && seq != Some(expected.as_i64().ok_or("invalid handoff sequence")?)
+    {
+        return model_reply(c, id);
+    }
+    let (model, effort) = selection(c, a, true)?;
+    let changing = registry::model_id(&current) != model;
+    if changing && state == "running" {
+        return Err("wait for current turn to finish before changing models".into());
+    }
+    let automatic =
+        changing && req["instant"] != true && !matches!(state.as_str(), "killed" | "killing");
+    if automatic && pending.as_deref() == Some(model.as_str()) {
+        c.execute(
+            "UPDATE model_handoffs SET effort=? WHERE agent=?",
+            (&effort, id),
+        )?;
+        return model_reply(c, id);
+    }
+    if seq.is_some() {
+        c.execute("DELETE FROM model_handoffs WHERE agent=?", [id])?;
+        cancel(id);
+    }
+    if changing {
+        c.execute("DELETE FROM context_wakes WHERE agent=?", [id])?;
+    }
+    if automatic && runtime::should_handoff(c, id, &current, &model)? {
+        c.execute(
+            "INSERT INTO model_handoffs(agent,target,effort) VALUES(?,?,?)",
+            (id, &model, &effort),
+        )?;
+        c.execute("UPDATE agents SET updated=? WHERE id=?", (now(), id))?;
+    } else {
+        let stored = if changing { &model } else { &current };
+        c.execute(
+            "UPDATE agents SET model=?1,effort=?2,
+             resolved_effort=CASE WHEN model=?1 AND effort=?2 THEN resolved_effort END WHERE id=?3",
+            (stored, &effort, id),
+        )?;
+    }
+    model_reply(c, id)
+}
+
 fn new_id(c: &Connection) -> Result<String> {
     let mut query = c.prepare_cached("SELECT 1 FROM agents WHERE id GLOB ? LIMIT 1")?;
     loop {
@@ -439,6 +498,7 @@ pub fn kill(c: &Connection, id: &str) -> Result<Vec<String>> {
             "UPDATE agents SET state='killing',updated=? WHERE id=?",
             (now(), target),
         )?;
+        c.execute("DELETE FROM model_handoffs WHERE agent=?", [target])?;
         c.execute(
             "UPDATE inbox SET state='cancelled' WHERE agent=? AND state IN ('pending','held')",
             [target],
@@ -788,7 +848,15 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         "stop" => {
             let id = target()?;
             c.execute("DELETE FROM context_wakes WHERE agent=?", [&id])?;
-            c.execute("UPDATE inbox SET state='held' WHERE agent=?1 AND state='pending' AND EXISTS(SELECT 1 FROM agents WHERE id=?1 AND state='running')",[&id])?;
+            let switching = c.execute("DELETE FROM model_handoffs WHERE agent=?", [&id])? != 0;
+            if switching {
+                c.execute("UPDATE agents SET state='interrupted' WHERE id=?", [&id])?;
+            }
+            c.execute(
+                "UPDATE inbox SET state='held' WHERE agent=?1 AND state='pending'
+                 AND (?2 OR EXISTS(SELECT 1 FROM agents WHERE id=?1 AND state='running'))",
+                (&id, switching),
+            )?;
             interrupt = Some(id.clone());
             json!({"stopping":id})
         }
@@ -815,27 +883,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             }
             json!({"id":id})
         }
-        "model" => {
-            let id = target()?;
-            let (m, e) = selection(c, &a, true)?;
-            let current: String =
-                c.query_row("SELECT model FROM agents WHERE id=?", [&id], |r| r.get(0))?;
-            let stored = if registry::model_id(&current) == m {
-                &current
-            } else {
-                &m
-            };
-            if c.execute(
-                "UPDATE agents SET model=?1,effort=?2,
-                 resolved_effort=CASE WHEN model=?1 AND effort=?2 THEN resolved_effort END
-                 WHERE id=?3 AND (state!='running' OR model=?1)",
-                (stored, &e, &id),
-            )? == 0
-            {
-                return Err("wait for current turn to finish before changing models".into());
-            }
-            json!({"id":id,"model":m,"effort":e})
-        }
+        "model" => change_model(c, &target()?, &a, req)?,
         "cwd" => {
             let agent = caller.ok_or("ply cwd must run inside an agent")?;
             match a.words.as_slice() {
@@ -898,8 +946,14 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         )?;
     }
     if let Some(id) = interrupt {
-        c.execute("INSERT OR REPLACE INTO settings(key,value) SELECT 'stop:' || seq, '1' FROM inbox WHERE agent=? AND state='running'", [&id])?;
-        cancel(&id);
+        let running = c.execute(
+            "INSERT OR REPLACE INTO settings(key,value)
+             SELECT 'stop:' || seq, '1' FROM inbox WHERE agent=? AND state='running'",
+            [&id],
+        )?;
+        if op == "stop" || running != 0 {
+            cancel(&id);
+        }
     }
     tx.commit()?;
     finish_kill(connection, &killed)?;

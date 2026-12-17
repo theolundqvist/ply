@@ -1284,7 +1284,10 @@ impl Preview {
                         let (model, effort) = if menu.page == Model {
                             (value, p.effort.clone())
                         } else {
-                            (p.model.clone(), value)
+                            (
+                                p.handoff.as_ref().map_or(&p.model, |h| &h.target).clone(),
+                                value,
+                            )
                         };
                         if p.agent.is_empty() {
                             p.model = model;

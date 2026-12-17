@@ -181,6 +181,7 @@ struct Pane {
     model: String,
     effort: String,
     resolved_effort: Option<String>,
+    handoff: Option<live::Handoff>,
     state: String,
     indicator: Indicator,
     activity: String,
@@ -372,6 +373,9 @@ impl Pane {
                 )
             })
             .children(self.outbox.status(id, cx))
+            .when_some(self.handoff.as_ref(), |p, handoff| {
+                p.child(handoff.bar(id, view, r.size()[0], cx))
+            })
             .child(input)
     }
 }
@@ -746,6 +750,16 @@ impl Preview {
             && self.panel.as_ref().is_some_and(|p| p.page == Page::Import)
         {
             return self.palette_key(key, cmd, w, cx);
+        }
+        if self.panes[&id].handoff.is_some()
+            && self.panel.is_none()
+            && self.rename.is_none()
+            && self.viewer.is_none()
+            && (key == "escape" && !m.modified() || key == "enter" && m == Modifiers::alt())
+            && !self.panes[&id].input.read(cx).composing()
+        {
+            self.finish_handoff(id, key == "enter");
+            return true;
         }
         if let Some(action @ (ZoomIn | ZoomOut | ResetZoom | Quit)) = binding {
             self.run_action(action, w, cx);
