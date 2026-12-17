@@ -205,6 +205,14 @@ impl Terminal {
             text.into()
         })
     }
+    pub(super) fn miniature(&self, lines: usize) -> impl Iterator<Item = String> + '_ {
+        let screen = self.parser.screen();
+        let (height, width) = screen.size();
+        screen
+            .rows(0, width.min(88))
+            .skip(usize::from(height).saturating_sub(lines))
+    }
+
     pub fn render(
         &mut self,
         id: usize,

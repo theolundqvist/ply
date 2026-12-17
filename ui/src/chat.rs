@@ -1360,6 +1360,22 @@ impl Block {
         }
     }
 
+    pub(super) fn miniature(&self) -> Option<SharedString> {
+        let Body::Message(sections) = &self.body else {
+            return None;
+        };
+        let text = sections.iter().find_map(|section| match section {
+            Section::Text(r) | Section::Bullet(_, r) => Some(&r.text),
+            Section::Code(c) => Some(&c.plain.text),
+            Section::Table(table) => table.rows.first()?.first().map(|r| &r.text),
+        })?;
+        Some(if text.len() > 600 {
+            text[..text.floor_char_boundary(600)].to_owned().into()
+        } else {
+            text.clone()
+        })
+    }
+
     pub fn pr_links(&self) -> &[String] {
         self.prs.get_or_init(|| {
             let mut prs = Vec::new();

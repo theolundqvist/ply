@@ -45,6 +45,7 @@ use serde_json::{Value, json};
 mod input;
 mod instructions;
 mod layout;
+mod pane_map;
 use gpui::{prelude::*, *};
 use input::TextInput;
 use layout::{Handle, Layout, Rect, neighbor};
@@ -1272,6 +1273,22 @@ impl Render for Preview {
         } else {
             self.workspace_surface(root, window, cx)
         };
+        let tab = &self.tabs[self.current];
+        let root = root.when(
+            tab.zoom
+                && matches!(tab.tree, Layout::Split { .. })
+                && self.panel.is_none()
+                && self.viewer.is_none()
+                && self.rename.is_none()
+                && !self.confirming,
+            |d| {
+                d.on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+                    .when(
+                        window.modifiers() == Modifiers::control() && window.is_window_active(),
+                        |d| d.child(self.pane_map(window)),
+                    )
+            },
+        );
         root.when_some(self.panel.as_ref(), |d, menu| {
             d.child(self.palette(menu, window, cx))
         })
