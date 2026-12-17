@@ -333,11 +333,11 @@ fn run_loop(
         Some(&json!({"seq":seq,"model":history.model})),
     )?;
     title::start(&db, agent, seq);
-    let acp = provider::acp_profile(&history.model).is_some();
+    let mut acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"model":history.model});
     let mut automatic: Option<(Value, &str)> = None;
     let mut turn_cost = Some(0.);
-    let levels = if acp {
+    let mut levels = if acp {
         None
     } else {
         crate::catalog::thinking(&db, &history.model)?
@@ -363,12 +363,44 @@ fn run_loop(
         if cancel.load(Ordering::Relaxed) {
             return Err("interrupted".into());
         }
-        let (effort, cwd, resolved, parent): (String, String, Option<String>, Option<String>) = db
-            .query_row(
-                "SELECT effort,cwd,resolved_effort,parent FROM agents WHERE id=?",
-                [agent],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
+        let (effort, cwd, resolved, parent, switching, changed) = db
+            .prepare_cached(
+                "SELECT effort,cwd,resolved_effort,parent,
+                 EXISTS(SELECT 1 FROM model_handoffs WHERE agent=?1),model<>?2
+                 FROM agents WHERE id=?1",
+            )?
+            .query_row((agent, &history.model), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, bool>(5)?,
+                ))
+            })?;
+        if tools.idle() && switching {
+            crate::daemon::handoff::advance(&mut db, agent)?;
+            let delivered = drain(&mut db, agent, Drain::AfterTools, &mut notification)?;
+            if delivered != 0 {
+                checking = None;
+                checked_work = false;
+                fresh += delivered;
+            }
+            continue;
+        }
+        if tools.idle() && changed {
+            history = History::new(&db, agent)?;
+            req["model"] = history.model.clone().into();
+            req.as_object_mut().unwrap().remove("display_file");
+            acp = provider::acp_profile(&history.model).is_some();
+            levels = if acp {
+                None
+            } else {
+                crate::catalog::thinking(&db, &history.model)?
+            };
+            automatic = None;
+        }
         if req["cwd"] != cwd {
             req["cwd"] = cwd.into();
             history.prompt = None;

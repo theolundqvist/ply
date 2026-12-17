@@ -444,7 +444,7 @@ fn run() -> Result<Value> {
             Some("notify") => Ok(commands::NOTIFY_HELP.into()),
             Some("spawn") => Ok(commands::SPAWN_HELP.into()),
             Some("ui") => Ok(commands::UI_HELP.into()),
-            Some("view" | "revise" | "fold" | "unfold") => Ok(commands::VIEW_HELP.into()),
+            Some("view") => Ok(commands::VIEW_HELP.into()),
             Some("display") => Ok(DISPLAY_HELP.into()),
             Some("inspect") => Ok(INSPECT_HELP.into()),
             Some("filter" | "filters") => Ok(filters::HELP.into()),
@@ -458,7 +458,7 @@ fn run() -> Result<Value> {
         "notify" if wants_help => Ok(commands::NOTIFY_HELP.into()),
         "spawn" if wants_help => Ok(commands::SPAWN_HELP.into()),
         "commands" => Ok(commands::list(rest, None)),
-        "view" | "revise" | "fold" | "unfold" if wants_help => Ok(commands::VIEW_HELP.into()),
+        "view" if wants_help => Ok(commands::VIEW_HELP.into()),
         "ui" if rest.is_empty() || wants_help => Ok(commands::UI_HELP.into()),
         "ui" if rest[0] == "commands" => {
             let prefix = if exe.rsplit('/').next() == Some("ui") {

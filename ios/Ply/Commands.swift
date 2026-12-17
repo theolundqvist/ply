@@ -62,8 +62,7 @@ struct SlashCommand: Identifiable, Equatable {
             case .kill: return session != nil && !["killing", "killed"].contains(state)
             case .resume: return ["killed", "error", "interrupted"].contains(state)
             case .promote: return session?.parent != nil
-            case .model: return session?.running != true && !busy
-            case .effort: return !busy
+            case .model, .effort: return !busy
             case .copy: return reply
             case .split: return split
             case .prs: return hello?.plugins?.contains("pr-cockpit") == true

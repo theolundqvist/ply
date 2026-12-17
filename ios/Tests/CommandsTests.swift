@@ -65,8 +65,8 @@ final class CommandsTests: XCTestCase {
         XCTAssertTrue(idle.isDisjoint(with: ["stop", "resume", "promote", "copy", "split"]))
 
         let running = names(SlashCommand.Context(session: try session("running"), reply: true, split: true))
-        XCTAssertTrue(running.isSuperset(of: ["stop", "kill", "effort", "copy", "split"]))
-        XCTAssertTrue(running.isDisjoint(with: ["model", "resume"]))
+        XCTAssertTrue(running.isSuperset(of: ["stop", "kill", "model", "effort", "copy", "split"]))
+        XCTAssertFalse(running.contains("resume"))
 
         let killed = names(SlashCommand.Context(session: try session("killed")))
         XCTAssertTrue(killed.contains("resume"))

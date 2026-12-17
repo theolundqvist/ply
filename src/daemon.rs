@@ -1,7 +1,7 @@
 use crate::*;
 pub(crate) mod activity;
 mod compaction;
-mod handoff;
+pub(crate) mod handoff;
 mod preferences;
 mod push;
 use rusqlite::TransactionBehavior;
@@ -18,8 +18,17 @@ use std::{
 
 struct Turn {
     cancel: Arc<AtomicBool>,
+    preparation: Option<Arc<AtomicBool>>,
     background: HashMap<String, i64>,
     parked: bool,
+}
+impl Turn {
+    fn stop(&self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(preparation) = &self.preparation {
+            preparation.store(true, Ordering::Release);
+        }
+    }
 }
 #[derive(Default)]
 struct Workers {
@@ -103,7 +112,7 @@ pub fn dispatch() {
 }
 pub fn cancel(id: &str) {
     if let Some(turn) = ACTIVE.lock().unwrap().turns.get(id) {
-        turn.cancel.store(true, Ordering::Release)
+        turn.stop();
     }
 }
 fn changed(rev: u64, duration: Duration) {
@@ -212,6 +221,7 @@ fn register(tx: rusqlite::Transaction<'_>, agent: &str) -> Result<Option<Arc<Ato
         agent.to_owned(),
         Turn {
             cancel: cancel.clone(),
+            preparation: None,
             background: HashMap::new(),
             parked: false,
         },
@@ -489,9 +499,7 @@ fn request(
         Some("dashboard-read") => desktop::dashboard::read(&q),
         Some("filter" | "filters") => crate::filters::run(&args),
         Some("project" | "projects") => crate::projects::run(c, &q, &args),
-        Some(op @ ("view" | "revise" | "fold" | "unfold")) => {
-            crate::commands::presentation(c, q["caller"].as_str(), op, &args)
-        }
+        Some("view") => crate::commands::view(c, q["caller"].as_str(), &args),
         Some("revision-history") => desktop::revisions::history(c, &q),
         Some("ui") => crate::commands::run(c, q["caller"].as_str(), &args),
         Some("analytics") if args.first().is_some_and(|s| s == "--top") => {
@@ -728,7 +736,7 @@ pub fn serve() -> Result<()> {
     }
     fs::remove_file(socket)?;
     for turn in ACTIVE.lock().unwrap().turns.values() {
-        turn.cancel.store(true, Ordering::Release)
+        turn.stop();
     }
     wake();
     hub::shutdown();

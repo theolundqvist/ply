@@ -1490,11 +1490,12 @@ fi
         std::thread::sleep(Duration::from_millis(5));
     }
     let change = |model| host.request(&json!({"op":"model","args":[agent,"-m",model,"-e","low"]}));
-    let denied = change("opus");
+    let pending = change("opus");
+    assert_eq!(pending["ok"]["handoff"], "opus");
     let accepted = change("astra");
     fs::write(host.dir.join("release"), "").unwrap();
     host.call(&["wait", &agent], None);
-    assert!(denied["error"].as_str().unwrap().contains("current turn"));
+    assert!(accepted["ok"]["handoff"].is_null());
     assert_eq!(accepted["ok"]["effort"], "low");
     let read = |file: &str| {
         serde_json::from_slice::<Value>(&fs::read(host.dir.join(file)).unwrap()).unwrap()
@@ -1987,7 +1988,6 @@ fi
     assert_eq!(messages.last().unwrap()["role"], "toolResult");
     let fork =
         host.request(&json!({"op":"fork","key":"xml-fork","args":[agent]}))["ok"]["id"].clone();
-    let mut first = None;
     for id in [json!(agent), fork] {
         let page = host.request(&json!({"op":"transcript","agent":id}));
         let rows = page["ok"]["events"].as_array().unwrap();
@@ -2004,16 +2004,7 @@ fi
         assert_eq!(replies[1]["calls"], 1);
         assert_eq!(replies[2]["body"], "Complete.");
         assert_eq!(rows.last().unwrap()["reply_phase"], "progress");
-        first.get_or_insert(replies[0]["seq"].as_i64().unwrap());
     }
-    let seq = first.unwrap().to_string();
-    host.call(&["revise", &seq, "Online.", "Healthy."], Some(&agent));
-    assert!(
-        host.call(&["revise", &seq], Some(&agent))["body"]
-            .as_str()
-            .unwrap()
-            .starts_with("Healthy.")
-    );
 }
 
 #[test]
@@ -2649,10 +2640,9 @@ fn project_cli_targets_the_callers_tab_and_returns_desktop_json() {
 }
 
 #[test]
-fn display_edits_preserve_originals_scope_and_incremental_delivery() {
+fn historical_revisions_remain_readable_but_agents_cannot_change_them() {
     let host = Host::new("revisions");
     let agent = host.root();
-    let other = host.root();
     let db = host.db();
     let event = |kind: &str, body: &str| {
         db.execute(
@@ -2662,41 +2652,24 @@ fn display_edits_preserve_originals_scope_and_incremental_delivery() {
         .unwrap();
         db.last_insert_rowid()
     };
-    let imported = event("assistant", "Before this session");
-    let human = event("user", "Which route?");
+    event("user", "Which route?");
     event("delivery", "");
     let first = event("assistant", "Take the north route");
-    let second = event("assistant", "Old trail, old trail");
-    let command =
-        |op: &str, args: Value| host.request(&json!({"op":op,"args":args,"caller":agent}));
-    let snap = |after: i64| {
-        host.request(&json!({"op":"desktop","opened":{(agent.as_str()):second},"edit_after":{(agent.as_str()):after},"windowed":true}))["ok"].clone()
-    };
-    assert!(command("fold", json!([first.to_string(), human.to_string()]))["error"].is_string());
-    assert!(command("fold", json!([imported.to_string()]))["error"].is_string());
-    assert!(
-        host.request(&json!({"op":"fold","args":[first.to_string()],"caller":other}))["error"]
-            .is_string()
-    );
-    assert!(command("revise", json!([second.to_string(), "trail", "bridge"]))["error"].is_string());
-    assert_eq!(snap(0)["edit_head"][&agent], 0);
-    host.call(
-        &["revise", &first.to_string(), "north", "south"],
-        Some(&agent),
-    );
-    let cursor = snap(0)["edit_head"][&agent].as_i64().unwrap();
-    host.call(
-        &["fold", &first.to_string(), &second.to_string()],
-        Some(&agent),
-    );
-    let changes = snap(cursor);
-    let edit = &changes["edits"][&agent][0];
-    assert_eq!(edit["body"], "Take the south route");
-    assert_eq!(edit["folded"], true);
-    let head = changes["edit_head"][&agent].as_i64().unwrap();
-    assert!(snap(head)["edits"][&agent].is_null());
-    host.call(&["unfold", &first.to_string()], Some(&agent));
-    let history = host.call(&["revise", &first.to_string()], Some(&agent));
+    db.execute(
+        "INSERT INTO revisions(agent,seq,body,folded,time) VALUES(?,?,'Take the south route',0,2)",
+        (&agent, first),
+    )
+    .unwrap();
+    for (op, args) in [
+        ("revise", json!([first.to_string(), "south", "east"])),
+        ("fold", json!([first.to_string()])),
+        ("unfold", json!([first.to_string()])),
+    ] {
+        let response = host.request(&json!({"op":op,"args":args,"caller":agent}));
+        assert!(response["error"].is_string(), "{response}");
+    }
+    let history =
+        host.request(&json!({"op":"revision-history","agent":agent,"seq":first}))["ok"].take();
     assert_eq!(history["versions"][0]["body"], "Take the north route");
     assert_eq!(history["folded"], false);
     assert_eq!(history["body"], "Take the south route");
@@ -3557,8 +3530,28 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
 
 #[test]
 fn model_handoff_preserves_the_prefix_and_delivers_new_work_to_the_destination() {
-    let host = Host::new("model-handoff");
+    check_model_handoff("idle");
+}
+
+#[test]
+fn running_model_handoff_compacts_after_the_tool_and_resumes_once() {
+    check_model_handoff("active");
+}
+
+#[test]
+fn cancelling_active_preparation_keeps_the_original_turn_alive() {
+    check_model_handoff("cancel");
+}
+
+#[test]
+fn switching_now_skips_active_preparation_without_repeating_the_tool() {
+    check_model_handoff("instant");
+}
+
+fn check_model_handoff(mode: &str) {
+    let host = Host::new(&format!("model-handoff-{mode}"));
     let agent = host.root();
+    fs::write(host.dir.join("mode"), mode).unwrap();
     let curl = host.dir.join("curl");
     fs::write(&curl, r#"#!/bin/sh
 set -eu
@@ -3587,6 +3580,10 @@ elif ! test -f kept; then
     text='Keep this exact build reference: 71f3ad.'
 elif ! test -f latest; then
     cp request latest
+    if [ "$(cat mode)" != idle ]; then
+        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"operation","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo once >> effect; while [ ! -f release ]; do sleep .01; done; printf CHECKPOINT","timeout":8}]}}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}'
+        exit
+    fi
     text='Route checked.'
 else
     text='Finished.'
@@ -3594,13 +3591,15 @@ fi
 printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply>\\n%s\\n</reply>\\n<stop/>"}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}\n' "$text"
 "#).unwrap();
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
-    for message in [
-        "Preserve all trail names.",
-        "Check the route.",
-        "Check the latest build.",
-    ] {
+    for message in ["Preserve all trail names.", "Check the route."] {
         host.call(&["send", &agent, message], None);
         assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    }
+    host.call(&["send", &agent, "Check the latest build."], None);
+    if mode == "idle" {
+        assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    } else {
+        host.wait_for_file("effect");
     }
     let stale: i64 = host
         .db()
@@ -3613,6 +3612,10 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     fs::write(host.dir.join("stale"), stale.to_string()).unwrap();
     let switch = host.call(&["model", &agent, "-m", "opus", "-e", "high"], None);
     assert_eq!(switch["handoff"], "opus", "{switch}");
+    if mode != "idle" {
+        assert!(!host.dir.join("preparing").exists());
+        fs::write(host.dir.join("release"), "").unwrap();
+    }
     host.wait_for_file("preparing");
     let read = |file: &str| -> Value {
         serde_json::from_slice(&fs::read(host.dir.join(file)).unwrap()).unwrap()
@@ -3637,11 +3640,29 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         &["send", &agent, "--steer", "--", "Compare the lake trail."],
         None,
     );
-    fs::write(host.dir.join("proceed"), "").unwrap();
+    let skip = matches!(mode, "cancel" | "instant");
+    if skip {
+        let target = if mode == "instant" { "opus" } else { "astra" };
+        let result = host.request(&json!({"op":"model","args":[agent,"-m",target,"-e","high"],"instant":true,"handoff_seq":switch["handoff_seq"]}));
+        assert_eq!(result["ok"]["model"], target);
+    } else {
+        fs::write(host.dir.join("proceed"), "").unwrap();
+    }
     assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
     let next = read("request");
-    assert_eq!(next["modelId"], "anthropic/claude-opus-5-5");
+    if mode == "cancel" {
+        assert_eq!(next["modelId"], latest["modelId"]);
+    } else {
+        assert_eq!(next["modelId"], "anthropic/claude-opus-5-5");
+    }
     let replay = next["context"]["messages"].to_string();
+    if mode != "idle" {
+        assert_eq!(
+            fs::read_to_string(host.dir.join("effect")).unwrap(),
+            "once\n"
+        );
+        assert_eq!(replay.matches("CHECKPOINT").count(), 2);
+    }
     for expected in [
         "Preserve all trail names.",
         "71f3ad",
@@ -3650,7 +3671,11 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         assert!(replay.contains(expected), "missing {expected}");
     }
     assert_eq!(replay.matches("Compare the lake trail.").count(), 1);
-    assert!(!replay.contains("obsolete track data") && !replay.contains("Private model handoff"));
+    assert!(!replay.contains("Private model handoff"));
+    assert_eq!(replay.contains("obsolete track data"), skip);
+    if skip {
+        return;
+    }
     let page = host.request(&json!({"op":"transcript","agent":agent}));
     let visible = page["ok"]["events"].to_string();
     assert!(visible.contains("obsolete track data"));

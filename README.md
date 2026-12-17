@@ -75,7 +75,7 @@ When an open chat reaches the preference and goes idle, Ply asks it to compact o
 
 If the gateway refuses a connection or Codex is temporarily at capacity, Ply shows a countdown and retries the unanswered request up to ten times. Connection retries wait 1, 2, 4, then 8 seconds. Codex uses `retry-after-ms` or exponential backoff. Stop cancels the wait. Ply won’t replay a partial reply or a request that disconnected after reaching the gateway.
 
-## Reading and revising the pane
+## Reading the pane
 
 **Choose tool visibility** sets the default for all chats. Select **Override for this chat** to pin a different level. Click **Collapse 5** (or the chosen level) in the status bar to change it or select **Use default**.
 
@@ -93,7 +93,7 @@ Ply commands do one job and write to standard output. Use shell pipelines for fi
 
 On desktop, click a Markdown file link like `[Plan](docs/plan.md)` to open a read-only pane on the right. Paths resolve on the agent host, relative to the session working directory or the linking document. Absolute paths, `~/` and `file:///` also work. Markdown renders in the pane; other UTF-8 text opens as plain text. The viewer reads regular files up to 512 KiB, not symlinks.
 
-`ply revise SEQ` reads the displayed Markdown and its history. `ply revise SEQ OLD NEW` replaces one exact, unambiguous match. `ply fold SEQ...` collapses earlier replies; `ply unfold SEQ...` restores them. Only the agent’s own authored replies are editable. Expand **Earlier update** or choose **Show edits** to inspect changes. These commands leave the original events and model context intact.
+Agents post corrections as new replies. Older chats retain their edits and folded updates. Expand **Earlier update** or choose **Show edits** to inspect them. Private context edits do not change the conversation you see.
 
 ## Plugin panes
 
@@ -310,7 +310,7 @@ Ply archives the original Paseo agents after saving their history. Only main age
 
 `/collapse` sets the default for current and future chats. Choose level 1 for full tool calls, 2 for inputs only, 3 for one line per call or 4 for expandable groups. Level 5 hides tool calls, agent messages and job wakes but keeps progress updates. Level 6 also hides past progress updates. The timer beside **Working** measures the entire turn. Use `/collapse-chat` to override the default for one chat.
 
-Use `/effort` or click the model label while a chat is running to change reasoning effort. The next model request uses the new setting without interrupting the current request. For Antigravity, that means the next turn.
+Use `/model` or click the model label to switch while a chat is running. Ply finishes the in-flight request and its tools, then lets the outgoing model trim older context when that saves more than it costs. **Switch now** skips trimming; **Cancel** keeps the current model. `/effort` changes reasoning effort for the next request. Antigravity switches between turns.
 
 On the host, `ply import paseo --agent ID` copies one unarchived session by its full Paseo ID, including closed child agents. It waits for any current import and prints the destination `id` and whether it was newly `imported`. It does not stop or start either agent, send a handoff, or import other sessions. Parent links resolve when both sessions are present. Repeating the command returns the same ID without refreshing an existing conversation.
 

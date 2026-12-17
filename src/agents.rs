@@ -315,12 +315,13 @@ fn model_reply(c: &Connection, id: &str) -> Result<Value> {
 }
 
 fn change_model(c: &Connection, id: &str, a: &Args, req: &Value) -> Result<Value> {
-    let (current, state, seq, pending): (String, String, Option<i64>, Option<String>) = c.query_row(
-        "SELECT a.model,a.state,h.seq,h.target FROM agents a
+    let (current, state, seq, pending): (String, String, Option<i64>, Option<String>) = c
+        .query_row(
+            "SELECT a.model,a.state,h.seq,h.target FROM agents a
          LEFT JOIN model_handoffs h ON h.agent=a.id WHERE a.id=?",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
     if let Some(expected) = req.get("handoff_seq")
         && seq != Some(expected.as_i64().ok_or("invalid handoff sequence")?)
     {
@@ -328,9 +329,6 @@ fn change_model(c: &Connection, id: &str, a: &Args, req: &Value) -> Result<Value
     }
     let (model, effort) = selection(c, a, true)?;
     let changing = registry::model_id(&current) != model;
-    if changing && state == "running" {
-        return Err("wait for current turn to finish before changing models".into());
-    }
     let automatic =
         changing && req["instant"] != true && !matches!(state.as_str(), "killed" | "killing");
     if automatic && pending.as_deref() == Some(model.as_str()) {
@@ -342,12 +340,16 @@ fn change_model(c: &Connection, id: &str, a: &Args, req: &Value) -> Result<Value
     }
     if seq.is_some() {
         c.execute("DELETE FROM model_handoffs WHERE agent=?", [id])?;
-        cancel(id);
+        if state == "running" {
+            daemon::handoff::cancel_preparation(id);
+        } else {
+            cancel(id);
+        }
     }
     if changing {
         c.execute("DELETE FROM context_wakes WHERE agent=?", [id])?;
     }
-    if automatic && runtime::should_handoff(c, id, &current, &model)? {
+    if automatic && (state == "running" || runtime::should_handoff(c, id, &current, &model)?) {
         c.execute(
             "INSERT INTO model_handoffs(agent,target,effort) VALUES(?,?,?)",
             (id, &model, &effort),
@@ -866,7 +868,10 @@ pub fn handle(
             c.execute("DELETE FROM context_wakes WHERE agent=?", [&id])?;
             let switching = c.execute("DELETE FROM model_handoffs WHERE agent=?", [&id])? != 0;
             if switching {
-                c.execute("UPDATE agents SET state='interrupted' WHERE id=?", [&id])?;
+                c.execute(
+                    "UPDATE agents SET state='interrupted' WHERE id=? AND state!='running'",
+                    [&id],
+                )?;
             }
             c.execute(
                 "UPDATE inbox SET state='held' WHERE agent=?1 AND state='pending'

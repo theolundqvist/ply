@@ -21,36 +21,18 @@ pub const NOTIFY_HELP: &str = "ply notify [\"Short reason\"]   Ping this chat. O
 Only for a running top-level agent when the user requested a ping or must act now. Explain why in chat first.
 Once per turn, at most once per chat and three total per five minutes. Subject to device settings and focus; not a delivery receipt.";
 
-pub const VIEW_HELP: &str = "ply view                Print region (before/visible/after), sequence, role, text and links separated by tabs
-ply revise SEQ          Read the current Markdown and earlier versions
-ply revise SEQ OLD NEW  Replace a unique exact string in your own displayed reply
-ply fold SEQ...         Collapse your own earlier replies; they remain expandable
-ply unfold SEQ...       Restore the expanded presentation
-Use message sequence numbers from ply view. Edits preserve the original conversation and model context.";
+pub const VIEW_HELP: &str = "ply view    Print region (before/visible/after), sequence, role, text and links separated by tabs";
 
-pub fn presentation(
-    db: &mut Connection,
-    caller: Option<&str>,
-    op: &str,
-    args: &[String],
-) -> Result<Value> {
-    use crate::desktop::revisions;
-    let agent = agents::resolve(db, caller.ok_or("Run this command from a Ply agent")?)?;
-    match (op, args) {
-        ("view", []) => {
-            let mut answer = dispatch(json!({"view":true,"target":agent}))?;
-            if let Some(reason) = answer["result"]["error"].as_str() {
-                return Err(reason.to_owned().into());
-            }
-            Ok(answer["result"].take())
-        }
-        ("revise", [seq]) => {
-            revisions::history(db, &json!({"agent":agent,"seq":seq.parse::<i64>()?}))
-        }
-        ("revise", [_, _, _]) => revisions::revise(db, &agent, args),
-        ("fold" | "unfold", [_, ..]) => revisions::fold(db, &agent, args, op == "fold"),
-        _ => Err(VIEW_HELP.into()),
+pub fn view(db: &Connection, caller: Option<&str>, args: &[String]) -> Result<Value> {
+    if !args.is_empty() {
+        return Err(VIEW_HELP.into());
     }
+    let agent = agents::resolve(db, caller.ok_or("Run this command from a Ply agent")?)?;
+    let mut answer = dispatch(json!({"view":true,"target":agent}))?;
+    if let Some(reason) = answer["result"]["error"].as_str() {
+        return Err(reason.to_owned().into());
+    }
+    Ok(answer["result"].take())
 }
 
 pub const UI_HELP: &str = "ply ui commands [QUERY]   List desktop actions without opening anything

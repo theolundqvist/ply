@@ -1,5 +1,4 @@
 use super::{Connection, Result, Value, json, rows};
-use rusqlite::TransactionBehavior;
 
 fn visible(body: &str) -> bool {
     !matches!(body.trim(), "" | "NO_REPLY" | "NO REPLY")
@@ -28,63 +27,6 @@ fn current<T>(
         }
     }
     Err(format!("{seq} is not a visible assistant message written by this agent").into())
-}
-
-fn append(c: &Connection, agent: &str, seq: i64, body: Option<&str>, folded: bool) -> Result<i64> {
-    c.prepare_cached("INSERT INTO revisions(agent,seq,body,folded,time) VALUES(?,?,?,?,?)")?
-        .execute((agent, seq, body, folded, crate::now()))?;
-    Ok(c.last_insert_rowid())
-}
-
-pub(crate) fn revise(c: &mut Connection, caller: &str, args: &[String]) -> Result<Value> {
-    let [seq, old, new] = args else {
-        return Err("usage: ply revise SEQ OLD NEW".into());
-    };
-    let seq = seq.parse()?;
-    if old.is_empty() {
-        return Err("OLD must not be empty".into());
-    }
-    if old == new {
-        return Err("OLD and NEW are identical".into());
-    }
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (mut body, folded) = current(&tx, caller, seq, |body, folded, _| {
-        (body.to_owned(), folded)
-    })?;
-    let start = body.find(old).ok_or("OLD not found in current message")?;
-    if body.rfind(old) != Some(start) {
-        return Err("OLD is ambiguous; include more surrounding text".into());
-    }
-    body.replace_range(start..start + old.len(), new);
-    if !visible(&body) {
-        return Err("Revised message must not be blank or silent".into());
-    }
-    let revision = append(&tx, caller, seq, Some(&body), folded)?;
-    tx.commit()?;
-    Ok(json!({"seq":seq,"revision":revision,"folded":folded}))
-}
-
-pub(crate) fn fold(
-    c: &mut Connection,
-    caller: &str,
-    args: &[String],
-    folded: bool,
-) -> Result<Value> {
-    if args.is_empty() {
-        let op = if folded { "fold" } else { "unfold" };
-        return Err(format!("usage: ply {op} SEQ [SEQ...]").into());
-    }
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut changed = Vec::new();
-    for arg in args {
-        let seq = arg.parse()?;
-        if current(&tx, caller, seq, |_, folded, _| folded)? != folded {
-            append(&tx, caller, seq, None, folded)?;
-            changed.push(seq);
-        }
-    }
-    tx.commit()?;
-    Ok(json!({"folded":folded,"changed":changed}))
 }
 
 pub(crate) fn history(c: &Connection, q: &Value) -> Result<Value> {

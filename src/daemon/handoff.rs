@@ -24,23 +24,73 @@ fn finish(db: &mut Connection, agent: &str, seq: i64, prepared: Option<i64>) -> 
     Ok(())
 }
 
-fn run(agent: String, seq: i64, target: String, cancel: Arc<AtomicBool>) {
+pub(crate) fn cancel_preparation(agent: &str) {
+    if let Some(cancel) = ACTIVE
+        .lock()
+        .unwrap()
+        .turns
+        .get(agent)
+        .and_then(|turn| turn.preparation.as_ref())
+    {
+        cancel.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn advance(db: &mut Connection, agent: &str) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some((seq, target)) = tx
+        .query_row(
+            "SELECT seq,target FROM model_handoffs WHERE agent=?",
+            [agent],
+            |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = ACTIVE.lock().unwrap();
+        let turn = active.turns.get_mut(agent).expect("registered turn");
+        if turn.cancel.load(Ordering::Acquire) {
+            return Err("interrupted".into());
+        }
+        turn.preparation = Some(cancel.clone());
+    }
+    tx.commit()?;
+    let result = prepare(agent, seq, &target, &cancel);
+    ACTIVE
+        .lock()
+        .unwrap()
+        .turns
+        .get_mut(agent)
+        .unwrap()
+        .preparation = None;
+    result
+}
+
+fn prepare(agent: &str, seq: i64, target: &str, cancel: &AtomicBool) -> Result<()> {
     let result = std::panic::catch_unwind(|| {
         if cancel.load(Ordering::Acquire) {
             return Ok(());
         }
         let mut db = worker_db()?;
-        let cursor = runtime::prepare_handoff(&mut db, &agent, seq, &target, &cancel)?;
-        finish(&mut db, &agent, seq, Some(cursor))
+        let cursor = runtime::prepare_handoff(&mut db, agent, seq, target, cancel)?;
+        finish(&mut db, agent, seq, cursor)
     })
     .unwrap_or_else(|_| Err("handoff panicked".into()));
     if let Err(e) = result
         && !cancel.load(Ordering::Acquire)
     {
         eprintln!("Preparing {agent} for {target}: {e}");
-        if let Err(e) = worker_db().and_then(|mut db| finish(&mut db, &agent, seq, None)) {
-            fail(format!("Switching {agent} to {target}: {e}"));
-        }
+        finish(&mut worker_db()?, agent, seq, None)?;
+    }
+    Ok(())
+}
+
+fn run(agent: String, seq: i64, target: String, cancel: Arc<AtomicBool>) {
+    if let Err(e) = prepare(&agent, seq, &target, &cancel) {
+        fail(format!("Switching {agent} to {target}: {e}"));
     }
     ACTIVE.lock().unwrap().turns.remove(&agent);
     dispatch();

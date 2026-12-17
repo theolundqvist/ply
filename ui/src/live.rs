@@ -1190,7 +1190,6 @@ impl Preview {
         if let Some(view) = &p.view {
             return view.details(cx);
         }
-        let running = p.state == "running";
         let scale = self.bar_scale(cx);
         let compact = width < 320.;
         let override_level = self.settings.chat_visibility.get(&p.agent);
@@ -1289,14 +1288,7 @@ impl Preview {
                         .child(text)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.tabs[v.current].focus = id;
-                            v.show(
-                                if running || !model {
-                                    Page::Effort
-                                } else {
-                                    Page::Model
-                                },
-                                cx,
-                            );
+                            v.show(if !model { Page::Effort } else { Page::Model }, cx);
                             v.refocus_needed = true;
                             cx.notify();
                         })),

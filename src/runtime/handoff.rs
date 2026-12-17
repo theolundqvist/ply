@@ -114,11 +114,12 @@ pub(crate) fn prepare_handoff(
     seq: i64,
     to: &str,
     cancel: &AtomicBool,
-) -> Result<i64> {
+) -> Result<Option<i64>> {
     let tx = db.transaction()?;
     let mut history = History::new(&tx, agent)?;
-    let ids = plan(&tx, agent, &history.model, to, &history.meter)?
-        .ok_or("Switch preparation is no longer economical")?;
+    let Some(ids) = plan(&tx, agent, &history.model, to, &history.meter)? else {
+        return Ok(None);
+    };
     history.handoff = Some(seq);
     history.refresh(&tx, agent, false)?;
     let cursor = history.cursor;
@@ -159,12 +160,12 @@ pub(crate) fn prepare_handoff(
             }
             let remaining = 18_f64 - started.elapsed().as_secs_f64();
             if remaining <= 0. {
-                return Ok(cursor);
+                return Ok(Some(cursor));
             }
             req["handoff_timeout"] = remaining.into();
             let mut answer = infer(db, agent, &mut req, false, &mut history, cancel, &mut cost)?;
             if answer["calls"].as_array().is_none_or(Vec::is_empty) {
-                return Ok(cursor);
+                return Ok(Some(cursor));
             }
             let body = answer["content"].take();
             answer["model"] = history.model.as_str().into();
@@ -182,7 +183,7 @@ pub(crate) fn prepare_handoff(
                 .prepare_cached("SELECT 1 FROM handoff_edits WHERE handoff=?")?
                 .exists([seq])?
             {
-                return Ok(cursor);
+                return Ok(Some(cursor));
             }
             history.refresh(db, agent, false)?;
         }
