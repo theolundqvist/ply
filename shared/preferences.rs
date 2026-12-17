@@ -66,6 +66,10 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
         || data
             .get("center_zoomed_chat")
             .is_some_and(|v| !v.is_boolean())
+        || data.get("chat_width").is_some_and(|v| {
+            !v.as_u64()
+                .is_some_and(|n| n == 0 || (400..=4000).contains(&n))
+        })
         || data.get("pr_all_sessions").is_some_and(|v| !v.is_boolean())
         || data
             .get("automatic_notifications")

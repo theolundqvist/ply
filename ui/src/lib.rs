@@ -361,8 +361,7 @@ impl Pane {
             )
             .child(details);
         let inset = view
-            .settings
-            .chat_inset(tab.zoom, r.size()[0])
+            .chat_inset(tab.zoom, r.size()[0], cx)
             .max(gutter * view.settings.scale());
         let column = r.size()[0] - 2. * inset;
         let family = &view.settings.font_family;

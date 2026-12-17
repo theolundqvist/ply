@@ -224,13 +224,47 @@ mod tests {
         let mut stored = json!(Preferences::default());
         stored.as_object_mut().unwrap().remove("center_zoomed_chat");
         let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
-        assert_eq!(prefs.chat_inset(true, 1800.), 0.);
+        assert_eq!(prefs.chat_inset(prefs.chat_width, true, 1800.), 0.);
         super::wire::apply(&mut stored, &json!({"center_zoomed_chat": true})).unwrap();
         let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
-        assert_eq!(prefs.chat_inset(false, 1800.), 0.);
-        assert_eq!(prefs.chat_inset(true, 500. * prefs.scale()), 0.);
-        assert_eq!(prefs.chat_inset(true, 760. * prefs.scale() + 400.), 200.);
+        assert_eq!(prefs.chat_inset(prefs.chat_width, false, 1800.), 0.);
+        assert_eq!(
+            prefs.chat_inset(prefs.chat_width, true, 500. * prefs.scale()),
+            0.
+        );
+        assert_eq!(
+            prefs.chat_inset(prefs.chat_width, true, 760. * prefs.scale() + 400.),
+            200.
+        );
         stored["center_zoomed_chat"] = json!("on");
+        assert!(super::wire::validate(&stored).is_err());
+    }
+
+    #[test]
+    fn chat_width_is_off_by_default_and_centres_wider_panes() {
+        let mut stored = json!(Preferences::default());
+        stored.as_object_mut().unwrap().remove("chat_width");
+        let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(prefs.chat_inset(prefs.chat_width, false, 3000.), 0.);
+        super::wire::apply(&mut stored, &json!({"chat_width": 1000})).unwrap();
+        super::wire::validate(&stored).unwrap();
+        let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(
+            prefs.chat_inset(prefs.chat_width, false, 1000. * prefs.scale() + 400.),
+            200.
+        );
+        assert_eq!(
+            prefs.chat_inset(prefs.chat_width, false, 800. * prefs.scale()),
+            0.
+        );
+        // A zoomed, centred chat keeps its narrower reading column.
+        stored["center_zoomed_chat"] = json!(true);
+        let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(
+            prefs.chat_inset(prefs.chat_width, true, 760. * prefs.scale() + 400.),
+            200.
+        );
+        stored["chat_width"] = json!(120);
         assert!(super::wire::validate(&stored).is_err());
     }
 

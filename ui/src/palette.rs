@@ -245,6 +245,7 @@ impl Preview {
                 .into(),
             Font => self.settings.font.to_string().into(),
             StatusBarScale => self.settings.status_bar_scale.to_string().into(),
+            ChatWidth => self.settings.chat_width.to_string().into(),
             PreferredContext => format!("{}000", self.preferred_context).into(),
             HardContext => format!("{}000", self.hard_context).into(),
             Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
@@ -623,6 +624,15 @@ impl Preview {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
                 }
                 out.push(Entry::new(
+                    ChatWidth.title(),
+                    if pref.chat_width == 0 {
+                        "Full width".into()
+                    } else {
+                        format!("{} px", pref.chat_width)
+                    },
+                    Pick::Run(Action::Show(ChatWidth)),
+                ));
+                out.push(Entry::new(
                     "Center chat when zoomed",
                     if pref.center_zoomed_chat { "On" } else { "Off" },
                     Pick::ToggleCenterZoomedChat,
@@ -718,7 +728,7 @@ impl Preview {
                     return out;
                 }
             }
-            Grid | Model | DefaultModel | Font | StatusBarScale | LineSpacing
+            Grid | Model | DefaultModel | Font | StatusBarScale | ChatWidth | LineSpacing
             | PreferredContext | HardContext | Colour(_) => {}
             FontFamily => {
                 for family in std::iter::once("").chain(menu.fonts.iter().map(String::as_str)) {

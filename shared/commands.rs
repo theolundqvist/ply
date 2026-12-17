@@ -31,6 +31,7 @@ pub enum Page {
     Settings,
     StatusBar,
     StatusBarScale,
+    ChatWidth,
     DefaultModel,
     DefaultEffort,
     Folder,
@@ -257,6 +258,7 @@ commands![
         "",
         "Settings"
     ),
+    (Show(ChatWidth), "Chat max width", "", "Settings"),
     (Show(Colours), "Colours", "", "Settings"),
     (ToggleReopen, "Reopen workspace", "", "Settings"),
     (ToggleJevStatus, "Waiting for you (Jev)", "", "Settings"),

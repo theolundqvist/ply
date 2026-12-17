@@ -30,6 +30,7 @@ impl Page {
             Effort => "Reasoning effort",
             StatusBar => "Status bar",
             StatusBarScale => "Pane status bar scale",
+            ChatWidth => "Chat max width",
             Settings => "Settings",
             DefaultModel => "Default model",
             DefaultEffort => "Default effort",
@@ -117,6 +118,9 @@ pub struct Preferences {
     pub emphasize_final_answers: bool,
     #[serde(default)]
     pub center_zoomed_chat: bool,
+    // Widest a chat column may grow, in points at default zoom; 0 fills the pane.
+    #[serde(default)]
+    pub chat_width: u16,
     #[serde(default)]
     pub pr_all_sessions: bool,
     #[serde(default)]
@@ -199,12 +203,16 @@ impl Preferences {
         };
     }
 
-    pub fn chat_inset(&self, zoomed: bool, width: f32) -> f32 {
-        if zoomed && self.center_zoomed_chat {
-            ((width - 760. * self.scale()) / 2.).max(0.)
-        } else {
-            0.
+    // `limit` is passed in so the slider can preview a width before saving it.
+    pub fn chat_inset(&self, limit: u16, zoomed: bool, width: f32) -> f32 {
+        let mut column = f32::INFINITY;
+        if limit > 0 {
+            column = f32::from(limit);
         }
+        if zoomed && self.center_zoomed_chat {
+            column = column.min(760.);
+        }
+        ((width - column * self.scale()) / 2.).max(0.)
     }
 
     pub fn scale(&self) -> f32 {
@@ -241,6 +249,7 @@ impl Default for Preferences {
             chat_visibility: BTreeMap::new(),
             emphasize_final_answers: false,
             center_zoomed_chat: false,
+            chat_width: 0,
             pr_all_sessions: false,
             colours: Default::default(),
             zoom_steps: 0,
