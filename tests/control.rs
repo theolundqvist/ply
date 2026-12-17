@@ -1984,7 +1984,7 @@ if [ ! -e request ]; then
     printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"Checking\n<reply>\nOnline.\n\n| A | B |\n|---|---|\n| x | y |\n</reply>\nTesting\n<reply>\nUse `<stop/>` literally.\n</reply>"},{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo once >> effect","timeout":2}]}}]}}'
 elif [ ! -e replay ]; then
     cat > replay
-    printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<reply>\nComplete.\n</reply>\nFinishing\n<stop/>"}]}}'
+    printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<reply>\nComplete.\n</reply>Finishing\n<stop/>"}]}}'
 else
     exit 1
 fi

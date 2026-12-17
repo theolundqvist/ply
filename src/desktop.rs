@@ -462,7 +462,14 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
 
 fn inline_media(events: &mut [Value], budget: &mut usize) {
     for e in events {
-        if e["kind"] == "media" {
+        if e["kind"] == "assistant" && e["reply_phase"] == "reply" {
+            if let Some(body) = e["body"].as_str() {
+                let answer = crate::runtime::reply::saved_reply(body);
+                if answer.len() != body.len() {
+                    e["body"] = answer.into();
+                }
+            }
+        } else if e["kind"] == "media" {
             if let Some(rows) = e["data"].get_mut("table").and_then(Value::as_array_mut) {
                 for cell in rows
                     .iter_mut()

@@ -3,7 +3,7 @@ mod handoff;
 mod history;
 mod meter;
 pub(crate) mod prompt;
-mod reply;
+pub(crate) mod reply;
 mod title;
 mod tools;
 

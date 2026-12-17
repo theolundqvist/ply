@@ -54,9 +54,26 @@ impl Parser {
     ) -> Result<usize> {
         let mut start = 0;
         let mut end = 0;
-        for line in text.split_inclusive('\n') {
+        for mut line in text.split_inclusive('\n') {
             let complete = finished || line.ends_with('\n');
             if !self.continuation {
+                // ACP can concatenate the end of one message and the next progress update.
+                let code = line.trim_start_matches(' ');
+                if self.reply
+                    && self.fence.is_none()
+                    && line.len() - code.len() <= 3
+                    && let Some(tail) = code.strip_prefix(CLOSE)
+                    && !tail.trim().is_empty()
+                {
+                    if start < end {
+                        send("reply", &text[start..end])?;
+                    }
+                    self.reply = false;
+                    self.stopped = false;
+                    end += line.len() - tail.len();
+                    start = end;
+                    line = tail;
+                }
                 if !complete {
                     let rest = line.trim_start_matches(' ');
                     if line.len() - rest.len() <= 3
@@ -146,9 +163,58 @@ pub(super) fn publish(
     Ok(Some(seq))
 }
 
+pub(crate) fn saved_reply(body: &str) -> &str {
+    let body = body.strip_prefix("<reply>\n").unwrap_or(body);
+    if !body.contains(CLOSE) {
+        return body;
+    }
+    let mut parser = Parser {
+        reply: true,
+        ..Default::default()
+    };
+    let mut answer = None;
+    parser
+        .feed(body, true, |phase, part| {
+            if phase == "reply" && answer.is_none() {
+                answer = Some(part);
+            }
+            Ok(())
+        })
+        .expect("collecting text is infallible");
+    answer.unwrap_or(body).trim_end_matches(['\r', '\n'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_progress_ends_the_answer_at_every_chunk_boundary() {
+        let input =
+            "<reply>\nNo.\n</reply>Checking the build.\n\n<reply>\nInstalled.\n</reply><stop/>";
+        for split in 0..=input.len() {
+            let mut parser = Parser::default();
+            let mut replies = String::new();
+            let mut progress = String::new();
+            let mut emit = |phase: &str, part: &str| {
+                if phase == "reply" {
+                    replies.push_str(part);
+                } else {
+                    progress.push_str(part);
+                }
+                Ok(())
+            };
+            let used = parser.feed(&input[..split], false, &mut emit).unwrap();
+            parser.feed(&input[used..], true, emit).unwrap();
+            assert_eq!(replies, "No.\nInstalled.\n", "split {split}");
+            assert_eq!(progress, "Checking the build.\n\n", "split {split}");
+            assert!(parser.stopped);
+        }
+        assert_eq!(saved_reply("No.\n</reply>Checking the build."), "No.");
+        assert_eq!(saved_reply("<reply>\nInstalled."), "Installed.");
+        let literal = "In `</reply>`:\n```xml\n</reply>Checking\n```\n    </reply>Indented";
+        assert_eq!(saved_reply(literal), literal);
+    }
 
     #[test]
     fn streamed_controls_survive_every_split_and_preserve_markdown() {
