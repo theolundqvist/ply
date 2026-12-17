@@ -668,6 +668,7 @@ impl Table {
         let track = self.scroll.clone();
         let handle = self.scroll.clone();
         let compact = crate::sidebar_mode(cx);
+        let accent = super::Theme::current(cx).accent();
         let rows = std::iter::once(0)
             .chain(self.order.iter().copied())
             .enumerate()
@@ -721,7 +722,7 @@ impl Table {
                     let arrow = div()
                         .flex_none()
                         .text_size(unit(14.))
-                        .text_color(rgb(if direction.is_some() { ACCENT } else { DIM }))
+                        .text_color(rgb(if direction.is_some() { accent } else { DIM }))
                         .child(match direction {
                             Some(false) => "↑",
                             Some(true) => "↓",
@@ -895,6 +896,7 @@ impl Tool {
         cx: &mut Context<Preview>,
     ) -> Div {
         let compact = crate::sidebar_mode(cx);
+        let accent = super::Theme::current(cx).accent();
         let lines = self.breaks + usize::from(!self.body.ends_with('\n'));
         let label = match self.kind {
             ToolKind::Shell => "Shell",
@@ -956,7 +958,7 @@ impl Tool {
                 div()
                     .flex_none()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if open { ACCENT } else { 0xc2c2c2 }))
+                    .text_color(rgb(if open { accent } else { 0xc2c2c2 }))
                     .child(label),
             )
             .child(
@@ -977,7 +979,7 @@ impl Tool {
                     div()
                         .flex_none()
                         .text_size(unit(14.))
-                        .text_color(rgb(if running.is_some() { ACCENT } else { DIM }))
+                        .text_color(rgb(if running.is_some() { accent } else { DIM }))
                         .child(format!("{:.1}s", ms as f64 / 1000.)),
                 )
             })

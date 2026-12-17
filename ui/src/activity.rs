@@ -104,6 +104,7 @@ pub(super) fn elapsed(seconds: u64) -> String {
 
 impl Task {
     fn row(&self, index: usize, now: u64, timed: bool, cx: &mut Context<Preview>) -> Stateful<Div> {
+        let accent = crate::Theme::current(cx).accent();
         let ink = if self.agent.is_some() { 0x64b5ff } else { DIM };
         let task = self.task.clone();
         div()
@@ -135,7 +136,7 @@ impl Task {
             .tooltip(move |_, cx| cx.new(|_| quota::Tip(task.clone())).into())
             .when_some(self.agent.clone(), |d, agent| {
                 d.cursor_pointer()
-                    .hover(|d| d.text_color(rgb(ACCENT)))
+                    .hover(|d| d.text_color(rgb(accent)))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         cx.stop_propagation();
                         view.open(&agent, window, cx);

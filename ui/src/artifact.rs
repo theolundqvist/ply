@@ -1,4 +1,4 @@
-use super::{ACCENT, DIM, FG, Preview, RULE, attachments, chat::MONO, remote, unit};
+use super::{DIM, FG, Preview, RULE, attachments, chat::MONO, remote, unit};
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use gpui::{
     App, Context, Div, RenderImage, SharedString, Stateful, SvgRenderer, SvgSize, WeakEntity,
@@ -345,6 +345,7 @@ impl Artifact {
         sent: bool,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
+        let accent = crate::Theme::current(cx).accent();
         let id = Rc::as_ptr(&self.state) as usize;
         let mut card = div()
             .id(("artifact", id))
@@ -373,7 +374,7 @@ impl Artifact {
             return card
                 .child(header.child("Open Markdown"))
                 .cursor_pointer()
-                .hover(|d| d.border_color(rgb(ACCENT)))
+                .hover(|d| d.border_color(rgb(accent)))
                 .on_click(cx.listener(move |view, _, w, cx| {
                     view.open_file(pane, Path::new(path.as_ref()).to_owned(), w, cx)
                 }));
@@ -395,9 +396,9 @@ impl Artifact {
             }
             let artifact = self.clone();
             card = card
-                .child(header.child(div().flex_none().text_color(rgb(ACCENT)).child("Download")))
+                .child(header.child(div().flex_none().text_color(rgb(accent)).child("Download")))
                 .cursor_pointer()
-                .hover(|d| d.border_color(rgb(ACCENT)))
+                .hover(|d| d.border_color(rgb(accent)))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     artifact.download(cx);
                 }));
@@ -452,7 +453,7 @@ impl Artifact {
                         *artifact.state.borrow_mut() = State::Idle;
                         cx.notify();
                     }));
-                let retry = header.child(div().flex_none().text_color(rgb(ACCENT)).child("Retry"));
+                let retry = header.child(div().flex_none().text_color(rgb(accent)).child("Retry"));
                 if let Some(slot) = slot {
                     let message = div()
                         .absolute()
@@ -479,7 +480,7 @@ impl Artifact {
                 };
                 card = card
                     .cursor_pointer()
-                    .hover(|d| d.border_color(rgb(ACCENT)))
+                    .hover(|d| d.border_color(rgb(accent)))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         let state = artifact.state.borrow();
                         let State::Ready(loaded) = &*state else {
@@ -550,7 +551,7 @@ impl Artifact {
                     .flex()
                     .flex_none()
                     .gap(unit(14.))
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(accent))
                     .child(action);
                 if matches!(kind, Kind::Video(_)) {
                     let artifact = self.clone();

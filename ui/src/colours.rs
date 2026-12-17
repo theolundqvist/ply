@@ -32,3 +32,24 @@ impl Colours {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ACCENT, Colours, FG, TextRun, chat, rgb};
+
+    #[test]
+    fn cached_markdown_and_live_controls_use_the_same_accent() {
+        let mut theme = Colours::default();
+        assert_eq!(theme.accent(), ACCENT);
+        theme.0[2] = 0x709bdb;
+        theme.0[3] = 0xabbcd0;
+        let mut runs = [ACCENT, chat::CODE, FG].map(|colour| TextRun {
+            color: rgb(colour).into(),
+            ..Default::default()
+        });
+        theme.paint(&mut runs);
+        assert_eq!(runs[0].color, rgb(theme.accent()).into());
+        assert_eq!(runs[1].color, rgb(theme.0[3]).into());
+        assert_eq!(runs[2].color, rgb(FG).into());
+    }
+}

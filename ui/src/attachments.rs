@@ -1,4 +1,4 @@
-use super::{ACCENT, RULE, TextInput, unit};
+use super::{RULE, TextInput, unit};
 use gpui::{
     App, ClipboardEntry, Context, ImageFormat, RenderImage, SvgRenderer, SvgSize, div, img,
     prelude::*, rgb, size,
@@ -176,7 +176,7 @@ impl Attachment {
         Some(png)
     }
 
-    pub fn thumbnail(&self) -> impl IntoElement + use<> {
+    pub fn thumbnail(&self, accent: u32) -> impl IntoElement + use<> {
         let frame = div()
             .w(unit(56.))
             .h(unit(42.))
@@ -206,7 +206,7 @@ impl Attachment {
                 .items_center()
                 .justify_center()
                 .text_size(unit(9.))
-                .text_color(rgb(ACCENT))
+                .text_color(rgb(accent))
                 .child(kind.to_ascii_uppercase()),
         )
     }

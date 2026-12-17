@@ -1216,6 +1216,7 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let accent = crate::Theme::current(cx).accent();
         let layout = prepaint.take().unwrap();
         let input = self.input.read(cx);
         let focus = input.focus_handle.clone();
@@ -1229,7 +1230,7 @@ impl Element for TextElement {
         if !selected.is_empty() {
             for rect in layout.rects(selected.clone(), upstream) {
                 if rect.intersects(&bounds) {
-                    window.paint_quad(fill(rect, rgba(0x95dc9944)));
+                    window.paint_quad(fill(rect, rgba((accent << 8) | 0x44)));
                 }
             }
         }
@@ -1256,7 +1257,7 @@ impl Element for TextElement {
         if selected.is_empty() && focus.is_focused(window) {
             let mut caret = layout.rects(selected, upstream).next().unwrap();
             caret.size.width = unit(2.).to_pixels(window.rem_size());
-            window.paint_quad(fill(caret, rgb(super::ACCENT)));
+            window.paint_quad(fill(caret, rgb(accent)));
         }
 
         self.input.update(cx, |input, _| {

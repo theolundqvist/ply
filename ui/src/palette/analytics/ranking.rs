@@ -76,6 +76,7 @@ fn breakdown(t: &Value) -> Div {
 
 impl Panel {
     pub(super) fn ranking_view(&self, inner: f32, cx: &Context<Preview>) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         let report = &self.ranking;
         let total = &report["total"];
         let sessions = rows(&report["sessions"]);
@@ -101,7 +102,7 @@ impl Panel {
                     .gap(unit(10.))
                     .child(
                         bold(usd(total))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(accent))
                             .text_size(unit(24.)),
                     )
                     .child(small(
@@ -190,7 +191,7 @@ impl Panel {
                 .cursor_pointer()
                 .when(expanded, |d| d.bg(rgb(0x303b32)))
                 .hover(|d| d.bg(rgb(RULE)))
-                .child(small(if expanded { "▾" } else { "▸" }, ACCENT))
+                .child(small(if expanded { "▾" } else { "▸" }, accent))
                 .child(
                     div()
                         .flex_1()

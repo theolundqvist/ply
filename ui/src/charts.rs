@@ -672,6 +672,7 @@ impl Spend {
         });
     }
     pub fn panel(&self, width: f32, height: f32, cx: &Context<Preview>) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         let mut header = row()
             .gap(unit(10.))
             .h(unit(42.))
@@ -690,7 +691,7 @@ impl Spend {
         for (i, name) in ["Daily", "Cumulative"].into_iter().enumerate() {
             let active = self.cumulative == (i == 1);
             header = header.child(
-                small(name, if active { ACCENT } else { FG })
+                small(name, if active { accent } else { FG })
                     .id(name)
                     .cursor_pointer()
                     .px(unit(7.))

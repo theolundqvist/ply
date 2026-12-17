@@ -123,7 +123,8 @@ impl Palette {
         }
     }
 
-    pub(super) fn mcp_description(&self) -> Div {
+    pub(super) fn mcp_description(&self, cx: &App) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         let State::Ready(data) = &self.mcp.state else {
             unreachable!();
         };
@@ -144,7 +145,7 @@ impl Palette {
                     div()
                         .mt(unit(15.))
                         .text_size(unit(13.))
-                        .text_color(rgb(ACCENT))
+                        .text_color(rgb(accent))
                         .child("Arguments"),
                 )
             })

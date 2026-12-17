@@ -2,6 +2,7 @@ use super::*;
 
 impl Preview {
     pub(super) fn pane_map(&self, window: &Window) -> Div {
+        let accent = self.settings.colours.accent();
         let tab = &self.tabs[self.current];
         let area = self.area(window);
         let [width, height] = area.size();
@@ -49,13 +50,7 @@ impl Preview {
                 0x213628
             }))
             .border(px(border))
-            .border_color(rgb(if !active {
-                0x444444
-            } else if self.settings.sidebar_mode {
-                self.settings.colours.accent()
-            } else {
-                ACCENT
-            }))
+            .border_color(rgb(if active { accent } else { 0x444444 }))
             .child(
                 div()
                     .flex_none()
@@ -69,7 +64,7 @@ impl Preview {
                     .border_b_1()
                     .border_color(rgb(RULE))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if active { ACCENT } else { FG }))
+                    .text_color(rgb(if active { accent } else { FG }))
                     .child(
                         div()
                             .flex_1()

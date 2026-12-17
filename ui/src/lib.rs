@@ -110,7 +110,7 @@ impl TextInput {
                     .gap(unit(3.))
                     .rounded(unit(6.))
                     .bg(rgb(0x323232))
-                    .child(f.thumbnail())
+                    .child(f.thumbnail(Theme::current(cx).accent()))
                     .child(
                         div()
                             .w_full()
@@ -1088,7 +1088,7 @@ impl Preview {
                 div()
                     .id("open-import")
                     .cursor_pointer()
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(Theme::current(cx).accent()))
                     .child(status)
                     .on_click(cx.listener(|v, _, w, cx| {
                         v.show(Page::Import, cx);
@@ -1101,7 +1101,7 @@ impl Preview {
                 div()
                     .id("update-now")
                     .cursor_pointer()
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(Theme::current(cx).accent()))
                     .child("Update available")
                     .on_click(cx.listener(|v, _, _, cx| v.restart(cx))),
             );
@@ -1565,6 +1565,7 @@ impl Preview {
             );
         }
         self.startup_frame(window, cx);
+        let accent = Theme::current(cx).accent();
         let navigation = if self.settings.sidebar_mode {
             self.sidebar(window, cx).into_any_element()
         } else {
@@ -1574,9 +1575,9 @@ impl Preview {
             .when_some(self.drop_preview(), |d, r| {
                 d.child(
                     at(r)
-                        .bg(rgba(0x95dc9924))
+                        .bg(rgba((accent << 8) | 0x24))
                         .border_2()
-                        .border_color(rgb(ACCENT))
+                        .border_color(rgb(accent))
                         .rounded(unit(7.)),
                 )
             })

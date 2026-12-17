@@ -168,7 +168,8 @@ fn append(note: &mut String, text: &str) {
     note.push_str(text);
 }
 impl Timeline {
-    fn cache_heading(&self) -> Div {
+    fn cache_heading(&self, cx: &App) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         div()
             .flex()
             .flex_none()
@@ -178,7 +179,7 @@ impl Timeline {
                 bold(self.cache_rate.clone())
                     .text_size(unit(26.))
                     .line_height(unit(32.))
-                    .text_color(rgb(ACCENT)),
+                    .text_color(rgb(accent)),
             )
             .child(small(
                 if self.cache_partial {
@@ -592,13 +593,14 @@ impl Preview {
         true
     }
     pub(super) fn analytics_panel(&self, menu: &Palette, w: &Window, cx: &Context<Self>) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         let scale = self.settings.scale();
         let width = (f32::from(w.viewport_size().width) / scale - 24.).min(1090.);
         let pad = 18.;
         let inner = (width - 2. * pad - 2. / scale).max(420.);
         let height = f32::from(w.viewport_size().height) / scale - 28.;
         let button = |name: &'static str, key: &'static str, active: bool| {
-            small(name, if active { ACCENT } else { FG })
+            small(name, if active { accent } else { FG })
                 .id(name)
                 .cursor_pointer()
                 .px(unit(9.))
@@ -637,7 +639,7 @@ impl Preview {
                 head = head.child(small(t.summary.clone(), DIM));
             }
             if inner > 540. {
-                head = head.child(t.cache_heading());
+                head = head.child(t.cache_heading(cx));
             }
         }
         let mut body = div()
@@ -686,7 +688,7 @@ impl Preview {
                     .clamp(85., 217.);
                 let cursor = Rc::new(Cell::new(None));
                 if inner <= 540. {
-                    body = body.child(t.cache_heading());
+                    body = body.child(t.cache_heading(cx));
                 }
                 if inner <= 1030. {
                     body = body.child(small(t.summary.clone(), DIM));
@@ -699,7 +701,7 @@ impl Preview {
                             .child(bold("Context window"))
                             .child(t.context.legend())
                             .child(space())
-                            .when_some(latest,|d,n|d.child(small(format!("Latest {}",amount(n,false)),ACCENT)))
+                            .when_some(latest,|d,n|d.child(small(format!("Latest {}",amount(n,false)),accent)))
                             .when(t.full.1-t.full.0>3*3_600_000,|d| d.child(button("Last 3h","3",t.window.0==t.full.1-3*3_600_000 && t.window.1==t.full.1)))
                             .when(t.window!=t.full,|d|d.child(button("Reset zoom","0",false))),
                     )

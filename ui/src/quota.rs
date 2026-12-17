@@ -554,6 +554,7 @@ impl Usage {
 
 impl Pool<'_> {
     fn section(&self, width: f32, cx: &Context<Preview>) -> impl IntoElement + use<> {
+        let accent = crate::Theme::current(cx).accent();
         let mut panel = div().id(self.key).w(unit(width)).flex_none();
         let group = || div().flex().flex_none().items_center().gap(unit(8.));
         let mut header = row()
@@ -609,7 +610,7 @@ impl Pool<'_> {
             label(format!("{title} {arrow}"), if active { FG } else { DIM })
                 .id(title)
                 .cursor_pointer()
-                .hover(|d| d.text_color(rgb(ACCENT)))
+                .hover(|d| d.text_color(rgb(accent)))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     let usage = &mut v.quota;
                     usage.descending = usage.sort == key && !usage.descending;
@@ -696,6 +697,7 @@ impl Preview {
     }
 
     fn quota_header(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         let link = |page, name: &'static str| {
             label(name, SOFT)
                 .id(name)
@@ -735,12 +737,12 @@ impl Preview {
         for (index, (_, text)) in WINDOWS.into_iter().enumerate() {
             let active = self.quota.window == index;
             tabs = tabs.child(
-                label(text, if active { ACCENT } else { SOFT })
+                label(text, if active { accent } else { SOFT })
                     .id(("usage-window", index))
                     .line_height(unit(34.))
                     .cursor_pointer()
-                    .when(active, |d| d.border_b_1().border_color(rgb(ACCENT)))
-                    .hover(|d| d.text_color(rgb(ACCENT)))
+                    .when(active, |d| d.border_b_1().border_color(rgb(accent)))
+                    .hover(|d| d.text_color(rgb(accent)))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.quota.window = index;
                         cx.notify();

@@ -208,6 +208,7 @@ impl Handoff {
         width: f32,
         cx: &mut Context<Preview>,
     ) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         let wide = width / view.settings.scale() > 560.;
         let target = view.models.name(&self.target);
         let label = if wide {
@@ -245,7 +246,7 @@ impl Handoff {
                     .id((action, id))
                     .flex_none()
                     .cursor_pointer()
-                    .text_color(rgb(if now { ACCENT } else { DIM }))
+                    .text_color(rgb(if now { accent } else { DIM }))
                     .hover(|d| d.text_color(rgb(FG)))
                     .child(action)
                     .when(wide, |d| {
@@ -1184,6 +1185,7 @@ impl Preview {
         }
     }
     pub(super) fn details(&self, id: usize, width: f32, cx: &mut Context<Self>) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         let p = &self.panes[&id];
         if let Some(view) = &p.view {
             return view.details(cx);
@@ -1237,7 +1239,7 @@ impl Preview {
             details = details.child(
                 div()
                     .id(("latest", id))
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(accent))
                     .cursor_pointer()
                     .child("Latest ↓")
                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -1252,7 +1254,7 @@ impl Preview {
                     .id(("chat-visibility", id))
                     .flex_none()
                     .cursor_pointer()
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(accent))
                     .hover(|d| d.text_color(rgb(FG)))
                     .child(format!("Collapse {}", level.level()))
                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -1283,7 +1285,7 @@ impl Preview {
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()
-                        .hover(|d| d.text_color(rgb(ACCENT)))
+                        .hover(|d| d.text_color(rgb(accent)))
                         .child(text)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.tabs[v.current].focus = id;

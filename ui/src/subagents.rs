@@ -49,6 +49,7 @@ impl Children {
 
 impl Preview {
     pub(super) fn parent_link(&self, id: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let accent = crate::Theme::current(cx).accent();
         let (parent, hint) = self.panes[&id].parent.clone()?;
         Some(
             div()
@@ -57,7 +58,7 @@ impl Preview {
                 .px(unit(3.))
                 .mx(unit(-3.))
                 .cursor_pointer()
-                .hover(|d| d.text_color(rgb(ACCENT)))
+                .hover(|d| d.text_color(rgb(accent)))
                 .child("↑")
                 .tooltip(move |_, cx| cx.new(|_| quota::Tip(hint.clone())).into())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -76,6 +77,7 @@ impl Preview {
         key: (&'static str, usize),
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let accent = crate::Theme::current(cx).accent();
         let group = &self.children.groups[agent];
         let count = group["count"].as_u64().filter(|n| *n > 0)?;
         let options = &self.extensions.subagents;
@@ -101,7 +103,7 @@ impl Preview {
                 .gap(unit(4.))
                 .text_color(rgb(DIM))
                 .cursor_pointer()
-                .hover(|d| d.text_color(rgb(ACCENT)))
+                .hover(|d| d.text_color(rgb(accent)))
                 .when_some(working, |d, state| d.child(state.dot((dot, key.1))))
                 .child(if let Some(label) = &options.label {
                     label.replace("{count}", &count.to_string())

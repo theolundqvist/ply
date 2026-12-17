@@ -222,6 +222,7 @@ impl Terminal {
         w: &Window,
         cx: &mut Context<Preview>,
     ) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         let ts = w.text_system();
         let face = font(chat::MONO);
         let font_size = unit(16.).to_pixels(w.rem_size());
@@ -277,7 +278,7 @@ impl Terminal {
                     )
                     .border_b_1()
                     .border_color(rgb(RULE))
-                    .text_color(rgb(if active { ACCENT } else { DIM }))
+                    .text_color(rgb(if active { accent } else { DIM }))
                     .h(unit(ROW * bar_scale))
                     .child(if self.done {
                         "Terminal · exited"

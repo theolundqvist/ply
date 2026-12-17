@@ -230,6 +230,7 @@ impl Preview {
         slider: &Slider,
         cx: &mut Context<Self>,
     ) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         let view = cx.weak_entity();
         let typed = menu.typed(cx);
         let colour = matches!(menu.page, Colour(_));
@@ -249,7 +250,7 @@ impl Preview {
                     .h(unit(4.))
                     .rounded_full()
                     .bg(rgb(RULE))
-                    .child(div().h_full().w(pos).rounded_full().bg(rgb(ACCENT))),
+                    .child(div().h_full().w(pos).rounded_full().bg(rgb(accent))),
             )
             .child(
                 div()
@@ -259,7 +260,7 @@ impl Preview {
                     .ml(unit(-7.))
                     .size(unit(14.))
                     .rounded_full()
-                    .bg(rgb(ACCENT)),
+                    .bg(rgb(accent)),
             )
             .child(
                 canvas(
@@ -378,7 +379,7 @@ impl Preview {
                         div()
                             .id(("channel", i))
                             .cursor_pointer()
-                            .text_color(rgb(if i == slider.channel { ACCENT } else { DIM }))
+                            .text_color(rgb(if i == slider.channel { accent } else { DIM }))
                             .child(format!("{label} {channel}"))
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.panel.as_mut().unwrap().slider.as_mut().unwrap().channel = i;
@@ -444,7 +445,7 @@ impl Preview {
                             div()
                                 .id("save-type")
                                 .when(typed.is_some(), |d| {
-                                    d.text_color(rgb(ACCENT))
+                                    d.text_color(rgb(accent))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|v, _, w, cx| v.save_type(w, cx)))
                                 })

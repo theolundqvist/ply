@@ -88,6 +88,7 @@ impl Outbox {
     }
 
     pub fn status(&self, id: usize, cx: &mut Context<Preview>) -> Option<Div> {
+        let accent = crate::Theme::current(cx).accent();
         let m = self.0.front()?;
         let count = self.0.len();
         let label = match &m.error {
@@ -124,7 +125,7 @@ impl Outbox {
                             .id(("discard-send", id))
                             .flex_none()
                             .cursor_pointer()
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(accent))
                             .child("Discard first")
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 let queue = &mut v.panes.get_mut(&id).unwrap().outbox.0;

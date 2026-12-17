@@ -1572,6 +1572,7 @@ impl Preview {
     }
 
     fn pr_scope(&self, cx: &mut Context<Self>) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         let options = ["This session", "All sessions"]
             .into_iter()
             .enumerate()
@@ -1583,7 +1584,7 @@ impl Preview {
                     .px(unit(9.))
                     .rounded(unit(4.))
                     .cursor_pointer()
-                    .text_color(rgb(if selected { ACCENT } else { FG }))
+                    .text_color(rgb(if selected { accent } else { FG }))
                     .when(selected, |d| d.bg(rgb(0x383838)))
                     .when(!selected, |d| d.hover(|d| d.bg(rgb(RULE))))
                     .child(label)
@@ -1907,6 +1908,7 @@ impl Preview {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let accent = crate::Theme::current(cx).accent();
         let page = menu.page;
         if let Some(slider) = &menu.slider {
             return self.slider_panel(menu, slider, cx);
@@ -1944,7 +1946,7 @@ impl Preview {
             .p(unit(6.));
         let tool_detail = page == McpTool && menu.mcp_ready();
         if tool_detail {
-            list = list.child(menu.mcp_description());
+            list = list.child(menu.mcp_description(cx));
         }
         if page == Inbox && !rows.is_empty() {
             list = list.child(
@@ -2050,7 +2052,7 @@ impl Preview {
             if shortcut || !e.detail.is_empty() {
                 if shortcut {
                     let slash = div()
-                        .text_color(rgb(ACCENT))
+                        .text_color(rgb(accent))
                         .text_size(unit(13.))
                         .child(e.detail);
                     line = line.child(slash.w(unit(100.)).truncate());
@@ -2102,7 +2104,7 @@ impl Preview {
                         || e.hint == "On"
                         || e.hint == "running"
                     {
-                        ACCENT
+                        accent
                     } else {
                         0xbebebe
                     },
@@ -2122,7 +2124,7 @@ impl Preview {
                         .rounded(unit(4.))
                         .bg(rgba(0xffffff12))
                         .text_size(unit(12.))
-                        .text_color(rgb(ACCENT))
+                        .text_color(rgb(accent))
                         .child("Tab"),
                 );
             }
@@ -2134,7 +2136,7 @@ impl Preview {
                     div()
                         .id("bind-shortcut")
                         .text_size(unit(12.))
-                        .text_color(rgb(ACCENT))
+                        .text_color(rgb(accent))
                         .child(if cfg!(target_os = "macos") {
                             "⌘B  Bind"
                         } else {
@@ -2174,7 +2176,7 @@ impl Preview {
             .border_color(rgb(RULE))
             .child(
                 div()
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(accent))
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(nested_mcp, |d| d.max_w(relative(0.55)).truncate())
                     .child(menu.heading()),
@@ -2253,7 +2255,7 @@ impl Preview {
                 .child(format!("Current: {current}     Default: {default}"))
                 .child(
                     div()
-                        .text_color(rgb(ACCENT))
+                        .text_color(rgb(accent))
                         .child(
                             capture
                                 .error
@@ -2320,7 +2322,7 @@ impl Preview {
                             .border_color(rgb(RULE))
                             .bg(rgb(0x303030))
                             .when(x < cols && y < rows, |d| {
-                                d.bg(rgb(0x424242)).border_color(rgb(ACCENT))
+                                d.bg(rgb(0x424242)).border_color(rgb(accent))
                             })
                             .on_hover(cx.listener(move |v, hover: &bool, _, cx| {
                                 if *hover && let Some(m) = &mut v.panel {
@@ -2374,7 +2376,7 @@ impl Preview {
                                     .rounded(unit(4.))
                                     .cursor_pointer()
                                     .text_size(unit(13.))
-                                    .text_color(rgb(if i == menu.pr_filter { ACCENT } else { FG }))
+                                    .text_color(rgb(if i == menu.pr_filter { accent } else { FG }))
                                     .when(i == menu.pr_filter, |d| d.bg(rgb(0x383838)))
                                     .hover(|d| d.bg(rgb(RULE)))
                                     .child(

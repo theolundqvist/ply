@@ -6,14 +6,15 @@ pub(super) use groups::SessionState;
 use groups::{Filter, Group, Line, List};
 
 impl Render for Group {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = crate::Theme::current(cx).accent();
         div()
             .px(unit(10.))
             .py(unit(4.))
             .rounded_sm()
             .bg(rgb(RULE))
             .text_size(unit(13.))
-            .text_color(rgb(ACCENT))
+            .text_color(rgb(accent))
             .child(self.label())
     }
 }
@@ -218,6 +219,7 @@ impl Preview {
     }
 
     fn session_tabs(&self, filter: Filter, counts: [usize; 3], cx: &mut Context<Self>) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         div()
             .flex()
             .items_center()
@@ -234,7 +236,7 @@ impl Preview {
                     .py(unit(3.))
                     .text_color(rgb(DIM))
                     .when(tab == filter, |d| {
-                        d.bg(rgb(0x383838)).text_color(rgb(ACCENT))
+                        d.bg(rgb(0x383838)).text_color(rgb(accent))
                     })
                     .hover(|d| d.bg(rgb(RULE)))
                     .child(format!("{name}  {}", counts[tab as usize]))
@@ -247,7 +249,7 @@ impl Preview {
                     div()
                         .id("more-sessions")
                         .cursor_pointer()
-                        .text_color(rgb(ACCENT))
+                        .text_color(rgb(accent))
                         .px(unit(8.))
                         .child("Load more")
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -311,7 +313,10 @@ impl Preview {
                 }
             }))
             .on_drag(group, |group, _, _, cx| cx.new(|_| *group))
-            .drag_over::<Group>(|d, _, _, _| d.bg(rgb(RULE)).text_color(rgb(ACCENT)))
+            .drag_over::<Group>(|d, _, _, cx| {
+                d.bg(rgb(RULE))
+                    .text_color(rgb(crate::Theme::current(cx).accent()))
+            })
             .on_drop(cx.listener(move |v, from: &Group, _, cx| {
                 if *from != group {
                     v.settings.session_groups.move_to(*from, group);
@@ -377,6 +382,7 @@ impl Preview {
                         .filter_map(Line::index)
                         .collect();
                     let current = &v.panes[&v.tabs[v.current].focus].agent;
+                    let accent = crate::Theme::current(cx).accent();
                     range
                         .map(|pos| {
                             let (i, indicator) = match list.lines[pos] {
@@ -398,7 +404,7 @@ impl Preview {
                             let mut label = div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().truncate().child(highlight(title, &needle)));
+                                .child(div().truncate().child(highlight(title, &needle, accent)));
                             if let Some(snippet) = r["snippet"].as_str() {
                                 let detail =
                                     snippet.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -407,7 +413,7 @@ impl Preview {
                                         .text_size(unit(13.))
                                         .text_color(rgb(0xb4b4b4))
                                         .truncate()
-                                        .child(highlight(detail, &needle)),
+                                        .child(highlight(detail, &needle, accent)),
                                 );
                             }
                             let row = div()
@@ -452,7 +458,7 @@ impl Preview {
     }
 }
 
-fn highlight(value: String, needle: &str) -> StyledText {
+fn highlight(value: String, needle: &str, accent: u32) -> StyledText {
     if needle.is_empty() {
         return StyledText::new(value);
     }
@@ -461,7 +467,7 @@ fn highlight(value: String, needle: &str) -> StyledText {
         (
             i..i + matched.len(),
             HighlightStyle {
-                color: Some(rgb(ACCENT).into()),
+                color: Some(rgb(accent).into()),
                 ..Default::default()
             },
         )

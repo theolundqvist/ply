@@ -132,6 +132,7 @@ impl Preview {
     }
 
     pub(super) fn model_list(&self, list: &List, max_h: f32, cx: &mut Context<Self>) -> Div {
+        let accent = crate::Theme::current(cx).accent();
         let scale = self.settings.scale();
         let count = list.ids.len();
         let row_h = 54.;
@@ -210,7 +211,7 @@ impl Preview {
                                         d.child(
                                             div()
                                                 .text_size(unit(13.))
-                                                .text_color(rgb(ACCENT))
+                                                .text_color(rgb(accent))
                                                 .child("Selected"),
                                         )
                                     })
@@ -223,7 +224,7 @@ impl Preview {
                                             .text_center()
                                             .line_height(unit(32.))
                                             .text_size(unit(20.))
-                                            .text_color(rgb(if favorite { ACCENT } else { DIM }))
+                                            .text_color(rgb(if favorite { accent } else { DIM }))
                                             .hover(|d| d.bg(rgb(0x484848)).text_color(rgb(FG)))
                                             .child(if favorite { "★" } else { "☆" })
                                             .on_click(cx.listener(move |v, _, w, cx| {
