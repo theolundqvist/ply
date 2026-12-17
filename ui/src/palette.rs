@@ -655,23 +655,30 @@ impl Preview {
                     shortcuts::command(Action::Show(Collapse)),
                     pref,
                 ));
-                for group in [activity::Group::Subagents, activity::Group::Tools] {
-                    let default = group.folded(pref.collapsed_activity);
-                    for folded in [true, false] {
-                        if folded == default
-                            && self
-                                .panes
-                                .values()
-                                .all(|p| group.folded(p.collapsed_activity) == folded)
-                        {
-                            continue;
+                out.push(Entry::new(
+                    "Show live activity",
+                    if pref.show_live_activity { "On" } else { "Off" },
+                    Pick::Run(Action::ToggleLiveActivity),
+                ));
+                if pref.show_live_activity {
+                    for group in [activity::Group::Subagents, activity::Group::Tools] {
+                        let default = group.folded(pref.collapsed_activity);
+                        for folded in [true, false] {
+                            if folded == default
+                                && self
+                                    .panes
+                                    .values()
+                                    .all(|p| group.folded(p.collapsed_activity) == folded)
+                            {
+                                continue;
+                            }
+                            let action = if folded { "Collapse" } else { "Expand" };
+                            out.push(Entry::new(
+                                format!("{action} {} in all panes", group.label().to_lowercase()),
+                                "",
+                                Pick::SetActivity(group, folded),
+                            ));
                         }
-                        let action = if folded { "Collapse" } else { "Expand" };
-                        out.push(Entry::new(
-                            format!("{action} {} in all panes", group.label().to_lowercase()),
-                            "",
-                            Pick::SetActivity(group, folded),
-                        ));
                     }
                 }
                 out.push(Entry::new(
@@ -1367,6 +1374,7 @@ impl Preview {
                     Action::ToggleReopen
                         | Action::ToggleMetrics
                         | Action::ToggleJevStatus
+                        | Action::ToggleLiveActivity
                         | Action::ToggleSidebar
                         | Action::ToggleNotify
                 ) {

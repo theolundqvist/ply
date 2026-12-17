@@ -220,6 +220,27 @@ mod tests {
     use super::{Preferences, Sync, fs, json, legacy};
 
     #[test]
+    fn live_activity_defaults_on_and_toggling_preserves_group_choices() {
+        let mut stored = json!(Preferences::default());
+        stored.as_object_mut().unwrap().remove("show_live_activity");
+        let mut prefs: Preferences = serde_json::from_value(stored).unwrap();
+        assert!(prefs.show_live_activity);
+        let before = json!(prefs);
+        prefs.show_live_activity = false;
+        let after = json!(prefs);
+        assert_eq!(
+            super::changes(&before, &after),
+            json!({"show_live_activity":false})
+        );
+        super::wire::validate(&after).unwrap();
+        let restored: Preferences = serde_json::from_value(after.clone()).unwrap();
+        assert!(!restored.show_live_activity);
+        let mut invalid = after;
+        invalid["show_live_activity"] = json!(1);
+        assert!(super::wire::validate(&invalid).is_err());
+    }
+
+    #[test]
     fn sidebar_and_unread_notifications_are_independent_opt_ins() {
         let mut stored = json!(Preferences::default());
         for field in ["sidebar_mode", "sidebar", "notify"] {

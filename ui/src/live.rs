@@ -619,7 +619,7 @@ impl Preview {
             "ping_version":self.ping_inbox.version, "pings":notifications::enabled(&self.settings),
             "indicators":indicators, "placement_after":self.workspace.placement, "windowed":true,
             "opened":opened, "edit_after":edit_after, "directory":directory,
-            "directory_children":children_only, "directory_parent":parent, "live_activity":true,
+            "directory_children":children_only, "directory_parent":parent, "live_activity":self.settings.show_live_activity,
             "defer_usage":poll != Poll::Live || self.initial
         }));
         if alerts::enabled(&self.settings) && self.unread_alerts.baseline.is_none() {
@@ -961,7 +961,11 @@ impl Preview {
                             }
                         }
                         p.activity = s(&row["activity"]).into();
-                        p.live.update(&data["live_activity"][&p.agent]);
+                        // A snapshot requested before switching off can still arrive.
+                        p.live.update(
+                            self.settings.show_live_activity,
+                            &data["live_activity"][&p.agent],
+                        );
                         if p.live.waiting.is_some() {
                             p.indicator = Indicator::new("running", "waiting_other");
                         }

@@ -465,13 +465,15 @@ impl Pane {
             .when_some(self.handoff.as_ref(), |p, handoff| {
                 p.child(handoff.bar(id, view, column, cx).mx(px(inset)))
             })
-            .children(self.pinned(
-                id,
-                inset,
-                column / view.settings.scale(),
-                r.size()[1] / view.settings.scale(),
-                cx,
-            ))
+            .when(view.settings.show_live_activity, |pane| {
+                pane.children(self.pinned(
+                    id,
+                    inset,
+                    column / view.settings.scale(),
+                    r.size()[1] / view.settings.scale(),
+                    cx,
+                ))
+            })
             .child(input)
     }
 }

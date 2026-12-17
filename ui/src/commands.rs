@@ -119,6 +119,8 @@ pub struct Preferences {
     collapse_updates: bool,
     #[serde(default)]
     pub(super) chat_visibility: BTreeMap<String, ToolView>,
+    #[serde(default = "default_show_live_activity")]
+    pub(super) show_live_activity: bool,
     #[serde(default)]
     pub(super) collapsed_activity: activity::Collapsed,
     #[serde(default)]
@@ -174,6 +176,9 @@ fn default_bar_scale() -> u16 {
 }
 fn default_spacing() -> u16 {
     165
+}
+fn default_show_live_activity() -> bool {
+    true
 }
 fn default_sidebar() -> u16 {
     200
@@ -256,6 +261,7 @@ impl Default for Preferences {
             tool_view: ToolView::Quiet,
             collapse_updates: true,
             chat_visibility: BTreeMap::new(),
+            show_live_activity: default_show_live_activity(),
             collapsed_activity: Default::default(),
             emphasize_final_answers: false,
             center_zoomed_chat: false,
@@ -333,12 +339,19 @@ impl Preview {
                     serde_json::json!({"op":"jev-status","enabled":!self.jev_status}),
                 ));
             }
-            ToggleReopen | ToggleMetrics | ToggleSidebar | ToggleNotify => {
+            ToggleReopen | ToggleMetrics | ToggleSidebar | ToggleNotify | ToggleLiveActivity => {
                 if a == ToggleReopen {
                     self.settings.reopen = !self.settings.reopen;
                 } else if a == ToggleSidebar {
                     self.settings.sidebar_mode = !self.settings.sidebar_mode;
                     self.sync_alerts(cx);
+                } else if a == ToggleLiveActivity {
+                    self.settings.show_live_activity = !self.settings.show_live_activity;
+                    if !self.settings.show_live_activity {
+                        for pane in self.panes.values_mut() {
+                            pane.live = Default::default();
+                        }
+                    }
                 } else if a == ToggleNotify {
                     self.toggle_notify(cx);
                 } else {

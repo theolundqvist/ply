@@ -546,15 +546,16 @@ impl Pane {
                         return pane.queued[i].draw(id, i, cx).into_any_element();
                     }
                     let (label, animate) = progress.clone().unwrap();
+                    let (font_size, line_height) = view.chat_type(cx);
                     div()
                         .flex()
                         .items_center()
                         .gap(unit(7.))
-                        .h(unit(30.))
-                        .text_size(unit(14.))
-                        .line_height(unit(22.))
+                        .min_h(unit(30.))
+                        .text_size(unit(font_size))
+                        .line_height(unit(line_height))
                         .text_color(rgb(status.color))
-                        .when(animate, |d| d.child(spinner(14., status.color)))
+                        .when(animate, |d| d.child(spinner(font_size, status.color)))
                         .child(div().truncate().child(label))
                         .into_any_element()
                 }),
@@ -636,8 +637,6 @@ impl Pane {
                         .gap(unit(8.))
                         .py(unit(3.))
                         .rounded(unit(5.))
-                        .text_size(unit(14.))
-                        .line_height(unit(22.))
                         .text_color(rgb(DIM))
                         .cursor_pointer()
                         .hover(|d| d.text_color(rgb(FG)))

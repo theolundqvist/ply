@@ -53,7 +53,11 @@ struct Task {
 }
 
 impl Live {
-    pub fn update(&mut self, data: &Value) {
+    pub fn update(&mut self, enabled: bool, data: &Value) {
+        if !enabled {
+            *self = Self::default();
+            return;
+        }
         let tasks = |group: &str| {
             live::rows(&data[group])
                 .iter()
@@ -277,5 +281,24 @@ impl Pane {
             }
         }
         Some(panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Live;
+    use serde_json::json;
+
+    #[test]
+    fn switching_off_ignores_in_flight_work_and_reenabling_uses_fresh_data() {
+        let mut live = Live::default();
+        let data = json!({"subagents":[{"id":"a","started":12}],"tools":[{"started":15}],"waiting_for":["A"]});
+        live.update(true, &data);
+        assert_eq!((live.subagents.len(), live.tools.len()), (1, 1));
+        assert!(live.waiting.is_some());
+        live.update(false, &data);
+        assert!(live.subagents.is_empty() && live.tools.is_empty() && live.waiting.is_none());
+        live.update(true, &json!({"tools":[{"started":42}]}));
+        assert!(live.subagents.is_empty() && live.tools.len() == 1 && live.tools[0].started == 42);
     }
 }
