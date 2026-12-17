@@ -182,6 +182,7 @@ fn phone_chats_survive_retries_and_wait_for_desktop_save_without_replacing_draft
 #[test]
 fn mobile_desktop_returns_navigation_layout_and_open_sessions_in_one_reply() {
     let host = Host::new("mobile-desktop");
+    assert_eq!(host.call(&["tabs"], None), json!([]));
     let agent = host.root();
     let terminal = host.root();
     let saved = json!({"current":0,"placement":3,"reads":{"baseline":7},
@@ -197,6 +198,12 @@ fn mobile_desktop_returns_navigation_layout_and_open_sessions_in_one_reply() {
             .take();
     let layout: Value = serde_json::from_str(reply["workspace"].as_str().unwrap()).unwrap();
     assert_eq!(layout["tabs"], saved["tabs"]);
+    assert_eq!(
+        host.call(&["tabs"], None),
+        json!([{"name":"Work","current":true,"panes":[
+            {"pane_id":0,"agent":agent,"title":"SEARCH INDEX","focused":true},{"pane_id":1,"agent":null,"title":null,"focused":false}
+        ]}])
+    );
     assert_eq!(layout["reads"], saved["reads"]);
     assert_eq!(
         layout["panes"]["0"],
@@ -285,6 +292,19 @@ fn mobile_split_stays_in_the_selected_tab_even_before_desktop_ack() {
     assert_eq!(phone["tabs"][0][1]["Split"]["second"]["Pane"], -3);
     assert_eq!(phone["panes"]["-3"]["agent"], by_id);
     assert_eq!(phone["panes"]["-4"]["agent"], closed);
+    assert_eq!(
+        host.call(&["tabs", "work"], None),
+        json!([{"name":"Work","current":false,"panes":[
+            {"pane_id":1,"agent":agent,"title":"SEARCH INDEX","focused":true},
+            {"pane_id":-1,"agent":first,"title":"First","focused":false},
+            {"pane_id":-2,"agent":second,"title":"Second","focused":false}
+        ]}])
+    );
+    assert_eq!(host.call(&["tabs", "Wor"], None), json!([]));
+    assert_eq!(
+        host.call(&["tabs"], None)[0]["panes"][0]["agent"],
+        Value::Null
+    );
     let placements =
         host.request(&json!({"op":"desktop","opened":{},"placement_after":0}))["ok"]["placements"]
             .take();

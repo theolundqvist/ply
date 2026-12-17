@@ -29,6 +29,8 @@ You can also steer an agent mid-command. With Antigravity, steering cancels the 
 
 Ply supports a subset of tmux pane commands. Use `ply` instead of `tmux` and agent IDs instead of pane numbers. `self` means the calling agent. Find sessions with `ply tree`, `ply list --all` or `ply search`.
 
+`ply tabs` lists the last saved desktop layout plus pending iPhone chats, in display order. `ply tabs APPS` returns all matching tabs by exact name (ignoring ASCII case), or `[]`. For `--from` or `-t`, use a pane’s `agent` ID, not its numeric `pane_id`. Blank and non-chat panes have `agent: null`. Negative pane IDs are temporary until the desktop saves. Unlike `ply tab`, this never opens a new tab.
+
 Agent addresses are eight hex characters, or longer when needed to distinguish older sessions. Full IDs still work. `/clear` replaces the current chat with an empty pane in the same position. **⌘Z** reopens the closed chat.
 
 Linking a GitHub pull request or a PR Cockpit URL in a message, or running `pr-cockpit listen owner/repo#42`, subscribes that session to close and merge notices when PR Cockpit is running on the host.

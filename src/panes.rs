@@ -5,10 +5,12 @@ const HELP: &str = r#"Desktop (tmux-style, use agent IDs as pane targets; self =
 ply break-pane [-n NAME] [-s ID]  Move one agent into a new tab
 ply join-pane [-h|-v] [-b] [-s ID] [-t ID]  Move source beside target (-h right, -v below, -b before)
 ply new-window [-n NAME] [ID] | ply split-window [-h|-v] [-b] [-t ID] [ID]  Omit ID for blank
+ply tabs [NAME]  List saved tabs and pending iPhone panes, optionally by exact name (case-insensitive).
 ply tab [--title TITLE] [ID...]  Always creates a new visible tab. --title names it, never selects an existing tab.
 ply pane ID...  Show agents in the current tab.
 
-Keep background work hidden. Only change the desktop for the user. For an existing tab, target a pane by ID.
+Keep background work hidden. Only change the desktop for the user. For an existing tab, use a non-null agent
+from ply tabs NAME with --from or -t, not the numeric pane ID. Negative pane IDs are temporary.
 ply spawn -m MODEL -e EFFORT [--pane | --right | --down] [--from ID] PROMPT
 
 Spawn placement never changes parentage. See ply spawn --help.
@@ -29,6 +31,67 @@ pub fn help() -> String {
     );
     #[cfg(not(feature = "plugins"))]
     HELP.into()
+}
+
+// Use the same read-only navigation snapshot as iOS, including phone-only
+// splits. Never print the raw layout, plugin state or chat contents.
+pub fn tabs(args: &[String]) -> Result<Value> {
+    let filter = match args {
+        [] => None,
+        [name] if !name.starts_with('-') => Some(name),
+        [flag, name] if flag == "--" => Some(name),
+        _ => return Err("expected ply tabs [NAME]".into()),
+    };
+    let snapshot = crate::rpc(&serde_json::json!({
+        "op":"desktop", "mobile_workspace":true, "usage":false, "indicators":[]
+    }))?;
+    let text = match snapshot.get("workspace") {
+        Some(Value::String(text)) => text,
+        Some(Value::Null) => return Ok(Value::Array(vec![])),
+        _ => return Err("missing mobile workspace; update the Ply daemon".into()),
+    };
+    let titles: std::collections::HashMap<_, _> = snapshot["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| Some((s["id"].as_str()?, s["title"].as_str()?)))
+        .collect();
+    let state: Value = serde_json::from_str(text)?;
+    let mut result = Vec::new();
+    for (index, tab) in state["tabs"]
+        .as_array()
+        .ok_or("invalid workspace tabs")?
+        .iter()
+        .enumerate()
+    {
+        let name = tab[0].as_str().ok_or("invalid tab name")?;
+        if filter.is_some_and(|wanted| !name.eq_ignore_ascii_case(wanted)) {
+            continue;
+        }
+        let mut panes = Vec::new();
+        let mut stack = vec![&tab[1]];
+        while let Some(node) = stack.pop() {
+            if let Some(split) = node.get("Split") {
+                stack.push(&split["second"]);
+                stack.push(&split["first"]);
+                continue;
+            }
+            let id = node["Pane"].as_i64().ok_or("invalid tab layout")?;
+            let pane = state["panes"]
+                .get(id.to_string())
+                .ok_or("missing workspace pane")?;
+            let agent = pane["agent"]
+                .as_str()
+                .filter(|s| !s.is_empty() && is_chat_pane(pane));
+            let title = agent.and_then(|id| titles.get(id));
+            panes.push(
+                serde_json::json!({"pane_id":id,"agent":agent,"title":title,"focused":tab[2]==id}),
+            );
+        }
+        result
+            .push(serde_json::json!({"name":name,"current":state["current"]==index,"panes":panes}));
+    }
+    Ok(Value::Array(result))
 }
 
 pub fn normalize(args: &mut Vec<String>) -> Result<()> {

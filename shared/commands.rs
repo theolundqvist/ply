@@ -357,6 +357,7 @@ host! {
     "ply split-window" => "[-h|-v] [-b] [-t ID] [ID|--plugin NAME]",
     "ply join-pane" => "[-h|-v] [-b] [-s ID] [-t ID]",
     "ply break-pane" => "[-n NAME] [-s ID]",
+    "ply tabs" => "[NAME]  List existing tabs, pane IDs and agent IDs, including pending iPhone panes. Use agent IDs with --from or -t",
     "ply tab" => "[--title TITLE] [ID...]  Always creates a new visible tab. --title names it, never selects an existing tab",
     "ply pane" => "ID...  Show agents in the current tab. Only change the desktop for the user",
     "ply split" => "right|down [ID...] [--from ID]",
