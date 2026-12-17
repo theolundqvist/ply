@@ -50,7 +50,7 @@ struct PullRequest: Decodable {
     }
 
     let title, body, state, revision: String
-    let approvedForSafeMerge, viewerIsAuthor: Bool
+    let approved, canApprove, viewerIsAuthor: Bool
     let author, baseRef, headRef, updatedAt, ciStatus, viewerReview, reviewDecision: String?
     let mergeable, mergeStateStatus, mergeMethod, reviewProblem, stackProblem: String?
     let additions, deletions, changedFiles, commits, drafts: Int?
@@ -117,6 +117,7 @@ struct PullRequestView: View {
     @State private var composing = false
     @State private var choosingReviewers = false
     @State private var confirmingApproval = false
+    @State private var confirmingSafeMerge = false
     @State private var confirmingMerge = false
     @State private var confirmingClose = false
 
@@ -197,7 +198,7 @@ struct PullRequestView: View {
             } else if detail.viewerReview == "CHANGES_REQUESTED" {
                 Label("You requested changes", systemImage: "exclamationmark.circle").font(.subheadline).foregroundStyle(Cockpit.red)
             }
-            if detail.approvedForSafeMerge {
+            if detail.approved {
                 Label("Approved for safe merge", systemImage: "checkmark.shield").font(.subheadline).foregroundStyle(Cockpit.muted)
             }
         }.padding(14).cockpitPanel()
@@ -323,6 +324,10 @@ struct PullRequestView: View {
             VStack(spacing: 8) {
                 if let error { Text(error).font(.callout).foregroundStyle(Cockpit.amber).fixedSize(horizontal: false, vertical: true) }
                 else if detail.open, let blocker = detail.mergeBlocker { Cockpit.meta(blocker).fixedSize(horizontal: false, vertical: true) }
+                if detail.canApprove || detail.approved {
+                    Button(detail.approved ? "Revoke safe merge approval" : "Approve for safe merge") { confirmingSafeMerge = true }
+                        .buttonStyle(.bordered).disabled(busy)
+                }
                 HStack(spacing: 10) {
                     Button(detail.open ? "Review" : "Comment") { composing = true }.buttonStyle(.bordered)
                     if detail.approvable {
@@ -338,6 +343,19 @@ struct PullRequestView: View {
                 }.disabled(busy)
             }
             .padding().frame(maxWidth: .infinity).background(.bar)
+            .alert(detail.approved ? "Revoke safe merge approval?" : "Approve for safe merge?", isPresented: $confirmingSafeMerge) {
+                Button("Cancel", role: .cancel) {}
+                Button(detail.approved ? "Revoke" : "Approve for safe merge") {
+                    busy = true
+                    Task {
+                        defer { busy = false }
+                        do {
+                            self.detail = try await workspace.bridge.call(["op": "pull-request", "key": key, "revision": detail.revision, "approved": !detail.approved]) as PullRequest
+                            error = nil
+                        } catch { self.error = error.localizedDescription }
+                    }
+                }
+            } message: { Text(verbatim: detail.title) }
             .alert("Approve \(key)?", isPresented: $confirmingApproval) {
                 Button("Cancel", role: .cancel) {}
                 Button("Approve") { run(["kind": "review", "event": "APPROVE", "body": ""], revision: detail.revision) }

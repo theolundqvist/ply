@@ -8,6 +8,7 @@ struct Snapshot<'a> {
     repo: &'a str,
     number: u64,
     detail: Value,
+    can_approve: bool,
     stack: Result<Value, String>,
     draft: Result<Value, String>,
     mutations: Value,
@@ -55,20 +56,26 @@ fn snapshot<'a>(http: &mut Easy, port: u16, key: &'a str, fresh: bool) -> Result
             .map_err(|e| e.to_string())
     };
     let draft = part(http, open, "pending-review", "review");
-    let stacks = open && get(http, port, "/api/settings")?["github_stacks_enabled"] == true;
+    let settings = get(http, port, "/api/settings")?;
+    let stacks = open && settings["github_stacks_enabled"] == true;
+    let can_approve = open
+        && settings["safe_merge_approval_enabled"] == true
+        && detail["headRefOid"].is_string()
+        && viewer_is_author(&detail);
     let stack = part(http, stacks, "stack", "stack");
     Ok(Snapshot {
         repo,
         number,
         detail,
+        can_approve,
         stack,
         draft,
         mutations,
     })
 }
 
-fn cockpit_would_post_comment_instead(detail: &Value) -> bool {
-    detail["author"]["login"] == detail["viewerLogin"]
+fn viewer_is_author(detail: &Value) -> bool {
+    detail["viewerLogin"].is_string() && detail["author"]["login"] == detail["viewerLogin"]
 }
 
 fn drafts(draft: &Value) -> usize {
@@ -186,8 +193,8 @@ fn view(s: &Snapshot) -> Result<Value> {
         "additions":d["additions"],"deletions":d["deletions"],"changedFiles":d["changedFiles"],
         "commits":d["commitCount"]["totalCount"],"isDraft":d["isDraft"],
         "ciStatus":d["lastCommit"]["nodes"][0]["commit"]["statusCheckRollup"]["state"],
-        "reviewScore":score,"reviewScoreStale":stale,"approvedForSafeMerge":d["approvedForSafeMerge"] == true,
-        "viewerIsAuthor":cockpit_would_post_comment_instead(d),"viewerReview":d["viewerReviewState"],
+        "reviewScore":score,"reviewScoreStale":stale,"canApprove":s.can_approve,"approved":d["approvedForSafeMerge"] == true,
+        "viewerIsAuthor":viewer_is_author(d),"viewerReview":d["viewerReviewState"],
         "reviewDecision":d["reviewDecision"],"mergeable":d["mergeable"],"mergeStateStatus":d["mergeStateStatus"],
         "mergeMethod":d["mergeMethod"],
         "reviewers":reviewers.iter().map(|(name, state, team)| json!({"name":name,"state":state,"team":team})).collect::<Vec<_>>(),
@@ -199,7 +206,25 @@ fn view(s: &Snapshot) -> Result<Value> {
 
 pub(crate) fn pull_request(q: &Value) -> Result<Value> {
     let key = q["key"].as_str().ok_or("Invalid PR link")?;
-    view(&snapshot(&mut Easy::new(), port()?, key, false)?)
+    let port = port()?;
+    let mut http = Easy::new();
+    let mut s = snapshot(&mut http, port, key, q["approved"] == true)?;
+    if let Some(value) = q.get("approved") {
+        let approved = value.as_bool().ok_or("Expected approval state")?;
+        if approved && (!s.can_approve || q["revision"] != revision(&s)?) {
+            return Err(
+                "The PR changed or approval is unavailable. Refresh before approving.".into(),
+            );
+        }
+        let body = serde_json::to_vec(&json!({"approved":approved}))?;
+        let path = format!("/api/pr/{}/{}/merge-approval", s.repo, s.number);
+        let result = request(&mut http, port, &path, Method::Post(&body))?;
+        if serde_json::from_slice::<Value>(&result)?["approvedForSafeMerge"] != approved {
+            return Err("Refresh to check the current approval.".into());
+        }
+        s.detail["approvedForSafeMerge"] = value.clone();
+    }
+    view(&s)
 }
 
 pub(crate) fn act(q: &Value) -> Result<Value> {
@@ -221,7 +246,7 @@ pub(crate) fn act(q: &Value) -> Result<Value> {
             if !matches!(event, "APPROVE" | "REQUEST_CHANGES" | "COMMENT") {
                 return Err("Unknown review".into());
             }
-            if event != "COMMENT" && cockpit_would_post_comment_instead(d) {
+            if event != "COMMENT" && viewer_is_author(d) {
                 return Err(
                     "GitHub does not accept approvals or change requests on your own pull request."
                         .into(),
