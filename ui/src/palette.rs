@@ -124,6 +124,7 @@ enum Pick {
     Visibility(ToolView),
     InheritVisibility,
     ToggleFinalAnswers,
+    ToggleCenterZoomedChat,
     Filter(crate::filters::FilterAction),
     CompleteFilter(std::ops::Range<usize>, String, Option<Indicator>),
     ToggleField(extensions::Field),
@@ -600,6 +601,11 @@ impl Preview {
                 ] {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
                 }
+                out.push(Entry::new(
+                    "Center chat when zoomed",
+                    if pref.center_zoomed_chat { "On" } else { "Off" },
+                    Pick::ToggleCenterZoomedChat,
+                ));
                 out.push(Entry::new(
                     "Emphasize final answers",
                     if pref.emphasize_final_answers {
@@ -1145,6 +1151,11 @@ impl Preview {
                     self.settings.notification_minutes = notifications::IMMEDIATE;
                     self.authorization.check(true, cx);
                 }
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::ToggleCenterZoomedChat => {
+                self.settings.center_zoomed_chat = !self.settings.center_zoomed_chat;
                 self.panel = Some(menu);
                 save = true;
             }

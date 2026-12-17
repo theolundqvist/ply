@@ -312,6 +312,10 @@ impl Pane {
         if let Some(content) = &self.view {
             return pane.child(content.draw(id, view.online, cx));
         }
+        let inset = view
+            .settings
+            .chat_inset(view.tabs[view.current].zoom, r.size()[0]);
+        let column = r.size()[0] - 2. * inset;
         let family = &view.settings.font_family;
         let output = div()
             .id(("output", id))
@@ -319,6 +323,10 @@ impl Pane {
             .flex_1()
             .min_h_0()
             .px(unit(14.))
+            // Keep the gutters inside the scroll target, not outside the transcript.
+            .when(inset > 0., |d| {
+                d.px(px(inset + 14. * view.settings.scale()))
+            })
             .py(unit(6.))
             .overflow_hidden()
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
@@ -337,7 +345,8 @@ impl Pane {
             .child(self.input.clone())
             .when(active, |d| {
                 let size = window.viewport_size();
-                let rounded = cfg!(target_os = "macos")
+                let rounded = inset == 0.
+                    && cfg!(target_os = "macos")
                     && !window.is_fullscreen()
                     && r.max[1] == f32::from(size.height);
                 d.child(
@@ -373,11 +382,11 @@ impl Pane {
                     .inset_0(),
                 )
             })
-            .children(self.outbox.status(id, cx))
+            .children(self.outbox.status(id, cx).map(|d| d.mx(px(inset))))
             .when_some(self.handoff.as_ref(), |p, handoff| {
-                p.child(handoff.bar(id, view, r.size()[0], cx))
+                p.child(handoff.bar(id, view, column, cx).mx(px(inset)))
             })
-            .child(input)
+            .child(input.when(inset > 0., |d| d.mx(px(inset)).w(px(column))))
     }
 }
 

@@ -113,6 +113,8 @@ pub struct Preferences {
     #[serde(default)]
     pub emphasize_final_answers: bool,
     #[serde(default)]
+    pub center_zoomed_chat: bool,
+    #[serde(default)]
     pub pr_all_sessions: bool,
     #[serde(default)]
     pub colours: colours::Colours,
@@ -189,6 +191,14 @@ impl Preferences {
         };
     }
 
+    pub fn chat_inset(&self, zoomed: bool, width: f32) -> f32 {
+        if zoomed && self.center_zoomed_chat {
+            ((width - 760. * self.scale()) / 2.).max(0.)
+        } else {
+            0.
+        }
+    }
+
     pub fn scale(&self) -> f32 {
         1. + f32::from(self.zoom_steps.clamp(-4, 10)) / 10.
     }
@@ -221,6 +231,7 @@ impl Default for Preferences {
             collapse_updates: false,
             chat_visibility: BTreeMap::new(),
             emphasize_final_answers: false,
+            center_zoomed_chat: false,
             pr_all_sessions: false,
             colours: Default::default(),
             zoom_steps: 0,

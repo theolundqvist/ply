@@ -220,6 +220,21 @@ mod tests {
     use super::{Preferences, Sync, fs, json, legacy};
 
     #[test]
+    fn centered_chat_is_opt_in_and_only_insets_wide_zoomed_panes() {
+        let mut stored = json!(Preferences::default());
+        stored.as_object_mut().unwrap().remove("center_zoomed_chat");
+        let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(prefs.chat_inset(true, 1800.), 0.);
+        super::wire::apply(&mut stored, &json!({"center_zoomed_chat": true})).unwrap();
+        let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(prefs.chat_inset(false, 1800.), 0.);
+        assert_eq!(prefs.chat_inset(true, 500. * prefs.scale()), 0.);
+        assert_eq!(prefs.chat_inset(true, 760. * prefs.scale() + 400.), 200.);
+        stored["center_zoomed_chat"] = json!("on");
+        assert!(super::wire::validate(&stored).is_err());
+    }
+
+    #[test]
     fn pr_scope_defaults_to_this_session_and_syncs_independently() {
         let mut stored = json!(Preferences::default());
         stored.as_object_mut().unwrap().remove("pr_all_sessions");
