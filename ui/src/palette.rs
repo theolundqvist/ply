@@ -83,7 +83,7 @@ pub struct Palette {
     pub(super) pulls: Vec<cockpit::Pull>,
     pr_filter: usize,
     breakdown: bool,
-    analytics: Option<analytics::State>,
+    analytics: analytics::Panel,
     pub(crate) phone: Option<phone::Pairing>,
     capture: Option<Capture>,
 }
@@ -348,7 +348,7 @@ impl Preview {
             pulls: Vec::new(),
             pr_filter: 0,
             breakdown: false,
-            analytics: None,
+            analytics: Default::default(),
             backdrop: (page == Analytics).then(|| {
                 let owner = cx.weak_entity();
                 cx.new(|_| AnalyticsBackdrop(owner))
@@ -1059,7 +1059,7 @@ impl Preview {
                 if !p.agent.is_empty() {
                     out.push(Entry::new(
                         "Session analytics",
-                        "Context, spend and compactions",
+                        "Context, compactions and most expensive sessions",
                         Pick::Run(Action::Show(Analytics)),
                     ));
                 }

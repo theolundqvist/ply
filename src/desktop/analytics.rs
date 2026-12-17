@@ -1,3 +1,4 @@
+pub(crate) mod ranking;
 use super::usage;
 use crate::{Connection, Result, Value, catalog::route, runtime};
 use serde::Serialize;

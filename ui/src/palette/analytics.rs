@@ -1,4 +1,5 @@
 use super::*;
+mod ranking;
 use charts::{Brush, Chart, Sample, amount, small};
 use quota::{GOLD, bold, card, row, rule, space, stamp};
 use std::{cell::Cell, rc::Rc};
@@ -18,10 +19,22 @@ const USAGE: &[(&str, u32)] = &[
     ("Unsplit", 0x81858c),
 ];
 
-pub(super) enum State {
+#[derive(Default)]
+pub(super) struct Panel {
+    state: State,
+    ranking: Value,
+    expanded: Option<usize>,
+    detail: Option<(String, String)>,
+    window: &'static str,
+    provider: &'static str,
+}
+#[derive(Default)]
+enum State {
+    #[default]
     Loading,
     Failed(String),
     Ready(Box<Timeline>),
+    Ranked,
 }
 pub(super) struct Timeline {
     context: Chart,
@@ -210,7 +223,7 @@ impl Timeline {
         let focus = self.episodes.get(self.selected).map(|e| e.time);
         let release =
             |v: &mut Preview, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Preview>| {
-                if let Some(State::Ready(t)) = v.panel.as_mut().and_then(|p| p.analytics.as_mut())
+                if let Some(State::Ready(t)) = v.panel.as_mut().map(|p| &mut p.analytics.state)
                     && let Some((a, b)) = t.brush.finish(event.position.x)
                 {
                     let (start, end) = t.window;
@@ -493,31 +506,74 @@ impl Timeline {
 impl Preview {
     pub(super) fn load_analytics(&mut self, cx: &mut Context<Self>) {
         let p = &self.panes[&self.tabs[self.current].focus];
-        let q = json!({"op":"analytics","args":[p.agent]});
         let menu = self.panel.as_mut().unwrap();
         let id = menu.input.entity_id();
-        menu.analytics = Some(State::Loading);
+        let panel = &mut menu.analytics;
+        let ranking = !panel.window.is_empty() && panel.detail.is_none();
+        let q = if ranking {
+            panel.expanded = None;
+            panel.ranking = Value::Null;
+            json!({"op":"analytics","args":["--top",panel.window,panel.provider]})
+        } else {
+            let agent = panel.detail.as_ref().map_or(p.agent.as_str(), |(id, _)| id);
+            json!({"op":"analytics","args":[agent]})
+        };
+        panel.state = State::Loading;
         menu.search = Some(cx.spawn(async move |view, cx| {
             let data = remote::metadata(q).await;
             let _ = view.update(cx, |v, cx| {
                 if let Some(menu) = &mut v.panel
                     && menu.input.entity_id() == id
                 {
-                    menu.analytics = Some(match data {
+                    menu.analytics.state = match data {
+                        Ok(data) if ranking => {
+                            menu.analytics.ranking = data;
+                            State::Ranked
+                        }
                         Ok(data) => State::Ready(Box::new(Timeline::parse(data))),
                         Err(e) => State::Failed(e),
-                    });
+                    };
                     cx.notify();
                 }
             });
         }));
     }
     pub(super) fn analytics_key(&mut self, key: &str, cmd: bool, cx: &mut Context<Self>) -> bool {
-        if cmd && key == "r" {
+        let menu = self.panel.as_mut().unwrap();
+        let panel = &mut menu.analytics;
+        if matches!(
+            key,
+            "current" | "top" | "5h" | "24h" | "7d" | "codex" | "all"
+        ) {
+            panel.detail = None;
+            match key {
+                "current" => *panel = Panel::default(),
+                "top" if panel.ranking.is_object() => {
+                    panel.state = State::Ranked;
+                    menu.search = None;
+                    cx.notify();
+                    return true;
+                }
+                "top" => {
+                    panel.window = "24h";
+                    panel.provider = "codex";
+                }
+                "5h" => panel.window = "5h",
+                "24h" => panel.window = "24h",
+                "7d" => panel.window = "7d",
+                "codex" => panel.provider = "codex",
+                _ => panel.provider = "all",
+            }
             self.load_analytics(cx);
+            cx.notify();
             return true;
         }
-        if let Some(State::Ready(t)) = self.panel.as_mut().and_then(|m| m.analytics.as_mut()) {
+        if cmd && key == "r" {
+            self.load_analytics(cx);
+            cx.notify();
+            return true;
+        }
+        if let State::Ready(t) = &mut panel.state {
             match key {
                 "left" | "up" => t.selected = t.selected.saturating_sub(1),
                 "right" | "down" => {
@@ -560,13 +616,24 @@ impl Preview {
                     cx.notify();
                 }))
         };
+        let panel = &menu.analytics;
+        let current = panel.window.is_empty();
         let mut head = row()
             .h(unit(50.))
             .gap(unit(10.))
-            .child(bold("Session analytics").text_size(unit(18.)))
+            .child(button("This session", "current", current))
+            .child(button(
+                if panel.detail.is_some() {
+                    "← All sessions"
+                } else {
+                    "All sessions"
+                },
+                "top",
+                !current && panel.detail.is_none(),
+            ))
             .child(space());
-        if let Some(State::Ready(t)) = menu.analytics.as_ref() {
-            if inner > 970. {
+        if let State::Ready(t) = &panel.state {
+            if inner > 1030. {
                 head = head.child(small(t.summary.clone(), DIM));
             }
             if inner > 540. {
@@ -584,11 +651,27 @@ impl Preview {
                     .child(button("Esc", "escape", false)),
             )
             .child(rule());
-        match menu.analytics.as_ref() {
-            Some(State::Failed(e)) => {
-                body = body.child(div().child(e.clone()).text_color(rgb(GOLD)))
-            }
-            Some(State::Ready(t)) => {
+        if let Some((id, title)) = &panel.detail {
+            body = body.child(small(
+                format!("{title}  ·  {id}  ·  Full timeline, all models"),
+                GOLD,
+            ));
+        } else if !current {
+            body = body.child(
+                row()
+                    .gap(unit(7.))
+                    .child(button("Codex", "codex", panel.provider == "codex"))
+                    .child(button("All models", "all", panel.provider == "all"))
+                    .child(space())
+                    .child(button("5h", "5h", panel.window == "5h"))
+                    .child(button("24h", "24h", panel.window == "24h"))
+                    .child(button("7d", "7d", panel.window == "7d")),
+            );
+        }
+        match &panel.state {
+            State::Ranked => body = body.child(panel.ranking_view(inner, cx)),
+            State::Failed(e) => body = body.child(div().child(e.clone()).text_color(rgb(GOLD))),
+            State::Ready(t) => {
                 let selected = t.episodes.get(t.selected);
                 let latest = t.context.latest();
                 let rows = selected.map_or(0, |e| e.rows.len().min(5));
@@ -605,7 +688,7 @@ impl Preview {
                 if inner <= 540. {
                     body = body.child(t.cache_heading());
                 }
-                if inner <= 970. {
+                if inner <= 1030. {
                     body = body.child(small(t.summary.clone(), DIM));
                 }
                 body = body
@@ -666,11 +749,24 @@ impl Preview {
                     body = body.child(small("No recorded compactions", DIM));
                 }
             }
-            _ => body = body.child(small("Reading session history…", DIM)),
+            State::Loading => {
+                body = body.child(small(
+                    if current || panel.detail.is_some() {
+                        "Reading session history…"
+                    } else {
+                        "Ranking sessions and subagents…"
+                    },
+                    DIM,
+                ))
+            }
         }
         card(width, pad).child(
             div()
-                .id("session-analytics")
+                .id(if matches!(panel.state, State::Ranked) {
+                    "analytics-ranking"
+                } else {
+                    "session-analytics"
+                })
                 .max_h(unit(height))
                 .overflow_scroll()
                 .child(body),

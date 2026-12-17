@@ -494,6 +494,9 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
         }
         Some("revision-history") => desktop::revisions::history(c, &q),
         Some("ui") => crate::commands::run(c, q["caller"].as_str(), &args),
+        Some("analytics") if args.first().is_some_and(|s| s == "--top") => {
+            desktop::analytics::ranking::report(c, &args[1..], now())
+        }
         Some(op @ ("usage" | "analytics")) => {
             let target = match args.as_slice() {
                 [] => q["caller"]

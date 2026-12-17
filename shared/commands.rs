@@ -335,7 +335,7 @@ host! {
     "ply revise" => "SEQ [OLD NEW]  Show previous versions, or replace one exact match in your own displayed reply",
     "ply fold" => "SEQ...  Collapse your earlier replies into expandable rows",
     "ply unfold" => "SEQ...  Expand previously folded replies",
-    "ply analytics" => "[ID]  Session timeline, token usage and compactions",
+    "ply analytics" => "[ID] | --top [5h|24h|7d] [codex|all]  Session timeline or most expensive sessions including subagents",
     "ply usage" => "[ID]  Read session token counts and API-equivalent costs without opening a panel",
     "ply spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]  Stays hidden unless a pane is requested. From an agent: background subagent by default; --root creates an independent root. Visibility is separate from parentage. See ply spawn --help",
     #[cfg(feature = "plugins")]
