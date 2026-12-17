@@ -31,6 +31,8 @@ impl Preview {
             let pane = &self.panes[&id];
             let active = id == tab.focus;
             let border = if active { 2. } else { 1. };
+            let show_status =
+                self.jev_status && self.shown(extensions::Field::State) && !pane.agent.is_empty();
             let cell = at(Rect {
                 min: r.min.map(|v| v + 11. - border),
                 max: r.max.map(|v| v + 4. + border),
@@ -45,7 +47,10 @@ impl Preview {
             .child(
                 div()
                     .flex_none()
-                    .truncate()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(24.))
                     .px(px(6.))
                     .text_size(px(12.))
                     .line_height(px(23.))
@@ -53,7 +58,17 @@ impl Preview {
                     .border_color(rgb(RULE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(if active { ACCENT } else { FG }))
-                    .child(pane.title.clone()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(pane.title.clone()),
+                    )
+                    .when(show_status, |d| {
+                        let status = self.extensions.styled(self.pane_indicator(pane));
+                        d.child(status.dot(("map-state", id)))
+                    }),
             );
             let [w, h] = r.size();
             map = map.child(cell.when(w > 48. && h > 44., |d| {
