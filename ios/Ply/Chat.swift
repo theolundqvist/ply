@@ -20,7 +20,8 @@ struct Chat: View {
     @State private var effort = "high"
     @State private var steer = true
     @State private var busy = false
-    @State private var photo: PhotosPickerItem?
+    @State private var pickingMedia = false
+    @State private var media: PhotosPickerItem?
     @State private var importing = false
     @State private var error: String?
     @State private var offline: String?
@@ -371,7 +372,7 @@ struct Chat: View {
                 .onAppear { if agent == nil && draft.pending == nil { focused = true } }
             HStack(spacing: 15) {
                 Menu {
-                    PhotosPicker(selection: $photo, matching: .images) { Label("Photo", systemImage: "photo") }
+                    Button("Photo or Video", systemImage: "photo.on.rectangle") { pickingMedia = true }
                     Button("File", systemImage: "paperclip") { importing = true }
                 } label: { Image(systemName: "plus.circle").font(.title2) }
                 .disabled(busy || draft.pending != nil)
@@ -397,28 +398,31 @@ struct Chat: View {
             upload(draft) {
                 guard url.startAccessingSecurityScopedResource() else { throw Problem("Cannot read file.") }
                 defer { url.stopAccessingSecurityScopedResource() }
-                return (url.lastPathComponent, try Data(contentsOf: url, options: .mappedIfSafe))
+                return try ChatUpload(file: url)
             }
         }
-        .onChange(of: photo) { _, item in
+        .photosPicker(isPresented: $pickingMedia, selection: $media, matching: .any(of: [.images, .videos]),
+                      preferredItemEncoding: .current)
+        .onChange(of: media) { _, item in
             guard let item else { return }
-            photo = nil
+            media = nil
             upload(draft) {
-                guard let data = try await item.loadTransferable(type: Data.self),
-                      let jpeg = UIImage(data: data)?.jpegData(compressionQuality: 0.9) else { throw Problem("Cannot read photo.") }
-                return ("photo.jpg", jpeg)
+                guard let file = try await item.loadTransferable(type: ChatUpload.self) else {
+                    throw Problem("Cannot read photo or video.")
+                }
+                return file
             }
         }
     }
 
-    private func upload(_ draft: ChatDraft, _ read: @escaping () async throws -> (String, Data)) {
+    private func upload(_ draft: ChatDraft, _ read: @escaping () async throws -> ChatUpload) {
+        error = nil
         busy = true
         Task { [bridge] in
             defer { busy = false }
             do {
-                let (name, data) = try await read()
-                guard data.count <= 32 * 1024 * 1024 else { throw Problem("Attachments must be under 32 MB.") }
-                draft.files.append(try await bridge.upload(name: name, bytes: data))
+                let file = try await read()
+                draft.files.append(try await bridge.upload(name: file.name, bytes: file.bytes))
             } catch { self.error = error.localizedDescription }
         }
     }
