@@ -79,6 +79,7 @@ impl Kind {
 enum Source {
     Remote(String),
     Inline(String),
+    Cached(Arc<TempPath>),
 }
 
 enum Content {
@@ -99,6 +100,14 @@ enum State {
     Failed(SharedString),
 }
 
+#[derive(Default)]
+enum Download {
+    #[default]
+    Idle,
+    Saving,
+    Failed(SharedString),
+}
+
 #[derive(Clone)]
 pub struct Artifact {
     name: SharedString,
@@ -106,6 +115,7 @@ pub struct Artifact {
     kind: Option<Kind>,
     document: Option<SharedString>,
     state: Rc<RefCell<State>>,
+    download: Rc<RefCell<Download>>,
 }
 
 impl Artifact {
@@ -145,6 +155,7 @@ impl Artifact {
             source,
             kind,
             state: Rc::new(RefCell::new(State::Idle)),
+            download: Default::default(),
         }
     }
 
@@ -190,8 +201,19 @@ impl Artifact {
         .detach();
     }
 
+    fn download_source(&self) -> Option<Arc<Source>> {
+        // Keep the exact file being played alive even if the card closes during Save As.
+        match &*self.state.borrow() {
+            State::Ready(loaded) => Some(Arc::new(Source::Cached(loaded.file.clone()))),
+            _ => self.source.clone(),
+        }
+    }
+
     fn download(&self, cx: &mut Context<Preview>) {
-        let Some(source) = self.source.clone() else {
+        if matches!(*self.download.borrow(), Download::Saving) {
+            return;
+        }
+        let Some(source) = self.download_source() else {
             return;
         };
         let home = std::env::home_dir().unwrap_or_default();
@@ -202,8 +224,8 @@ impl Artifact {
             &home
         };
         let prompt = cx.prompt_for_new_path(directory, Some(&self.name));
-        let state = self.state.clone();
-        *state.borrow_mut() = State::Loading;
+        let state = self.download.clone();
+        *state.borrow_mut() = Download::Saving;
         cx.notify();
         cx.spawn(async move |view, cx| {
             let result = match prompt.await {
@@ -217,8 +239,8 @@ impl Artifact {
                 Err(err) => Err(io::Error::other(err)),
             };
             *state.borrow_mut() = match result {
-                Ok(()) => State::Idle,
-                Err(err) => State::Failed(format!("Download failed: {err}").into()),
+                Ok(()) => Download::Idle,
+                Err(err) => Download::Failed(format!("Download failed: {err}").into()),
             };
             let _ = view.update(cx, |_, cx| cx.notify());
         })
@@ -274,9 +296,9 @@ impl Artifact {
                 .text_color(rgb(0xff9285))
                 .child(error.clone())
         };
+        let download = self.download.borrow();
         let Some(kind) = self.kind else {
-            let state = self.state.borrow();
-            if matches!(*state, State::Loading) {
+            if matches!(*download, Download::Saving) {
                 return card.child(header.child("Downloading…"));
             }
             let artifact = self.clone();
@@ -287,7 +309,7 @@ impl Artifact {
                 .on_click(cx.listener(move |_, _, _, cx| {
                     artifact.download(cx);
                 }));
-            if let State::Failed(error) = &*state {
+            if let Download::Failed(error) = &*download {
                 card = card.child(error_message(error));
             }
             return card;
@@ -394,22 +416,29 @@ impl Artifact {
                                         .object_fit(gpui::ObjectFit::Contain),
                                 );
                         }
-                        card.max_w(gpui::px(preview_width.max(160.) + 2.)).child(
-                            div()
-                                .relative()
-                                .flex_none()
-                                .self_center()
-                                .w_full()
-                                .max_w(gpui::px(preview_width))
-                                .aspect_ratio(ratio)
-                                .child(
-                                    img(image.clone())
-                                        .id(("media", id))
-                                        .absolute()
-                                        .inset_0()
-                                        .size_full(),
-                                ),
-                        )
+                        // Portrait videos still need room for both footer actions.
+                        let footer_width = if matches!(kind, Kind::Video(_)) {
+                            260.
+                        } else {
+                            160.
+                        };
+                        card.max_w(gpui::px(preview_width.max(footer_width) + 2.))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .self_center()
+                                    .w_full()
+                                    .max_w(gpui::px(preview_width))
+                                    .aspect_ratio(ratio)
+                                    .child(
+                                        img(image.clone())
+                                            .id(("media", id))
+                                            .absolute()
+                                            .inset_0()
+                                            .size_full(),
+                                    ),
+                            )
                     }
                     Content::Csv(text) => card.child(
                         div()
@@ -421,7 +450,35 @@ impl Artifact {
                     ),
                     Content::Native => card,
                 };
-                card.child(header.child(div().flex_none().text_color(rgb(ACCENT)).child(action)))
+                let mut actions = div()
+                    .flex()
+                    .flex_none()
+                    .gap(unit(14.))
+                    .text_color(rgb(ACCENT))
+                    .child(action);
+                if matches!(kind, Kind::Video(_)) {
+                    let artifact = self.clone();
+                    let saving = matches!(*download, Download::Saving);
+                    actions = actions.child(
+                        div()
+                            .id(("download", id))
+                            .when(saving, |d| d.text_color(rgb(DIM)))
+                            .hover(|d| d.underline())
+                            .child(if saving { "Downloading…" } else { "Download" })
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                artifact.download(cx);
+                            })),
+                    );
+                }
+                card = card.child(header.child(actions));
+                if let Download::Failed(error) = &*download {
+                    card = card.child(error_message(error));
+                }
+                card
             }
         }
     }
@@ -443,11 +500,10 @@ impl Source {
         match self {
             Source::Remote(path) => remote::download(path, file, limit)?,
             Source::Inline(encoded) => {
-                let mut reader = DecoderReader::new(encoded.as_bytes(), &STANDARD).take(limit + 1);
-                if io::copy(&mut reader, file)? > limit {
-                    return Err(io::Error::other("File exceeds size limit"));
-                }
+                let reader = DecoderReader::new(encoded.as_bytes(), &STANDARD);
+                copy_limited(reader, file, limit)?;
             }
+            Source::Cached(path) => copy_limited(File::open(&**path)?, file, limit)?,
         }
         Ok(())
     }
@@ -499,6 +555,13 @@ impl Source {
             content,
         })
     }
+}
+
+fn copy_limited(reader: impl Read, file: &mut impl io::Write, limit: u64) -> io::Result<()> {
+    if io::copy(&mut reader.take(limit + 1), file)? > limit {
+        return Err(io::Error::other("File exceeds size limit"));
+    }
+    Ok(())
 }
 
 fn animation(file: File) -> io::Result<Arc<RenderImage>> {
@@ -603,6 +666,32 @@ mod tests {
         assert!(
             matches!(artifact.source.as_deref(), Some(Source::Remote(path)) if path == "/media/abc.certSigningRequest")
         );
+    }
+
+    #[test]
+    fn video_download_uses_the_playable_file_even_after_the_card_closes() {
+        let artifact = Artifact::new(&json!({
+            "source": "/host/Demo recording.mp4",
+            "path": "/media/removed.mp4",
+            "mime": "video/mp4"
+        }));
+        let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let bytes = b"\0\xfforiginal video";
+        std::fs::write(&file, bytes).unwrap();
+        *artifact.state.borrow_mut() = State::Ready(Loaded {
+            file: Arc::new(file),
+            content: Content::Native,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(artifact.name.as_ref());
+        let download = artifact.download_source().unwrap();
+        drop(artifact);
+        download.save(&path).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("Demo recording.mp4")).unwrap(),
+            bytes
+        );
+        assert!(download.write_to(&mut io::sink(), 2).is_err());
     }
 
     #[test]
