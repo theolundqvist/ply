@@ -363,7 +363,9 @@ impl Pane {
             .when(!family.is_empty(), |d| d.font_family(family.clone()))
             .flex_1()
             .min_h_0()
-            .py(unit(6.))
+            .pb(unit(6.))
+            // A headerless chat should scroll all the way to the pane edge.
+            .when(!compact, |d| d.pt(unit(6.)))
             .overflow_hidden()
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
                 v.scroll_chat(id, event, w, cx);

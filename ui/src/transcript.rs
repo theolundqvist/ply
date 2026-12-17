@@ -101,9 +101,20 @@ impl Stream {
 pub(super) struct RowStyle {
     emphasize: bool,
     relaxed: bool,
+    headerless: bool,
 }
 
 impl RowStyle {
+    // Put the opening space on the first row, not the viewport. It scrolls
+    // away with the message and never appears at a history page boundary.
+    fn opening_inset(self, position: usize, older: bool) -> f32 {
+        if self.headerless && position == 0 && !older {
+            20.
+        } else {
+            0.
+        }
+    }
+
     fn message(self, row: Div, reply: chat::Reply, after_work: impl FnOnce() -> bool) -> Div {
         if reply == chat::Reply::Progress {
             row.opacity(0.75)
@@ -123,6 +134,7 @@ impl Preview {
         let tab = &self.tabs[self.current];
         RowStyle {
             emphasize: self.settings.emphasize_final_answers,
+            headerless: self.settings.sidebar_mode && id != import::PREVIEW,
             relaxed: self.settings.center_zoomed_chat && tab.zoom && tab.focus == id,
         }
     }
@@ -517,7 +529,7 @@ impl Pane {
                     let style = view.row_style(id);
                     let pane = view.transcript_pane(id);
                     if let Some(&row) = rows.get(position) {
-                        let mut item = pane.draw_row(row, id, style, cx);
+                        let mut item = pane.draw_row(position, row, id, style, cx);
                         if gap == Some(position) {
                             item = div()
                                 .pt(unit(26.))
@@ -556,25 +568,27 @@ impl Pane {
 
     pub(super) fn draw_row(
         &self,
+        position: usize,
         row: Row,
         id: usize,
         style: RowStyle,
         cx: &mut Context<Preview>,
     ) -> Div {
-        match row {
+        let item = match row {
             Row::Block(i) => {
                 let block = &self.blocks[i];
                 let row = self
                     .revision_row(i, id, cx)
                     .when(self.page == Some(block.seq), |d| d.bg(rgb(0x303030)));
                 if block.user && i > 0 {
-                    return div()
+                    div()
                         .pt(unit(if style.relaxed { 32. } else { 14. }))
-                        .child(row);
+                        .child(row)
+                } else {
+                    style.message(row, block.reply, || {
+                        !self.is_folded(block.seq) && after_work(&self.blocks[..i])
+                    })
                 }
-                style.message(row, block.reply, || {
-                    !self.is_folded(block.seq) && after_work(&self.blocks[..i])
-                })
             }
             Row::Stream(i) => {
                 let block = self.stream.part(i).block();
@@ -642,6 +656,12 @@ impl Pane {
                         })),
                 )
             }
+        };
+        let inset = style.opening_inset(position, self.history.older);
+        if inset > 0. {
+            div().pt(unit(inset)).child(item)
+        } else {
+            item
         }
     }
 }
@@ -695,6 +715,20 @@ impl Preview {
 mod tests {
     use super::{Block, Row, ToolView, after_work, chat::Reply, transcript_rows};
     use serde_json::json;
+
+    #[test]
+    fn opening_space_belongs_only_to_the_start_of_a_headerless_chat() {
+        let mut style = super::RowStyle {
+            emphasize: false,
+            relaxed: false,
+            headerless: true,
+        };
+        assert_eq!(style.opening_inset(0, false), 20.);
+        assert_eq!(style.opening_inset(1, false), 0.);
+        assert_eq!(style.opening_inset(0, true), 0.);
+        style.headerless = false;
+        assert_eq!(style.opening_inset(0, false), 0.);
+    }
 
     #[test]
     fn duration_uses_delivered_prompt_and_final_answer_not_last_tool() {

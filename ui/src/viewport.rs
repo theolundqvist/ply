@@ -191,8 +191,10 @@ fn nearby(
     );
     // GPUI measures overdraw but only prepaints visible rows. Discard all offscreen hitboxes.
     let _ = w.transact(|w| -> Result<(), ()> {
-        let mut extend = |row: Row, edge: &mut Pixels, above: bool| {
-            let mut element = pane.draw_row(row, id, style, cx).into_any_element();
+        let mut extend = |position: usize, row: Row, edge: &mut Pixels, above: bool| {
+            let mut element = pane
+                .draw_row(position, row, id, style, cx)
+                .into_any_element();
             let height = element.layout_as_root(space, w, cx).height;
             if above {
                 *edge -= height;
@@ -207,17 +209,17 @@ fn nearby(
                 *edge += height;
             }
         };
-        for &row in rows.iter().take(top.item_ix).rev() {
+        for (position, &row) in rows.iter().enumerate().take(top.item_ix).rev() {
             if before <= screen.top() - half {
                 break;
             }
-            extend(row, &mut before, true);
+            extend(position, row, &mut before, true);
         }
-        for &row in rows.iter().skip(next) {
+        for (position, &row) in rows.iter().enumerate().skip(next) {
             if after >= screen.bottom() + half {
                 break;
             }
-            extend(row, &mut after, false);
+            extend(position, row, &mut after, false);
         }
         Err(())
     });
