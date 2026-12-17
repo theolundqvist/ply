@@ -1,4 +1,5 @@
 mod activity;
+mod alerts;
 mod attachments;
 mod charts;
 mod cockpit;
@@ -14,6 +15,8 @@ mod phone;
 mod terminal;
 mod views;
 use commands::{Action, Page, Preferences};
+#[cfg(target_os = "macos")]
+mod app_icon;
 mod artifact;
 mod chat;
 mod extensions;
@@ -30,9 +33,11 @@ mod notifications;
 mod outbox;
 mod preferences;
 mod quota;
+mod rail;
 mod remote;
 mod selection;
 mod shortcuts;
+mod sidebar;
 mod startup;
 mod subagents;
 use selection::Selection;
@@ -210,14 +215,22 @@ struct Pane {
     term: Option<terminal::Terminal>,
     view: Option<views::View>,
     started: Option<u64>,
+    sent: i64,
+    sent_here: i64,
+    updated: i64,
     interrupt_scroll: bool,
 }
 impl Pane {
     fn is_chat(&self) -> bool {
         self.term.is_none() && !self.is_view()
     }
-    fn title_height(&self) -> f32 {
-        if self.is_chat() { 34. } else { ROW }
+    // Without a chat title bar, the top row remains the pane swap target.
+    fn title_height(&self, sidebar_mode: bool) -> f32 {
+        if self.is_chat() && !sidebar_mode {
+            34.
+        } else {
+            ROW
+        }
     }
     fn is_view(&self) -> bool {
         self.view.is_some() || self.import_source.is_some()
@@ -235,55 +248,39 @@ impl Pane {
     ) -> impl IntoElement + use<> {
         let tab = &view.tabs[view.current];
         let active = tab.focus == id;
-        let ink = if !active {
-            DIM
-        } else if self.is_chat() {
-            FG
-        } else {
-            Theme::current(cx).accent()
-        };
         let scale = view.bar_scale(cx);
         let gutter = if r.size()[0] < 480. * view.settings.scale() {
             12.
         } else {
             20.
         };
-        let title = div()
+        let inset = view
+            .chat_inset(tab.zoom, r.size()[0], cx)
+            .max(gutter * view.settings.scale());
+        let column = r.size()[0] - 2. * inset;
+        let compact = self.is_chat() && view.settings.sidebar_mode;
+        let indicator = view.pane_indicator(self);
+        let session = extensions::Session {
+            agent: &self.agent,
+            index: id,
+            indicator,
+            row: None,
+        };
+        let width = if compact { column } else { r.size()[0] };
+        let details = view.details(id, width / (view.settings.scale() * scale), cx);
+        let bar = div()
             .flex()
             .items_center()
             .gap(unit(12. * scale))
-            .h(unit(self.title_height() * scale))
             .flex_none()
-            .px(unit(if self.is_chat() { gutter } else { 9. * scale }))
-            .text_size(unit(14. * scale))
-            .line_height(unit(ROW * scale))
-            .when(!self.is_chat(), |d| d.border_b_1().border_color(rgb(RULE)))
-            .text_color(rgb(ink))
             .whitespace_nowrap()
-            .overflow_hidden()
-            .cursor(CursorStyle::OpenHand)
-            .on_mouse_down(
+            .overflow_hidden();
+        let draggable = |d: Div, cx: &mut Context<Preview>| {
+            d.cursor(CursorStyle::OpenHand).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
-            );
-        let indicator = view.pane_indicator(self);
-        let title = view
-            .with_extensions(
-                title,
-                div()
-                    .min_w_0()
-                    .max_w(relative(0.52))
-                    .truncate()
-                    .child(self.title.clone()),
-                extensions::Session {
-                    agent: &self.agent,
-                    index: id,
-                    indicator,
-                    row: None,
-                },
-                cx,
             )
-            .child(view.details(id, r.size()[0] / (view.settings.scale() * scale), cx));
+        };
         let pane = at(r)
             .id(("pane", id))
             .flex()
@@ -314,19 +311,51 @@ impl Pane {
                             }
                         }),
                     )
-            })
-            .child(title);
+            });
+        let (pane, footer) = if compact {
+            // In sidebar mode the chat status line lives inside the composer.
+            let bar = bar
+                .h(unit((ROW + 4.) * scale))
+                .px(unit(12.))
+                .pb(unit(4.))
+                .text_size(unit(13. * scale))
+                .text_color(rgb(0x9b9b9b));
+            let footer = view
+                .with_extensions(bar, div(), session, cx)
+                .child(draggable(div().flex_1().h_full(), cx))
+                .child(details);
+            (pane, Some(footer))
+        } else {
+            let ink = if !active {
+                DIM
+            } else if self.is_chat() {
+                FG
+            } else {
+                Theme::current(cx).accent()
+            };
+            let bar = bar
+                .h(unit(self.title_height(view.settings.sidebar_mode) * scale))
+                .px(unit(if self.is_chat() { gutter } else { 9. * scale }))
+                .text_size(unit(14. * scale))
+                .line_height(unit(ROW * scale))
+                .when(!self.is_chat(), |d| d.border_b_1().border_color(rgb(RULE)))
+                .text_color(rgb(ink));
+            let title = div()
+                .min_w_0()
+                .max_w(relative(0.52))
+                .truncate()
+                .child(self.title.clone());
+            let header = view
+                .with_extensions(draggable(bar, cx), title, session, cx)
+                .child(details);
+            (pane.child(header), None)
+        };
         if self.import_source.is_some() {
             return pane.child(view.import_progress(id, cx));
         }
         if let Some(content) = &self.view {
             return pane.child(content.draw(id, view.online, cx));
         }
-        let inset = view
-            .settings
-            .chat_inset(tab.zoom, r.size()[0])
-            .max(gutter * view.settings.scale());
-        let column = r.size()[0] - 2. * inset;
         let family = &view.settings.font_family;
         let output = div()
             .id(("output", id))
@@ -343,52 +372,71 @@ impl Pane {
         let input = div()
             .flex()
             .flex_none()
-            .items_end()
             .mx(px(inset))
             .mt(unit(4.))
             .mb(unit(12.))
-            .rounded(unit(16.))
-            .bg(rgb(0x252525))
             .border_1()
-            .border_color(if active {
-                rgba((Theme::current(cx).accent() << 8) | 0x99)
-            } else {
-                rgb(0x383838)
-            })
-            .when(!family.is_empty(), |d| d.font_family(family.clone()))
-            .text_size(unit(16.))
-            .line_height(unit(22.))
-            .overflow_hidden()
-            .child(div().flex_1().min_w_0().child(self.input.clone()))
-            .when(column > 140. * view.settings.scale(), |d| {
-                // Keep the text's wrap width stable when focus moves between panes.
-                if !active {
-                    return d.child(div().flex_none().w(unit(34.)));
-                }
-                d.child(
+            .overflow_hidden();
+        let input = if let Some(footer) = footer {
+            input
+                .flex_col()
+                .rounded(unit(14.))
+                .bg(rgb(rail::HOVER))
+                .border_color(rgb(if active { 0x3d3d3d } else { 0x2a2a2a }))
+                .child(
                     div()
-                        .id(("send", id))
-                        .flex_none()
-                        .size(unit(28.))
-                        .mr(unit(6.))
-                        .mb(unit(5.))
-                        .rounded_full()
-                        .line_height(unit(28.))
-                        .text_center()
-                        .text_color(rgb(DIM))
-                        .hover(|d| d.bg(rgb(RULE)).text_color(rgb(FG)))
-                        .cursor_pointer()
-                        .tooltip(|_, cx| cx.new(|_| quota::Tip("Send".into())).into())
-                        .child("↑")
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if v.tabs[v.current].focus == id
-                                && !v.panes[&id].input.read(cx).composing()
-                            {
-                                v.submit(cx);
-                            }
-                        })),
+                        .flex()
+                        .when(!family.is_empty(), |d| d.font_family(family.clone()))
+                        .text_size(unit(16.))
+                        .line_height(unit(22.))
+                        .w_full()
+                        .child(self.input.clone()),
                 )
-            });
+                .child(footer)
+        } else {
+            input
+                .items_end()
+                .rounded(unit(16.))
+                .bg(rgb(0x252525))
+                .border_color(if active {
+                    rgba((Theme::current(cx).accent() << 8) | 0x99)
+                } else {
+                    rgb(0x383838)
+                })
+                .when(!family.is_empty(), |d| d.font_family(family.clone()))
+                .text_size(unit(16.))
+                .line_height(unit(22.))
+                .child(div().flex_1().min_w_0().child(self.input.clone()))
+                .when(column > 140. * view.settings.scale(), |d| {
+                    // Keep the text's wrap width stable when focus moves between panes.
+                    if !active {
+                        return d.child(div().flex_none().w(unit(34.)));
+                    }
+                    d.child(
+                        div()
+                            .id(("send", id))
+                            .flex_none()
+                            .size(unit(28.))
+                            .mr(unit(6.))
+                            .mb(unit(5.))
+                            .rounded_full()
+                            .line_height(unit(28.))
+                            .text_center()
+                            .text_color(rgb(DIM))
+                            .hover(|d| d.bg(rgb(RULE)).text_color(rgb(FG)))
+                            .cursor_pointer()
+                            .tooltip(|_, cx| cx.new(|_| quota::Tip("Send".into())).into())
+                            .child("↑")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if v.tabs[v.current].focus == id
+                                    && !v.panes[&id].input.read(cx).composing()
+                                {
+                                    v.submit(cx);
+                                }
+                            })),
+                    )
+                })
+        };
         pane.child(output)
             .when(self.interrupt_scroll, |d| {
                 d.child(
@@ -557,6 +605,12 @@ struct Preview {
     handles: Vec<Handle>,
     drag: Option<Handle>,
     strip: ScrollHandle,
+    sidebar: ScrollHandle,
+    sidebar_drag: bool,
+    history_at: Option<std::time::Instant>,
+    history_index: rail::History,
+    history_requested: bool,
+    unread_alerts: alerts::Alerts,
     tx: std::sync::mpsc::Sender<remote::Request>,
     online: bool,
     preferred_context: u16,
@@ -602,7 +656,7 @@ impl Preview {
         }
         let settings = Preferences::default();
         let primary = Pane::new(&settings, cx);
-        let view = Self {
+        let mut view = Self {
             tx,
             online: false,
             preferred_context: 300,
@@ -661,11 +715,19 @@ impl Preview {
             handles: vec![],
             drag: None,
             strip: ScrollHandle::new(),
+            sidebar: ScrollHandle::new(),
+            sidebar_drag: false,
+            history_at: None,
+            history_index: Default::default(),
+            history_requested: false,
+            unread_alerts: Default::default(),
         };
+        view.unread_alerts.active = window.is_window_active() && window.is_visible();
         let weak = cx.weak_entity();
         let handle = window.window_handle();
         notifications::listen(handle, cx);
         cx.observe_window_activation(window, |v, w, cx| {
+            v.unread_alerts.active = w.is_window_active() && w.is_visible();
             cx.notify();
             if w.is_window_active() && v.panel.as_ref().is_some_and(|m| m.page == Page::Settings) {
                 v.authorization.check(false, cx);
@@ -708,15 +770,44 @@ impl Preview {
         window.focus(&input.focus_handle(cx), cx);
         cx.notify();
     }
+    fn solo_agent(&self, t: &Tab) -> Option<usize> {
+        if !self.settings.sidebar_mode {
+            return None;
+        }
+        match t.tree {
+            Layout::Pane(id) => self
+                .panes
+                .get(&id)
+                .filter(|p| !p.agent.is_empty())
+                .map(|_| id),
+            _ => None,
+        }
+    }
+    fn tab_name(&self, t: &Tab) -> SharedString {
+        match self.solo_agent(t) {
+            Some(id) if !self.panes[&id].title.is_empty() => self.panes[&id].title.clone(),
+            _ => t.title.clone(),
+        }
+    }
     fn rename(&mut self, cx: &mut Context<Self>) {
-        let title = self.tabs[self.current].title.clone();
+        let title = self.tab_name(&self.tabs[self.current]);
         self.rename = Some(cx.new(|cx| TextInput::new(title, cx)));
     }
     fn apply_name(&mut self, cx: &App) {
         if let Some(edit) = self.rename.take() {
-            let name = edit.read(cx).value().trim();
-            if !name.is_empty() {
-                self.tabs[self.current].rename(name.to_owned().into());
+            let name = edit.read(cx).value().trim().to_owned();
+            if name.is_empty() {
+                return;
+            }
+            if let Some(id) = self.solo_agent(&self.tabs[self.current]) {
+                let p = self.panes.get_mut(&id).unwrap();
+                p.title = name.clone().into();
+                let _ = self.tx.send((
+                    id,
+                    json!({"op":"title","args":["--agent",p.agent,"--",name]}),
+                ));
+            } else {
+                self.tabs[self.current].rename(name.into());
             }
         }
     }
@@ -752,7 +843,11 @@ impl Preview {
     fn area(&self, w: &Window) -> Rect {
         let size = w.viewport_size();
         Rect {
-            min: [0., self.strip_height()],
+            min: if self.settings.sidebar_mode {
+                [self.sidebar_width(w), 0.]
+            } else {
+                [0., self.strip_height()]
+            },
             max: [size.width.into(), size.height.into()],
         }
     }
@@ -920,6 +1015,17 @@ impl Preview {
             }
         }
         let action = if let Some(number) = shortcuts::tab_number(stroke) {
+            if self.settings.sidebar_mode {
+                let entries = self.sidebar_entries();
+                if let Some(entry) = if number == 0 {
+                    entries.last()
+                } else {
+                    entries.get(number - 1)
+                } {
+                    self.open_entry(entry, w, cx);
+                }
+                return true;
+            }
             let visible = self.visible_tabs();
             if let Some(&i) = if number == 0 {
                 visible.last()
@@ -965,6 +1071,41 @@ impl Preview {
             self.run_action(action, w, cx);
         }
         true
+    }
+    fn workspace_status(&self, mut tools: Div, cx: &mut Context<Self>) -> Div {
+        if let Some(status) = &self.daemon_status {
+            tools = tools.child(status.clone());
+        } else if let Some(error) = &self.error {
+            tools = tools.child(div().text_color(rgb(0xff9285)).child(error.clone()));
+        } else if !self.online {
+            tools = tools.child("Connecting…");
+        } else if let Some(status) = &self.update_status {
+            tools = tools.child(status.clone());
+        }
+        if let Some(status) = self.import_status() {
+            tools = tools.child(
+                div()
+                    .id("open-import")
+                    .cursor_pointer()
+                    .text_color(rgb(ACCENT))
+                    .child(status)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.show(Page::Import, cx);
+                        v.refocus(w, cx);
+                    })),
+            );
+        }
+        if self.update_available {
+            tools = tools.child(
+                div()
+                    .id("update-now")
+                    .cursor_pointer()
+                    .text_color(rgb(ACCENT))
+                    .child("Update available")
+                    .on_click(cx.listener(|v, _, _, cx| v.restart(cx))),
+            );
+        }
+        tools
     }
     fn strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let height = px(self.strip_height());
@@ -1083,21 +1224,10 @@ impl Preview {
                     })),
             )
         }
-        // Only blank titlebar space should hand a press back to AppKit.
-        let window_grip = || {
-            div().h_full().when(cfg!(target_os = "macos"), |d| {
-                d.on_mouse_down(MouseButton::Left, |event, window, _| {
-                    if event.click_count == 2 {
-                        window.titlebar_double_click();
-                    } else {
-                        window.start_window_move();
-                    }
-                })
-            })
-        };
         // The empty space after the last tab is also a drop target.
         bar = bar.child(
             window_grip()
+                .h_full()
                 .flex_1()
                 .drag_over::<drag::TabDrag>(move |d, _, _, _| {
                     d.border_l_2().border_color(rgb(accent))
@@ -1152,38 +1282,7 @@ impl Preview {
                         })),
                 );
         }
-        if let Some(status) = &self.daemon_status {
-            tools = tools.child(status.clone());
-        } else if let Some(error) = &self.error {
-            tools = tools.child(div().text_color(rgb(0xff9285)).child(error.clone()));
-        } else if !self.online {
-            tools = tools.child("Connecting…");
-        } else if let Some(status) = &self.update_status {
-            tools = tools.child(status.clone());
-        }
-        if let Some(status) = self.import_status() {
-            tools = tools.child(
-                div()
-                    .id("open-import")
-                    .cursor_pointer()
-                    .text_color(rgb(ACCENT))
-                    .child(status)
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.show(Page::Import, cx);
-                        v.refocus(w, cx);
-                    })),
-            );
-        }
-        if self.update_available {
-            tools = tools.child(
-                div()
-                    .id("update-now")
-                    .cursor_pointer()
-                    .text_color(rgb(ACCENT))
-                    .child("Update available")
-                    .on_click(cx.listener(|v, _, _, cx| v.restart(cx))),
-            );
-        }
+        let mut tools = self.workspace_status(tools, cx);
         let unread = self.ping_inbox.unread();
         for page in [
             Page::Projects,
@@ -1242,11 +1341,31 @@ impl Preview {
             .child(bar.relative().flex_1().min_w_0())
             // Keep a grip accessible even when tabs overflow the scroll area.
             .when(cfg!(target_os = "macos"), |d| {
-                d.child(window_grip().flex_none().w(unit(20.)))
+                d.child(window_grip().h_full().flex_none().w(unit(20.)))
             })
             .child(tools)
     }
 }
+// Only blank titlebar space should hand a press back to AppKit.
+fn window_grip() -> Div {
+    div().when(cfg!(target_os = "macos"), |d| {
+        d.on_mouse_down(MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+        })
+    })
+}
+
+struct SidebarMode(bool);
+impl Global for SidebarMode {}
+
+fn sidebar_mode(cx: &App) -> bool {
+    cx.try_global::<SidebarMode>().is_some_and(|mode| mode.0)
+}
+
 struct AnalyticsBackdrop(WeakEntity<Preview>);
 
 impl Render for AnalyticsBackdrop {
@@ -1263,6 +1382,18 @@ impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(BASE_REM * self.settings.scale()));
         cx.global::<Selection>().begin_frame();
+        if sidebar_mode(cx) != self.settings.sidebar_mode {
+            cx.set_global(SidebarMode(self.settings.sidebar_mode));
+            self.sidebar_drag = false;
+            self.reveal_tab(self.current);
+            #[cfg(target_os = "macos")]
+            window.set_traffic_light_position(if self.settings.sidebar_mode {
+                point(px(18.), px(18.))
+            } else {
+                point(px(10.), px(6.))
+            });
+        }
+        self.unread_alerts.active = window.is_window_active() && window.is_visible();
         self.update_reads(window, cx);
         self.follow_stream(window, cx);
         if std::mem::take(&mut self.refocus_needed) {
@@ -1309,6 +1440,14 @@ impl Render for Preview {
                     }
                     this.table_drag = None;
                 }
+                if this.sidebar_drag && e.pressed_button == Some(MouseButton::Left) {
+                    let width = f32::from(e.position.x) / this.settings.scale();
+                    this.settings.sidebar = width
+                        .clamp(*sidebar::WIDTH.start(), *sidebar::WIDTH.end())
+                        .round() as u16;
+                    cx.notify();
+                    return;
+                }
                 if this.moving.is_some() {
                     this.move_drag(e, cx);
                     return;
@@ -1334,6 +1473,11 @@ impl Render for Preview {
                 cx.listener(|this, _, _, cx| {
                     this.drag = None;
                     this.table_drag = None;
+                    if std::mem::take(&mut this.sidebar_drag)
+                        && let Err(e) = this.preferences.save(&this.settings, &this.tx)
+                    {
+                        this.error = Some(e.to_string().into());
+                    }
                     this.finish_drag(cx);
                 }),
             );
@@ -1420,7 +1564,12 @@ impl Preview {
             );
         }
         self.startup_frame(window, cx);
-        root.child(self.strip(window, cx))
+        let navigation = if self.settings.sidebar_mode {
+            self.sidebar(window, cx).into_any_element()
+        } else {
+            self.strip(window, cx).into_any_element()
+        };
+        root.child(navigation)
             .when_some(self.drop_preview(), |d, r| {
                 d.child(
                     at(r)
@@ -1430,23 +1579,6 @@ impl Preview {
                         .rounded(unit(7.)),
                 )
             })
-    }
-}
-
-// Older installed updaters package only the executable, without an icon resource.
-#[cfg(target_os = "macos")]
-fn install_dock_icon() {
-    use objc2::{AnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
-
-    let Some(main) = MainThreadMarker::new() else {
-        return;
-    };
-    let artwork = NSData::with_bytes(include_bytes!("../Ply.icns"));
-    if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &artwork) {
-        // SAFETY: AppKit requires a non-null icon and a main-thread call.
-        unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&icon)) };
     }
 }
 
@@ -1466,7 +1598,15 @@ pub fn run() {
             .detach();
         }
         #[cfg(target_os = "macos")]
-        install_dock_icon();
+        cx.on_app_quit(|cx| {
+            if sidebar_mode(cx) {
+                remote::disconnect();
+            }
+            std::future::ready(())
+        })
+        .detach();
+        #[cfg(target_os = "macos")]
+        app_icon::install();
         cx.text_system()
             .add_fonts(vec![Cow::Borrowed(
                 include_bytes!("../fonts/JetBrainsMono.ttf").as_slice(),

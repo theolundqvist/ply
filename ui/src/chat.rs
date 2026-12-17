@@ -667,6 +667,7 @@ impl Table {
         let width = self.columns.iter().map(|c| c.width.min(144.)).sum::<f32>();
         let track = self.scroll.clone();
         let handle = self.scroll.clone();
+        let compact = crate::sidebar_mode(cx);
         let rows = std::iter::once(0)
             .chain(self.order.iter().copied())
             .enumerate()
@@ -779,8 +780,7 @@ impl Table {
                             .w_full()
                             .min_w(unit(width))
                             .whitespace_normal()
-                            .text_size(unit(16.))
-                            .line_height(unit(23.))
+                            .when(!compact, |d| d.text_size(unit(16.)).line_height(unit(23.)))
                             .children(rows),
                     ),
             )
@@ -894,6 +894,7 @@ impl Tool {
         turn_start: Option<u64>,
         cx: &mut Context<Preview>,
     ) -> Div {
+        let compact = crate::sidebar_mode(cx);
         let lines = self.breaks + usize::from(!self.body.ends_with('\n'));
         let label = match self.kind {
             ToolKind::Shell => "Shell",
@@ -963,7 +964,7 @@ impl Tool {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_family(MONO)
+                    .when(!compact, |d| d.font_family(MONO))
                     .text_color(rgb(DIM))
                     .when(
                         self.detail.is_none() || matches!(self.kind, ToolKind::Notice { .. }),
@@ -992,8 +993,7 @@ impl Tool {
         div()
             .w_full()
             .min_w_0()
-            .text_size(unit(16.))
-            .line_height(unit(23.))
+            .when(!compact, |d| d.text_size(unit(16.)).line_height(unit(23.)))
             .child(header)
             .when(open && self.lazy && self.loading.is_none(), |d| {
                 let view = cx.weak_entity();

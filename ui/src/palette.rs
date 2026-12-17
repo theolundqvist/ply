@@ -71,6 +71,10 @@ pub struct Palette {
     pub(super) session_parent: Option<String>,
     models: Option<models::List>,
     fonts: Vec<String>,
+    #[cfg(target_os = "macos")]
+    has_icons: bool,
+    #[cfg(target_os = "macos")]
+    icons: Vec<app_icon::Icon>,
     pub(super) backdrop: Option<Entity<AnalyticsBackdrop>>,
     mcp: mcp::Browser,
     pub(super) reading: Option<Box<import::Reading>>,
@@ -145,6 +149,10 @@ enum Pick {
     Mcp(usize),
     RetryMcp,
     SignIn(&'static str),
+    #[cfg(target_os = "macos")]
+    ShowAppIcons,
+    #[cfg(target_os = "macos")]
+    SetAppIcon(usize),
     ResetColours,
     Go(usize, i64),
     Search(Option<i64>),
@@ -250,6 +258,7 @@ impl Preview {
                 .into(),
             Font => self.settings.font.to_string().into(),
             StatusBarScale => self.settings.status_bar_scale.to_string().into(),
+            ChatWidth => self.settings.chat_width.to_string().into(),
             PreferredContext => format!("{}000", self.preferred_context).into(),
             HardContext => format!("{}000", self.hard_context).into(),
             Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
@@ -331,6 +340,10 @@ impl Preview {
             session: Default::default(),
             session_parent: session_parent.clone(),
             models: matches!(page, Model | DefaultModel).then(models::List::default),
+            #[cfg(target_os = "macos")]
+            has_icons: matches!(page, Settings | Commands) && app_icon::available(),
+            #[cfg(target_os = "macos")]
+            icons: Vec::new(),
             fonts: if page == FontFamily {
                 let mut fonts = cx.text_system().all_font_names();
                 fonts.sort_by_key(|s| match s.as_str() {
@@ -527,7 +540,7 @@ impl Preview {
                     } else if pref.is_prefix(&stroke) {
                         "Chord prefix".into()
                     } else {
-                        shortcuts::shortcut_info(&stroke)
+                        shortcuts::shortcut_info(&stroke, pref.sidebar_mode)
                     },
                     input,
                     Pick::Info,
@@ -562,6 +575,7 @@ impl Preview {
                 // Host commands are exact-input only, never fuzzy search results.
                 for c in commands::COMMANDS {
                     if (matches!(c.action, Action::Show(Inbox)) && self.ping_inbox.items.is_empty())
+                        || (c.action == Action::ToggleNotify && !self.available(c.action, cx))
                         || (page == Slash && c.slash.is_empty())
                         || (!self.available(c.action, cx) && (page == Slash || q.is_empty()))
                     {
@@ -616,6 +630,15 @@ impl Preview {
                         FontFamily,
                     ),
                     (Font.title(), format!("{} px", pref.font), Font),
+                    (
+                        ChatWidth.title(),
+                        if pref.chat_width == 0 {
+                            "Full width".into()
+                        } else {
+                            format!("{} px", pref.chat_width)
+                        },
+                        ChatWidth,
+                    ),
                     (StatusBar.title(), "Customise".into(), StatusBar),
                     (Colours.title(), "Customise".into(), Colours),
                     (
@@ -652,6 +675,11 @@ impl Preview {
                     }
                 }
                 out.push(Entry::new(
+                    "Sidebar mode",
+                    if pref.sidebar_mode { "On" } else { "Off" },
+                    Pick::Run(Action::ToggleSidebar),
+                ));
+                out.push(Entry::new(
                     "Center chat when zoomed",
                     if pref.center_zoomed_chat { "On" } else { "Off" },
                     Pick::ToggleCenterZoomedChat,
@@ -670,6 +698,13 @@ impl Preview {
                     if self.jev_status { "On" } else { "Off" },
                     Pick::Run(Action::ToggleJevStatus),
                 ));
+                if self.available(Action::ToggleNotify, cx) {
+                    out.push(Entry::new(
+                        "Notify on unread chats",
+                        if pref.notify { "On" } else { "Off" },
+                        Pick::Run(Action::ToggleNotify),
+                    ));
+                }
                 if cfg!(target_os = "macos") {
                     out.push(Entry::new(
                         "Mac notifications",
@@ -725,6 +760,9 @@ impl Preview {
                     Pick::Run(Action::Show(StatusBarScale)),
                 ));
                 for (field, name) in extensions::Field::ALL {
+                    if pref.sidebar_mode && field == extensions::Field::TabDots {
+                        continue;
+                    }
                     out.push(Entry::new(
                         name,
                         if self.shown(field) { "On" } else { "Off" },
@@ -738,7 +776,7 @@ impl Preview {
                     return out;
                 }
             }
-            Grid | Model | DefaultModel | Font | StatusBarScale | LineSpacing
+            Grid | Model | DefaultModel | Font | StatusBarScale | ChatWidth | LineSpacing
             | PreferredContext | HardContext | Colour(_) => {}
             FontFamily => {
                 for family in std::iter::once("").chain(menu.fonts.iter().map(String::as_str)) {
@@ -752,6 +790,19 @@ impl Preview {
                         if family.is_empty() { "Default" } else { family },
                         hint,
                         Pick::Choose(family.into()),
+                    ));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            AppIcon => {
+                if menu.search.is_some() {
+                    return vec![Entry::new("Loading icons…", "", Pick::Info)];
+                }
+                for (i, icon) in menu.icons.iter().enumerate() {
+                    out.push(Entry::new(
+                        &icon.name,
+                        if icon.selected { "Selected" } else { "" },
+                        Pick::SetAppIcon(i),
                     ));
                 }
             }
@@ -1143,6 +1194,14 @@ impl Preview {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        if menu.has_icons {
+            out.push(Entry::new(
+                AppIcon.title(),
+                "Dock on this Mac",
+                Pick::ShowAppIcons,
+            ));
+        }
         if page == Commands {
             out.extend(self.project_choices());
         }
@@ -1305,7 +1364,11 @@ impl Preview {
                 self.run_action(action, w, cx);
                 if matches!(
                     action,
-                    Action::ToggleReopen | Action::ToggleMetrics | Action::ToggleJevStatus
+                    Action::ToggleReopen
+                        | Action::ToggleMetrics
+                        | Action::ToggleJevStatus
+                        | Action::ToggleSidebar
+                        | Action::ToggleNotify
                 ) {
                     self.panel = Some(menu);
                 } else if let Some(child) = &mut self.panel {
@@ -1357,6 +1420,46 @@ impl Preview {
                 })
                 .detach();
                 self.show(Accounts, cx);
+            }
+            #[cfg(target_os = "macos")]
+            Pick::ShowAppIcons => {
+                self.show(AppIcon, cx);
+                let child = self.panel.as_mut().unwrap();
+                child.parent = Some(Box::new(menu));
+                let target = child.input.entity_id();
+                let icons = cx
+                    .background_executor()
+                    .spawn(async { app_icon::choices() });
+                child.search = Some(cx.spawn(async move |view, cx| {
+                    let icons = icons.await;
+                    let _ = view.update(cx, |v, cx| {
+                        if let Some(menu) = &mut v.panel
+                            && menu.input.entity_id() == target
+                        {
+                            menu.search = None;
+                            if menu.input.read(cx).value().is_empty() {
+                                menu.index =
+                                    icons.iter().position(|icon| icon.selected).unwrap_or(0);
+                                menu.scroll.scroll_to_item(menu.index);
+                            }
+                            menu.icons = icons;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+            #[cfg(target_os = "macos")]
+            Pick::SetAppIcon(i) => {
+                let mut menu = menu;
+                match menu.icons[i].select() {
+                    Ok(()) => {
+                        for (j, icon) in menu.icons.iter_mut().enumerate() {
+                            icon.selected = i == j;
+                        }
+                    }
+                    Err(message) => self.error = Some(message.into()),
+                }
+                self.panel = Some(menu);
             }
             Pick::ResetColours => {
                 self.settings.colours = Default::default();
@@ -1925,6 +2028,12 @@ impl Preview {
                         .rounded(unit(5.)),
                 );
             }
+            #[cfg(target_os = "macos")]
+            if let Pick::SetAppIcon(i) = e.pick
+                && let Some(image) = &menu.icons[i].preview
+            {
+                line = line.child(img(image.clone()).size(unit(64.)).flex_none());
+            }
             if let Pick::Project(action) = &e.pick
                 && let Some(tile) = menu.project_icon(action, &self.settings, cx)
             {
@@ -2129,10 +2238,11 @@ impl Preview {
             );
         let card_body = if let Some(capture) = &menu.capture {
             let command = capture.command;
+            let default = command.default_keys(&self.settings);
             let current = if self.settings.overridden(command.action) {
                 command.hint(&self.settings)
             } else {
-                command.default_keys().into()
+                default.into()
             };
             div()
                 .p(unit(20.))
@@ -2140,10 +2250,7 @@ impl Preview {
                 .flex_col()
                 .gap(unit(10.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(command.label))
-                .child(format!(
-                    "Current: {current}     Default: {}",
-                    command.default_keys()
-                ))
+                .child(format!("Current: {current}     Default: {default}"))
                 .child(
                     div()
                         .text_color(rgb(ACCENT))

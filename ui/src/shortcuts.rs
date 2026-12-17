@@ -16,7 +16,15 @@ pub fn command(action: Action) -> &'static Command {
 }
 
 impl Command {
-    pub fn default_keys(&self) -> &'static str {
+    pub fn default_keys(&self, prefs: &Preferences) -> &'static str {
+        if prefs.sidebar_mode {
+            match self.action {
+                New => return "⌘N",
+                Split(true) => return "⌘D",
+                Split(false) => return "⌘⇧D",
+                _ => {}
+            }
+        }
         match self.keys {
             "⌘K" if !cfg!(target_os = "macos") => "Ctrl+Shift+P",
             "Settings" | "Update now" | "Restart and resume agents" | "" => "None",
@@ -36,12 +44,9 @@ impl Command {
                     .ok()
             })
             .map(|parts| parts.join(" "))
-            .unwrap_or_else(|| {
-                if self.default_keys() == "None" {
-                    self.keys.into()
-                } else {
-                    self.default_keys().into()
-                }
+            .unwrap_or_else(|| match self.default_keys(prefs) {
+                "None" => self.keys.into(),
+                keys => keys.into(),
             })
     }
 }
@@ -160,10 +165,11 @@ pub fn tab_number(s: &Keystroke) -> Option<usize> {
     }
 }
 
-pub fn shortcut_info(s: &Keystroke) -> String {
+pub fn shortcut_info(s: &Keystroke, sidebar_mode: bool) -> String {
+    let target = if sidebar_mode { "sidebar chat" } else { "tab" };
     match tab_number(s) {
-        Some(0) => return "Switch to last tab".into(),
-        Some(n) => return format!("Switch to tab {n}"),
+        Some(0) => return format!("Switch to last {target}"),
+        Some(n) => return format!("Switch to {target} {n}"),
         None => {}
     }
     let m = s.modifiers;
@@ -182,7 +188,7 @@ fn pane_prefix(s: &Keystroke) -> bool {
     s.key == "b" && s.modifiers == Modifiers::control()
 }
 
-fn default_action(prefix: Option<&Keystroke>, s: &Keystroke) -> Option<Action> {
+fn default_action(sidebar_mode: bool, prefix: Option<&Keystroke>, s: &Keystroke) -> Option<Action> {
     if let Some(first) = prefix {
         if !pane_prefix(first) {
             return None;
@@ -219,7 +225,9 @@ fn default_action(prefix: Option<&Keystroke>, s: &Keystroke) -> Option<Action> {
         "t" if cmd => New,
         "w" if plain_cmd => Close,
         "z" if cmd && !m.shift => UndoClose,
-        "n" if cmd => Split(!m.shift),
+        "n" if sidebar_mode && plain_cmd => New,
+        "d" if sidebar_mode && cmd => Split(!m.shift),
+        "n" if !sidebar_mode && cmd => Split(!m.shift),
         "h" | "j" | "k" | "l" if m.control || m.platform && m.shift => Direction(
             match key {
                 "h" => "h",
@@ -263,7 +271,7 @@ impl Preferences {
                 return Some(c.action);
             }
         }
-        default_action(prefix, s).filter(|a| !self.overridden(*a))
+        default_action(self.sidebar_mode, prefix, s).filter(|a| !self.overridden(*a))
     }
     pub fn validate_first(&self, c: &Command, s: &Keystroke, chord: bool) -> Result<(), String> {
         let m = s.modifiers;
@@ -318,9 +326,9 @@ impl Preferences {
                 let Some(first) = keys.next() else {
                     continue;
                 };
-                if default_action(None, &first) == Some(c.action)
+                if default_action(self.sidebar_mode, None, &first) == Some(c.action)
                     || keys.next().is_some_and(|second| {
-                        default_action(Some(&first), &second) == Some(c.action)
+                        default_action(self.sidebar_mode, Some(&first), &second) == Some(c.action)
                     })
                 {
                     return Err(format!("Default now used by {}", other.label));
@@ -381,6 +389,51 @@ mod tests {
     }
 
     #[test]
+    fn layout_switches_default_shortcuts_and_hints() {
+        let mut p = prefs();
+        for (sidebar, new, right, down) in [(false, "⌘T", "⌘N", "⌘⇧N"), (true, "⌘N", "⌘D", "⌘⇧D")]
+        {
+            p.sidebar_mode = sidebar;
+            for (hint, action) in [(new, New), (right, Split(true)), (down, Split(false))] {
+                let (_, stroke) = super::query(hint).unwrap();
+                assert!(p.binding(None, &stroke) == Some(action));
+                assert_eq!(command(action).hint(&p), hint);
+                assert!(p.rebind(command(Fork), None, &stroke).is_err());
+            }
+            assert!(p.binding(None, &key("cmd-t")) == Some(New));
+            assert!(p.binding(None, &key("cmd-shift-t")) == Some(Terminal));
+        }
+        assert!(p.binding(None, &key("cmd-shift-n")).is_none());
+        p.sidebar_mode = false;
+        assert!(p.binding(None, &key("cmd-d")).is_none());
+    }
+
+    #[test]
+    fn custom_shortcuts_survive_layout_switches_and_override_both_sets_of_defaults() {
+        let mut p = prefs();
+        p.rebind(command(New), None, &key("f8")).unwrap();
+        p.rebind(command(Split(true)), None, &key("f9")).unwrap();
+        p.rebind(command(Fork), None, &key("cmd-n")).unwrap();
+        let mut p: Preferences = serde_json::from_value(json!(p)).unwrap();
+        for sidebar in [true, false] {
+            p.sidebar_mode = sidebar;
+            assert!(p.binding(None, &key("cmd-n")) == Some(Fork));
+            assert!(p.binding(None, &key("f8")) == Some(New));
+            assert!(p.binding(None, &key("f9")) == Some(Split(true)));
+            assert!(p.binding(None, &key("cmd-t")).is_none());
+            assert!(p.binding(None, &key("cmd-d")).is_none());
+            assert_ne!(command(New).hint(&p), command(New).default_keys(&p));
+            let conflict = if sidebar { New } else { Split(true) };
+            assert!(
+                p.rebind(command(conflict), None, &key("backspace"))
+                    .is_err()
+            );
+        }
+        p.rebind(command(New), None, &key("backspace")).unwrap();
+        assert!(p.binding(None, &key("cmd-t")) == Some(New));
+    }
+
+    #[test]
     fn shortcut_queries_resolve_current_bindings_not_stale_hints() {
         let mut p = prefs();
         let lookup = |p: &Preferences, q| {
@@ -411,7 +464,7 @@ mod tests {
         assert!(p.binding(None, &old).is_none());
         assert!(p.binding(None, &new) == Some(New));
         assert!(p.binding(None, &key("cmd-shift-t")) == Some(Terminal));
-        assert_ne!(command(New).hint(&p), command(New).default_keys());
+        assert_ne!(command(New).hint(&p), command(New).default_keys(&p));
         p.rebind(command(New), None, &key("backspace")).unwrap();
         assert!(p.binding(None, &old) == Some(New));
         assert!(p.binding(None, &new).is_none());

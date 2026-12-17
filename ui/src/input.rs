@@ -1325,8 +1325,10 @@ impl Render for TextInput {
             .min_w_0()
             .w_full()
             .when(self.multiline, |d| {
+                let compact = self.edits.is_none() && crate::sidebar_mode(cx);
                 d.px(unit(14.))
-                    .py(unit(8.))
+                    .pt(unit(if compact { 10. } else { 8. }))
+                    .pb(unit(if compact { 2. } else { 8. }))
                     .when(self.edits.is_some(), |d| {
                         d.bg(rgb(0x252525))
                             .border_t_1()

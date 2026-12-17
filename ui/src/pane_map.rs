@@ -18,7 +18,7 @@ impl Preview {
         );
         let mut map = div()
             .absolute()
-            .left(px((width - size[0]) / 2. - 8.))
+            .left(px(area.min[0] + (width - size[0]) / 2. - 8.))
             .top(px(area.min[1] + (height - size[1]) / 2. - 8.))
             .w(px(size[0] + 16.))
             .h(px(size[1] + 16.))
@@ -41,9 +41,21 @@ impl Preview {
             .flex()
             .flex_col()
             .rounded(px(5. + border))
-            .bg(rgb(if active { 0x213628 } else { 0x262626 }))
+            .bg(rgb(if !active {
+                0x262626
+            } else if self.settings.sidebar_mode {
+                0x1e2636
+            } else {
+                0x213628
+            }))
             .border(px(border))
-            .border_color(rgb(if active { ACCENT } else { 0x444444 }))
+            .border_color(rgb(if !active {
+                0x444444
+            } else if self.settings.sidebar_mode {
+                self.settings.colours.accent()
+            } else {
+                ACCENT
+            }))
             .child(
                 div()
                     .flex_none()

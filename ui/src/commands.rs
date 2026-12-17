@@ -31,6 +31,7 @@ impl Page {
             Effort => "Reasoning effort",
             StatusBar => "Status bar",
             StatusBarScale => "Pane status bar scale",
+            ChatWidth => "Chat max width",
             Settings => "Settings",
             DefaultModel => "Default model",
             DefaultEffort => "Default effort",
@@ -45,6 +46,8 @@ impl Page {
             LineSpacing => "Line spacing",
             PreferredContext => "Preferred max context",
             HardContext => "Hard context limit",
+            #[cfg(target_os = "macos")]
+            AppIcon => "App icon",
             Colours => "Colours",
             Colour(i) => colours::NAMES[i],
             FilterTabs => "Filter tabs",
@@ -104,6 +107,10 @@ pub struct Preferences {
     pub font: u16,
     #[serde(default = "default_spacing")]
     pub spacing: u16,
+    #[serde(default)]
+    pub sidebar_mode: bool,
+    #[serde(default = "default_sidebar")]
+    pub sidebar: u16,
     #[serde(default = "default_bar_scale")]
     pub status_bar_scale: u16,
     #[serde(default)]
@@ -118,6 +125,9 @@ pub struct Preferences {
     pub emphasize_final_answers: bool,
     #[serde(default)]
     pub center_zoomed_chat: bool,
+    // Widest a chat column may grow, in points at default zoom; 0 fills the pane.
+    #[serde(default)]
+    pub chat_width: u16,
     #[serde(default)]
     pub pr_all_sessions: bool,
     #[serde(default)]
@@ -129,6 +139,8 @@ pub struct Preferences {
     pub notification_minutes: u8,
     #[serde(default)]
     pub automatic_notifications: bool,
+    #[serde(default)]
+    pub notify: bool,
     pub metrics: bool,
     #[serde(default)]
     pub status_bar: BTreeMap<extensions::Field, bool>,
@@ -163,6 +175,9 @@ fn default_bar_scale() -> u16 {
 fn default_spacing() -> u16 {
     165
 }
+fn default_sidebar() -> u16 {
+    200
+}
 fn default_favorites() -> Vec<SharedString> {
     ["neon", "astra", "fable", "opus", "sol"]
         .into_iter()
@@ -195,12 +210,17 @@ impl Preferences {
         };
     }
 
-    pub fn chat_inset(&self, zoomed: bool, width: f32) -> f32 {
-        if zoomed && self.center_zoomed_chat {
-            ((width - 760. * self.scale()) / 2.).max(0.)
+    // `limit` is passed in so the slider can preview a width before saving it.
+    pub fn chat_inset(&self, limit: u16, zoomed: bool, width: f32) -> f32 {
+        let mut column = if limit == 0 {
+            f32::INFINITY
         } else {
-            0.
+            f32::from(limit)
+        };
+        if zoomed && self.center_zoomed_chat {
+            column = column.min(760.);
         }
+        ((width - column * self.scale()) / 2.).max(0.)
     }
 
     pub fn scale(&self) -> f32 {
@@ -230,6 +250,8 @@ impl Default for Preferences {
             font_family: SharedString::default(),
             font: 18,
             spacing: default_spacing(),
+            sidebar_mode: false,
+            sidebar: default_sidebar(),
             status_bar_scale: default_bar_scale(),
             tool_view: ToolView::Quiet,
             collapse_updates: true,
@@ -237,12 +259,14 @@ impl Default for Preferences {
             collapsed_activity: Default::default(),
             emphasize_final_answers: false,
             center_zoomed_chat: false,
+            chat_width: 0,
             pr_all_sessions: false,
             colours: Default::default(),
             zoom_steps: 0,
             reopen: true,
             notification_minutes: 0,
             automatic_notifications: false,
+            notify: false,
             metrics: true,
             status_bar: BTreeMap::new(),
             session_groups: Default::default(),
@@ -256,6 +280,7 @@ impl Preview {
         let split = matches!(t.tree, Layout::Split { .. });
         match a {
             Instructions => self.workspace.loaded && self.online && p.is_chat(),
+            ToggleNotify => cfg!(target_os = "macos") && self.settings.sidebar_mode,
             #[cfg(feature = "plugins")]
             Show(Plugins) => self.workspace.loaded && self.online,
             Show(Files) => !p.input.read(cx).files.is_empty(),
@@ -309,9 +334,14 @@ impl Preview {
                     serde_json::json!({"op":"jev-status","enabled":!self.jev_status}),
                 ));
             }
-            ToggleReopen | ToggleMetrics => {
+            ToggleReopen | ToggleMetrics | ToggleSidebar | ToggleNotify => {
                 if a == ToggleReopen {
                     self.settings.reopen = !self.settings.reopen;
+                } else if a == ToggleSidebar {
+                    self.settings.sidebar_mode = !self.settings.sidebar_mode;
+                    self.sync_alerts(cx);
+                } else if a == ToggleNotify {
+                    self.toggle_notify(cx);
                 } else {
                     use extensions::Field::{Context, Spend};
                     self.settings.metrics = !(self.shown(Context) && self.shown(Spend));

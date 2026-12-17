@@ -346,12 +346,16 @@ fn pair(left: &str, right: &str, show_left: bool, show_right: bool) -> Option<St
 }
 impl Pane {
     pub(super) fn new(settings: &Preferences, cx: &mut App) -> Self {
+        let now = rail::now();
         Self {
             term: None,
             view: None,
             parent: None,
             last_reply: None,
             started: None,
+            sent: now,
+            sent_here: 0,
+            updated: now,
             interrupt_scroll: false,
             agent: String::new(),
             agent_cwd: None,
@@ -568,6 +572,24 @@ impl Preview {
                 indicators.extend(rows(&self.children.groups[*parent]["running"]));
             }
         }
+        // Open panes are always observed. Give picker and child indicators
+        // priority over history within the observer's 200 extra slots.
+        if self.settings.sidebar_mode && indicators.len() < 200 {
+            let known: std::collections::HashSet<_> = indicators.iter().copied().map(s).collect();
+            let slots = 200 - indicators.len();
+            indicators.extend(
+                self.history_index
+                    .roots()
+                    .map(|r| &r["id"])
+                    .filter(|id| opened.get(s(id)).is_none() && !known.contains(s(id)))
+                    .take(slots),
+            );
+        }
+        let history = self.settings.sidebar_mode
+            && poll == Poll::Live
+            && self
+                .history_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
         let directory = self.initial
             // Current hosts include child counts without a full directory.
             // Legacy hosts can fall back on the next live poll.
@@ -589,15 +611,27 @@ impl Preview {
         if let Some(launch) = &mut self.startup {
             launch.mark("snapshot_queued");
         }
-        self.polling = self
-            .tx
-            .send((
-                SNAPSHOT,
-                views::capabilities(json!({"op":"desktop","commands":true,"recent_input":self.report_activity && recent_input(),"children":children,"read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(&self.settings),"ping_version":self.ping_inbox.version,"pings":notifications::enabled(&self.settings),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
-                    "directory_children":children_only,"directory_parent":parent,"live_activity":true,
-                    "defer_usage":poll != Poll::Live || self.initial})),
-            ))
-            .ok().map(|_| poll);
+        let mut request = views::capabilities(json!({
+            "op":"desktop", "commands":true, "recent_input":self.report_activity && recent_input(),
+            "children":children, "read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(&self.settings),
+            "ping_version":self.ping_inbox.version, "pings":notifications::enabled(&self.settings),
+            "indicators":indicators, "placement_after":self.workspace.placement, "windowed":true,
+            "opened":opened, "edit_after":edit_after, "directory":directory,
+            "directory_children":children_only, "directory_parent":parent, "live_activity":true,
+            "defer_usage":poll != Poll::Live || self.initial
+        }));
+        if alerts::enabled(&self.settings) && self.unread_alerts.baseline.is_none() {
+            request["read_baseline"] = true.into();
+        }
+        if history {
+            request["sidebar_history"] = true.into();
+            // Legacy hosts can provide a full directory instead.
+            request["directory"] = true.into();
+            request["history_only"] = (!directory).into();
+            self.history_at = Some(std::time::Instant::now());
+        }
+        self.history_requested = history && !children_only;
+        self.polling = self.tx.send((SNAPSHOT, request)).ok().map(|_| poll);
     }
     fn update_live(&mut self, u: Update, active: bool, cx: &mut Context<Self>) {
         match u {
@@ -613,6 +647,8 @@ impl Preview {
                 if let Err(e) = self.load_preferences(&mut info) {
                     self.error = Some(format!("Could not load preferences: {e}").into());
                 }
+                self.history_at = None;
+                self.sync_alerts(cx);
                 self.apply_tool_view();
                 self.jev_status = info["jev_status"] == true;
                 if let Some(n) = info["hard_context"].as_u64() {
@@ -710,9 +746,13 @@ impl Preview {
                     return;
                 }
                 if id == preferences::SAVE {
+                    let previous = (self.settings.sidebar_mode, self.settings.notify);
                     if let Err(e) = self.preferences_reply(reply) {
                         self.error = Some(format!("Could not save preferences: {e}").into());
                     } else {
+                        if previous != (self.settings.sidebar_mode, self.settings.notify) {
+                            self.sync_alerts(cx);
+                        }
                         self.apply_tool_view();
                         self.save_workspace(cx);
                     }
@@ -841,6 +881,9 @@ impl Preview {
                 if self.workspace.reads.baseline.is_none() {
                     self.workspace.reads.baseline = data["read_baseline"].as_i64();
                 }
+                if alerts::enabled(&self.settings) && self.unread_alerts.baseline.is_none() {
+                    self.unread_alerts.baseline = data["read_baseline"].as_i64();
+                }
                 self.report_activity = data["report_activity"] == true;
                 self.indicators = data["indicators"].take();
                 // Keep the last observation when a session moves out of view
@@ -876,6 +919,22 @@ impl Preview {
                         p.agent = s(&row["id"]).into();
                     }
                 }
+                if self.settings.sidebar_mode {
+                    if let Value::Array(history) = data["sidebar_history"].take() {
+                        self.history_index.replace(history);
+                    } else if self.history_requested && data["crons"].is_array() {
+                        // Older daemons have no separate history. Don't let a
+                        // menu-scoped list of children erase the last roots.
+                        self.history_index.replace(
+                            rows(&data["sessions"])
+                                .iter()
+                                .filter(|r| r["parent"].is_null())
+                                .take(500)
+                                .cloned()
+                                .collect(),
+                        );
+                    }
+                }
                 let reading = self.reading_focus(active);
                 for (&id, p) in &mut self.panes {
                     if p.agent.is_empty() {
@@ -893,6 +952,12 @@ impl Preview {
                         let info = &self.indicators[&p.agent];
                         p.indicator = Indicator::session(&p.state, &row["updated"], info);
                         p.started = row["started"].as_u64();
+                        if self.settings.sidebar_mode {
+                            p.updated = row["updated"].as_i64().unwrap_or(p.updated);
+                            if let Some(history) = self.history_index.get(&p.agent) {
+                                p.sent = rail::sent(history).max(p.sent_here);
+                            }
+                        }
                         p.activity = s(&row["activity"]).into();
                         p.live.update(&data["live_activity"][&p.agent]);
                         if p.live.waiting.is_some() {
@@ -968,6 +1033,10 @@ impl Preview {
                 }
                 if !visible_batch {
                     self.notify_waits(data, active, cx);
+                    if self.settings.sidebar_mode {
+                        self.unread_alerts.active = active;
+                        self.sync_alerts(cx);
+                    }
                 }
                 for tab in &mut self.tabs {
                     if let Some(id) = tab.title_pane
@@ -1050,12 +1119,20 @@ impl Preview {
         } else {
             json!({"op":"send","key":key,"args":[p.agent,"--steer","--",message]})
         };
+        if self.settings.sidebar_mode {
+            p.sent_here = rail::now();
+            p.sent = p.sent_here;
+            p.updated = p.sent_here;
+        }
         p.outbox.push(q, draft.files.clone());
         p.input.update(cx, |field, cx| {
             field.restore(String::new(), 0..0, false, vec![], cx)
         });
         if self.online && !p.continuing {
             p.outbox.pump(&self.tx, id, &p.agent);
+        }
+        if self.settings.sidebar_mode {
+            self.reveal_tab(self.current);
         }
         cx.notify();
     }
@@ -1267,10 +1344,18 @@ impl Preview {
         if let Some((&id, _)) = self.panes.iter().find(|(_, p)| p.agent == agent) {
             self.focus_existing(id);
         } else {
-            let row = rows(&self.session_results["rows"])
-                .iter()
-                .chain(rows(&self.sessions))
-                .find(|r| r["id"] == agent);
+            let history = if self.settings.sidebar_mode {
+                self.session_row(agent)
+            } else {
+                None
+            };
+            let row = history.or_else(|| {
+                rows(&self.session_results["rows"])
+                    .iter()
+                    .chain(rows(&self.sessions))
+                    .find(|r| r["id"] == agent)
+            });
+            let sent = history.map(rail::sent);
             let title = row.map(|r| s(&r["title"]).to_owned());
             let tab = &self.tabs[self.current];
             let cwd = row.and_then(|r| r["cwd"].as_str());
@@ -1279,10 +1364,17 @@ impl Preview {
             } else {
                 self.new_tab("New session", cwd.unwrap_or(&tab.cwd).to_owned(), cx)
             };
-            self.panes.get_mut(&id).unwrap().agent = agent.into();
+            let pane = self.panes.get_mut(&id).unwrap();
+            pane.agent = agent.into();
+            if let Some(sent) = sent {
+                pane.sent = sent;
+            }
             let t = &mut self.tabs[self.current];
             if let Some(title) = title {
                 t.session_title(id, &title.into());
+            }
+            if self.settings.sidebar_mode {
+                self.reveal_tab(self.current);
             }
             self.poll();
         }

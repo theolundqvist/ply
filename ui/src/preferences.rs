@@ -220,18 +220,103 @@ mod tests {
     use super::{Preferences, Sync, fs, json, legacy};
 
     #[test]
+    fn sidebar_and_unread_notifications_are_independent_opt_ins() {
+        let mut stored = json!(Preferences::default());
+        for field in ["sidebar_mode", "sidebar", "notify"] {
+            stored.as_object_mut().unwrap().remove(field);
+        }
+        stored["notification_minutes"] = json!(5);
+        stored["automatic_notifications"] = json!(true);
+        super::wire::validate(&stored).unwrap();
+        let mut prefs: Preferences = serde_json::from_value(stored).unwrap();
+        assert!(!prefs.sidebar_mode && !prefs.notify);
+        assert_eq!(prefs.sidebar, 200);
+        let mut sync = Sync::new(&prefs);
+        sync.ready = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        prefs.sidebar_mode = true;
+        sync.save(&prefs, &tx).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().1["changes"],
+            json!({"sidebar_mode": true})
+        );
+        let remote = serde_json::from_value(json!(prefs)).unwrap();
+        sync.receive(&mut prefs, remote, "").unwrap();
+        prefs.sidebar = 320;
+        prefs.notify = true;
+        sync.save(&prefs, &tx).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().1["changes"],
+            json!({"sidebar": 320, "notify": true})
+        );
+        assert_eq!(prefs.notification_minutes, 5);
+        assert!(prefs.automatic_notifications);
+    }
+
+    #[test]
+    fn wire_rejects_invalid_layout_and_notification_preferences() {
+        for (field, invalid) in [
+            ("sidebar_mode", json!(1)),
+            ("notify", json!("on")),
+            ("sidebar", json!(139)),
+            ("sidebar", json!(481)),
+            ("chat_width", json!(399)),
+            ("chat_width", json!(4001)),
+        ] {
+            let mut stored = json!(Preferences::default());
+            stored[field] = invalid;
+            assert!(super::wire::validate(&stored).is_err(), "{field}");
+        }
+    }
+
+    #[test]
     fn centered_chat_is_opt_in_and_only_insets_wide_zoomed_panes() {
         let mut stored = json!(Preferences::default());
         stored.as_object_mut().unwrap().remove("center_zoomed_chat");
         let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
-        assert_eq!(prefs.chat_inset(true, 1800.), 0.);
+        assert_eq!(prefs.chat_inset(prefs.chat_width, true, 1800.), 0.);
         super::wire::apply(&mut stored, &json!({"center_zoomed_chat": true})).unwrap();
         let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
-        assert_eq!(prefs.chat_inset(false, 1800.), 0.);
-        assert_eq!(prefs.chat_inset(true, 500. * prefs.scale()), 0.);
-        assert_eq!(prefs.chat_inset(true, 760. * prefs.scale() + 400.), 200.);
+        assert_eq!(prefs.chat_inset(prefs.chat_width, false, 1800.), 0.);
+        assert_eq!(
+            prefs.chat_inset(prefs.chat_width, true, 500. * prefs.scale()),
+            0.
+        );
+        assert_eq!(
+            prefs.chat_inset(prefs.chat_width, true, 760. * prefs.scale() + 400.),
+            200.
+        );
         stored["center_zoomed_chat"] = json!("on");
         assert!(super::wire::validate(&stored).is_err());
+    }
+
+    #[test]
+    fn chat_width_is_off_by_default_and_centres_wider_panes() {
+        let mut stored = json!(Preferences::default());
+        stored.as_object_mut().unwrap().remove("chat_width");
+        let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(prefs.chat_inset(prefs.chat_width, false, 3000.), 0.);
+        super::wire::apply(&mut stored, &json!({"chat_width": 1000})).unwrap();
+        super::wire::validate(&stored).unwrap();
+        let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(
+            prefs.chat_inset(prefs.chat_width, false, 1000. * prefs.scale() + 400.),
+            200.
+        );
+        assert_eq!(
+            prefs.chat_inset(prefs.chat_width, false, 800. * prefs.scale()),
+            0.
+        );
+        // A zoomed, centred chat keeps its narrower reading column.
+        stored["center_zoomed_chat"] = json!(true);
+        let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(
+            prefs.chat_inset(prefs.chat_width, true, 760. * prefs.scale() + 400.),
+            200.
+        );
+        // Previewing a tighter limit wins without changing the saved setting.
+        assert_eq!(prefs.chat_inset(600, true, 1000.), 200.);
+        assert_eq!(prefs.chat_width, 1000);
     }
 
     #[test]

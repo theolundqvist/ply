@@ -224,7 +224,7 @@ impl Preview {
             return;
         };
         let mut tree = self.tabs[self.current].tree.clone();
-        let title_height = self.panes[&target].title_height()
+        let title_height = self.panes[&target].title_height(self.settings.sidebar_mode)
             * self.settings.scale()
             * f32::from(self.settings.status_bar_scale)
             / 100.;

@@ -227,7 +227,15 @@ On macOS, select **Settings → Mac notifications** to turn immediate banners on
 
 Press **⌘K** to find any command, setting or project, or type `/` in an empty composer. With the command field empty, press **↑** to recall previous inputs and **↓** to move forward. Recall does not execute a command. History stays in memory until you quit.
 
+**Settings → Sidebar mode** replaces the tab strip with a resizable chat history. Tabs remain the default. Switch back at any time without closing panes or losing drafts. The sidebar groups chats by the day of your last message. Double-click a single chat to rename the session; split tabs keep their own names. Pane details move into the composer. Open **⌘K** for projects, sessions, Inbox and other commands.
+
+In sidebar mode, **⌘N** or **⌘T** opens a tab, **⌘D** splits right and **⇧⌘D** splits down. Number shortcuts follow sidebar order. Custom bindings take priority. On Mac the Dock badge counts unread chats; **Notify on unread chats** is a separate opt-in for reply banners.
+
+**Settings → Chat max width** centers the transcript and composer in either layout. Leave it at **Full width** to use all available space. **Center chat when zoomed** can narrow it further.
+
 Use **⌘K → Font** or `/font` to choose an installed chat and composer font. Code and terminal panes keep their fixed-width font. **Font size** and **Line spacing** are separate settings.
+
+On macOS, put `.icns` files in `~/Library/Application Support/Ply/Icons/` to reveal **Settings → App icon**. Pick a preview for the running app’s Dock icon, or **Original** to reset it. Artwork and the selection stay on this Mac.
 
 The daemon saves your keyboard shortcuts, projects and icons, saved filters, model and effort defaults, favorites, working directory, appearance, status bar and session groups. Connect another desktop to the same daemon to load them, even if you’ve turned off reopening tabs.
 
@@ -274,7 +282,7 @@ Changing a tab’s project doesn’t move files, create worktrees, change existi
 
 ![Finding terminal commands with ⌘K](docs/images/commands.png)
 
-| Mac | Action |
+| Mac (default tab layout) | Action |
 | --- | --- |
 | ⌘T | New tab |
 | ⌘N / ⇧⌘N | Split right / down |

@@ -232,6 +232,29 @@ pub(crate) struct Client {
     pub panes: crate::panes::Capabilities,
 }
 
+// Only the sidebar needs a history sweep. Keep it independent of directory
+// menus and usage rollups. Open panes also need a sort key, even if a pane is
+// older than the history window, imported or a child in a split tab.
+fn sidebar_history(db: &Connection, opened: &str) -> Result<Value> {
+    let mut history = rows(
+        db,
+        "WITH recent AS (SELECT id FROM agents WHERE parent IS NULL AND source IS NULL
+            ORDER BY updated DESC LIMIT 500)
+         SELECT a.id,a.title,a.state,a.cwd,a.created,a.updated,a.parent,a.source,
+            (SELECT e.time FROM events e INDEXED BY activity WHERE e.agent=a.id
+                AND e.kind IN ('user','assistant','shell','tool_call','error') AND e.kind='user'
+                AND json_extract(e.data,'$.sender') IS NULL ORDER BY e.seq DESC LIMIT 1) sent
+         FROM agents a WHERE a.id IN (SELECT id FROM recent UNION SELECT key FROM json_each(?1))
+         ORDER BY a.updated DESC,a.id",
+        [opened],
+    )?;
+    // The background state observer only sees a bounded subset of these rows.
+    for row in history.as_array_mut().unwrap() {
+        row["notice"] = notice(db, row["id"].as_str().unwrap())?.into();
+    }
+    Ok(history)
+}
+
 pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     let mut reply = json!({"sessions":[],"events":{},"edits":{},"edit_head":{}});
@@ -276,9 +299,15 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
             })?
             .into();
     }
-    let directory = req["directory"].as_bool() == Some(true);
     let opened = &req["opened"];
     let ids = serde_json::to_string(opened)?;
+    let history = req["sidebar_history"] == true;
+    if history {
+        reply["sidebar_history"] = sidebar_history(&tx, &ids)?;
+    }
+    // Older daemons only understand `directory`; avoid that expensive fallback
+    // when the sidebar was the only reason for asking for a directory.
+    let directory = req["directory"] == true && !(history && req["history_only"] == true);
     if req["live_activity"] == true {
         reply["live_activity"] = crate::daemon::activity::snapshot(&tx, opened, &ids)?;
     }
@@ -451,6 +480,62 @@ fn inline_media(events: &mut [Value], budget: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::{Client, Connection, Value, json, notice, snapshot};
+
+    #[test]
+    fn sidebar_history_is_opt_in_and_sorted_by_human_messages_not_replies() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated,parent) VALUES
+            ('a','','','','',1,21,NULL),('b','','','','',3,10,NULL),('child','','','','',4,22,'a');
+            INSERT INTO events(agent,kind,body,time,data) VALUES
+            ('a','user','First',1,NULL),('a','user','Latest',5,NULL),
+            ('a','delivery','',6,'{"seq":2}'),('a','assistant','Done',19,NULL),
+            ('a','end','',20,'{"state":"idle","seq":2}'),
+            ('a','user','IPC',21,'{"sender":"child"}');"#,
+        )
+        .unwrap();
+        let mut client = Client::default();
+        let mut req = json!({"opened":{}});
+        let normal = snapshot(&db, &req, &mut client).unwrap();
+        assert!(normal.get("sidebar_history").is_none());
+        req["directory"] = true.into();
+        req["sidebar_history"] = true.into();
+        req["history_only"] = true.into();
+        let page = snapshot(&db, &req, &mut client).unwrap();
+        assert!(page.get("crons").is_none());
+        assert_eq!(page["sessions"], json!([]));
+        let history = &page["sidebar_history"];
+        assert_eq!(history.as_array().unwrap().len(), 2);
+        assert_eq!(history[0]["sent"], 5);
+        assert_eq!(history[0]["notice"], 4);
+        assert!(history[1]["sent"].is_null());
+        assert_eq!(history[1]["created"], 3);
+
+        req["history_only"] = false.into();
+        req["directory_children"] = true.into();
+        let menu = snapshot(&db, &req, &mut client).unwrap();
+        assert_eq!(menu["sidebar_history"], *history);
+        assert_eq!(menu["sessions"][0]["id"], "child");
+        assert!(menu["crons"].is_array());
+    }
+
+    #[test]
+    fn sidebar_window_is_bounded_but_includes_older_open_panes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<502)
+             INSERT INTO agents(id,title,cwd,model,effort,created,updated)
+             SELECT i,'','','','',i,i FROM n;",
+        )
+        .unwrap();
+        let page = super::sidebar_history(&db, r#"{"1":0}"#).unwrap();
+        let rows = page.as_array().unwrap();
+        assert_eq!(rows.len(), 501);
+        assert_eq!(rows.last().unwrap()["id"], "1");
+        assert!(!rows.iter().any(|r| r["id"] == "2"));
+    }
 
     #[test]
     fn final_answer_requires_a_clean_end_in_live_and_windowed_history() {

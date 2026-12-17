@@ -60,6 +60,14 @@ impl Indicator {
         self
     }
 
+    pub fn alert(self) -> &'static str {
+        match self.state {
+            "waiting_user" => "Waiting for you",
+            "erroring" => "Hit an error",
+            _ => "New reply",
+        }
+    }
+
     pub fn tab_number_color(self) -> Option<u32> {
         matches!(self.color, ORANGE | RED | GREEN).then_some(self.color)
     }

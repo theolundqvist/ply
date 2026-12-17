@@ -93,6 +93,12 @@ fn dismiss(agent: &str, wait: &Wait, cx: &App) {
     }
 }
 impl Alerts {
+    pub fn announced(&self, agent: &str, seq: i64) -> bool {
+        self.pending.get(agent).is_some_and(|wait| {
+            wait.sent
+                && (matches!(wait.trigger, Trigger::Ping(_)) || wait.trigger == Trigger::Reply(seq))
+        })
+    }
     pub fn needs_baseline(&self, prefs: &Preferences) -> bool {
         enabled(prefs) && prefs.automatic_notifications && self.baseline.is_none()
     }
@@ -190,7 +196,10 @@ impl Preview {
                 let Some(seq) = pane.history.edits.last_reply else {
                     continue;
                 };
-                if seq <= start || !self.workspace.reads.unread(agent, seq) {
+                if seq <= start
+                    || !self.workspace.reads.unread(agent, seq)
+                    || (alerts::enabled(&self.settings) && self.unread_alerts.posted(agent, seq))
+                {
                     continue;
                 }
                 let mut wait = if previous
@@ -239,14 +248,16 @@ pub(super) fn listen(handle: AnyWindowHandle, cx: &App) {
         return;
     }
     cx.on_system_notification_response(move |response, cx| {
-        let Some(agent) = response.tag.strip_prefix("ply-wait:") else {
+        let unread = response.tag.strip_prefix("ply-unread:");
+        let Some(agent) = unread.or_else(|| response.tag.strip_prefix("ply-wait:")) else {
             return;
         };
         let Some(window) = handle.downcast::<Preview>() else {
             return;
         };
         let _ = window.update(cx, |v, w, cx| {
-            if agent.is_empty()
+            if (unread.is_some() && !alerts::enabled(&v.settings))
+                || agent.is_empty()
                 || agent.len() > 128
                 || !agent.bytes().all(|b| b.is_ascii_hexdigit())
             {

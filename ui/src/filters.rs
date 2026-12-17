@@ -98,6 +98,16 @@ impl Preview {
     }
 
     pub(super) fn reveal_tab(&self, i: usize) {
+        if self.settings.sidebar_mode {
+            if let Some(pos) = self
+                .sidebar_rows(self.sidebar_entries())
+                .iter()
+                .position(|row| matches!(row, rail::Row::Entry(rail::Entry::Tab(id)) if *id == i))
+            {
+                self.sidebar.scroll_to_item(pos);
+            }
+            return;
+        }
         if self.filter.is_none() {
             self.strip.scroll_to_item(i);
         } else if let Some(pos) = self.visible_tabs().iter().position(|&id| id == i) {

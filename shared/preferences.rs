@@ -51,6 +51,10 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
         || !data["spacing"]
             .as_u64()
             .is_some_and(|n| (50..=1000).contains(&n))
+        || data.get("sidebar_mode").is_some_and(|v| !v.is_boolean())
+        || data
+            .get("sidebar")
+            .is_some_and(|v| !matches!(v.as_u64(), Some(140..=480)))
         || data
             .get("status_bar_scale")
             .is_some_and(|v| !v.as_u64().is_some_and(|n| (50..=300).contains(&n)))
@@ -67,9 +71,13 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
             .get("center_zoomed_chat")
             .is_some_and(|v| !v.is_boolean())
         || data
+            .get("chat_width")
+            .is_some_and(|v| !matches!(v.as_u64(), Some(0 | 400..=4000)))
+        || data
             .get("collapsed_activity")
             .is_some_and(|v| !v["subagents"].is_boolean() || !v["tools"].is_boolean())
         || data.get("pr_all_sessions").is_some_and(|v| !v.is_boolean())
+        || data.get("notify").is_some_and(|v| !v.is_boolean())
         || data
             .get("automatic_notifications")
             .is_some_and(|v| !v.is_boolean())
