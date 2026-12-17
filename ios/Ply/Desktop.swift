@@ -87,7 +87,6 @@ struct Desktop: Decodable {
         let indicators: [String: Indicator]?
         let workspace, hash: String?
         let unchanged: Bool
-        // Older hosts omit the layout instead of sending null for an unsaved desktop.
         let synced: Bool
         private enum CodingKeys: String, CodingKey {
             case sessions, indicators, workspace, hash = "workspace_hash", unchanged = "workspace_unchanged"
@@ -235,7 +234,7 @@ extension SSHBridge {
         var fields: [String: Any] = ["op": "desktop", "mobile_workspace": true, "usage": false,
                                      "opened": [String: Int64](), "indicators": [String]()]
         fields["workspace_hash"] = previous?.hash
-        let reply = try await request(Self.line(fields), retryStale: true)
+        let reply = try await request(Self.line(fields), retryStale: true, fastResume: true)
         let status: Desktop.Status = try Self.decode(reply)
         guard status.synced else { return try await legacyDesktop(previous: previous) }
         let layout = try status.layout(previous: previous)
@@ -245,13 +244,13 @@ extension SSHBridge {
 
     private func legacyDesktop(previous: Desktop?) async throws -> Desktop? {
         struct Reply: Decodable { let ok, error: String? }
-        let reply = try JSONDecoder().decode(Reply.self, from: await request(Data("{\"op\":\"workspace\",\"mobile\":true}\n".utf8), retryStale: true))
+        let reply = try JSONDecoder().decode(Reply.self, from: await request(Data("{\"op\":\"workspace\",\"mobile\":true}\n".utf8), retryStale: true, fastResume: true))
         if let error = reply.error { throw Problem(error) }
         guard let text = reply.ok else { return nil }
         var layout = try Desktop.decode(text)
         let opened = layout.opened
         if !opened.isEmpty {
-            let status: Desktop.Status = try await call(["op": "desktop", "opened": opened, "indicators": [String](), "usage": false], retryStale: true)
+            let status: Desktop.Status = try await call(["op": "desktop", "opened": opened, "indicators": [String](), "usage": false], retryStale: true, fastResume: true)
             layout.update(status, previous: previous)
         }
         return layout

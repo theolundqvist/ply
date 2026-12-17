@@ -175,7 +175,7 @@ pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
             if agent.is_null() {
                 if let Some(pane) = panes
                     .values_mut()
-                    .find(|p| p["agent"] == *clear)
+                    .find(|p| p["agent"] == *clear && is_chat_pane(p))
                     .and_then(Value::as_object_mut)
                 {
                     pane.retain(|k, _| {
@@ -189,10 +189,13 @@ pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
                 }
                 continue;
             }
-            if let Some(pane) = panes
-                .values_mut()
-                .find(|p| p["cleared"] == *clear && p["agent"] == "")
-            {
+            if let Some(pane) = panes.values_mut().find(|p| {
+                p["cleared"] == *clear
+                    && p["agent"] == ""
+                    && p["draft"].as_str().is_none_or(str::is_empty)
+                    && p["files"].as_array().is_none_or(Vec::is_empty)
+                    && is_chat_pane(p)
+            }) {
                 pane["agent"] = agent.clone();
                 continue;
             }
@@ -206,16 +209,7 @@ pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
                 == data["cwd"]
             && pane["draft"].as_str().is_none_or(str::is_empty)
             && pane["files"].as_array().is_none_or(Vec::is_empty)
-            && [
-                "job",
-                "dashboard",
-                "file",
-                "instructions",
-                "plugin",
-                "import_source",
-            ]
-            .iter()
-            .all(|key| pane[*key].is_null())
+            && is_chat_pane(pane)
         {
             pane["agent"] = agent.clone();
             continue;
@@ -238,6 +232,19 @@ pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
         Some(state) => state.to_string().into(),
         None => saved.into(),
     })
+}
+
+fn is_chat_pane(pane: &Value) -> bool {
+    [
+        "job",
+        "dashboard",
+        "file",
+        "instructions",
+        "plugin",
+        "import_source",
+    ]
+    .iter()
+    .all(|key| pane[*key].is_null())
 }
 
 // Only the navigation fields the phone decodes, never drafts, attachments or scroll state.
@@ -267,17 +274,16 @@ pub fn mobile(c: &mut Connection) -> Result<(Value, Value, Value)> {
         .into_iter()
         .flat_map(|p| p.values_mut())
     {
+        let chat = is_chat_pane(pane);
         let Some(fields) = pane.as_object_mut() else {
             continue;
         };
         fields.retain(|key, _| MOBILE_PANE.contains(&key.as_str()));
-        if let Some(agent) = fields
-            .get("agent")
-            .and_then(Value::as_str)
-            .filter(|a| !a.is_empty())
-            && ["job", "dashboard", "file", "import_source", "instructions"]
-                .iter()
-                .all(|key| fields.get(*key).is_none_or(Value::is_null))
+        if chat
+            && let Some(agent) = fields
+                .get("agent")
+                .and_then(Value::as_str)
+                .filter(|a| !a.is_empty())
         {
             opened.insert(agent.into(), i64::MAX.into());
         }
@@ -309,8 +315,7 @@ impl Capabilities {
 
     pub fn pending(&self, db: &Connection, after: i64) -> Result<Value> {
         // Filter before LIMIT: even a full page of unsupported plugins must
-        // not block a normal split, tab, or dashboard. Older desktops would
-        // open a blank pane for a phone /clear, so they skip it instead.
+        // not block a normal split, tab, or dashboard.
         let mut pending = agents::rows(
             db,
             "SELECT seq,data FROM placements WHERE seq>? AND (? OR json_type(data,'$.plugin') IS NULL)

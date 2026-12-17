@@ -141,9 +141,11 @@ struct DesktopBrowser: View {
         let token = UUID()
         request = token
         let bridge = workspace.bridge
-        defer { workspace.loadedTabs(on: bridge) }
+        var online = false
+        defer { workspace.loadedTabs(on: bridge, online: online) }
         do {
             let layout = try await bridge.desktop(previous: workspace.desktop)
+            online = true
             guard active, !Task.isCancelled, token == request else { return }
             if let previous = selected, let desktop = workspace.desktop, let layout {
                 anchor = layout.successor(of: previous, in: desktop)?.id

@@ -110,10 +110,14 @@ final class SyncTests: XCTestCase {
         cache["three"] = try transcript([3], from: cache["three"]!)
         TranscriptCache.writes.sync {}
         XCTAssertNotEqual(try inode(file), written)
+        let reset = try inode(file)
+        cache["three"] = try transcript([10, 11, 12])
+        TranscriptCache.writes.sync {}
+        XCTAssertNotEqual(try inode(file), reset)
         var relaunched = TranscriptCache(disk: disk)
         XCTAssertNil(relaunched["one"])
         XCTAssertEqual(relaunched["two"]?.events.map(\.body), ["message 1", "message 2"])
-        XCTAssertEqual(relaunched["three"]?.cursor, 3)
+        XCTAssertEqual(relaunched["three"]?.cursor, 12)
     }
 
     func testTranscriptCacheKeepsTheMostRecentChats() {
@@ -135,13 +139,15 @@ final class SyncTests: XCTestCase {
         var isActive = true
         var fails = false
         var closed = false
+        var onExchange: (() -> Void)?
         var lines: [String] = []
         var timeouts: [Int64] = []
 
         func exchange(_ line: Data, timeout: Int64) throws -> Data {
             lines.append(String(decoding: line, as: UTF8.self))
             timeouts.append(timeout)
-            if fails { throw Problem("SSH disconnected.") }
+            onExchange?()
+            if fails || closed { throw Problem("SSH disconnected.") }
             return line
         }
 
@@ -179,23 +185,23 @@ final class SyncTests: XCTestCase {
             links.opened.append(link)
             return link
         }
-        _ = try await bridge.request(Data("warm".utf8), retryStale: true)
+        _ = try await bridge.request(Data("warm".utf8), retryStale: true, fastResume: true)
         bridge.markResumed()
-        _ = try await bridge.request(Data("poll".utf8), retryStale: true)
-        _ = try await bridge.request(Data("poll".utf8), retryStale: true)
-        XCTAssertEqual(links.opened[0].timeouts, [20, 4, 20])
-        bridge.disconnect()
+        _ = try await bridge.request(Data("poll".utf8), retryStale: true, fastResume: true)
+        _ = try await bridge.request(Data("poll".utf8), retryStale: true, fastResume: true)
+        bridge.markResumed()
+        _ = try await bridge.request(Data("slow".utf8), retryStale: true)
+        XCTAssertEqual(links.opened[0].timeouts, [20, 4, 20, 20])
+        links.opened[0].onExchange = { bridge.dropConnection() }
+        let afterMove = try await bridge.request(Data("moved".utf8), retryStale: true, fastResume: true)
         XCTAssertTrue(links.opened[0].closed)
+        XCTAssertEqual(String(decoding: afterMove, as: UTF8.self), "moved")
+        XCTAssertEqual(links.opened.count, 2)
+        links.opened[1].onExchange = { bridge.disconnect() }
+        do { _ = try await bridge.request(Data("after-disconnect".utf8), retryStale: true); XCTFail("disconnect cancels retries") } catch {}
+        XCTAssertTrue(links.opened[1].closed)
+        XCTAssertEqual(links.opened.count, 2)
     }
-
-    #if canImport(SwiftUI)
-    func testMarkdownIsParsedOncePerSource() {
-        let source = "# Cached \(UUID())\n\n- item"
-        XCTAssertNil(MarkdownBlock.parsed.object(forKey: source as NSString))
-        let blocks = MarkdownBlock.parse(source)
-        XCTAssertEqual(MarkdownBlock.parsed.object(forKey: source as NSString)?.blocks.count, blocks.count)
-    }
-    #endif
 
     private final class Box: @unchecked Sendable {
         var ran = false

@@ -84,7 +84,6 @@ struct SlashCommand: Identifiable, Equatable {
         case error(String)
     }
 
-    // nil means an ordinary message, including paths such as /tmp/log and //escaped text.
     static func resolve(_ text: String, in context: Context) -> Input? {
         guard text.first == "/", !text.hasPrefix("//") else { return nil }
         let body = text.dropFirst()
@@ -94,7 +93,7 @@ struct SlashCommand: Identifiable, Equatable {
         let name = word.lowercased() == "detach" ? "promote" : word.lowercased()
         guard let command = all.first(where: { $0.name == "\(name) \(rest.lowercased())" })
                 ?? all.first(where: { $0.name == name }) else {
-            return .error(word.isEmpty ? "Type a command name after /." : "Unknown command /\(word). Tap / to browse commands.")
+            return .error(word.isEmpty ? "Type a command name after /." : "Unknown command /\(word). Tap / to browse commands, or start with // to send text.")
         }
         let argument = command.name.contains(" ") ? "" : rest
         guard context.allows(command.action) else { return .error("/\(command.name) isn’t available here.") }
@@ -148,15 +147,15 @@ extension Transcript {
 }
 
 extension SSHBridge {
-    func send(_ request: [String: Any]) async throws {
+    func send(_ request: [String: Any], retryStale: Bool = false, fastResume: Bool = false) async throws {
         struct Reply: Decodable {}
-        let _: Reply = try await call(request)
+        let _: Reply = try await call(request, retryStale: retryStale, fastResume: fastResume)
     }
 
     func history(_ agent: String, before: Int64?, through seq: Int64) async throws -> [History] {
         var pages: [History] = [], cursor = before
         while let before = cursor, before > seq {
-            let page: History = try await call(["op": "transcript", "agent": agent, "before": before], retryStale: true)
+            let page: History = try await call(["op": "transcript", "agent": agent, "before": before], retryStale: true, fastResume: true)
             pages.append(page)
             cursor = page.older == true ? page.events.first?.seq : nil
         }
@@ -206,11 +205,12 @@ enum CommandSheet: Identifiable {
             do {
                 if command.action == .fork {
                     struct Fork: Decodable { let id: String }
-                    let fork: Fork = try await workspace.bridge.call(request)
-                    let status: Desktop.Status = try await workspace.bridge.call(["op": "desktop", "opened": [fork.id: Int64.max], "indicators": [String](), "usage": false], retryStale: true)
+                    let fork: Fork = try await workspace.bridge.call(request, retryStale: true, fastResume: true)
+                    let status: Desktop.Status = try await workspace.bridge.call(["op": "desktop", "opened": [fork.id: Int64.max], "indicators": [String](), "usage": false], retryStale: true, fastResume: true)
                     if let session = status.sessions.first { workspace.path.append(.chat(session)) }
                 } else {
-                    try await workspace.bridge.send(request)
+                    let keyed = request["key"] != nil
+                    try await workspace.bridge.send(request, retryStale: keyed, fastResume: keyed)
                 }
                 done(nil)
             } catch { done(error.localizedDescription) }

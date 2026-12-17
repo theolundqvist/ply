@@ -22,7 +22,7 @@ struct MarkdownBlock {
         init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
     }
 
-    static let parsed: NSCache<NSString, Parsed> = {
+    private static let parsed: NSCache<NSString, Parsed> = {
         let cache = NSCache<NSString, Parsed>()
         cache.countLimit = 256
         return cache

@@ -1,12 +1,10 @@
 import CryptoKit
 import Foundation
+import Network
 import NIOCore
 import NIOPosix
 import NIOSSH
 import Security
-#if canImport(Network)
-import Network
-#endif
 
 struct Problem: LocalizedError {
     let message: String
@@ -289,21 +287,16 @@ final class SSHBridge: @unchecked Sendable {
     private var connection: BridgeLink?
     private var generation = 0
     private var resumed = false
-    #if canImport(Network)
     private let monitor = NWPathMonitor()
     private var route: String??
-    #endif
 
     init(server: Server, connect: ((Server) throws -> BridgeLink)? = nil) {
         self.server = server
         self.connect = connect ?? { try Connection($0) }
-        #if canImport(Network)
         monitor.pathUpdateHandler = { [weak self] path in self?.follow(path) }
         monitor.start(queue: DispatchQueue(label: "Ply.path"))
-        #endif
     }
 
-    #if canImport(Network)
     deinit { monitor.cancel() }
 
     private func follow(_ path: NWPath) {
@@ -313,9 +306,16 @@ final class SSHBridge: @unchecked Sendable {
             guard let previous = route else { return false }
             return previous != current
         }
-        if moved { disconnect() }
+        if moved { dropConnection() }
     }
-    #endif
+
+    func dropConnection() {
+        let open = lock.withLock { () -> BridgeLink? in
+            defer { connection = nil }
+            return connection
+        }
+        open?.close()
+    }
 
     func disconnect() {
         let open = lock.withLock { () -> BridgeLink? in
@@ -328,12 +328,12 @@ final class SSHBridge: @unchecked Sendable {
 
     func markResumed() { lock.withLock { resumed = true } }
 
-    func request(_ line: Data, retryStale: Bool = false) async throws -> Data {
+    func request(_ line: Data, retryStale: Bool = false, fastResume: Bool = false) async throws -> Data {
         let since = lock.withLock { generation }
-        return try await lane.run { try self.exchange(line, since: since, retryStale: retryStale) }
+        return try await lane.run { try self.exchange(line, since: since, retryStale: retryStale, fastResume: fastResume) }
     }
 
-    private func exchange(_ line: Data, since: Int, retryStale: Bool) throws -> Data {
+    private func exchange(_ line: Data, since: Int, retryStale: Bool, fastResume: Bool) throws -> Data {
         let (reused, resumed) = try lock.withLock { () throws -> (BridgeLink?, Bool) in
             guard generation == since else { throw Problem("SSH disconnected.") }
             defer { self.resumed = false }
@@ -341,11 +341,11 @@ final class SSHBridge: @unchecked Sendable {
         }
         let link = try reused ?? open(since: since)
         do {
-            return try link.exchange(line, timeout: retryStale && resumed && reused != nil ? 4 : 20)
+            return try link.exchange(line, timeout: fastResume && resumed && reused != nil ? 4 : 20)
         } catch {
             lock.withLock { if connection === link { connection = nil } }
             guard retryStale, reused != nil else { throw error }
-            return try exchange(line, since: since, retryStale: false)
+            return try exchange(line, since: since, retryStale: false, fastResume: false)
         }
     }
 

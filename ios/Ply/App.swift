@@ -110,6 +110,7 @@ final class Workspace {
     @ObservationIgnored private var launch: LaunchCache
     @ObservationIgnored private var replies: [String: Any] = [:]
     @ObservationIgnored private var staleHello = false
+    @ObservationIgnored private var refreshingHello = false
     @ObservationIgnored private var lingering = UIBackgroundTaskIdentifier.invalid
     private var pendingPR: String?
 
@@ -150,6 +151,7 @@ final class Workspace {
         projectFilter = nil
         tabsLoaded = false
         staleHello = false
+        refreshingHello = false
         launch = LaunchCache(server)
         transcripts = TranscriptCache(disk: launch.chats)
         replies = [:]
@@ -169,13 +171,15 @@ final class Workspace {
         seen = UserDefaults.standard.dictionary(forKey: seenKey) as? [String: Int64] ?? [:]
     }
 
-    func loadedTabs(on loaded: SSHBridge) {
-        guard loaded === bridge, !tabsLoaded else { return }
-        tabsLoaded = true
-        guard staleHello else { return }
-        staleHello = false
+    func loadedTabs(on loaded: SSHBridge, online: Bool) {
+        guard loaded === bridge else { return }
+        if !tabsLoaded { tabsLoaded = true }
+        guard online, staleHello, !refreshingHello else { return }
+        refreshingHello = true
         Task {
+            defer { if loaded === bridge { refreshingHello = false } }
             guard let info = try? await loaded.hello(), loaded === bridge else { return }
+            staleHello = false
             hello = info
             launch.save(info, as: "hello.json")
         }
@@ -198,13 +202,17 @@ final class Workspace {
         let open = bridge
         lingering = UIApplication.shared.beginBackgroundTask {
             open.disconnect()
-            MainActor.assumeIsolated { self.resume() }
+            MainActor.assumeIsolated { self.endBackgroundTask() }
         }
         if lingering == .invalid { open.disconnect() }
     }
 
     func resume() {
         bridge.markResumed()
+        endBackgroundTask()
+    }
+
+    private func endBackgroundTask() {
         guard lingering != .invalid else { return }
         UIApplication.shared.endBackgroundTask(lingering)
         lingering = .invalid

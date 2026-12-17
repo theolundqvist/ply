@@ -522,6 +522,7 @@ impl Preview {
                     && pane.working_directory(tab) == live::s(&data["cwd"])
                 {
                     pane.agent.clone_from(agent);
+                    pane.cleared = None;
                     self.workspace.placement = seq;
                     continue;
                 }
@@ -529,8 +530,7 @@ impl Preview {
                     && let Some(pane) = self
                         .panes
                         .values_mut()
-                        .find(|p| p.cleared.as_deref() == Some(cleared))
-                    && pane.blank(cx)
+                        .find(|p| p.cleared.as_deref() == Some(cleared) && p.blank(cx))
                 {
                     pane.agent.clone_from(agent);
                     pane.cleared = None;
@@ -541,7 +541,10 @@ impl Preview {
             if let Some(cleared) = data["mobile_tab"]["clear"].as_str()
                 && live::rows(&data["agents"]).is_empty()
             {
-                if let Some(id) = self.agent_pane(cleared) {
+                if let Some(id) = self
+                    .agent_pane(cleared)
+                    .filter(|id| self.panes[id].is_chat())
+                {
                     if self.panes[&id].pending() {
                         break;
                     }
@@ -549,6 +552,8 @@ impl Preview {
                     self.clear_session(id, cx);
                     if let Some(pane) = self.panes.get_mut(&next) {
                         pane.cleared = Some(cleared.to_owned());
+                    } else if self.panes.contains_key(&id) {
+                        break;
                     }
                 }
                 self.workspace.placement = seq;
@@ -562,7 +567,9 @@ impl Preview {
                 && self.panes[&active].blank(cx)
                 && self.agent_pane(agent).is_none()
             {
-                self.panes.get_mut(&active).unwrap().agent.clone_from(agent);
+                let pane = self.panes.get_mut(&active).unwrap();
+                pane.agent.clone_from(agent);
+                pane.cleared = None;
                 self.workspace.placement = seq;
                 continue;
             }

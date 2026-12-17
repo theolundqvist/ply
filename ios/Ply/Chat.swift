@@ -125,7 +125,7 @@ struct Chat: View {
             let directory = target?.cwd ?? workspace.projectFilter ?? workspace.hello?.cwd ?? ""
             let cwd = session?.cwd ?? cleared?.cwd ?? saved?.pane_cwd ?? saved?.cwd ?? directory
             openDraft(session?.id, cwd: cwd, project: cleared.map(\.project) ?? (target?.project == true ? target?.cwd : workspace.projectFilter))
-            if let id = session?.id, let cached = workspace.transcripts[id] { transcript = cached }
+            if let id = session?.id, let cached = workspace.transcripts.cached(id) { transcript = cached }
             initialized = true
         }
         .onChange(of: active ? agent : nil, initial: true) { previous, current in
@@ -135,12 +135,19 @@ struct Chat: View {
         .onDisappear { if workspace.visibleChat == agent { workspace.visibleChat = nil } }
         .task(id: "\(active)-\(agent ?? "")-\(refresh)") {
             guard active, let agent else { return }
+            if transcript.cursor == 0, let disk = workspace.transcripts.disk {
+                let saved = await Task.detached(priority: .userInitiated) { TranscriptCache.read(agent, from: disk) }.value
+                if !Task.isCancelled, transcript.cursor == 0, let saved {
+                    transcript = saved
+                    workspace.transcripts.remember(saved, for: agent)
+                }
+            }
             var resumed = transcript.cursor > 0
             while !Task.isCancelled {
                 do {
                     let page = try await bridge.snapshot(agent, after: transcript.cursor, editHead: transcript.editHead)
                     try Task.checkCancellation()
-                    if resumed && page.events[agent]?.count == 200 { transcript = Transcript(); resumed = false; continue }
+                    if resumed && page.events[agent]?.count == Transcript.pageSize { transcript = Transcript(); resumed = false; continue }
                     resumed = false
                     guard let info = page.sessions.first else { throw Problem("Session not found.") }
                     current = info
@@ -156,7 +163,7 @@ struct Chat: View {
                     if let restore { position.scrollTo(id: restore.key, anchor: UnitPoint(x: 0.5, y: restore.value)) }
                     if follow && !info.running { workspace.markSeen(agent, through: transcript.cursor) }
                     offline = nil
-                    if page.events[agent]?.count == 200 { continue }
+                    if page.events[agent]?.count == Transcript.pageSize { continue }
                 } catch { if Task.isCancelled { return }; offline = "\(error.localizedDescription) Retrying…" }
                 try? await Task.sleep(for: .milliseconds(offline != nil ? 4000 : running || current?.handoff != nil ? 600 : 2500))
             }
@@ -463,7 +470,6 @@ struct Chat: View {
         }
     }
 
-    // Read the draft text here so typing doesn't re-render the transcript.
     private struct SendButton: View {
         let draft: ChatDraft
         let upload: ComposerUpload
@@ -543,7 +549,7 @@ struct Chat: View {
         let target = ClearedChat(agent: agent, cwd: current?.cwd ?? draft.cwd, model: model, effort: effort, catalog: workspace.desktop?.catalog)
         Task {
             do {
-                try await bridge.send(["op": "clear", "key": UUID().uuidString, "args": [agent]])
+                try await bridge.send(["op": "clear", "key": UUID().uuidString, "args": [agent]], retryStale: true, fastResume: true)
                 guard let index = workspace.path.lastIndex(of: route) else { return }
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
@@ -569,16 +575,18 @@ struct Chat: View {
 
     private func send(_ draft: ChatDraft) {
         guard !busy, !upload.active else { return }
-        if draft.pending == nil && draft.input.hasPrefix("//") { draft.input.removeFirst() }
-        else if draft.pending == nil && SlashCommand.resolve(draft.input, in: commandContext) != nil { return slash(draft.input) }
+        if draft.pending == nil && !draft.input.hasPrefix("//") && SlashCommand.resolve(draft.input, in: commandContext) != nil {
+            return slash(draft.input)
+        }
+        let body = draft.pending == nil && draft.input.hasPrefix("//") ? String(draft.input.dropFirst()) : nil
         let delivery: Delivery
-        do { delivery = try draft.begin(model: model, effort: effort, steer: steer) }
+        do { delivery = try draft.begin(model: model, effort: effort, steer: steer, text: body) }
         catch { self.error = error.localizedDescription; return }
         busy = true
         Task { [bridge] in
             defer { busy = false }
             do {
-                let id = try delivery.validate(await bridge.call(delivery.request))
+                let id = try delivery.validate(await bridge.call(delivery.request, retryStale: true, fastResume: true))
                 if delivery.agent == nil && delivery.split == nil && workspace.projectFilter != nil && delivery.cwd != workspace.projectFilter {
                     workspace.projectFilter = delivery.project == true ? delivery.cwd : nil
                 }

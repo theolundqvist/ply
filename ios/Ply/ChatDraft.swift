@@ -97,10 +97,10 @@ import Observation
         }
     }
 
-    func begin(model: String, effort: String, steer: Bool) throws -> Delivery {
+    func begin(model: String, effort: String, steer: Bool, text override: String? = nil) throws -> Delivery {
         if let pending { return pending }
         let delivery = Delivery(key: UUID().uuidString, agent: agent, pane: pane, split: split, clear: clear, project: chosenProject == cwd,
-                                text: text, cwd: cwd, model: model, effort: effort, steer: steer, attachments: files)
+                                text: override ?? text, cwd: cwd, model: model, effort: effort, steer: steer, attachments: files)
         store.set(try JSONEncoder().encode(delivery), forKey: key + ":pending")
         pending = delivery
         return delivery

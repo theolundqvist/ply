@@ -808,6 +808,9 @@ pub fn handle(
             }
         }
         "clear" => {
+            if caller.is_some() {
+                return Err("clear is only available from the app".into());
+            }
             let id = target()?;
             let queued = enqueue_placement(c, json!({"mobile_tab":{"clear":id},"agents":[]}))?;
             json!({"id":id,"queued":queued})

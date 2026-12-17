@@ -1,6 +1,4 @@
-#if canImport(CryptoKit)
 import CryptoKit
-#endif
 import Foundation
 
 struct DiskCache {
@@ -90,10 +88,16 @@ struct TranscriptCache {
         (agent.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? agent) + ".json"
     }
 
+    func cached(_ agent: String) -> Transcript? { entries[agent] }
+
+    static func read(_ agent: String, from disk: DiskCache) -> Transcript? {
+        disk.read(file(agent)).flatMap { try? JSONDecoder().decode(Transcript.self, from: $0) }
+    }
+
     subscript(agent: String) -> Transcript? {
         mutating get {
             if let hit = entries[agent] { return hit }
-            guard let saved = disk?.read(Self.file(agent)).flatMap({ try? JSONDecoder().decode(Transcript.self, from: $0) }) else { return nil }
+            guard let disk, let saved = Self.read(agent, from: disk) else { return nil }
             remember(saved, for: agent)
             return saved
         }
@@ -113,7 +117,7 @@ struct TranscriptCache {
 
     static let writes = DispatchQueue(label: "Ply.transcripts", qos: .utility)
 
-    private mutating func remember(_ transcript: Transcript, for agent: String) {
+    mutating func remember(_ transcript: Transcript, for agent: String) {
         recent.removeAll { $0 == agent }
         entries[agent] = transcript
         recent.append(agent)

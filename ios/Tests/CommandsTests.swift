@@ -39,7 +39,7 @@ final class CommandsTests: XCTestCase {
             XCTAssertNil(SlashCommand.resolve(literal, in: context), literal)
         }
         let errors = [
-            "/clera": "Unknown command /clera. Tap / to browse commands.",
+            "/clera": "Unknown command /clera. Tap / to browse commands, or start with // to send text.",
             "/": "Type a command name after /.",
             "/fork now": "/fork doesn’t take arguments.",
             "/stop": "/stop isn’t available here.",

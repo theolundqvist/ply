@@ -179,8 +179,9 @@ struct Transcript: Codable {
     private(set) var events: [Event] = []
     private(set) var stream: [Event] = []
     private(set) var windowStart: Int64 = 0
+    static let pageSize = 200
     var older: Bool { before != nil }
-    var storageKey: [Int64?] { [Int64(events.count), editHead, before] }
+    var storageKey: [Int64?] { [events.first?.seq, events.last?.seq, Int64(events.count), editHead, before] }
 
     mutating func apply(_ snapshot: Snapshot, for id: String) {
         version = UUID()
@@ -294,8 +295,8 @@ private struct Envelope<T: Decodable>: Decodable {
 }
 
 extension SSHBridge {
-    func call<T: Decodable>(_ fields: [String: Any], retryStale: Bool = false) async throws -> T {
-        try Self.decode(await request(Self.line(fields), retryStale: retryStale))
+    func call<T: Decodable>(_ fields: [String: Any], retryStale: Bool = false, fastResume: Bool = false) async throws -> T {
+        try Self.decode(await request(Self.line(fields), retryStale: retryStale, fastResume: fastResume))
     }
 
     static func line(_ fields: [String: Any]) throws -> Data {
@@ -312,7 +313,7 @@ extension SSHBridge {
     }
 
     func hello() async throws -> Hello {
-        let info: Hello = try await call(["op": "hello", "plugins": true], retryStale: true)
+        let info: Hello = try await call(["op": "hello", "plugins": true], retryStale: true, fastResume: true)
         guard info.protocol == 1 else { throw Problem("Unsupported Ply protocol.") }
         return info
     }
@@ -323,14 +324,14 @@ extension SSHBridge {
         var request: [String: Any] = ["op": "sessions", "query": search, "grouped": parent == nil, "limit": 50, "steps": false]
         request["parent"] = parent
         if let after { request["after"] = ["id": after.id, "updated": after.updated] as [String: Any] }
-        return try await call(request, retryStale: true)
+        return try await call(request, retryStale: true, fastResume: true)
     }
 
     func snapshot(_ id: String, after cursor: Int64, editHead: Int64? = nil) async throws -> Snapshot {
         var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id],
                                       "indicators": [String](), "usage": false]
         if let editHead { request["edit_after"] = [id: editHead] }
-        return try await call(request, retryStale: true)
+        return try await call(request, retryStale: true, fastResume: true)
     }
 
     func command(_ op: String, _ args: [String]) async throws {

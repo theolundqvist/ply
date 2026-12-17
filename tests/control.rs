@@ -312,6 +312,10 @@ fn phone_clear_frees_the_pane_for_the_next_chat_and_older_desktops_skip_it() {
         let reply = host.request(&json!({"op":"workspace","mobile":true}));
         serde_json::from_str::<Value>(reply["ok"].as_str().unwrap()).unwrap()
     };
+    assert!(
+        host.request(&json!({"op":"clear","key":"agent-clear","caller":other,"args":[old]}))["error"]
+            .is_string()
+    );
     let clear = |key: &str, id: &str| {
         let request = json!({"op":"clear","key":key,"args":[id]});
         let reply = host.request(&request);
