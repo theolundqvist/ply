@@ -103,7 +103,7 @@ pub(super) fn elapsed(seconds: u64) -> String {
 }
 
 impl Task {
-    fn row(&self, index: usize, now: u64, cx: &mut Context<Preview>) -> Stateful<Div> {
+    fn row(&self, index: usize, now: u64, timed: bool, cx: &mut Context<Preview>) -> Stateful<Div> {
         let ink = if self.agent.is_some() { 0x64b5ff } else { DIM };
         let task = self.task.clone();
         div()
@@ -117,18 +117,21 @@ impl Task {
             .child(spinner(10., ink))
             .child(
                 div()
-                    .w(unit(48.))
+                    .w(unit(36.))
+                    .flex_none()
                     .truncate()
                     .text_color(rgb(ink))
                     .child(self.name.clone()),
             )
             .child(div().flex_1().min_w_0().truncate().child(task.clone()))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(DIM))
-                    .child(elapsed(now.saturating_sub(self.started) / 1000)),
-            )
+            .when(timed, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(DIM))
+                        .child(elapsed(now.saturating_sub(self.started) / 1000)),
+                )
+            })
             .tooltip(move |_, cx| cx.new(|_| quota::Tip(task.clone())).into())
             .when_some(self.agent.clone(), |d, agent| {
                 d.cursor_pointer()
@@ -146,6 +149,7 @@ impl Pane {
         &self,
         id: usize,
         inset: f32,
+        width: f32,
         height: f32,
         cx: &mut Context<Preview>,
     ) -> Option<Div> {
@@ -176,6 +180,10 @@ impl Pane {
             let label = group.label();
             let folded = group.folded(self.collapsed_activity);
             let single = total == 1 && !folded;
+            let shared = rows.len() > 1
+                && rows
+                    .iter()
+                    .all(|task| task.started.abs_diff(rows[0].started) < 1000);
             let mut toggle = div()
                 .id((label, id))
                 .flex()
@@ -199,28 +207,47 @@ impl Pane {
                     cx.notify();
                 }));
             if single {
-                toggle = toggle.child(rows[0].row(0, now, cx).text_color(rgb(FG)));
+                toggle = toggle.child(rows[0].row(0, now, true, cx).text_color(rgb(FG)));
             } else {
-                toggle = toggle.child(
-                    div()
-                        .truncate()
-                        .child(format!("{label} · {} running", rows.len())),
-                );
+                let mut heading = format!("{label} · {} running", rows.len());
+                if shared {
+                    heading.push_str(" · ");
+                    heading.push_str(&elapsed(now.saturating_sub(rows[0].started) / 1000));
+                }
+                toggle = toggle.child(div().truncate().child(heading));
             }
             panel = panel.child(toggle);
             if !folded && !single {
-                let limit = (height * 0.24 / open as f32 / HEIGHT).floor().clamp(1., 3.) as usize;
-                let start = if rows.len() > limit {
-                    tasks.offsets[group as usize]
-                } else {
-                    0
-                };
+                let cell_width = if shared { 228. } else { 270. };
+                let columns =
+                    (((width - 14.) / cell_width).floor().clamp(1., 3.) as usize).min(rows.len());
+                let limit =
+                    columns * (height * 0.24 / open as f32 / HEIGHT).floor().clamp(1., 3.) as usize;
+                let start = tasks.offsets[group as usize] / limit * limit;
                 let end = (start + limit).min(rows.len());
-                let body = div()
+                let mut body = div()
                     .id(("pinned-rows", group as usize))
-                    .h(unit(HEIGHT * rows.len().min(limit) as f32))
-                    .pl(unit(14.))
-                    .children((start..end).map(|i| rows[i].row(i, now, cx)));
+                    .h(unit(
+                        HEIGHT * rows.len().min(limit).div_ceil(columns) as f32,
+                    ))
+                    .pl(unit(14.));
+                for base in (start..end).step_by(columns) {
+                    let line = div().flex().h(unit(HEIGHT)).w_full().children(
+                        (base..(base + columns).min(end)).map(|i| {
+                            div()
+                                .flex()
+                                .flex_none()
+                                .w(relative(1. / columns as f32))
+                                .min_w_0()
+                                .when(i != base, |d| {
+                                    d.border_l_1().border_color(rgb(RULE)).pl(unit(12.))
+                                })
+                                .when(i + 1 < base + columns, |d| d.pr(unit(12.)))
+                                .child(rows[i].row(i, now, !shared, cx))
+                        }),
+                    );
+                    body = body.child(line);
+                }
                 panel = panel.child(body);
                 if rows.len() > limit {
                     let remaining = rows.len() - end;

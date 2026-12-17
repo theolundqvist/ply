@@ -81,7 +81,7 @@ If the gateway refuses a connection or Codex is temporarily at capacity, Ply sho
 
 Agents put `<reply>` and `</reply>` on their own lines around each answer, result or question. Ordinary text is progress. A separate `<stop/>` line ends work without changing which replies stay visible. To show a tag literally, use inline code or a fenced code block. Existing and imported messages keep their original visibility rules.
 
-Subagents appear above the composer immediately. Background tools appear after five seconds, with elapsed time counted from launch. Each group shows up to three tasks. Click **+N more** to page through the rest. In **Settings**, expand or collapse either group across all current and future panes. Click a heading or arrow to change only that pane. Click a subagent to open its chat. **Waiting for** names a subagent only during an explicit wait. Finished tasks disappear.
+Subagents appear above the composer immediately. Background tools appear after five seconds, with elapsed time counted from launch. Each group fits up to three tasks per row and three rows per page. Tasks launched together share a timer in the heading. Click **+N more** to page through the rest. In **Settings**, expand or collapse either group across all current and future panes. Click a heading or arrow to change only that pane. Click a subagent to open its chat. **Waiting for** names a subagent only during an explicit wait. Finished tasks disappear.
 
 On desktop, **Settings → Center chat when zoomed** centers the transcript and compact composer in a column up to 760 px wide at default scale and adds extra space between turns. It is off by default and leaves unzoomed panes unchanged.
 

@@ -414,7 +414,13 @@ impl Pane {
             .when_some(self.handoff.as_ref(), |p, handoff| {
                 p.child(handoff.bar(id, view, column, cx).mx(px(inset)))
             })
-            .children(self.pinned(id, inset, r.size()[1] / view.settings.scale(), cx))
+            .children(self.pinned(
+                id,
+                inset,
+                column / view.settings.scale(),
+                r.size()[1] / view.settings.scale(),
+                cx,
+            ))
             .child(input)
     }
 }
