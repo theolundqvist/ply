@@ -8,6 +8,20 @@ pub(super) fn scale(cx: &App) -> Option<f32> {
     cx.try_global::<Scale>().map(|s| s.0)
 }
 
+pub(super) fn header(title: SharedString, active: bool) -> Div {
+    div()
+        .flex_none()
+        .truncate()
+        .px(px(6.))
+        .text_size(px(12.))
+        .line_height(px(23.))
+        .border_b_1()
+        .border_color(rgb(RULE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(if active { ACCENT } else { FG }))
+        .child(title)
+}
+
 impl Preview {
     pub(super) fn pane_map(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let area = self.area(window);

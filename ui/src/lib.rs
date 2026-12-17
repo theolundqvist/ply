@@ -227,35 +227,37 @@ impl Pane {
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         let active = view.tabs[view.current].focus == id;
-        let ink = if active {
-            Theme::current(cx).accent()
-        } else {
-            DIM
-        };
         let miniature = pane_map::scale(cx);
-        let scale = view.bar_scale(cx);
-        let title = div()
-            .flex()
-            .items_center()
-            .gap(unit(12. * scale))
-            .h(unit(ROW * scale))
-            .flex_none()
-            .px(unit(9. * scale))
-            .text_size(unit(14. * scale))
-            .line_height(unit(ROW * scale))
-            .border_b_1()
-            .border_color(rgb(RULE))
-            .text_color(rgb(ink))
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .cursor(CursorStyle::OpenHand)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
-            );
         let indicator = view.pane_indicator(self);
-        let title = view
-            .with_extensions(
+        let title = if miniature.is_some() {
+            pane_map::header(self.title.clone(), active)
+        } else {
+            let ink = if active {
+                Theme::current(cx).accent()
+            } else {
+                DIM
+            };
+            let scale = view.bar_scale(cx);
+            let title = div()
+                .flex()
+                .items_center()
+                .gap(unit(12. * scale))
+                .h(unit(ROW * scale))
+                .flex_none()
+                .px(unit(9. * scale))
+                .text_size(unit(14. * scale))
+                .line_height(unit(ROW * scale))
+                .border_b_1()
+                .border_color(rgb(RULE))
+                .text_color(rgb(ink))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .cursor(CursorStyle::OpenHand)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
+                );
+            view.with_extensions(
                 title,
                 div()
                     .when(self.state != "running" && !self.pending(), |label| {
@@ -273,11 +275,8 @@ impl Pane {
                 },
                 cx,
             )
-            .child(view.details(
-                id,
-                r.size()[0] / (view.settings.scale() * scale * miniature.unwrap_or(1.)),
-                cx,
-            ));
+            .child(view.details(id, r.size()[0] / (view.settings.scale() * scale), cx))
+        };
         let pane = at(r)
             .id(("pane", id))
             .when(miniature.is_some(), |p| p.bg(rgb(Theme::current(cx).0[0])))

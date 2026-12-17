@@ -259,7 +259,9 @@ impl Terminal {
                 );
                 cx.notify();
             }))
-            .child(
+            .child(if tx.is_none() {
+                pane_map::header("Terminal".into(), active)
+            } else {
                 div()
                     .px(unit(8. * bar_scale))
                     .text_size(unit(14. * bar_scale))
@@ -281,8 +283,8 @@ impl Terminal {
                         "Terminal · starting…"
                     } else {
                         "Terminal"
-                    }),
-            );
+                    })
+            });
         let (height, cols) = screen.size();
         // Only soft wraps continue a URL. Click ranges use UTF-8 bytes, not terminal columns.
         let mut lines = screen.rows(0, cols);
