@@ -109,9 +109,13 @@ pub(super) struct Reads {
 }
 
 impl Reads {
+    pub fn through(&self, id: &str) -> Option<i64> {
+        let start = self.baseline?;
+        Some(self.seen.get(id).copied().unwrap_or(start))
+    }
+
     pub fn unread(&self, id: &str, seq: i64) -> bool {
-        self.baseline
-            .is_some_and(|start| seq > self.seen.get(id).copied().unwrap_or(start))
+        self.through(id).is_some_and(|seen| seq > seen)
     }
 
     pub fn mark(&mut self, id: &str, seq: i64) {

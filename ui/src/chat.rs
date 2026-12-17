@@ -264,11 +264,79 @@ impl Rich {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Group {
+    Bullet,
+    Quote,
+}
+
 enum Section {
     Text(Rich),
     Code(syntax::Code),
-    Bullet(usize, Rich),
     Table(Table),
+    Group { kind: Group, end: usize },
+}
+
+impl Section {
+    fn draw(
+        sections: &[Self],
+        mut parts: Range<usize>,
+        index: usize,
+        pane: usize,
+        cx: &mut Context<Preview>,
+    ) -> impl Iterator<Item = AnyElement> {
+        let mut after_bullet = false;
+        std::iter::from_fn(move || {
+            let part = parts.next()?;
+            let section = &sections[part];
+            let element = match section {
+                Self::Text(text) => text.draw([pane, index, part, 0, 0], cx),
+                Self::Code(code) => code.draw([pane, index, part, 0, 0], cx),
+                Self::Table(table) => table.draw(part, index, pane, cx).into_any_element(),
+                Self::Group { kind, end } => {
+                    parts.start = *end;
+                    let content = div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .gap(unit(10.))
+                        .children(Self::draw(sections, part + 1..*end, index, pane, cx));
+                    match kind {
+                        Group::Quote => content
+                            .ml(unit(2.))
+                            .my(unit(5.))
+                            .border_l_2()
+                            .border_color(rgb(0x919191))
+                            .pl(unit(15.))
+                            .py(unit(3.)),
+                        Group::Bullet => div()
+                            .flex()
+                            .items_start()
+                            .when(after_bullet, |d| d.mt(unit(-7.)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .w(unit(20.))
+                                    .child(div().size(unit(6.)).rounded_full().bg(rgb(FG)))
+                                    .child("\u{a0}"),
+                            )
+                            .child(content.flex_1()),
+                    }
+                    .into_any_element()
+                }
+            };
+            after_bullet = matches!(
+                section,
+                Self::Group {
+                    kind: Group::Bullet,
+                    ..
+                }
+            );
+            Some(element)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -276,7 +344,6 @@ struct Markdown<'a> {
     sections: Vec<Section>,
     draft: Draft,
     definitions: Vec<(&'a str, &'a str)>,
-    bullet_depth: usize,
 }
 impl<'a> Markdown<'a> {
     fn parse(root: &'a Node) -> Vec<Section> {
@@ -300,11 +367,21 @@ impl<'a> Markdown<'a> {
     fn flush(&mut self) {
         if !self.draft.text.is_empty() {
             let text = mem::take(&mut self.draft).finish();
-            self.sections.push(if self.bullet_depth == 0 {
-                Section::Text(text)
-            } else {
-                Section::Bullet(self.bullet_depth, text)
-            });
+            self.sections.push(Section::Text(text));
+        }
+    }
+
+    fn group(&mut self, kind: Group, node: &Node, run: &TextRun) {
+        self.flush();
+        let start = self.sections.len();
+        self.sections.push(Section::Group { kind, end: start });
+        self.children(node, run);
+        self.flush();
+        let end = self.sections.len();
+        if end == start + 1 {
+            self.sections.pop();
+        } else {
+            self.sections[start] = Section::Group { kind, end };
         }
     }
 
@@ -341,13 +418,14 @@ impl<'a> Markdown<'a> {
         if let Node::List(list) = node
             && !list.ordered
         {
-            self.flush();
-            self.bullet_depth += 1;
             for item in &list.children {
-                self.append(item, run.clone());
-                self.flush();
+                self.group(Group::Bullet, item, &run);
             }
-            self.bullet_depth -= 1;
+            return;
+        }
+        if let Node::Blockquote(_) = node {
+            run.color = rgb(0xb8b8b8).into();
+            self.group(Group::Quote, node, &run);
             return;
         }
         if let Node::Table(table) = node {
@@ -356,9 +434,6 @@ impl<'a> Markdown<'a> {
             self.sections.push(Section::Table(table));
             return;
         }
-        let Some(children) = node.children() else {
-            return;
-        };
         let url = match node {
             Node::Link(link) => Some(link.url.as_str()),
             Node::LinkReference(link) => self
@@ -401,29 +476,10 @@ impl<'a> Markdown<'a> {
                     color: None,
                 })
             }
-            Node::Blockquote(_) => run.color = rgb(0xb8b8b8).into(),
-            Node::ListItem(_) if self.bullet_depth == 0 => {
-                self.draft.push("•  ", &style(UI, ACCENT))
-            }
+            Node::ListItem(_) => self.draft.push("•  ", &style(UI, ACCENT)),
             _ => {}
         }
-        for (i, child) in children.iter().enumerate() {
-            if matches!(child, Node::Definition(_)) {
-                continue;
-            }
-            if i > 0
-                && !self.draft.text.is_empty()
-                && !matches!(child, Node::Table(_) | Node::Code(_))
-                && !matches!(child,Node::List(list) if !list.ordered)
-            {
-                match node {
-                    Node::Root(_) | Node::Blockquote(_) => self.draft.push("\n\n", &run),
-                    Node::List(_) | Node::ListItem(_) => self.draft.push("\n", &run),
-                    _ => {}
-                }
-            }
-            self.append(child, run.clone());
-        }
+        self.children(node, &run);
         if let Some(url) = target
             && start < self.draft.text.len()
         {
@@ -431,6 +487,29 @@ impl<'a> Markdown<'a> {
             self.draft
                 .links
                 .push((start..self.draft.text.len(), target));
+        }
+    }
+
+    fn children(&mut self, node: &Node, run: &TextRun) {
+        let Some(children) = node.children() else {
+            return;
+        };
+        for (i, child) in children.iter().enumerate() {
+            if matches!(child, Node::Definition(_)) {
+                continue;
+            }
+            if i > 0
+                && !self.draft.text.is_empty()
+                && !matches!(child, Node::Table(_) | Node::Code(_) | Node::Blockquote(_))
+                && !matches!(child,Node::List(list) if !list.ordered)
+            {
+                match node {
+                    Node::Root(_) | Node::Blockquote(_) => self.draft.push("\n\n", run),
+                    Node::List(_) | Node::ListItem(_) => self.draft.push("\n", run),
+                    _ => {}
+                }
+            }
+            self.append(child, run.clone());
         }
     }
 
@@ -1184,7 +1263,8 @@ impl Block {
         for (i, section) in sections.iter_mut().enumerate() {
             let before = old.get(i);
             let text = match section {
-                Section::Text(text) | Section::Bullet(_, text) => text,
+                Section::Group { .. } => continue,
+                Section::Text(text) => text,
                 Section::Code(code) => &mut code.plain,
                 Section::Table(table) => {
                     for (r, row) in table.rows.iter_mut().enumerate() {
@@ -1200,7 +1280,7 @@ impl Block {
                 }
             };
             let old = match before {
-                Some(Section::Text(text) | Section::Bullet(_, text)) => Some(text),
+                Some(Section::Text(text)) => Some(text),
                 Some(Section::Code(code)) => Some(&code.plain),
                 _ => None,
             };
@@ -1370,7 +1450,8 @@ impl Block {
             return None;
         };
         let text = sections.iter().find_map(|section| match section {
-            Section::Text(r) | Section::Bullet(_, r) => Some(&r.text),
+            Section::Group { .. } => None,
+            Section::Text(r) => Some(&r.text),
             Section::Code(c) => Some(&c.plain.text),
             Section::Table(table) => table.rows.first()?.first().map(|r| &r.text),
         })?;
@@ -1405,7 +1486,8 @@ impl Block {
                     };
                     for section in sections {
                         match section {
-                            Section::Text(text) | Section::Bullet(_, text) => collect(text),
+                            Section::Group { .. } => (),
+                            Section::Text(text) => collect(text),
                             Section::Code(code) => collect(&code.plain),
                             Section::Table(table) => {
                                 table.rows.iter().flatten().for_each(&mut collect)
@@ -1455,39 +1537,7 @@ impl Block {
                     self.user && sections.iter().any(|s| matches!(s, Section::Table(_))),
                     |d| d.w_full(),
                 )
-                .children(sections.iter().enumerate().map(|(part, section)| {
-                    match section {
-                        Section::Text(text) => text.draw([pane, index, part, 0, 0], cx),
-                        Section::Code(code) => code.draw([pane, index, part, 0, 0], cx),
-                        Section::Bullet(depth, text) => div()
-                            .flex()
-                            .items_start()
-                            .pl(unit(20. * (*depth - 1) as f32))
-                            .when(
-                                part > 0 && matches!(sections[part - 1], Section::Bullet(..)),
-                                |d| d.mt(unit(-7.)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .w(unit(20.))
-                                    .child(div().size(unit(6.)).rounded_full().bg(rgb(FG)))
-                                    .child("\u{a0}"),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(text.draw([pane, index, part, 0, 0], cx)),
-                            )
-                            .into_any_element(),
-                        Section::Table(table) => {
-                            table.draw(part, index, pane, cx).into_any_element()
-                        }
-                    }
-                })),
+                .children(Section::draw(sections, 0..sections.len(), index, pane, cx)),
         };
         div()
             .flex()

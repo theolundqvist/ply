@@ -140,6 +140,8 @@ struct View {
     offset: Option<f32>,
     anchor: Option<history::Anchor>,
     expanded: std::collections::BTreeSet<i64>,
+    #[serde(default)]
+    collapsed_activity: Option<activity::Collapsed>,
     page: Option<i64>,
 }
 pub struct Closed {
@@ -183,6 +185,7 @@ impl View {
                     .flatten()
             }),
             expanded: p.expanded.clone(),
+            collapsed_activity: Some(p.collapsed_activity),
             page: p.page,
         }
     }
@@ -200,6 +203,7 @@ impl View {
         p.history.restore = self.anchor;
         p.following = self.offset.is_none() && self.anchor.is_none();
         p.expanded = self.expanded;
+        p.collapsed_activity = self.collapsed_activity.unwrap_or(pref.collapsed_activity);
         p.page = self.page;
         if let Some(path) = self.dashboard {
             p.open_view(views::View::Dashboard(dashboard::Dashboard::new(path)));

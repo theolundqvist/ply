@@ -161,6 +161,12 @@ pub fn breakdown(data: &Value, id: &str) -> Vec<(&'static str, String)> {
         };
         result.push((name, value));
     }
+    if let Some(extra) = calls().find_map(|r| r.get("subagents")) {
+        let mut children = Price::default();
+        children.add(extra);
+        result.push(("Subagents", children.label()));
+        price.add(extra);
+    }
     result.push(("Estimated API equivalent", price.label()));
     if price.missing > 0 {
         result.push(("Requests without cost", price.missing.to_string()));
@@ -286,6 +292,9 @@ fn usage_parts(data: &Value, id: &str, cron: bool) -> (String, String) {
         .filter(|r| r[if cron { "cron" } else { "agent" }] == id)
     {
         cost.add(row);
+        if !cron && let Some(children) = row.get("subagents") {
+            cost.add(children);
+        }
         if let Some(seq) = row["last"].as_i64().filter(|&x| x >= last) {
             last = seq;
             tokens = row["tokens"].as_u64();
@@ -302,6 +311,29 @@ fn usage_parts(data: &Value, id: &str, cron: bool) -> (String, String) {
         .unwrap_or_else(|| if last == 0 { "0" } else { "—" }.into());
     let limit = capacity.map(tokens_short).unwrap_or_else(|| "—".into());
     (format!("{used}/{limit}"), price)
+}
+
+#[cfg(test)]
+mod pricing_tests {
+    use super::{breakdown, json, usage_parts};
+
+    #[test]
+    fn pane_price_counts_subagents_once_without_changing_context_or_cron_cost() {
+        let mut usage = json!([
+            {"agent":"a","usd":1.0,"last":3,"tokens":72,"capacity":8000,
+             "subagents":{"priced_usd":4.0,"unpriced_calls":0,"missing_history":false}},
+            {"agent":"a","cron":"timer","usd":2.0,"last":2,"tokens":12},
+            {"agent":"b","usd":4.0,"last":4,"tokens":50}
+        ]);
+        assert_eq!(
+            usage_parts(&usage, "a", false),
+            ("72/8K".into(), "$7.0 API".into())
+        );
+        assert_eq!(usage_parts(&usage, "timer", true).1, "$2.0 API");
+        usage[0]["subagents"]["unpriced_calls"] = 1.into();
+        assert_eq!(usage_parts(&usage, "a", false).1, "≥$7.00 API");
+        assert!(breakdown(&usage, "a").contains(&("Subagents", "≥$4.00".into())));
+    }
 }
 
 fn pair(left: &str, right: &str, show_left: bool, show_right: bool) -> Option<String> {
@@ -341,6 +373,8 @@ impl Pane {
             state: "idle".into(),
             indicator: Indicator::new("idle", ""),
             activity: String::new(),
+            live: Default::default(),
+            collapsed_activity: settings.collapsed_activity,
             next_check: None,
             queued: Vec::new(),
             smooth: None,
@@ -560,7 +594,7 @@ impl Preview {
             .send((
                 SNAPSHOT,
                 views::capabilities(json!({"op":"desktop","commands":true,"recent_input":self.report_activity && recent_input(),"children":children,"read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(&self.settings),"pings":notifications::enabled(&self.settings),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
-                    "directory_children":children_only,"directory_parent":parent,
+                    "directory_children":children_only,"directory_parent":parent,"live_activity":true,
                     "defer_usage":poll != Poll::Live || self.initial})),
             ))
             .ok().map(|_| poll);
@@ -609,8 +643,11 @@ impl Preview {
                 }
                 self.online = false;
                 self.preferences.offline();
-                for dashboard in self.panes.values_mut().filter_map(Pane::dashboard_mut) {
-                    dashboard.offline();
+                for pane in self.panes.values_mut() {
+                    pane.live = Default::default();
+                    if let Some(dashboard) = pane.dashboard_mut() {
+                        dashboard.offline();
+                    }
                 }
                 self.error = Some(e.into());
             }
@@ -835,6 +872,7 @@ impl Preview {
                         p.agent = s(&row["id"]).into();
                     }
                 }
+                let reading = self.reading_focus(active);
                 for (&id, p) in &mut self.panes {
                     if p.agent.is_empty() {
                         continue;
@@ -852,6 +890,10 @@ impl Preview {
                         p.indicator = Indicator::session(&p.state, &row["updated"], info);
                         p.started = row["started"].as_u64();
                         p.activity = s(&row["activity"]).into();
+                        p.live = activity::Live::read(&data["live_activity"][&p.agent]);
+                        if p.live.waiting.is_some() {
+                            p.indicator = Indicator::new("running", "waiting_other");
+                        }
                         p.next_check = row["next_check"].as_i64();
                         p.handoff = Handoff::read(row);
                         if p.handoff.is_some() {
@@ -909,6 +951,7 @@ impl Preview {
                     if !p.history.received {
                         p.tool_view = self.settings.visibility_for(&p.agent);
                     }
+                    p.track_unread(reading == Some(id), &self.workspace.reads);
                     p.snapshot(id, data, cx);
                     p.apply_revisions(data, cx);
                 }

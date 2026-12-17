@@ -66,6 +66,9 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
         || data
             .get("center_zoomed_chat")
             .is_some_and(|v| !v.is_boolean())
+        || data
+            .get("collapsed_activity")
+            .is_some_and(|v| !v["subagents"].is_boolean() || !v["tools"].is_boolean())
         || data.get("pr_all_sessions").is_some_and(|v| !v.is_boolean())
         || data
             .get("automatic_notifications")

@@ -8,8 +8,16 @@ use std::{
 #[derive(Default)]
 pub struct Usage {
     agents: HashMap<String, Ledger>,
+    descendants: Vec<Descendant>,
     pricing: Value,
     version: i64,
+}
+
+struct Descendant {
+    root: String,
+    id: String,
+    model: String,
+    last: i64,
 }
 
 #[derive(Default)]
@@ -401,11 +409,56 @@ impl Usage {
         db: &Connection,
         sessions: &[Value],
         refresh: bool,
+        opened: Option<&str>,
     ) -> Result<Option<Value>> {
         let mut changed = refresh;
-        for session in sessions {
-            let id = session["id"].as_str().unwrap();
-            let model = session["model"].as_str().unwrap();
+        if let Some(ids) = opened {
+            let mut query = db.prepare_cached(
+                "WITH RECURSIVE tree(root,id) AS (
+                   SELECT a.parent,a.id FROM json_each(?1) j CROSS JOIN agents a ON a.parent=j.key
+                   UNION SELECT t.root,a.id FROM tree t CROSS JOIN agents a ON a.parent=t.id)
+                 SELECT t.root,t.id,a.model,max(
+                    coalesce((SELECT max(seq) FROM events WHERE agent=t.id AND kind='assistant'),0),
+                    CASE WHEN a.source IS NULL THEN 0 ELSE coalesce((SELECT max(seq) FROM events WHERE agent=t.id AND kind='import_usage'),0) END)
+                 FROM tree t CROSS JOIN agents a ON a.id=t.id WHERE t.root<>t.id ORDER BY t.root,t.id")?;
+            let mut rows = query.query([ids])?;
+            let mut n = 0;
+            while let Some(row) = rows.next()? {
+                let root = row.get_ref(0)?.as_str()?;
+                let id = row.get_ref(1)?.as_str()?;
+                let model = row.get_ref(2)?.as_str()?;
+                let last = row.get(3)?;
+                if let Some(old) = self.descendants.get_mut(n)
+                    && old.root == root
+                    && old.id == id
+                    && old.model == model
+                {
+                    changed |= old.last != last;
+                    old.last = last;
+                } else {
+                    self.descendants.truncate(n);
+                    self.descendants.push(Descendant {
+                        root: root.into(),
+                        id: id.into(),
+                        model: model.into(),
+                        last,
+                    });
+                    changed = true;
+                }
+                n += 1;
+            }
+            changed |= self.descendants.len() != n;
+            self.descendants.truncate(n);
+        }
+        let agents = sessions
+            .iter()
+            .map(|s| (s["id"].as_str().unwrap(), s["model"].as_str().unwrap()))
+            .chain(
+                self.descendants
+                    .iter()
+                    .map(|child| (child.id.as_str(), child.model.as_str())),
+            );
+        for (id, model) in agents.clone() {
             let ledger = match self.agents.get_mut(id) {
                 Some(ledger) => ledger,
                 None => {
@@ -484,9 +537,11 @@ impl Usage {
              FROM events WHERE agent=?1 AND seq>?2 AND kind IN ('compaction','reset_boundary','context')
                  AND kind='context' AND json_extract(data,'$.reason')='model_switch' ORDER BY 1",
         )?;
-        let mut result = Vec::with_capacity(sessions.len());
-        for session in sessions {
-            let id = session["id"].as_str().unwrap();
+        let mut folded = HashSet::new();
+        for (id, _) in agents {
+            if !self.descendants.is_empty() && !folded.insert(id) {
+                continue;
+            }
             let ledger = self.agents.get_mut(id).unwrap();
             if ledger.groups.is_empty()
                 && let Some(imported) = &ledger.imported
@@ -514,12 +569,32 @@ impl Usage {
                 );
                 ledger.last = seq;
             }
+        }
+        let mut spend = HashMap::new();
+        for child in &self.descendants {
+            let sum = spend
+                .entry(child.root.as_str())
+                .or_insert((0., 0_u64, false));
+            for totals in self.agents[&child.id].groups.values() {
+                sum.0 += totals.priced;
+                sum.1 += totals.unpriced;
+                sum.2 |= totals.missing_history;
+            }
+        }
+        let mut result = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let id = session["id"].as_str().unwrap();
+            let ledger = &self.agents[id];
+            let first = result.len();
             let capacity = capacity(&self.pricing, &ledger.model);
             if ledger.groups.is_empty() {
                 result.push(EMPTY.row(id, None, capacity));
             }
             for (cron, totals) in &ledger.groups {
                 result.push(totals.row(id, cron.as_deref(), capacity));
+            }
+            if let Some((priced, unpriced, missing)) = spend.get(id) {
+                result[first]["subagents"] = json!({"priced_usd":priced,"unpriced_calls":unpriced,"missing_history":missing});
             }
         }
         Ok(Some(Value::Array(result)))

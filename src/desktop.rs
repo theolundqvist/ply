@@ -15,7 +15,7 @@ pub(super) fn session_usage(db: &Connection, id: &str) -> Result<Value> {
     let model: String = tx.query_row("SELECT model FROM agents WHERE id=?", [id], |row| {
         row.get(0)
     })?;
-    let rows = usage::Usage::default().rows(&tx, &[json!({"id":id,"model":model})], true)?;
+    let rows = usage::Usage::default().rows(&tx, &[json!({"id":id,"model":model})], true, None)?;
     Ok(rows.expect("a forced usage refresh always returns rows"))
 }
 
@@ -261,6 +261,9 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     let directory = req["directory"].as_bool() == Some(true);
     let opened = &req["opened"];
     let ids = serde_json::to_string(opened)?;
+    if req["live_activity"] == true {
+        reply["live_activity"] = crate::daemon::activity::snapshot(&tx, opened, &ids)?;
+    }
     // Only aggregate requested parents; never fetch child transcripts.
     if req["children"].is_array() {
         // An empty map distinguishes zero children from a legacy daemon.
@@ -385,6 +388,7 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
         &tx,
         reply["sessions"].as_array().unwrap(),
         refresh_usage || client.usage_deferred,
+        Some(&ids),
     )? {
         client.usage_deferred = false;
         reply["usage"] = rows;
@@ -428,7 +432,7 @@ fn inline_media(events: &mut [Value], budget: &mut usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Client, Connection, json, notice, snapshot};
+    use super::{Client, Connection, Value, json, notice, snapshot};
 
     #[test]
     fn final_answer_requires_a_clean_end_in_live_and_windowed_history() {
@@ -546,6 +550,57 @@ mod tests {
                 req.as_object_mut().unwrap().remove("directory_children");
             }
         }
+    }
+
+    #[test]
+    fn pane_spend_includes_hidden_descendants_and_refreshes_without_parent_events() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated,parent,state) VALUES
+          ('a','','','astra','',1,1,NULL,'idle'),('b','','','astra','',1,2,'a','idle'),
+          ('c','','','astra','',1,3,'b','killed'),('d','','','astra','',1,4,NULL,'idle');
+          INSERT INTO events(agent,kind,body,time,data) VALUES
+          ('a','assistant','',1,'{"usage":{"usd":1,"input":24}}'),
+          ('b','assistant','',2,'{"usage":{"usd":2,"input":50}}'),
+          ('c','assistant','',3,'{"usage":{"usd":4,"input":100}}'),
+          ('d','assistant','',4,'{"usage":{"usd":8}}');"#,
+        )
+        .unwrap();
+        let mut client = Client::default();
+        let req = json!({"opened":{"a":4,"b":4}});
+        let page = snapshot(&db, &req, &mut client).unwrap();
+        let row = |page: &Value, id: &str| {
+            page["usage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["agent"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(row(&page, "a")["tokens"], 24);
+        assert_eq!(row(&page, "a")["usd"], 1.);
+        assert_eq!(row(&page, "a")["subagents"]["priced_usd"], 6.);
+        assert_eq!(row(&page, "b")["subagents"]["priced_usd"], 4.);
+        assert!(
+            snapshot(&db, &req, &mut client)
+                .unwrap()
+                .get("usage")
+                .is_none()
+        );
+        db.execute_batch(
+            r#"INSERT INTO events(agent,kind,body,time,data) VALUES
+          ('c','assistant','',5,'{"usage":{"usd":3}}'),('c','assistant','',6,'{}');"#,
+        )
+        .unwrap();
+        let next = snapshot(&db, &req, &mut client).unwrap();
+        assert_eq!(row(&next, "a")["subagents"]["priced_usd"], 9.);
+        assert_eq!(row(&next, "a")["subagents"]["unpriced_calls"], 1);
+        db.execute("UPDATE agents SET parent=NULL WHERE id='b'", [])
+            .unwrap();
+        let promoted = snapshot(&db, &req, &mut client).unwrap();
+        assert!(row(&promoted, "a").get("subagents").is_none());
     }
 
     #[test]

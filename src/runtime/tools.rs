@@ -136,6 +136,7 @@ impl<'s, 'env> Tools<'s, 'env> {
                             return Err("shell worker exited".into());
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) if self.steering(c)? => {
+                            daemon::activity::background(self.agent, &worker.id, group);
                             self.pending.push(worker);
                             break json!({"isError":false,"status":"backgrounded","message":"Still running. The result will arrive separately."});
                         }
@@ -189,6 +190,7 @@ impl<'s, 'env> Tools<'s, 'env> {
                     Err(TryRecvError::Empty) => continue,
                 };
                 let call = self.pending.remove(i);
+                daemon::activity::collected(self.agent, &call.id);
                 out.result["background_call"] = call.id.into();
                 let mut data = json!({"group":call.group,"preview":true});
                 if !out.media.is_empty() {

@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS agents(
  UNIQUE(source,external_id)
 );
 CREATE INDEX IF NOT EXISTS by_parent ON agents(parent,updated DESC);
+CREATE INDEX IF NOT EXISTS running_children ON agents(parent) WHERE source IS NULL AND state='running';
 CREATE INDEX IF NOT EXISTS by_creator ON agents(creator,updated DESC);
 CREATE INDEX IF NOT EXISTS by_activity ON agents(updated DESC);
 CREATE INDEX IF NOT EXISTS agent_title ON agents(title COLLATE NOCASE);

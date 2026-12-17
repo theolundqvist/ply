@@ -565,7 +565,12 @@ pub(crate) fn receipt(c: &Connection, key: &str, signature: &str) -> Result<Opti
     Ok(None)
 }
 
-pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Result<Value> {
+pub fn handle(
+    connection: &mut Connection,
+    req: &Value,
+    raw: &[String],
+    socket: &UnixStream,
+) -> Result<Value> {
     let c = &*connection;
     let op = req["op"].as_str().ok_or("missing operation")?;
     let a = Args::parse(raw)?;
@@ -636,7 +641,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             );
         }
         "logs" => return transcript(c, &target()?, &a),
-        "wait" => return daemon::wait(c, &target()?),
+        "wait" => return daemon::activity::wait(c, &target()?, req, socket),
         "show" => {
             let id = target()?;
             let mut v = listing(c, None, Some(&id), &Args::parse(&[])?)?;

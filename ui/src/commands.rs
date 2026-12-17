@@ -112,6 +112,8 @@ pub struct Preferences {
     #[serde(default)]
     pub(super) chat_visibility: BTreeMap<String, ToolView>,
     #[serde(default)]
+    pub(super) collapsed_activity: activity::Collapsed,
+    #[serde(default)]
     pub emphasize_final_answers: bool,
     #[serde(default)]
     pub center_zoomed_chat: bool,
@@ -231,6 +233,7 @@ impl Default for Preferences {
             tool_view: ToolView::Quiet,
             collapse_updates: true,
             chat_visibility: BTreeMap::new(),
+            collapsed_activity: Default::default(),
             emphasize_final_answers: false,
             center_zoomed_chat: false,
             pr_all_sessions: false,

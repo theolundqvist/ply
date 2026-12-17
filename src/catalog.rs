@@ -13,6 +13,17 @@ pub fn route(id: &str) -> &str {
     ALIASES.iter().find(|a| a.0 == id).map_or(id, |a| a.1)
 }
 
+pub(crate) fn short_name(model: &str) -> String {
+    let model = crate::registry::model_id(model);
+    if let Some((alias, _, _)) = ALIASES.iter().find(|a| a.0 == model || a.1 == model) {
+        let mut name = (*alias).to_owned();
+        name[..1].make_ascii_uppercase();
+        name
+    } else {
+        model.into_owned()
+    }
+}
+
 const CODEX_THRESHOLD: u64 = 272_000;
 
 pub(crate) fn api_threshold(model: &str, cost: &Value) -> Option<u64> {

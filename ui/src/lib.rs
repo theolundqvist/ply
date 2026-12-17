@@ -1,3 +1,4 @@
+mod activity;
 mod attachments;
 mod charts;
 mod cockpit;
@@ -185,6 +186,8 @@ struct Pane {
     state: String,
     indicator: Indicator,
     activity: String,
+    live: activity::Live,
+    collapsed_activity: activity::Collapsed,
     next_check: Option<i64>,
     queued: Vec<Queued>,
     smooth: Option<std::time::Instant>,
@@ -414,6 +417,7 @@ impl Pane {
             .when_some(self.handoff.as_ref(), |p, handoff| {
                 p.child(handoff.bar(id, view, column, cx).mx(px(inset)))
             })
+            .children(self.pinned(id, inset, r.size()[1] / view.settings.scale(), cx))
             .child(input)
     }
 }
@@ -526,6 +530,7 @@ impl Tab {
 struct Preview {
     panes: BTreeMap<usize, Pane>,
     workspace: workspace::Sync,
+    reading: Option<(usize, Task<()>)>,
     closed: Vec<workspace::Closed>,
     update_status: Option<SharedString>,
     daemon_status: Option<SharedString>,
@@ -606,6 +611,7 @@ impl Preview {
             initial: true,
             startup,
             workspace: Default::default(),
+            reading: None,
             closed: Vec::new(),
             update_status: None,
             daemon_status: None,
@@ -655,6 +661,7 @@ impl Preview {
         let handle = window.window_handle();
         notifications::listen(handle, cx);
         cx.observe_window_activation(window, |v, w, cx| {
+            cx.notify();
             if w.is_window_active() && v.panel.as_ref().is_some_and(|m| m.page == Page::Settings) {
                 v.authorization.check(false, cx);
             }
@@ -1243,6 +1250,7 @@ impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(BASE_REM * self.settings.scale()));
         cx.global::<Selection>().begin_frame();
+        self.update_reads(window, cx);
         self.follow_stream(window, cx);
         if std::mem::take(&mut self.refocus_needed) {
             self.refocus(window, cx);
@@ -1364,21 +1372,6 @@ impl Preview {
             #[cfg(feature = "plugins")]
             if let Some(views::View::Plugin(plugin)) = &mut pane.view {
                 plugin.show(id, self.online, cx);
-            }
-            if tab.focus == id
-                && window.is_window_active()
-                && self.panel.is_none()
-                && self.viewer.is_none()
-                && pane.is_chat()
-                && pane.at_bottom()
-                && pane.history.loading.is_none()
-                && pane.smooth.is_none()
-            {
-                // Use rendered content, not the server head: it can be ahead of
-                // this pane when replaying a backlog or fetching older pages.
-                self.workspace
-                    .reads
-                    .mark(&pane.agent, pane.history.result_seq);
             }
             if let Some(term) = pane.term.as_mut() {
                 root = root.child(term.render(

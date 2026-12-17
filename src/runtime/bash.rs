@@ -263,6 +263,7 @@ struct Running {
 impl Running {
     fn spawn(
         batch: &Batch<'_>,
+        seq: i64,
         index: usize,
         command: &str,
         timeout: Option<Duration>,
@@ -309,6 +310,7 @@ impl Running {
         cmd.current_dir(cwd)
             .process_group(0)
             .env("PLY_AGENT", batch.agent)
+            .env("PLY_SHELL_SEQ", seq.to_string())
             .env("PLY_HOME", home())
             .env("PLY_DISPLAY_FILE", &display.path)
             .env("PLY_INSPECT_FILE", &display.path)
@@ -460,7 +462,7 @@ impl Batch<'_> {
                 results.push(json!({"index":index,"status":"skipped","exit":null,"signal":null,"stderr":"","stdout":""}));
                 failed = true;
             } else {
-                emit(
+                let seq = emit(
                     self.db,
                     self.agent,
                     "shell",
@@ -469,7 +471,7 @@ impl Batch<'_> {
                         &json!({"id":self.id,"index":index,"parallel":parallel,"timeout":timeout.map_or(0.0, |t| t.as_secs_f64()),"limit":limit}),
                     ),
                 )?;
-                match Running::spawn(self, index, command, timeout, limit) {
+                match Running::spawn(self, seq, index, command, timeout, limit) {
                     Ok(child) => {
                         running.push(child);
                         results.push(Value::Null);

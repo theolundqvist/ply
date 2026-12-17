@@ -1,4 +1,5 @@
 use crate::*;
+pub(crate) mod activity;
 mod compaction;
 mod handoff;
 mod preferences;
@@ -17,6 +18,7 @@ use std::{
 
 struct Turn {
     cancel: Arc<AtomicBool>,
+    background: HashMap<String, i64>,
     parked: bool,
 }
 #[derive(Default)]
@@ -112,24 +114,6 @@ fn changed(rev: u64, duration: Duration) {
             })
             .unwrap(),
     );
-}
-pub fn wait(c: &Connection, id: &str) -> Result<Value> {
-    loop {
-        let rev = *REVISION.lock().unwrap();
-        let (state, busy): (String, bool) = c.query_row(
-            "SELECT state, EXISTS(SELECT 1 FROM inbox WHERE agent=?1 AND state IN ('running','pending'))
-             OR EXISTS(SELECT 1 FROM model_handoffs WHERE agent=?1) FROM agents WHERE id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if !busy {
-            return Ok(json!({"id":id,"state":state}));
-        }
-        if STOP.load(Ordering::Relaxed) {
-            return Err("server stopping".into());
-        }
-        changed(rev, Duration::from_secs(2));
-    }
 }
 fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) -> Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -228,6 +212,7 @@ fn register(tx: rusqlite::Transaction<'_>, agent: &str) -> Result<Option<Arc<Ato
         agent.to_owned(),
         Turn {
             cancel: cancel.clone(),
+            background: HashMap::new(),
             parked: false,
         },
     );
@@ -400,7 +385,12 @@ pub fn reply(result: Result<Value>) -> Value {
     };
     Value::Object(map)
 }
-fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Result<Value> {
+fn request(
+    c: &mut Connection,
+    client: &mut desktop::Client,
+    mut q: Value,
+    socket: &UnixStream,
+) -> Result<Value> {
     let args: Vec<String> = if q["args"].is_null() {
         vec![]
     } else {
@@ -409,7 +399,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
     match q["op"].as_str() {
         Some("prepare-update") => Ok(prepare_update()),
         Some("hello") => {
-            let mut info = json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"hard_context":runtime::hard_context(c)?,"jev_status":states::enabled(c),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[])?});
+            let mut info = json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"hard_context":runtime::hard_context(c)?,"jev_status":states::enabled(c),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[],socket)?});
             #[cfg(feature = "plugins")]
             if q["plugins"] == true {
                 info["plugins"] = json!(crate::plugins::installed());
@@ -601,7 +591,7 @@ fn request(c: &mut Connection, client: &mut desktop::Client, mut q: Value) -> Re
                 Ok(rows)
             }
         }
-        _ => agents::handle(c, &q, &args),
+        _ => agents::handle(c, &q, &args, socket),
     }
 }
 fn connection(s: UnixStream) -> Result<()> {
@@ -615,7 +605,7 @@ fn connection(s: UnixStream) -> Result<()> {
             .map_err(Into::into)
             .and_then(|q| {
                 let _timing = telemetry::Request::start(&q);
-                request(&mut c, &mut client, q)
+                request(&mut c, &mut client, q, &s)
             });
         serde_json::to_writer(&mut out, &reply(result))?;
         out.write_all(b"\n")?;

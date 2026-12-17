@@ -569,6 +569,13 @@ fn run() -> Result<Value> {
                 return Ok(usage);
             }
             let mut q = json!({"op":op,"args":rest,"caller":env::var("PLY_AGENT").ok(),"cwd":env::current_dir()?});
+            if op == "wait" {
+                if env::var_os("PLY_JOB").is_some() {
+                    q["caller"] = Value::Null;
+                } else if let Ok(seq) = env::var("PLY_SHELL_SEQ") {
+                    q["shell"] = seq.parse::<i64>()?.into();
+                }
+            }
             if matches!(
                 op.as_str(),
                 "spawn"

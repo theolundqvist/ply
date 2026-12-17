@@ -1,0 +1,215 @@
+use super::*;
+
+const HEIGHT: f32 = 18.;
+
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Collapsed {
+    subagents: bool,
+    tools: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Group {
+    Subagents,
+    Tools,
+}
+
+impl Group {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Subagents => "Subagents",
+            Self::Tools => "Background tools",
+        }
+    }
+
+    pub fn folded(self, state: Collapsed) -> bool {
+        match self {
+            Self::Subagents => state.subagents,
+            Self::Tools => state.tools,
+        }
+    }
+
+    pub fn set(self, state: &mut Collapsed, folded: bool) {
+        match self {
+            Self::Subagents => state.subagents = folded,
+            Self::Tools => state.tools = folded,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Live {
+    subagents: Vec<Task>,
+    tools: Vec<Task>,
+    pub waiting: Option<String>,
+}
+
+struct Task {
+    agent: Option<SharedString>,
+    name: SharedString,
+    task: SharedString,
+    started: u64,
+}
+
+impl Live {
+    pub fn read(data: &Value) -> Self {
+        let tasks = |group: &str| {
+            live::rows(&data[group])
+                .iter()
+                .map(|r| Task {
+                    agent: r["id"].as_str().map(|id| id.to_owned().into()),
+                    name: live::s(&r["name"]).to_owned().into(),
+                    task: live::s(&r["task"])
+                        .trim()
+                        .replace(['\r', '\n', '\t'], " ")
+                        .into(),
+                    started: r["started"].as_u64().unwrap(),
+                })
+                .collect()
+        };
+        let waiting = match live::rows(&data["waiting_for"]) {
+            [] => None,
+            [one] => Some(format!("Waiting for {}", live::s(one))),
+            [a, b] if a != b => Some(format!("Waiting for {} and {}", live::s(a), live::s(b))),
+            names => Some(format!("Waiting for {} subagents", names.len())),
+        };
+        Self {
+            subagents: tasks("subagents"),
+            tools: tasks("tools"),
+            waiting,
+        }
+    }
+}
+
+pub(super) fn elapsed(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!(
+            "{}h {}m {}s",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        ),
+    }
+}
+
+impl Task {
+    fn row(&self, index: usize, now: u64, cx: &mut Context<Preview>) -> Stateful<Div> {
+        let ink = if self.agent.is_some() { 0x64b5ff } else { DIM };
+        let task = self.task.clone();
+        div()
+            .id(("pinned-task", index))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h(unit(HEIGHT))
+            .items_center()
+            .gap(unit(6.))
+            .child(spinner(10., ink))
+            .child(
+                div()
+                    .w(unit(48.))
+                    .truncate()
+                    .text_color(rgb(ink))
+                    .child(self.name.clone()),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(task.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(DIM))
+                    .child(elapsed(now.saturating_sub(self.started) / 1000)),
+            )
+            .tooltip(move |_, cx| cx.new(|_| quota::Tip(task.clone())).into())
+            .when_some(self.agent.clone(), |d, agent| {
+                d.cursor_pointer()
+                    .hover(|d| d.text_color(rgb(ACCENT)))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.open(&agent, window, cx);
+                    }))
+            })
+    }
+}
+
+impl Pane {
+    pub(super) fn pinned(
+        &self,
+        id: usize,
+        inset: f32,
+        height: f32,
+        cx: &mut Context<Preview>,
+    ) -> Option<Div> {
+        let tasks = &self.live;
+        let total = tasks.subagents.len() + tasks.tools.len();
+        if total == 0 {
+            return None;
+        }
+        let now = jiff::Timestamp::now().as_millisecond() as u64;
+        let mut panel = div()
+            .mx(px(inset))
+            .flex_none()
+            .text_size(unit(12.))
+            .line_height(unit(HEIGHT))
+            .text_color(rgb(FG));
+        let groups = [
+            (Group::Subagents, &tasks.subagents),
+            (Group::Tools, &tasks.tools),
+        ];
+        let open = groups
+            .iter()
+            .filter(|(group, rows)| !rows.is_empty() && !group.folded(self.collapsed_activity))
+            .count();
+        for (group, rows) in groups {
+            if rows.is_empty() {
+                continue;
+            }
+            let label = group.label();
+            let folded = group.folded(self.collapsed_activity);
+            let single = total == 1 && !folded;
+            let mut toggle = div()
+                .id((label, id))
+                .flex()
+                .h(unit(HEIGHT))
+                .items_center()
+                .cursor_pointer()
+                .text_color(rgb(DIM))
+                .hover(|d| d.text_color(rgb(FG)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(unit(14.))
+                        .child(if folded { "▸" } else { "▾" }),
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
+                    let state = &mut view.panes.get_mut(&id).unwrap().collapsed_activity;
+                    group.set(state, !folded);
+                    view.save_workspace(cx);
+                    cx.notify();
+                }));
+            if single {
+                toggle = toggle.child(rows[0].row(0, now, cx).text_color(rgb(FG)));
+            } else {
+                toggle = toggle.child(
+                    div()
+                        .truncate()
+                        .child(format!("{label} · {} running", rows.len())),
+                );
+            }
+            panel = panel.child(toggle);
+            if !folded && !single {
+                let limit = (height * 0.24 / open as f32 / HEIGHT).floor().clamp(1., 6.);
+                let body = div()
+                    .id(("pinned-rows", group as usize))
+                    .max_h(unit(HEIGHT * limit))
+                    .pl(unit(14.))
+                    .overflow_y_scroll()
+                    .children(rows.iter().enumerate().map(|(i, row)| row.row(i, now, cx)));
+                panel = panel.child(body);
+            }
+        }
+        Some(panel)
+    }
+}

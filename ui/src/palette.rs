@@ -125,6 +125,7 @@ enum Pick {
     InheritVisibility,
     ToggleFinalAnswers,
     ToggleCenterZoomedChat,
+    SetActivity(activity::Group, bool),
     Filter(crate::filters::FilterAction),
     CompleteFilter(std::ops::Range<usize>, String, Option<Indicator>),
     ToggleField(extensions::Field),
@@ -622,6 +623,29 @@ impl Preview {
                 ] {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
                 }
+                out.push(Entry::command(
+                    shortcuts::command(Action::Show(Collapse)),
+                    pref,
+                ));
+                for group in [activity::Group::Subagents, activity::Group::Tools] {
+                    let default = group.folded(pref.collapsed_activity);
+                    for folded in [true, false] {
+                        if folded == default
+                            && self
+                                .panes
+                                .values()
+                                .all(|p| group.folded(p.collapsed_activity) == folded)
+                        {
+                            continue;
+                        }
+                        let action = if folded { "Collapse" } else { "Expand" };
+                        out.push(Entry::new(
+                            format!("{action} {} in all panes", group.label().to_lowercase()),
+                            "",
+                            Pick::SetActivity(group, folded),
+                        ));
+                    }
+                }
                 out.push(Entry::new(
                     "Center chat when zoomed",
                     if pref.center_zoomed_chat { "On" } else { "Off" },
@@ -750,11 +774,11 @@ impl Preview {
                     (ToolView::Grouped, "4   Group tool calls into one row"),
                     (
                         ToolView::Quiet,
-                        "5   Group calls, agent messages and job wakes together",
+                        "5   Hide calls, agent messages and job wakes",
                     ),
                     (
                         ToolView::Answers,
-                        "6   Collapse all work before the final answer",
+                        "6   Show answers and the latest live update",
                     ),
                 ] {
                     out.push(Entry::new(
@@ -1191,6 +1215,15 @@ impl Preview {
                     self.settings.notification_minutes = notifications::IMMEDIATE;
                     self.authorization.check(true, cx);
                 }
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::SetActivity(group, folded) => {
+                group.set(&mut self.settings.collapsed_activity, folded);
+                for pane in self.panes.values_mut() {
+                    group.set(&mut pane.collapsed_activity, folded);
+                }
+                self.save_workspace(cx);
                 self.panel = Some(menu);
                 save = true;
             }

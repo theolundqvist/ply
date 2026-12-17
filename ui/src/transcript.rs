@@ -60,6 +60,7 @@ pub(super) enum Row {
     Work {
         start: usize,
         end: usize,
+        calls: usize,
         open: bool,
     },
 }
@@ -88,16 +89,10 @@ fn work_duration(blocks: &[Block], start: usize, end: usize) -> Option<String> {
         .or_else(|| blocks.get(start).filter(|b| b.background))?;
     let ms = answer.time?.checked_sub(prompt.time?)?;
     let seconds = ms / 1000;
-    Some(match seconds {
-        0 => "Worked for <1s".into(),
-        1..60 => format!("Worked for {seconds}s"),
-        60..3600 => format!("Worked for {}m {}s", seconds / 60, seconds % 60),
-        _ => format!(
-            "Worked for {}h {}m {}s",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        ),
+    Some(if seconds == 0 {
+        "Worked for <1s".into()
+    } else {
+        format!("Worked for {}", activity::elapsed(seconds))
     })
 }
 
@@ -123,6 +118,7 @@ fn transcript_rows<'a>(
     view: ToolView,
     expanded: &'a std::collections::BTreeSet<i64>,
     live_update: Option<usize>,
+    started: Option<u64>,
 ) -> impl Iterator<Item = Row> + 'a {
     let mut end = 0;
     let mut hidden = false;
@@ -141,9 +137,15 @@ fn transcript_rows<'a>(
         {
             end = i;
             let mut work = false;
+            let mut calls = 0;
+            let mut active = false;
             while let Some(b) = blocks.get(end) {
                 if folded(b) {
                     work = true;
+                    if b.is_tool() {
+                        calls += 1;
+                        active |= started.is_some_and(|t| b.time.is_some_and(|time| time >= t));
+                    }
                 } else if !output(b) {
                     break;
                 }
@@ -154,10 +156,11 @@ fn transcript_rows<'a>(
                     .range(block.seq..=blocks[end - 1].seq)
                     .next()
                     .is_none();
-            if work {
+            if work && (!hidden || view == ToolView::Grouped || active && end == blocks.len()) {
                 header = Some(Row::Work {
                     start: i,
                     end,
+                    calls,
                     open: !hidden,
                 });
             }
@@ -166,6 +169,29 @@ fn transcript_rows<'a>(
             .into_iter()
             .chain((!hidden || !folded(block) || live_update == Some(i)).then_some(Row::Block(i)))
     })
+}
+
+impl Block {
+    pub(super) fn is_update(&self) -> bool {
+        !self.user && !self.work && !self.background && !self.is_media() && !self.is_output()
+    }
+}
+
+fn new_divider() -> Div {
+    const RED: u32 = 0xff4848;
+    div()
+        .flex()
+        .items_center()
+        .w_full()
+        .h(unit(26.))
+        .gap(unit(14.))
+        .font_family(UI)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(unit(12.))
+        .line_height(unit(14.))
+        .text_color(rgb(RED))
+        .child(div().flex_1().h(px(2.)).border_t_1().border_color(rgb(RED)))
+        .child(div().flex_none().child("New"))
 }
 
 impl Pane {
@@ -195,6 +221,15 @@ impl Pane {
             self.tool_view,
             &self.expanded,
             self.live_update(),
+            self.started
+                .filter(|_| self.state == "running" && !self.history.newer),
+        )
+    }
+
+    pub(super) fn unread_row(&self, mut rows: impl Iterator<Item = Row>) -> Option<usize> {
+        let start = self.index(self.history.unread.first?)?;
+        rows.position(
+            |row| matches!(row, Row::Block(i) if i >= start && self.blocks[i].is_update()),
         )
     }
 
@@ -264,6 +299,11 @@ impl Pane {
                     .then(|| (status.label.into(), false))
             };
         }
+        if self.handoff.is_none()
+            && let Some(waiting) = &self.live.waiting
+        {
+            return Some((waiting.clone(), false));
+        }
         let label = match (status.state, self.activity.as_str()) {
             _ if self.handoff.is_some() => "Working",
             ("waiting_user" | "waiting_other", _) => status.label,
@@ -287,7 +327,7 @@ impl Pane {
             .as_millis() as u64;
         let seconds = now.saturating_sub(start) / 1000;
         Some((
-            format!("{label}…  {}:{:02} total", seconds / 60, seconds % 60),
+            format!("{label}…  {} total", activity::elapsed(seconds)),
             animate,
         ))
     }
@@ -309,6 +349,11 @@ impl Pane {
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         let rows: Vec<_> = self.visible_rows().collect();
+        let unread = self.unread_row(rows.iter().copied());
+        let gap = unread.or_else(|| {
+            let seq = self.history.unread.acknowledged?;
+            rows.iter().position(|row| matches!(row, Row::Block(i) if self.blocks[*i].seq == seq && self.blocks[*i].is_update()))
+        });
         let latest = !self.history.newer && id != import::PREVIEW;
         let status = if self.handoff.is_some() {
             Indicator::new("running", "working")
@@ -332,7 +377,14 @@ impl Pane {
                     .splice(old.min(count)..old, count.saturating_sub(old));
             }
             if self.at_bottom() && self.smooth.is_none() {
-                self.scroll.scroll_to_end();
+                if let Some(row) = unread {
+                    self.scroll.scroll_to(ListOffset {
+                        item_ix: row,
+                        offset_in_item: if row == 0 { px(0.) } else { -px(BASE_REM) },
+                    });
+                } else {
+                    self.scroll.scroll_to_end();
+                }
             }
         }
         let output = output.when_some(self.history.edits.reflow.take(), |output, old| {
@@ -349,7 +401,17 @@ impl Pane {
                     let style = view.row_style(id);
                     let pane = view.transcript_pane(id);
                     if let Some(&row) = rows.get(position) {
-                        return pane.draw_row(row, id, style, cx).into_any_element();
+                        let mut item = pane.draw_row(row, id, style, cx);
+                        if gap == Some(position) {
+                            item = div()
+                                .pt(unit(26.))
+                                .relative()
+                                .child(item)
+                                .when(unread.is_some(), |d| {
+                                    d.child(new_divider().absolute().left_0().top_0())
+                                });
+                        }
+                        return item.into_any_element();
                     }
                     if stream && position == rows.len() {
                         return pane
@@ -413,7 +475,12 @@ impl Pane {
                     _ => row,
                 }
             }
-            Row::Work { start, end, open } => {
+            Row::Work {
+                start,
+                end,
+                calls,
+                open,
+            } => {
                 let first = self.blocks[start].seq;
                 let last = self.blocks[end - 1].seq;
                 let group = &self.blocks[start..end];
@@ -423,7 +490,17 @@ impl Pane {
                 let label = if open {
                     Block::activity_label(group, turn)
                 } else {
-                    work_duration(&self.blocks, start, end).unwrap_or_else(|| "Activity".into())
+                    let duration = work_duration(&self.blocks, start, end);
+                    if calls == 0 {
+                        duration.unwrap_or_else(|| "Activity".into())
+                    } else {
+                        let count =
+                            format!("{calls} tool call{}", if calls == 1 { "" } else { "s" });
+                        match duration {
+                            Some(time) => format!("{time} · {count}"),
+                            None => count,
+                        }
+                    }
                 };
                 div().pt(unit(if style.relaxed { 16. } else { 6. })).child(
                     div()
@@ -570,19 +647,15 @@ mod tests {
         blocks[4].reply = Reply::Progress;
         blocks[5].background = true;
         blocks[8].reply = Reply::Final;
-        let rows =
-            |view, expanded| transcript_rows(&blocks, view, &expanded, None).collect::<Vec<_>>();
+        let rows = |view, expanded| {
+            transcript_rows(&blocks, view, &expanded, None, None).collect::<Vec<_>>()
+        };
         let closed = rows(ToolView::Answers, Default::default());
         assert!(matches!(
             closed.as_slice(),
             [
                 Row::Block(0),
                 Row::Block(1),
-                Row::Work {
-                    start: 2,
-                    end: 8,
-                    open: false
-                },
                 Row::Block(3),
                 Row::Block(6),
                 Row::Block(8),
@@ -615,12 +688,12 @@ mod tests {
         let latest = super::latest_update(&blocks);
         assert_eq!(latest, Some(1));
         let rows = |live| {
-            transcript_rows(&blocks, ToolView::Answers, &Default::default(), live)
+            transcript_rows(&blocks, ToolView::Answers, &Default::default(), live, None)
                 .collect::<Vec<_>>()
         };
         assert!(matches!(
             rows(latest).as_slice(),
-            [Row::Work { .. }, Row::Block(1), Row::Block(4)]
+            [Row::Block(1), Row::Block(4)]
         ));
         let mut stream = super::Stream::default();
         stream.push_str(" ");
@@ -630,12 +703,38 @@ mod tests {
         stream.clear();
         stream.push_str("Done");
         assert!(stream.visible(true));
-        assert!(matches!(
-            rows(None).as_slice(),
-            [Row::Work { .. }, Row::Block(4)]
-        ));
+        assert!(matches!(rows(None).as_slice(), [Row::Block(4)]));
         blocks.push(Block::new("user", "Next"));
         assert_eq!(super::latest_update(&blocks), None);
+    }
+
+    #[test]
+    fn live_count_excludes_notices_and_disappears_when_quiet() {
+        let mut blocks = [
+            Block::tool(&json!({"kind":"shell"}), "build"),
+            Block::tool(&json!({"sender":"Job"}), "finished"),
+            Block::tool(&json!({"kind":"tool_call"}), "read"),
+        ];
+        blocks[1].background = true;
+        for (i, b) in blocks.iter_mut().enumerate() {
+            b.seq = i as i64 + 1;
+            b.time = Some(20 + i as u64);
+        }
+        let expanded = Default::default();
+        for view in [ToolView::Quiet, ToolView::Answers] {
+            let rows =
+                |start| transcript_rows(&blocks, view, &expanded, None, start).collect::<Vec<_>>();
+            assert!(matches!(
+                rows(Some(20)).as_slice(),
+                [Row::Work {
+                    calls: 2,
+                    open: false,
+                    ..
+                }]
+            ));
+            assert!(rows(None).is_empty());
+            assert!(rows(Some(23)).is_empty());
+        }
     }
 
     #[test]

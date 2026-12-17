@@ -1,7 +1,10 @@
 use super::*;
 use live::{rows, s};
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, time::Instant};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 use transcript::Row;
 
 pub(super) const SILENT_REPLIES: [&str; 2] = ["NO_REPLY", "NO REPLY"];
@@ -37,7 +40,8 @@ pub(super) struct History {
     pub newer: bool,
     pub polled: i64,
     pub received: bool,
-    pub result_seq: i64,
+    result_seq: i64,
+    pub unread: Unread,
     pub automated: bool,
     pub loading: Option<Task<()>>,
     pub error: Option<(String, Fetch)>,
@@ -47,6 +51,29 @@ pub(super) struct History {
     prefill: Cell<Option<bool>>,
 }
 
+#[derive(Default)]
+pub(super) struct Unread {
+    after: Option<i64>,
+    pub first: Option<i64>,
+    pub acknowledged: Option<i64>,
+    seek: Option<i64>,
+}
+
+impl Unread {
+    fn acknowledge(&mut self) {
+        // Keep this row's height when the marker clears under the reader.
+        *self = Self {
+            acknowledged: self.first,
+            ..Self::default()
+        };
+    }
+    fn observe(&mut self, seq: i64) {
+        if self.after.is_some_and(|after| seq > after) {
+            self.first = Some(self.first.map_or(seq, |first| first.min(seq)));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Fetch {
     Older,
@@ -54,6 +81,7 @@ pub(super) enum Fetch {
     Newer,
     Latest,
     Around(i64),
+    UnreadFrom(i64),
     Prompt(bool),
     Restore(Anchor),
 }
@@ -243,6 +271,11 @@ impl Pane {
                 return false;
             }
             self.blocks.drain(..n);
+            if let Some(first) = self.history.unread.first
+                && first < seq
+            {
+                self.history.unread.seek.get_or_insert(first - 1);
+            }
             self.history.first = seq;
             self.history.older = true;
         }
@@ -358,13 +391,10 @@ impl Pane {
                         self.stream.clear();
                         self.stream.working = work;
                     }
-                    if !work && visible {
-                        self.history.result_seq = self
-                            .history
-                            .result_seq
-                            .max(e["seq"].as_i64().unwrap_or_default());
-                    }
                     if visible {
+                        let seq = e["seq"].as_i64().unwrap();
+                        self.history.result_seq = self.history.result_seq.max(seq);
+                        self.history.unread.observe(seq);
                         self.history.edits.observe(e);
                         let mut block = Block::new(kind, body);
                         if work || e["reply_phase"] == "progress" {
@@ -395,6 +425,28 @@ impl Pane {
         }) {
             self.last_reply = Some(s(&e["body"]).to_owned());
             self.history.edits.last_reply = e["seq"].as_i64();
+        }
+    }
+
+    pub(super) fn track_unread(&mut self, watching: bool, reads: &indicator::Reads) {
+        if self.history.unread.first.is_some() || self.history.loading.is_some() {
+            return;
+        }
+        self.history.unread.after = if watching && self.history.received && self.at_bottom() {
+            None
+        } else {
+            reads.through(&self.agent)
+        };
+        // Focus may have left during the final smooth scroll, before the receipt.
+        if let Some(after) = self.history.unread.after
+            && self.history.result_seq > after
+        {
+            self.history.unread.first = self
+                .blocks
+                .iter()
+                .chain(&self.history.latest)
+                .find(|b| b.seq > after && b.is_update())
+                .map(|b| b.seq);
         }
     }
 
@@ -475,6 +527,13 @@ impl Pane {
             };
         let trimmed = self.trim(browsing, anchor);
         if initial {
+            // A restored tail can start after the entire first unread turn.
+            if let Some(after) = self.history.unread.after
+                && self.history.older
+                && self.history.first > after
+            {
+                self.history.unread.seek = Some(after);
+            }
             self.history.prefill.set(Some(false));
             let offset = self.restore_offset.take();
             if let Some(a) = self.history.restore.take() {
@@ -493,6 +552,7 @@ impl Pane {
         if self.at_bottom() && !events.is_empty() {
             if initial
                 || trimmed
+                || self.history.unread.first.is_some()
                 || self.scroll.viewport_bounds().size.height == px(0.)
                 || events.len() == 200
             {
@@ -526,6 +586,7 @@ impl Pane {
             Older | Earlier | Newer => return,
             Latest => (),
             Around(seq) => q["around"] = seq.into(),
+            UnreadFrom(after) => q["after"] = after.into(),
             Restore(a) => q["around"] = a.seq.into(),
             Prompt(next) => {
                 q["prompt"] = true.into();
@@ -548,6 +609,9 @@ impl Pane {
                 }
                 let Some(p) = v.chat_pane(id) else { return };
                 p.history.loading = None;
+                if matches!(fetch, UnreadFrom(_)) && !p.at_bottom() {
+                    return;
+                }
                 match page {
                     Ok(data) => p.receive(id, fetch, &data, cx),
                     Err(error) if id == import::PREVIEW => p.history.error = Some((error, fetch)),
@@ -586,7 +650,9 @@ impl Pane {
             _ => None,
         };
         let older = matches!(fetch, Older | Earlier);
-        let follow = matches!(fetch, Latest) || matches!(fetch, Older) && self.at_bottom();
+        let follow = matches!(fetch, Latest)
+            || matches!(fetch, Older) && self.at_bottom()
+            || matches!(fetch, UnreadFrom(_)) && data["newer"] != true;
         if !older && !matches!(fetch, Newer) {
             if !self.history.newer && data["newer"] == true {
                 self.pin_latest(0);
@@ -654,12 +720,17 @@ impl Pane {
         self.following = follow;
         self.history.prefill.set(match fetch {
             Older | Latest => Some(false),
-            Newer => Some(true),
+            Newer | UnreadFrom(_) => Some(true),
             _ => None,
         });
         match fetch {
             _ if follow => (),
             Earlier => self.history.anchor.set(Some((0, px(0.)))),
+            UnreadFrom(_) => {
+                let row = self.unread_row(self.visible_rows()).unwrap_or(0);
+                let margin = if row == 0 { px(0.) } else { px(BASE_REM) };
+                self.history.anchor.set(Some((row, margin)));
+            }
             Around(_) | Prompt(_) => {
                 let seq = match fetch {
                     Around(seq) => seq,
@@ -678,6 +749,7 @@ impl Pane {
     }
 
     pub(super) fn latest(&mut self, id: usize, cx: &mut Context<Preview>) {
+        self.history.unread = Unread::default();
         self.history.loading = None;
         self.history.restore = None;
         self.history.anchor.set(None);
@@ -746,15 +818,24 @@ impl Pane {
         }
     }
 
-    pub(super) fn edge(&mut self, id: usize, down: bool, cx: &mut Context<Preview>) {
+    fn end_visible(&self) -> bool {
         let viewport = self.scroll.viewport_bounds();
-        let count = self.scroll.item_count();
-        let last = count
-            .checked_sub(1)
-            .and_then(|i| self.scroll.bounds_for_item(i));
-        self.following = down
-            && !self.history.newer
-            && last.is_some_and(|b| b.bottom() <= viewport.bottom() + px(2.));
+        !self.history.newer
+            && viewport.size.height > px(0.)
+            && self
+                .scroll
+                .item_count()
+                .checked_sub(1)
+                .and_then(|i| self.scroll.bounds_for_item(i))
+                .is_some_and(|b| b.bottom() <= viewport.bottom() + px(2.))
+    }
+
+    pub(super) fn edge(&mut self, id: usize, down: bool, cx: &mut Context<Preview>) {
+        self.following = down && self.end_visible();
+        if self.following && self.history.unread.first.is_some() {
+            self.history.unread.acknowledge();
+            cx.notify();
+        }
         self.prefetch(id, down, cx);
     }
 
@@ -773,6 +854,80 @@ impl Pane {
 }
 
 impl Preview {
+    pub(super) fn reading_focus(&self, active: bool) -> Option<usize> {
+        let id = self.tabs[self.current].focus;
+        (active && self.panel.is_none() && self.viewer.is_none() && self.panes[&id].is_chat())
+            .then_some(id)
+    }
+
+    fn reading_pane(&self, window: &Window) -> Option<usize> {
+        let id = self.reading_focus(window.is_window_active() && window.is_visible())?;
+        let pane = &self.panes[&id];
+        (pane.at_bottom() && pane.history.loading.is_none() && pane.smooth.is_none()).then_some(id)
+    }
+
+    pub(super) fn update_reads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.reading_pane(window) else {
+            self.reading = None;
+            return;
+        };
+        let pane = self.panes.get_mut(&id).unwrap();
+        let unread = &mut pane.history.unread;
+        if let Some(seq) = unread.seek.take()
+            && (unread.first.is_some()
+                || self.indicators[&pane.agent]["notice"]
+                    .as_i64()
+                    .is_some_and(|notice| notice > seq))
+        {
+            self.reading = None;
+            pane.request(id, UnreadFrom(seq), cx);
+            return;
+        }
+        if unread.first.is_none() {
+            unread.after = None;
+            self.reading = None;
+            // The server head can be ahead of the transcript during backlog replay.
+            self.workspace
+                .reads
+                .mark(&pane.agent, pane.history.result_seq);
+            return;
+        }
+        if self
+            .reading
+            .as_ref()
+            .is_some_and(|(active, _)| *active == id)
+        {
+            return;
+        }
+        let through = pane.history.result_seq;
+        cx.on_next_frame(window, move |v, _, cx| {
+            let Some(p) = v.panes.get_mut(&id) else {
+                return;
+            };
+            if p.history.unread.first.is_some() && p.at_bottom() && !p.end_visible() {
+                p.following = false;
+                cx.notify();
+            }
+        });
+        let dwell = cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = view.update_in(cx, |v, w, cx| {
+                v.reading = None;
+                if v.reading_pane(w) == Some(id) {
+                    let p = v.panes.get_mut(&id).unwrap();
+                    if !p.end_visible() {
+                        p.following = false;
+                    } else if p.history.result_seq == through {
+                        v.workspace.reads.mark(&p.agent, through);
+                        p.history.unread.acknowledge();
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.reading = Some((id, dwell));
+    }
+
     pub(super) fn scroll_chat(
         &mut self,
         id: usize,

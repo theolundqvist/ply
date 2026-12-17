@@ -77,7 +77,9 @@ If the gateway refuses a connection or Codex is temporarily at capacity, Ply sho
 
 **Choose tool visibility** sets the default for all chats. Select **Override for this chat** to pin a different level. Click **Collapse 5** (or the chosen level) in the status bar to change it or select **Use default**.
 
-**Choose tool visibility → 6** (the default for new desktop setups) collapses tool calls, progress updates, agent messages and job wakes into one expandable row. While the agent works, its latest progress update stays visible until the next reply starts. Images, files and tables stay visible below the work row, before the final answer. This works independently of answer emphasis. Saved visibility choices still apply. When both timestamps are available, **Worked for…** measures the time from delivery to the final answer. Click the row for the full breakdown. Hover over **…** in the pane header for context and cost, or click it for session usage.
+**Choose tool visibility → 6** (the default for new desktop setups) shows answers, images, files and tables without completed activity summaries. The latest progress update stays visible until the next reply starts. To see the tools again, choose **4** for expandable groups or **1** for full inputs and outputs. Hover over **…** in the pane header for context and cost, or click it for session usage.
+
+Running subagents and background tools appear above the composer with tasks and elapsed times. In **Settings**, expand or collapse either group across all current and future panes. Click a heading or arrow to change only that pane. Click a subagent to open its chat. **Waiting for** names a subagent only during an explicit wait. Finished tasks disappear.
 
 On desktop, **Settings → Center chat when zoomed** centers the transcript and compact composer in a column up to 760 px wide at default scale and adds extra space between turns. It is off by default and leaves unzoomed panes unchanged.
 
@@ -292,13 +294,15 @@ Use `/import` to bring over conversations from Paseo, OMP, Claude Code, Codex an
 
 Ply archives the original Paseo agents after saving their history. Only main agents get panes. Running subagents continue; inactive ones stay closed with their history intact. Scheduled messages and other fixed routes are not redirected automatically.
 
-`/collapse` sets tool visibility across all current and future panes: full tool calls, inputs only, one line per call, or grouped calls. Level 5 combines consecutive tool calls, agent messages and job wakes in one expandable row. It shows the oldest running call’s duration or the last completed call’s duration. The timer beside Working measures the entire turn. Progress updates, replies, errors and your messages stay visible. Sending a message resets temporary expansions.
+`/collapse` sets the default for current and future chats. Choose level 1 for full tool calls, 2 for inputs only, 3 for one line per call or 4 for expandable groups. Level 5 hides tool calls, agent messages and job wakes but keeps progress updates. Level 6 also hides past progress updates. The timer beside **Working** measures the entire turn. Use `/collapse-chat` to override the default for one chat.
 
 Use `/effort` or click the model label while a chat is running to change reasoning effort. The next model request uses the new setting without interrupting the current request. For Antigravity, that means the next turn.
 
 On the host, `ply import paseo --agent ID` copies one unarchived session by its full Paseo ID, including closed child agents. It waits for any current import and prints the destination `id` and whether it was newly `imported`. It does not stop or start either agent, send a handoff, or import other sessions. Parent links resolve when both sessions are present. Repeating the command returns the same ID without refreshing an existing conversation.
 
 `/usage` shows how much you have left across accounts and when each limit resets.
+
+The pane price includes all nested subagents, even closed ones. `/session-usage` shows their combined cost separately. The context meter counts only the current agent’s input.
 
 `/analytics` plots measured input with an estimated split by role. Drag across either graph to zoom both, press **3** for the last three hours or **0** to reset. Use ←/→ to step through compactions and Tab to cycle between tokens, per-request USD and cumulative USD. The running total starts at the beginning of the session even when zoomed. Cache writes count toward uncached input; charges without a breakdown appear as Unsplit. `ply analytics [ID]` returns the data without opening the desktop.
 
