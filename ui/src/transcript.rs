@@ -198,6 +198,23 @@ impl Pane {
                 Some(("Sending…".into(), false))
             } else if self.activity == "Queued" {
                 Some(("Queued".into(), false))
+            } else if self.state == "idle"
+                && status.state == "done"
+                && !self.blocks.is_empty()
+                && let Some(next) = self.next_check
+            {
+                let text = if next == 0 {
+                    "Idle · no scheduled follow-up".into()
+                } else {
+                    let now = jiff::Timestamp::now().as_millisecond();
+                    let format = if quota::stamp(next, "%F") == quota::stamp(now, "%F") {
+                        "%H:%M"
+                    } else {
+                        "%-d %b %H:%M"
+                    };
+                    format!("Idle · next check {}", quota::stamp(next, format))
+                };
+                Some((text, false))
             } else {
                 (!self.agent.is_empty() && !self.blocks.is_empty())
                     .then(|| (status.label.into(), false))

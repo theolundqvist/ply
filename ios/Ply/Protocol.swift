@@ -23,6 +23,7 @@ struct Session: Decodable, Identifiable, Hashable {
     let model, effort, resolved_effort, activity, snippet: String?
     let handoff, handoff_effort: String?
     let handoff_seq: Int64?
+    let next_check: Int64?
     let notice: Int64?
     let inferred: String?
     var running: Bool { state == "running" }
@@ -134,6 +135,7 @@ struct Snapshot: Decodable {
     struct Children: Decodable { let count: Int; let running: [String] }
     struct Usage: Decodable { let agent: String; let tokens: Int?; let usd: Double? }
     let sessions: [Session]
+    let indicators: [String: Desktop.Indicator]?
     let events: [String: [Event]]
     let head: [String: Int64]?
     let older: [String: Bool]?
@@ -288,7 +290,7 @@ extension SSHBridge {
     }
 
     func snapshot(_ id: String, after cursor: Int64, editHead: Int64? = nil) async throws -> Snapshot {
-        var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id]]
+        var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id], "indicators": [String]()]
         if let editHead { request["edit_after"] = [id: editHead] }
         return try await call(request)
     }

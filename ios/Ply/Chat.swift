@@ -33,6 +33,7 @@ struct Chat: View {
     @State private var earlier: History?
     @State private var loadingBefore: Int64?
     @State private var anchors = ReadingAnchors()
+    @State private var idleStatus: String?
     @State private var initialized = false
     @State private var refresh = UUID()
     @State private var preview: URL?
@@ -135,6 +136,7 @@ struct Chat: View {
                     try Task.checkCancellation()
                     guard let info = page.sessions.first else { throw Problem("Session not found.") }
                     current = info
+                    idleStatus = Self.idleStatus(info, hint: page.indicators?[agent])
                     model = info.handoff ?? info.model ?? model
                     effort = info.handoff_effort ?? info.effort ?? effort
                     queued = page.queued?[agent] ?? []
@@ -192,6 +194,15 @@ struct Chat: View {
         }.padding().disabled(busy || draft.pending != nil)
     }
 
+    private static func idleStatus(_ item: Session, hint: Desktop.Indicator?) -> String? {
+        guard item.state == "idle", item.activity != "Queued", let next = item.next_check else { return nil }
+        let signal = Desktop.Signal(item, reads: nil, seen: [:], hint: hint)
+        if signal.kind != .idle { return signal.label }
+        guard next != 0 else { return "Idle · no scheduled follow-up" }
+        let date = Date(timeIntervalSince1970: Double(next) / 1000)
+        return "Idle · next check " + date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .shortened)
+    }
+
     private var history: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 15) {
@@ -214,6 +225,8 @@ struct Chat: View {
                         Text(current?.activity ?? "Working")
                         if let session = current, session.handoff != nil { Text(session.date, style: .timer) }
                     }.font(.footnote).foregroundStyle(.secondary)
+                } else if let idleStatus, queued.isEmpty, !transcript.events.isEmpty {
+                    Text(idleStatus).font(.footnote).foregroundStyle(.secondary)
                 }
                 queuedMessages
                 Color.clear.frame(height: 1)

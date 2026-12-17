@@ -185,6 +185,7 @@ struct Pane {
     state: String,
     indicator: Indicator,
     activity: String,
+    next_check: Option<i64>,
     queued: Vec<Queued>,
     smooth: Option<std::time::Instant>,
     following: bool,

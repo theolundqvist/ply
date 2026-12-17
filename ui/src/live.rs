@@ -341,6 +341,7 @@ impl Pane {
             state: "idle".into(),
             indicator: Indicator::new("idle", ""),
             activity: String::new(),
+            next_check: None,
             queued: Vec::new(),
             smooth: None,
             following: true,
@@ -847,6 +848,7 @@ impl Preview {
                         p.indicator = Indicator::session(&p.state, &row["updated"], info);
                         p.started = row["started"].as_u64();
                         p.activity = s(&row["activity"]).into();
+                        p.next_check = row["next_check"].as_i64();
                         p.handoff = Handoff::read(row);
                         if p.handoff.is_some() {
                             p.indicator = Indicator::new("running", "working");

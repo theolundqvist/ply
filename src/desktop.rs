@@ -314,6 +314,7 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
         "SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.updated,
             h.target handoff,h.effort handoff_effort,h.seq handoff_seq,
             (SELECT title FROM agents WHERE id=a.parent) parent_title,
+            CASE WHEN a.state='idle' THEN coalesce((SELECT min(next) FROM automations WHERE target=a.id AND enabled=1 AND next IS NOT NULL),0) END next_check,
             CASE WHEN h.seq IS NOT NULL THEN a.updated WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
             CASE WHEN a.state='running' THEN coalesce((
                 SELECT CASE

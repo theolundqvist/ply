@@ -141,7 +141,7 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
     let mut stmt = tx.prepare(&format!(
         "SELECT a.id,a.title,a.state,a.updated,
             EXISTS(SELECT 1 FROM inbox WHERE agent=a.id AND state='pending'),
-            a.state='idle' AND EXISTS(SELECT 1 FROM automations WHERE target=a.id AND enabled=1 AND next IS NOT NULL)
+            CASE WHEN a.state='idle' THEN (SELECT min(next) FROM automations WHERE target=a.id AND enabled=1 AND next IS NOT NULL) END
          FROM agents a WHERE {filter} ORDER BY updated DESC LIMIT ?2"
     ))?;
     let mut rows = stmt.query((id, limit))?;
@@ -171,8 +171,8 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
         };
         entry["state"] = label.into();
         entry["reason"] = reason.into();
-        if row.get::<_, bool>(5)? {
-            entry["scheduled"] = true.into();
+        if let Some(next) = row.get::<_, Option<i64>>(5)? {
+            entry["next_check"] = next.into();
         }
         out.rows.push(entry);
     }
@@ -184,9 +184,9 @@ fn resolve_label(row: &mut Value, prediction: Option<&str>) {
         row["state"] = label.into();
         row["reason"] = "jev".into();
     }
-    if row.as_object_mut().unwrap().remove("scheduled").is_some() && row["state"] == "done" {
-        row["state"] = "waiting_other".into();
-        row["reason"] = "schedule".into();
+    if row["next_check"].is_number() && row["state"] == "waiting_other" {
+        row["state"] = "done".into();
+        row["reason"] = "idle".into();
     }
 }
 
@@ -365,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_pending_wake_for_this_agent_overrides_done() {
+    fn scheduled_checks_are_idle_and_belong_only_to_the_target() {
         let c = fixture();
         c.execute_batch(
             "UPDATE agents SET state='idle';
@@ -376,16 +376,19 @@ mod tests {
         let state = |verdict: &str| {
             observe(&c, None, None, 1, |_| Some(verdict.to_owned())).unwrap()[0].clone()
         };
-        assert_eq!(state("done")["state"], "done");
+        assert!(state("done")["next_check"].is_null());
         c.execute_batch("UPDATE automations SET target='a',owner=NULL,creator=NULL")
             .unwrap();
-        assert_eq!(state("done")["reason"], "schedule");
+        assert_eq!(state("done")["next_check"], 500);
+        c.execute_batch("INSERT INTO automations VALUES('earlier',NULL,NULL,'a','','','','',NULL,NULL,300,1,NULL,NULL)").unwrap();
+        assert_eq!(state("done")["next_check"], 300);
         c.execute_batch("INSERT INTO settings VALUES('jev_status','1')")
             .unwrap();
         event(&c, "user", "Review", Value::Null);
         event(&c, "assistant", "Ready", Value::Null);
         event(&c, "end", "", json!({"state":"idle","seq":1}));
-        assert_eq!(state("done")["state"], "waiting_other");
+        assert_eq!(state("done")["state"], "done");
+        assert_eq!(state("waiting_other")["state"], "done");
         for verdict in ["waiting_user", "erroring"] {
             assert_eq!(state(verdict)["state"], verdict);
         }
@@ -394,10 +397,10 @@ mod tests {
         assert_eq!(state("done")["state"], "working");
         c.execute_batch("UPDATE agents SET state='idle'; UPDATE automations SET enabled=0")
             .unwrap();
-        assert_eq!(state("done")["state"], "done");
+        assert!(state("done")["next_check"].is_null());
         c.execute_batch("UPDATE automations SET enabled=1,next=NULL")
             .unwrap();
-        assert_eq!(state("done")["state"], "done");
+        assert!(state("done")["next_check"].is_null());
     }
 
     #[test]
