@@ -9,12 +9,23 @@ final class ChatUploadTests: XCTestCase {
         }
         let upload = try ChatUpload(photo: png)
         XCTAssertEqual(upload.name, "photo.jpg")
-        _ = try await upload.send(exchange: { request in
+        let ref = try await upload.send(exchange: { request in
             let bytes = try XCTUnwrap(Data(base64Encoded: request["base64"] as? String ?? ""))
             XCTAssertTrue(bytes.starts(with: [0xff, 0xd8]))
             XCTAssertNotNil(UIImage(data: bytes))
             return .init(token: nil, path: "/photo.jpg", name: nil, mime: "image/jpeg", offset: nil)
         }, progress: { _ in XCTFail("Expected a single chunk") })
+        // The thumbnail and full-size preview should work without fetching the
+        // same JPEG back over SSH or adding image bytes to persisted drafts.
+        let bridge = SSHBridge(server: Server()) { _ in throw Problem("Offline") }
+        bridge.rememberPhoto(upload, as: ref)
+        XCTAssertNil(ref.data)
+        let image = try await bridge.mediaBytes(ref, limitMB: 32)
+        XCTAssertEqual(image, upload.photoJPEG)
+        let preview = try await bridge.download(ref)
+        defer { try? FileManager.default.removeItem(at: preview.deletingLastPathComponent()) }
+        XCTAssertEqual(try Data(contentsOf: preview), image)
+        XCTAssertEqual(preview.lastPathComponent, "photo.jpg")
         XCTAssertThrowsError(try ChatUpload(photo: Data()))
     }
 

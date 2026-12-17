@@ -65,10 +65,21 @@ struct Chat: View {
                 if agent == nil {
                     newSession(draft)
                 } else { history }
-                composer(draft).layoutPriority(1)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Reserve the composer's live height at the end of the transcript without
+        // clipping rows at its upper edge while the user scrolls.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let draft {
+                composer(draft)
+                    .overlay(alignment: .top) {
+                        if agent != nil && !follow && !nearBottom {
+                            latestButton.alignmentGuide(.top) { $0[.bottom] }
+                        }
+                    }
+            }
+        }
         // Paint behind the keyboard's rounded corners, not just the safe content rect.
         .background { Color.canvas.ignoresSafeArea() }
         .navigationBarTitleDisplayMode(.inline)
@@ -245,12 +256,7 @@ struct Chat: View {
             LazyVStack(alignment: .leading, spacing: 15) {
                 ForEach(rows(transcript, level, running: running)) { row in
                     readingRow(row.id) {
-                        TranscriptRow(row: row, view: level, agent: agent ?? "", bridge: bridge) { file in
-                            Task {
-                                do { preview = try await bridge.download(file) }
-                                catch { self.error = error.localizedDescription }
-                            }
-                        }
+                        TranscriptRow(row: row, view: level, agent: agent ?? "", bridge: bridge, open: openAttachment)
                     }
                 }
                 ForEach(transcript.visibleStream(level, running: running)) { part in
@@ -318,7 +324,7 @@ struct Chat: View {
         .defaultScrollAnchor(follow ? .bottom : nil, for: .sizeChanges)
         .scrollDismissesKeyboard(.interactively)
         .onScrollGeometryChange(for: Bool.self) { g in
-            g.contentSize.height - g.visibleRect.maxY <= 52
+            Self.isNearLatest(g)
         } action: { _, near in
             nearBottom = near
             if scrolling { follow = near }
@@ -326,21 +332,24 @@ struct Chat: View {
         .onScrollPhaseChange { _, phase, context in
             scrolling = phase == .interacting || phase == .decelerating
             if scrolling || phase == .idle {
-                let g = context.geometry
-                follow = g.contentSize.height - g.visibleRect.maxY <= 52
+                follow = Self.isNearLatest(context.geometry)
             }
         }
         .onChange(of: transcript.cursor) { _, _ in if follow && !scrolling { scrollToLatest() } }
         .onChange(of: queued) { _, _ in if follow && !scrolling { scrollToLatest() } }
-        .overlay(alignment: .bottom) {
-            if !follow && !nearBottom {
-                Button { follow = true; scrollToLatest() } label: {
-                    Image(systemName: "arrow.down").font(.body.weight(.medium))
-                        .frame(width: 38, height: 38).background(.regularMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(.white.opacity(0.15)))
-                }.buttonStyle(.plain).accessibilityLabel("Latest message").padding(.bottom, 8)
-            }
-        }
+    }
+
+    nonisolated static func isNearLatest(_ geometry: ScrollGeometry) -> Bool {
+        let bottom = geometry.contentOffset.y + geometry.containerSize.height - geometry.contentInsets.bottom
+        return geometry.contentSize.height - bottom <= 52
+    }
+
+    private var latestButton: some View {
+        Button { follow = true; scrollToLatest() } label: {
+            Image(systemName: "arrow.down").font(.body.weight(.medium))
+                .frame(width: 38, height: 38).background(.regularMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(.white.opacity(0.15)))
+        }.buttonStyle(.plain).accessibilityLabel("Latest message").padding(.bottom, 8)
     }
 
     private func scrollToLatest() {
@@ -388,6 +397,13 @@ struct Chat: View {
         }
     }
 
+    private func openAttachment(_ file: FileRef) {
+        Task {
+            do { preview = try await bridge.download(file) }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
     private func composer(_ draft: ChatDraft) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             if let error = upload.error ?? self.error {
@@ -414,7 +430,7 @@ struct Chat: View {
                     }
                 }.font(.footnote)
             }
-            ComposerAttachments(draft: draft, upload: upload)
+            ComposerAttachments(draft: draft, upload: upload, bridge: bridge, open: openAttachment)
             CommandSuggestions(draft: draft, context: commandContext, run: slash)
             TextField("Message \(model.capitalized)…", text: Bindable(draft).input, axis: .vertical)
                 .focused($focused).lineLimit(1...5).autocorrectionDisabled(false)
@@ -424,7 +440,7 @@ struct Chat: View {
             composerControls(draft)
         }
         .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 5)
-        .background(Color.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(.white.opacity(0.10)))
         .padding(.horizontal, 12).padding(.vertical, 6)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in

@@ -8,6 +8,7 @@ struct ChatUpload: Transferable {
     private static let tooLarge = Problem("Attachments must be \(limitMB) MB or smaller.")
     let name: String
     let size: Int
+    let photoJPEG: Data?
     private let read: @Sendable (Range<Int>) throws -> Data
 
     static var transferRepresentation: some TransferRepresentation {
@@ -25,6 +26,7 @@ struct ChatUpload: Transferable {
         let handle = try FileHandle(forReadingFrom: file)
         let length = try handle.seekToEnd()
         guard length <= Self.limitMB * 1024 * 1024 else { throw Self.tooLarge }
+        photoJPEG = nil
         name = file.lastPathComponent
         size = Int(length)
         read = { range in
@@ -40,6 +42,7 @@ struct ChatUpload: Transferable {
             throw Problem("Cannot read photo.")
         }
         guard jpeg.count <= Self.limitMB * 1024 * 1024 else { throw Self.tooLarge }
+        photoJPEG = jpeg
         name = "photo.jpg"
         size = jpeg.count
         read = { jpeg[$0] }

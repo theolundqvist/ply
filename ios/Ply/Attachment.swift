@@ -5,12 +5,13 @@ import UniformTypeIdentifiers
 
 struct Attachment: View {
     enum Placement {
-        case media, human, cell
+        case media, human, cell, composer
 
         var limits: CGSize {
             switch self {
             case .media: CGSize(width: CGFloat.infinity, height: 320)
             case .human: CGSize(width: 256, height: 144)
+            case .composer: CGSize(width: 64, height: 64)
             case .cell: CGSize(width: 150, height: 240)
             }
         }
@@ -28,11 +29,12 @@ struct Attachment: View {
 
     var body: some View {
         Button { open(file) } label: {
-            if !failed && (file.imageExtension != nil || file.html) {
+            if !failed && (file.imageExtension != nil || (placement != .composer && file.html)) {
                 preview
                     .onGeometryChange(for: Bool.self) { proxy in
                         let frame = CGRect(origin: .zero, size: proxy.size)
-                        return frame.intersects(proxy.bounds(of: .scrollView(axis: .vertical)) ?? frame)
+                        let axis: Axis = placement == .composer ? .horizontal : .vertical
+                        return frame.intersects(proxy.bounds(of: .scrollView(axis: axis)) ?? frame)
                     } action: { visible = $0 }
                     .task(id: visible) {
                         guard visible else { image = nil; return }
@@ -45,6 +47,10 @@ struct Attachment: View {
                         image = result
                     }
                     .onDisappear { image = nil }
+            } else if placement == .composer {
+                Label(file.label, systemImage: file.mime?.hasPrefix("video/") == true ? "film" : "doc")
+                    .font(.subheadline).lineLimit(1).truncationMode(.middle).padding(.horizontal, 8)
+                    .frame(maxWidth: 180, minHeight: 44).contentShape(Rectangle())
             } else {
                 Label(file.label, systemImage: "paperclip")
                     .font(.subheadline.weight(.medium)).foregroundStyle(Color.messageLink)
@@ -59,14 +65,15 @@ struct Attachment: View {
 
     private var preview: some View {
         let limits = placement.limits
-        let size = dimensions ?? CGSize(width: min(limits.width, 320), height: limits.height)
+        let size = placement == .composer ? limits : dimensions ?? CGSize(width: min(limits.width, 320), height: limits.height)
         let width = min(size.width, limits.width, limits.height * size.width / size.height)
         return Color.clear.aspectRatio(size, contentMode: .fit)
             .frame(idealWidth: width, maxWidth: width)
             .fixedSize(horizontal: false, vertical: true)
             .overlay {
                 if let image {
-                    Image(decorative: image, scale: 1).resizable().interpolation(.high).scaledToFit()
+                    Image(decorative: image, scale: 1).resizable().interpolation(.high)
+                        .aspectRatio(contentMode: placement == .composer ? .fill : .fit)
                 } else {
                     Color.white.opacity(0.06).overlay { if visible { ProgressView().controlSize(.small) } }
                 }

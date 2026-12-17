@@ -281,6 +281,13 @@ private final class Ticket<T>: @unchecked Sendable {
 
 final class SSHBridge: @unchecked Sendable {
     let server: Server
+    // Only keep recent uploads for this server, never in the persisted draft.
+    let uploadedPhotos: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.totalCostLimit = 24 * 1024 * 1024
+        cache.countLimit = 12
+        return cache
+    }()
     private let connect: (Server) throws -> BridgeLink
     private let lane = SerialLane("Ply.bridge")
     private let lock = NSLock()

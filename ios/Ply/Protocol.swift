@@ -339,6 +339,11 @@ extension SSHBridge {
         let _: Result = try await call(["op": op, "args": args])
     }
 
+    func rememberPhoto(_ upload: ChatUpload, as file: FileRef) {
+        guard let data = upload.photoJPEG, data.count <= uploadedPhotos.totalCostLimit, !file.path.isEmpty else { return }
+        uploadedPhotos.setObject(data as NSData, forKey: file.path as NSString, cost: data.count)
+    }
+
     func mediaBytes(_ file: FileRef, limitMB: Int) async throws -> Data {
         try Task.checkCancellation()
         if let encoded = file.data {
@@ -346,6 +351,10 @@ extension SSHBridge {
             guard encoded.utf8.count <= (limit + 2) / 3 * 4 else { throw Problem("Preview is larger than \(limitMB) MB.") }
             guard let data = Data(base64Encoded: encoded), data.count <= limit else { throw Problem("Invalid attachment.") }
             return data
+        }
+        if let photo = uploadedPhotos.object(forKey: file.path as NSString) {
+            guard photo.length <= limitMB * 1024 * 1024 else { throw Problem("Preview is larger than \(limitMB) MB.") }
+            return photo as Data
         }
         return try await chunks(["op": "media", "path": file.path], limitMB: limitMB).data
     }
@@ -382,7 +391,7 @@ extension SSHBridge {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let url = directory.appending(component: file.label)
         do {
-            if file.data != nil {
+            if file.data != nil || uploadedPhotos.object(forKey: file.path as NSString) != nil {
                 let bytes = try await mediaBytes(file, limitMB: 64)
                 try bytes.write(to: url, options: .completeFileProtection)
             } else {

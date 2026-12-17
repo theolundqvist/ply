@@ -66,6 +66,7 @@ final class ComposerUpload {
                     if !Task.isCancelled { self.sent = offset }
                 }
                 try Task.checkCancellation()
+                bridge.rememberPhoto(file, as: ref)
                 draft.files.append(ref)
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
@@ -77,6 +78,8 @@ final class ComposerUpload {
 struct ComposerAttachments: View {
     let draft: ChatDraft
     let upload: ComposerUpload
+    let bridge: SSHBridge
+    let open: (FileRef) -> Void
 
     var body: some View {
         if upload.active {
@@ -103,27 +106,22 @@ struct ComposerAttachments: View {
         }
         if !draft.files.isEmpty {
             ScrollView(.horizontal) {
-                HStack(spacing: 8) {
+                LazyHStack(spacing: 10) {
                     ForEach(draft.files, id: \.path) { file in
-                        HStack(spacing: 8) {
-                            Image(systemName: icon(file)).foregroundStyle(.secondary)
-                            Text(verbatim: file.label).lineLimit(1).truncationMode(.middle).frame(maxWidth: 150)
+                        HStack(spacing: 0) {
+                            Attachment(file: file, bridge: bridge, placement: .composer, open: open)
                             if draft.pending == nil {
                                 Button { draft.files.removeAll { $0.path == file.path } } label: {
-                                    Image(systemName: "xmark.circle.fill").frame(width: 32, height: 40).contentShape(Rectangle())
+                                    Image(systemName: "xmark.circle.fill").frame(width: 38, height: 44).contentShape(Rectangle())
                                 }.accessibilityLabel("Remove \(file.label)").foregroundStyle(.secondary)
                             }
-                        }.font(.subheadline).padding(.leading, 12).padding(.trailing, draft.pending == nil ? 2 : 12)
-                            .frame(minHeight: 40).background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                        }.padding(4).background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
                     }
                 }
-            }.frame(height: 44).scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            }
+            .frame(height: draft.files.contains { $0.imageExtension != nil } ? 72 : 52)
+            .scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         }
-    }
-
-    private func icon(_ file: FileRef) -> String {
-        if file.mime?.hasPrefix("video/") == true { return "film" }
-        return file.imageExtension == nil ? "doc" : "photo"
     }
 
     private func size(_ bytes: Int) -> String {
