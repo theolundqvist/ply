@@ -121,6 +121,11 @@ pub struct Preferences {
     pub(super) chat_visibility: BTreeMap<String, ToolView>,
     #[serde(default = "default_show_live_activity")]
     pub(super) show_live_activity: bool,
+    // Inherit the layout's defaults until the user chooses explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) show_idle_status: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) show_unread_divider: Option<bool>,
     #[serde(default)]
     pub(super) collapsed_activity: activity::Collapsed,
     #[serde(default)]
@@ -190,6 +195,14 @@ fn default_favorites() -> Vec<SharedString> {
         .collect()
 }
 impl Preferences {
+    pub(super) fn show_idle_status(&self) -> bool {
+        self.show_idle_status.unwrap_or(!self.sidebar_mode)
+    }
+
+    pub(super) fn show_unread_divider(&self) -> bool {
+        self.show_unread_divider.unwrap_or(!self.sidebar_mode)
+    }
+
     // Keep the stored level readable by older desktops and daemons.
     pub(super) fn tool_view(&self) -> ToolView {
         if self.tool_view == ToolView::Quiet && self.collapse_updates {
@@ -262,6 +275,8 @@ impl Default for Preferences {
             collapse_updates: true,
             chat_visibility: BTreeMap::new(),
             show_live_activity: default_show_live_activity(),
+            show_idle_status: None,
+            show_unread_divider: None,
             collapsed_activity: Default::default(),
             emphasize_final_answers: false,
             center_zoomed_chat: false,

@@ -371,7 +371,14 @@ impl Pane {
                 v.scroll_chat(id, event, w, cx);
             }));
         self.prefill(id, window, cx);
-        let output = self.transcript(output, id, view.extensions.styled(indicator), px(inset), cx);
+        let output = self.transcript(
+            output,
+            id,
+            view.extensions.styled(indicator),
+            px(inset),
+            &view.settings,
+            cx,
+        );
         let input = div()
             .flex()
             .flex_none()

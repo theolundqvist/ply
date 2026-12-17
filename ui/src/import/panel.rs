@@ -926,7 +926,7 @@ impl Preview {
                         .child(error.clone()),
                 )
             })
-            .child(p.transcript(output, PREVIEW, p.indicator, px(0.), cx))
+            .child(p.transcript(output, PREVIEW, p.indicator, px(0.), &self.settings, cx))
     }
     pub(crate) fn import_panel(
         &self,

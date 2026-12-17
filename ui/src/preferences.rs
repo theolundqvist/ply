@@ -220,6 +220,32 @@ mod tests {
     use super::{Preferences, Sync, fs, json, legacy};
 
     #[test]
+    fn transcript_indicators_inherit_layout_until_individually_set() {
+        let mut prefs = Preferences::default();
+        assert!(prefs.show_idle_status() && prefs.show_unread_divider());
+        prefs.sidebar_mode = true;
+        assert!(!prefs.show_idle_status() && !prefs.show_unread_divider());
+        let before = json!(prefs);
+        prefs.show_idle_status = Some(true);
+        assert!(prefs.show_idle_status() && !prefs.show_unread_divider());
+        prefs.show_unread_divider = Some(false);
+        let after = json!(prefs);
+        assert_eq!(
+            super::changes(&before, &after),
+            json!({"show_idle_status":true,"show_unread_divider":false})
+        );
+        super::wire::validate(&after).unwrap();
+        let mut restored: Preferences = serde_json::from_value(after.clone()).unwrap();
+        restored.sidebar_mode = false;
+        assert!(restored.show_idle_status() && !restored.show_unread_divider());
+        for field in ["show_idle_status", "show_unread_divider"] {
+            let mut invalid = after.clone();
+            invalid[field] = json!(1);
+            assert!(super::wire::validate(&invalid).is_err());
+        }
+    }
+
+    #[test]
     fn live_activity_defaults_on_and_toggling_preserves_group_choices() {
         let mut stored = json!(Preferences::default());
         stored.as_object_mut().unwrap().remove("show_live_activity");

@@ -129,6 +129,8 @@ enum Pick {
     InheritVisibility,
     ToggleFinalAnswers,
     ToggleCenterZoomedChat,
+    ToggleIdleStatus,
+    ToggleUnreadDivider,
     SetActivity(activity::Group, bool),
     Filter(crate::filters::FilterAction),
     CompleteFilter(std::ops::Range<usize>, String, Option<Indicator>),
@@ -655,11 +657,25 @@ impl Preview {
                     shortcuts::command(Action::Show(Collapse)),
                     pref,
                 ));
-                out.push(Entry::new(
-                    "Show live activity",
-                    if pref.show_live_activity { "On" } else { "Off" },
-                    Pick::Run(Action::ToggleLiveActivity),
-                ));
+                for (title, enabled, pick) in [
+                    (
+                        "Show idle status",
+                        pref.show_idle_status(),
+                        Pick::ToggleIdleStatus,
+                    ),
+                    (
+                        "Show unread divider",
+                        pref.show_unread_divider(),
+                        Pick::ToggleUnreadDivider,
+                    ),
+                    (
+                        "Show live activity",
+                        pref.show_live_activity,
+                        Pick::Run(Action::ToggleLiveActivity),
+                    ),
+                ] {
+                    out.push(Entry::new(title, if enabled { "On" } else { "Off" }, pick));
+                }
                 if pref.show_live_activity {
                     for group in [activity::Group::Subagents, activity::Group::Tools] {
                         let default = group.folded(pref.collapsed_activity);
@@ -1321,6 +1337,16 @@ impl Preview {
                     group.set(&mut pane.collapsed_activity, folded);
                 }
                 self.save_workspace(cx);
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::ToggleIdleStatus => {
+                self.settings.show_idle_status = Some(!self.settings.show_idle_status());
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::ToggleUnreadDivider => {
+                self.settings.show_unread_divider = Some(!self.settings.show_unread_divider());
                 self.panel = Some(menu);
                 save = true;
             }

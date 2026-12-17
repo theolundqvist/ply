@@ -73,9 +73,13 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
         || data
             .get("chat_width")
             .is_some_and(|v| !matches!(v.as_u64(), Some(0 | 400..=4000)))
-        || data
-            .get("show_live_activity")
-            .is_some_and(|v| !v.is_boolean())
+        || [
+            "show_live_activity",
+            "show_idle_status",
+            "show_unread_divider",
+        ]
+        .iter()
+        .any(|key| data.get(*key).is_some_and(|v| !v.is_boolean()))
         || data
             .get("collapsed_activity")
             .is_some_and(|v| !v["subagents"].is_boolean() || !v["tools"].is_boolean())

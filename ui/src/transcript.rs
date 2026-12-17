@@ -379,12 +379,18 @@ impl Pane {
             .unwrap()
     }
 
-    fn progress(&self, status: Indicator) -> Option<(String, bool)> {
+    fn progress(&self, status: Indicator, show_idle: bool) -> Option<(String, bool)> {
         if self.handoff.is_none() && self.state != "running" {
             return if self.pending() {
                 Some(("Sending…".into(), false))
             } else if self.activity == "Queued" {
                 Some(("Queued".into(), false))
+            } else if !show_idle
+                && self.state == "idle"
+                && status.state == "done"
+                && self.next_check.unwrap_or(0) == 0
+            {
+                None
             } else if self.state == "idle"
                 && status.state == "done"
                 && !self.blocks.is_empty()
@@ -454,6 +460,7 @@ impl Pane {
         id: usize,
         status: Indicator,
         inset: Pixels,
+        settings: &Preferences,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         let rows: Vec<_> = self.visible_rows().collect();
@@ -479,17 +486,26 @@ impl Pane {
             messages.peek() == Some(&seq)
         });
         let unread = self.unread_row(rows.iter().copied());
-        let gap = unread.or_else(|| {
-            let seq = self.history.unread.acknowledged?;
-            rows.iter().position(|row| matches!(row, Row::Block(i) if self.blocks[*i].seq == seq && self.blocks[*i].is_update()))
-        });
+        // The unread cursor still anchors scrolling when the divider is hidden.
+        let gap = if !settings.show_unread_divider() {
+            None
+        } else {
+            unread.or_else(|| {
+                let seq = self.history.unread.acknowledged?;
+                rows.iter().position(|row| {
+                    matches!(row, Row::Block(i) if self.blocks[*i].seq == seq && self.blocks[*i].is_update())
+                })
+            })
+        };
         let latest = !self.history.newer && id != import::PREVIEW;
         let status = if self.handoff.is_some() {
             Indicator::new("running", "working")
         } else {
             status
         };
-        let progress = latest.then(|| self.progress(status)).flatten();
+        let progress = latest
+            .then(|| self.progress(status, settings.show_idle_status()))
+            .flatten();
         let queue_start = rows.len() + usize::from(progress.is_some());
         let count = queue_start + if latest { self.queued.len() } else { 0 };
         let old = self.scroll.item_count();
