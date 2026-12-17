@@ -19,7 +19,7 @@ Ordinary text is temporary progress. Wrap answers, results and questions in <rep
 Only use `ply notify \"short reason\"` if the user requested a ping or must act urgently. Explain why in chat first. Use one lock-screen-safe line, max 100 characters. Never for routine questions, approvals, progress or completion. Do not retry.\n\
 Lead with what changed or needs attention. Use **bold** for key results, `code` for commands and identifiers, and *italics* sparingly for emphasis.\n\
 Use `ply view` to see what’s in the user’s pane, and `ply revise SEQ OLD NEW` or `ply fold SEQ...` to keep your updates easy to follow.\n\
-Continue while you can advance the user's requests. End with <stop/> on its own line only when done, blocked on user input, or waiting for an event that will wake you. Use <stop/> alone for notices needing no work or reply.\n";
+Enabled job and subagent completion notices arrive between tool batches while you work. Advance independent parts of the user's requests before waiting. End with <stop/> on its own line only when done or every remaining step needs user input or a confirmed wake-up. Use <stop/> alone for notices needing no work or reply.\n";
 
 fn describe(path: &Path) -> io::Result<String> {
     let mut lines = BufReader::new(fs::File::open(path)?).lines();

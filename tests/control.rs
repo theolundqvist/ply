@@ -1827,15 +1827,18 @@ case "$(cat scenario):$(wc -l < requests)" in
   unmarked:1|unmarked:2) text="Unmarked" ;;
   silent:1) text="<stop/>" ;;
   quiet:1) text="Checking the notice." ;;
-  quiet:2|background:3|visible:3)
+  quiet:2|background:3|visible:3|notifying:3)
     echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"finish","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo finished >> $(cat scenario).result","timeout":2}]}}]}}'
     exit ;;
-  quiet:3|background:4|visible:4) text='<reply>\nDone\n</reply>\n<stop/>' ;;
+  quiet:3|background:4|visible:4|notifying:4) text='<reply>\nDone\n</reply>\n<stop/>' ;;
+  notifying:1)
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"start","name":"shell","arguments":{"parallel":false,"commands":[{"command":"ply job run sleep 60","timeout":2}]}}]}}'
+    exit ;;
   background:1|visible:1)
     echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"start","name":"shell","arguments":{"parallel":false,"commands":[{"command":"ply job run --detach true","timeout":2}]}}]}}'
     exit ;;
   background:2) text="<stop/>" ;;
-  visible:2) text='<reply>\nStarted\n</reply>\n<stop/>' ;;
+  visible:2|notifying:2) text='<reply>\nStarted\n</reply>\n<stop/>' ;;
   *) exit 5 ;;
 esac
 printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$text"
@@ -1851,6 +1854,7 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
         ("quiet", 3),
         ("background", 4),
         ("visible", 4),
+        ("notifying", 4),
         ("cancel", 2),
     ] {
         let agent = host.root();
@@ -1882,7 +1886,7 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
         assert_eq!(requests.len(), attempts, "{scenario}");
         if attempts > 1 {
             let check = match scenario {
-                "background" | "visible" => 2,
+                "background" | "visible" | "notifying" => 2,
                 "quiet" => 1,
                 _ => requests.len() - 1,
             };
@@ -1924,15 +1928,23 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
             "silent" => {
                 assert!(bodies("delta").is_empty() && bodies("assistant").concat().is_empty())
             }
-            "quiet" | "background" | "visible" => {
+            "quiet" | "background" | "visible" | "notifying" => {
                 assert_eq!(
                     fs::read_to_string(host.dir.join(format!("{scenario}.result"))).unwrap(),
                     "finished\n"
                 );
                 assert_eq!(bodies("assistant").last(), Some(&"Done"));
                 assert!(!bodies("assistant").concat().contains("NO_REPLY"));
-                if scenario != "quiet" {
+                if matches!(scenario, "background" | "visible") {
                     assert!(requests[2].to_string().contains("will not wake you"));
+                }
+                if scenario == "notifying" {
+                    let job: String = host
+                        .db()
+                        .query_row("SELECT id FROM jobs WHERE owner=?", [&agent], |r| r.get(0))
+                        .unwrap();
+                    host.call(&["job", "detach", &job], Some(&agent));
+                    host.call(&["job", "stop", &job], Some(&agent));
                 }
             }
             _ => {}

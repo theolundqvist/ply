@@ -91,7 +91,7 @@ impl Drop for DisplayFile {
     }
 }
 
-const STOP_CHECK: &str = "Check the user's outstanding requests against actual results. Continue unfinished work you can advance now. For a required external result, verify what will wake you or wait for it directly. If complete, blocked on the user, or already reliably waiting, send <stop/> on its own line.";
+const STOP_CHECK: &str = "Check all outstanding user requests against delivered results. Continue unfinished work now wherever the next step is independent of pending results. Enabled completion notices arrive while you work. A scheduled check covers only what it checks. Send <stop/> alone when done or every remaining step needs user input or a confirmed wake-up. Wait directly for a required result without a wake-up.";
 const SILENT_CHECK: &str = "Silence only controls what the user sees. ";
 const JOB_CHECK: &str = "You launched background work with completion notifications disabled. Those jobs will not wake you. ";
 
@@ -352,7 +352,7 @@ fn run_loop(
     let mut checking: Option<&str> = None;
     let mut worked = false;
     let mut checked_job = 0_i64;
-    let mut checked_silence = false;
+    let mut checked_work = false;
     if notification {
         fresh += drain(&mut db, agent, Drain::Notifications, &mut notification)?;
     }
@@ -482,18 +482,24 @@ fn run_loop(
             checking = Some(if job != 0 {
                 checked_job = job;
                 JOB_CHECK
-            } else if assistant["quiet"] == true && worked && !checked_silence {
+            } else if assistant["quiet"] == true && worked && !checked_work {
                 SILENT_CHECK
-            } else if assistant["explicit_stop"] == true {
-                return Ok(());
             } else {
+                if assistant["explicit_stop"] == true
+                    && (!worked || checked_work || !db.prepare_cached(
+                        "SELECT 1 FROM jobs INDEXED BY pending_job_notices WHERE owner=?1 AND notified=0 AND ended IS NULL
+                         UNION ALL SELECT 1 FROM subscriptions WHERE owner=?1 LIMIT 1",
+                    )?.exists([agent])?)
+                {
+                    return Ok(());
+                }
                 ""
             });
-            checked_silence |= assistant["quiet"] == true;
+            checked_work |= assistant["quiet"] == true || assistant["explicit_stop"] == true;
             worked = false;
         } else {
             if fresh > 0 {
-                checked_silence = false;
+                checked_work = false;
             }
             checking = None;
         }
