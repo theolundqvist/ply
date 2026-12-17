@@ -67,7 +67,7 @@ final class ComposerUpload {
                 }
                 try Task.checkCancellation()
                 bridge.rememberPhoto(file, as: ref)
-                draft.files.append(ref)
+                draft.attach(ref)
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
             }
@@ -107,11 +107,13 @@ struct ComposerAttachments: View {
         if !draft.files.isEmpty {
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 10) {
-                    ForEach(draft.files, id: \.path) { file in
+                    ForEach(Array(draft.files.enumerated()), id: \.element.path) { index, file in
                         HStack(spacing: 0) {
+                            Text("#\(index + 1)").font(.caption.weight(.medium)).monospacedDigit()
+                                .foregroundStyle(.secondary).padding(.horizontal, 7)
                             Attachment(file: file, bridge: bridge, placement: .composer, open: open)
                             if draft.pending == nil {
-                                Button { draft.files.removeAll { $0.path == file.path } } label: {
+                                Button { draft.remove(file) } label: {
                                     Image(systemName: "xmark.circle.fill").frame(width: 38, height: 44).contentShape(Rectangle())
                                 }.accessibilityLabel("Remove \(file.label)").foregroundStyle(.secondary)
                             }

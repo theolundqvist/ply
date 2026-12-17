@@ -444,7 +444,7 @@ struct Chat: View {
             }
             ComposerAttachments(draft: draft, upload: upload, bridge: bridge, open: openAttachment)
             CommandSuggestions(draft: draft, context: commandContext, run: slash)
-            TextField("Message \(model.capitalized)…", text: Bindable(draft).input, axis: .vertical)
+            TextField("Message \(model.capitalized)…", text: Bindable(draft).input, selection: Bindable(draft).selection, axis: .vertical)
                 .focused($focused).lineLimit(1...5).autocorrectionDisabled(false)
                 .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 36)
                 .contentShape(Rectangle()).onTapGesture { focused = true }
@@ -473,8 +473,8 @@ struct Chat: View {
     private func composerControls(_ draft: ChatDraft) -> some View {
         HStack(spacing: 6) {
             Menu {
-                Button("Photo or Video", systemImage: "photo.on.rectangle") { pickingMedia = true }
-                Button("File", systemImage: "paperclip") { importing = true }
+                Button("Photo or Video", systemImage: "photo.on.rectangle") { draft.prepareAttachment(); pickingMedia = true }
+                Button("File", systemImage: "paperclip") { draft.prepareAttachment(); importing = true }
             } label: {
                 Image(systemName: "plus").font(.title3).foregroundStyle(Color.ink)
                     .frame(width: 44, height: 44).contentShape(Rectangle())

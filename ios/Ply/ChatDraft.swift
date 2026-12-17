@@ -1,11 +1,13 @@
 import Foundation
 import Observation
+import SwiftUI
 
 @Observable final class ChatDraft {
     private struct Details: Codable {
         let cwd: String
         let project: String?
         let files: [FileRef]
+        let markerStarts: [String: Int]?
     }
 
     private let store: UserDefaults
@@ -16,12 +18,23 @@ import Observation
     private let split: PaneSplit?
     private let clear: String?
     private(set) var pending: Delivery?
+    var selection: TextSelection?
+    private var markerStarts: [String: Int] = [:]
+    @ObservationIgnored private var insertion: NSRange?
     // Keep the text field editable without changing the saved request on retry.
     private var followUp = ""
     var input: String {
         get { pending == nil ? text : followUp }
         set {
-            guard pending != nil else { text = newValue; return }
+            guard pending != nil else {
+                guard newValue != text else { return }
+                insertion = nil // Never overwrite typing while a transfer was in flight.
+                guard !markerStarts.isEmpty else { text = newValue; return }
+                var edit = attachmentText
+                edit.edit(newValue)
+                apply(edit)
+                return
+            }
             followUp = newValue
             store.set(newValue, forKey: followUpKey)
         }
@@ -68,20 +81,64 @@ import Observation
             store.removeObject(forKey: root + "new:pending")
         }
 
+        let details = store.data(forKey: key + ":details").flatMap { try? JSONDecoder().decode(Details.self, from: $0) }
         if let data = store.data(forKey: key + ":pending"), let delivery = try? JSONDecoder().decode(Delivery.self, from: data) {
             text = delivery.text
+            // An escaped slash is stripped before sending. Rebase the saved
+            // offsets when reopening the pending delivery for editing.
+            let shift = store.string(forKey: key) == "/" + delivery.text ? 1 : 0
+            markerStarts = details?.markerStarts?.mapValues { $0 - shift } ?? [:]
             files = delivery.attachments
             self.cwd = delivery.cwd
             chosenProject = delivery.project == true ? delivery.cwd : nil
             pending = delivery
             followUp = store.string(forKey: followUpKey) ?? ""
         } else {
-            let details = store.data(forKey: key + ":details").flatMap { try? JSONDecoder().decode(Details.self, from: $0) }
             text = store.string(forKey: key) ?? ""
             files = details?.files ?? []
+            markerStarts = details?.markerStarts ?? [:]
             self.cwd = agent == nil ? details?.cwd ?? cwd : cwd
             chosenProject = details == nil ? project : details?.project
         }
+    }
+
+    private var attachmentText: AttachmentText {
+        AttachmentText(text: text, files: files, starts: markerStarts)
+    }
+
+    private func apply(_ edit: AttachmentText) {
+        let moved = markerStarts != edit.starts
+        markerStarts = edit.starts
+        text = edit.text
+        if files != edit.files { files = edit.files }
+        else if moved { saveDetails() }
+    }
+
+    func prepareAttachment() {
+        insertion = nil
+        if case .selection(let range) = selection?.indices,
+           range.lowerBound.samePosition(in: text) != nil, range.upperBound.samePosition(in: text) != nil {
+            insertion = NSRange(range, in: text)
+        }
+    }
+
+    func attach(_ file: FileRef) {
+        guard pending == nil else { return }
+        let range = insertion ?? NSRange(location: text.utf16.count, length: 0)
+        insertion = nil
+        var edit = attachmentText
+        let caret = edit.replace(range, with: "", adding: file)
+        apply(edit)
+        selection = TextSelection(insertionPoint: String.Index(utf16Offset: caret, in: text))
+    }
+
+    func remove(_ file: FileRef) {
+        guard pending == nil else { return }
+        insertion = nil
+        var edit = attachmentText
+        edit.remove(file)
+        apply(edit)
+        selection = nil
     }
 
     private func saveText() {
@@ -92,7 +149,7 @@ import Observation
     private func saveDetails() {
         if files.isEmpty && (agent != nil || text.isEmpty) {
             store.removeObject(forKey: key + ":details")
-        } else if let data = try? JSONEncoder().encode(Details(cwd: cwd, project: chosenProject, files: files)) {
+        } else if let data = try? JSONEncoder().encode(Details(cwd: cwd, project: chosenProject, files: files, markerStarts: markerStarts)) {
             store.set(data, forKey: key + ":details")
         }
     }
@@ -102,13 +159,17 @@ import Observation
         let delivery = Delivery(key: UUID().uuidString, agent: agent, pane: pane, split: split, clear: clear, project: chosenProject == cwd,
                                 text: override ?? text, cwd: cwd, model: model, effort: effort, steer: steer, attachments: files)
         store.set(try JSONEncoder().encode(delivery), forKey: key + ":pending")
+        selection = nil
+        insertion = nil
         pending = delivery
         return delivery
     }
 
     func clearPending(delivered: Bool, into session: ChatDraft? = nil) {
         guard pending != nil else { return }
+        selection = nil
         if delivered {
+            markerStarts = [:]
             text = ""
             files = []
         }
