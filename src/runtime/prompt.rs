@@ -201,8 +201,11 @@ fn marker(db: &Connection, agent: &str) -> Result<String> {
         .unwrap_or_else(crate::id))
 }
 
-fn patch(before: &Files, after: &Files, marker: &str) -> Result<String> {
+fn patch(before: &Files, after: &Files, marker: &str, previous: Option<&str>) -> Result<String> {
     let mut body = format!("agents.md update: [{marker}]\n");
+    if let Some(old) = previous {
+        append_diff(&mut body, "Ply built-in instructions", old, COMMANDS)?;
+    }
     for (path, _) in before {
         if !after.iter().any(|(file, _)| file == path) {
             writeln!(body, "Deleted {}", path.display())?;
@@ -219,35 +222,45 @@ fn patch(before: &Files, after: &Files, marker: &str) -> Result<String> {
         if old == text {
             continue;
         }
-        writeln!(body, "{}:", path.display())?;
-        let dir = home().join(format!(".instructions-{}", crate::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let result = (|| {
-            fs::write(dir.join("before"), old)?;
-            fs::write(dir.join("after"), text)?;
-            Command::new("/usr/bin/diff")
-                .current_dir(&dir)
-                .args(["-a", "-U0", "before", "after"])
-                .env("LC_ALL", "C")
-                .output()
-        })();
-        fs::remove_dir_all(&dir)?;
-        let output = result?;
-        if output.status.code() != Some(1) {
-            return Err(format!(
-                "AGENTS.md diff failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
-        }
-        let diff = std::str::from_utf8(&output.stdout)?;
-        body.push_str(
-            diff.splitn(3, '\n')
-                .nth(2)
-                .ok_or("Missing AGENTS.md diff")?,
-        );
+        append_diff(&mut body, path.display(), old, text)?;
     }
     Ok(body)
+}
+
+fn append_diff(
+    body: &mut String,
+    name: impl std::fmt::Display,
+    old: &str,
+    text: &str,
+) -> Result<()> {
+    writeln!(body, "{name}:")?;
+    let dir = home().join(format!(".instructions-{}", crate::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let result = (|| {
+        fs::write(dir.join("before"), old)?;
+        fs::write(dir.join("after"), text)?;
+        Command::new("/usr/bin/diff")
+            .current_dir(&dir)
+            .args(["-a", "-U0", "before", "after"])
+            .env("LC_ALL", "C")
+            .output()
+    })();
+    fs::remove_dir_all(&dir)?;
+    let output = result?;
+    if output.status.code() != Some(1) {
+        return Err(format!(
+            "AGENTS.md diff failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    let diff = std::str::from_utf8(&output.stdout)?;
+    body.push_str(
+        diff.splitn(3, '\n')
+            .nth(2)
+            .ok_or("Missing AGENTS.md diff")?,
+    );
+    Ok(())
 }
 
 fn update(body: String, time: i64) -> Value {
@@ -276,6 +289,7 @@ pub(super) fn prepare(
         let text = fs::read_to_string(&path)?;
         files.push((path, text));
     }
+    let mut previous = None;
     if history.prompt.is_none() {
         let marker = marker(db, agent)?;
         let (header, tail) = parts(
@@ -290,12 +304,12 @@ pub(super) fn prepare(
         )?;
         let prior = db
             .query_row(
-                "SELECT since,header=? AND tail=?,files,original FROM agent_prompts WHERE agent=?",
-                (&header, &tail, agent),
+                "SELECT since,CASE WHEN tail=? THEN header END,files,original FROM agent_prompts WHERE agent=?",
+                (&tail, agent),
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
-                        r.get::<_, bool>(1)?,
+                        r.get::<_, Option<String>>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<String>>(3)?,
                     ))
@@ -305,7 +319,11 @@ pub(super) fn prepare(
         let restart = prior
             .as_ref()
             .is_some_and(|(_, _, _, original)| original.is_some() || history.session.is_some());
-        if let Some((since, true, saved, original)) = prior
+        let (prefix, suffix) = header.split_once(COMMANDS).unwrap();
+        if let Some((since, Some(old_header), saved, original)) = prior
+            && let Some(old) = old_header
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix(suffix))
             && !super::history::changed(db, agent, since)?
         {
             if history.session.is_some()
@@ -317,8 +335,11 @@ pub(super) fn prepare(
             {
                 history.restart(db, agent)?;
             }
-            let prompt = Prompt {
-                header,
+            if old != COMMANDS {
+                previous = Some(old.to_owned());
+            }
+            let mut prompt = Prompt {
+                header: old_header,
                 tail,
                 marker,
                 files: serde_json::from_str(&saved)?,
@@ -327,6 +348,7 @@ pub(super) fn prepare(
                 Some(text) => Value::String(text),
                 None => prompt.current()?.into(),
             };
+            prompt.header = header;
             history.prompt = Some(prompt);
         } else {
             db.execute(
@@ -348,16 +370,17 @@ pub(super) fn prepare(
         }
     }
     let prompt = history.prompt.as_mut().unwrap();
-    if prompt.files == files {
+    if previous.is_none() && prompt.files == files {
         return Ok(false);
     }
-    let body = patch(&prompt.files, &files, &prompt.marker)?;
+    let body = patch(&prompt.files, &files, &prompt.marker, previous.as_deref())?;
     let time = crate::now();
     let tx = db.transaction()?;
     tx.execute(
-        "UPDATE agent_prompts SET since=?,files=?,original=coalesce(original,?) WHERE agent=?",
+        "UPDATE agent_prompts SET since=?,header=?,files=?,original=coalesce(original,?) WHERE agent=?",
         (
             history.cursor,
+            &prompt.header,
             serde_json::to_string(&files)?,
             req["system"].as_str(),
             agent,

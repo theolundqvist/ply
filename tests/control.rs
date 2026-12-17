@@ -3498,16 +3498,29 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
         serde_json::from_slice::<Value>(&body).unwrap()["context"].take()
     };
     let first = turn(&host, "first");
-    assert!(
-        first["systemPrompt"][0]
-            .as_str()
-            .unwrap()
-            .contains("Use north.")
-    );
+    let system = first["systemPrompt"][0].as_str().unwrap();
+    assert!(system.contains("Use north."));
+    let builtin = system
+        .lines()
+        .find(|line| line.contains("<reply>"))
+        .unwrap();
+    let old = "Publish answers using the earlier protocol.";
+    let original = system.replacen(builtin, old, 1);
+    host.db()
+        .execute(
+            "UPDATE agent_prompts SET header=replace(header,?1,?2) WHERE agent=?3",
+            (builtin, old, &agent),
+        )
+        .unwrap();
     fs::write(&file, format!("{stable}Use south instead.\n")).unwrap();
     let second = turn(&host, "second");
-    assert_eq!(second["systemPrompt"], first["systemPrompt"]);
+    assert_eq!(second["systemPrompt"][0], original);
     assert_eq!(second["messages"][0], first["messages"][0]);
+    let change = second["messages"].as_array().unwrap().last().unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(change.contains(&format!("-{old}")));
+    assert!(change.contains(&format!("+{builtin}")));
     let messages = second["messages"].to_string();
     assert!(
         messages.contains("AGENTS.md")
@@ -3518,7 +3531,8 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
     host.crash();
     host.start();
     let third = turn(&host, "third");
-    assert_eq!(third["systemPrompt"], first["systemPrompt"]);
+    assert_eq!(third["systemPrompt"][0], original);
+    assert_eq!(third["messages"].to_string().matches(old).count(), 1);
     let prefix = second["messages"].as_array().unwrap();
     assert!(third["messages"].as_array().unwrap().starts_with(prefix));
     assert_eq!(

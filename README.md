@@ -251,7 +251,7 @@ The SSH host, updater and unsent attachment files stay on the laptop. Draft text
 
 To look up a shortcut, press **⌘K** and type `cmd+u` or `cmd+shift+t`. Ply shows the assigned command, including any custom binding.
 
-Search **⌘K** for **system prompt** or **AGENTS.md**. One tab shows Ply’s generated instructions in a read-only pane and each instruction file in its own editable pane. File edits autosave on the host. Existing chats receive the changes as a diff rather than resending the whole file at the end of the conversation.
+Search **⌘K** for **system prompt** or **AGENTS.md**. One tab shows Ply’s generated instructions in a read-only pane and each instruction file in its own editable pane. File edits autosave on the host. Existing chats receive changes to instruction files and built-in guidance as a diff at the end of the conversation. New chats start with the latest instructions.
 
 To change a shortcut, press **⌘K**, search for the command and press **⌘B** on the highlighted result. The prompt shows the current shortcut and the default. Press the new combination to save it, **Backspace** to restore the default or **Esc** to cancel. On Linux, use **Ctrl+Shift+P** then **Ctrl+B**.
 
