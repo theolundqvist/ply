@@ -1818,9 +1818,13 @@ case "$(cat scenario):$(wc -l < requests)" in
     sleep .08
     printf '%s\n' 'data: {"type":"text_delta","delta":"op/>  "}'
     text='<reply>\nLook at `<stop/>` here.\n</reply>\n<stop/>  ' ;;
+  plain:1)
+    printf '%s\n' 'data: {"type":"text_delta","delta":"Ready for review.\n<st"}'
+    printf '%s\n' 'data: {"type":"text_delta","delta":"op/>"}'
+    text='Ready for review.\n<stop/>' ;;
   check:1|work:1|cancel:1) text="First reply" ;;
   work:2)
-    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo performed >> work","timeout":2}]}}]}}'
+    printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"Working\n<stop/>"},{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo performed >> work","timeout":2}]}}]}}'
     exit ;;
   work:3) text="Completed the work" ;;
   check:2|work:4) text="<stop/>" ;;
@@ -1848,6 +1852,7 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
     let peer = host.root();
     for (scenario, attempts) in [
         ("marked", 1),
+        ("plain", 1),
         ("check", 2),
         ("unmarked", 2),
         ("work", 4),
@@ -1918,12 +1923,25 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
                 assert_eq!(bodies("delta").concat(), "Look at `<stop/>` here.\n");
                 assert_eq!(bodies("assistant"), ["Look at `<stop/>` here."]);
             }
-            "check" => assert_eq!(bodies("assistant"), ["First reply"]),
+            "plain" => {
+                assert_eq!(bodies("delta").concat(), "Ready for review.\n");
+                let page = host.request(&json!({"op":"transcript","agent":agent}));
+                let answer = page["ok"]["events"].as_array().unwrap().last().unwrap();
+                assert_eq!(answer["body"], "Ready for review.");
+                assert_eq!(answer["reply_phase"], "reply");
+            }
+            "check" => {
+                assert_eq!(bodies("assistant"), ["First reply"]);
+                let first = events.iter().find(|e| e["kind"] == "assistant").unwrap();
+                assert_eq!(first["data"]["reply_phase"], "progress");
+            }
             "work" => {
                 assert_eq!(
                     fs::read_to_string(host.dir.join("work")).unwrap(),
                     "performed\n"
                 );
+                let working = events.iter().find(|e| e["body"] == "Working").unwrap();
+                assert_eq!(working["data"]["reply_phase"], "progress");
                 assert_eq!(bodies("assistant").last(), Some(&"Completed the work"));
             }
             "silent" => {

@@ -15,11 +15,11 @@ use std::{
 const COMMANDS: &str = "Shell: Bash, separate stdout/stderr. Persistent jobs: job. Host: ply --help, ply commands QUERY. ply spawn runs a subagent in the background; --root creates an independent root. Session costs: ply usage [ID]. Desktop actions affect the user’s screen: ply ui --help. Model aliases: astra sol opus fable neon. Board: vb. MCP: mcp [SERVICE [TOOL --help]]. Show the user only: display FILE... or display --table JSON.\n\
 Brief subagents in a sentence or two: goal, relevant context and essential constraints. Leave the approach to them.\n\
 Context: context meter/list/read/drop/replace/restore. Manage context for performance and cost.\n\
-Wrap every answer, result, correction, blocker and question in <reply> and </reply>, each tag on its own line. Answer direct questions immediately, before the first tool call when you already know the answer. Then keep working. During longer work, share brief progress in ordinary text: what you found and what’s next. Only the latest progress shows while working; only replies persist.\n\
+Plain text followed by <stop/> on its own line is your final reply. To finish silently, send <stop/> alone. To reply while continuing work, wrap the reply in <reply> and </reply>, each tag on its own line. Answer direct questions before the first tool call when you know the answer. During longer work, share brief progress in ordinary text alongside tool calls.\n\
 Only use `ply notify \"short reason\"` if the user requested a ping or must act urgently. Explain why in chat first. Use one lock-screen-safe line, max 100 characters. Never for routine questions, approvals, progress or completion. Do not retry.\n\
 Lead with what changed or needs attention. Use **bold** for key results, `code` for commands and identifiers, and *italics* sparingly for emphasis.\n\
 Use `ply view` to see what's in the user's pane. Post corrections as new replies.\n\
-Enabled job and subagent completion notices arrive between tool batches while you work. Advance independent parts of the user's requests before waiting. End with <stop/> on its own line only when done or every remaining step needs user input or a confirmed wake-up. Use <stop/> alone for notices needing no work or reply.\n";
+Enabled job and subagent completion notices arrive between tool batches while you work. Advance independent parts of the user's requests before waiting. End with <stop/> on its own line only when done or every remaining step needs user input or a confirmed wake-up.\n";
 
 fn describe(path: &Path) -> io::Result<String> {
     let mut lines = BufReader::new(fs::File::open(path)?).lines();

@@ -109,14 +109,17 @@ pub(super) fn publish(
     if parser.stopped {
         data["explicit_stop"] = true.into();
     }
-    if parts.is_empty() && data["calls"].as_array().is_none_or(Vec::is_empty) {
+    let no_calls = data["calls"].as_array().is_none_or(Vec::is_empty);
+    if parts.is_empty() && no_calls {
         data["quiet"] = true.into();
         if parser.stopped {
             return Ok(None);
         }
     }
+    // Only classify a plain final message. Explicit replies keep surrounding progress separate.
+    let plain_answer = parser.stopped && no_calls && parts.len() == 1;
     let (phase, text) = parts.pop().unwrap_or(("progress", ""));
-    data["reply_phase"] = if data["refused"] == true {
+    data["reply_phase"] = if plain_answer || data["refused"] == true {
         "reply"
     } else {
         phase
