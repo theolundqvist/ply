@@ -3356,6 +3356,11 @@ fn desktop_instructions_follow_session_scope_and_reject_stale_writes() {
     let dir = h.dir.join("project");
     fs::create_dir(&dir).unwrap();
     fs::create_dir(h.dir.join(".config")).unwrap();
+    for (root, name) in [(&h.dir, "global-skill"), (&dir, "repo-skill")] {
+        let skill = root.join(".agents/skills").join(name);
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\ndescription: test\n---\n").unwrap();
+    }
     let global = h.dir.join(".config/AGENTS.md");
     let local = dir.join("AGENTS.md");
     fs::write(&global, "global\n").unwrap();
@@ -3370,12 +3375,10 @@ fn desktop_instructions_follow_session_scope_and_reject_stale_writes() {
             .unwrap()
             .contains(dir.to_str().unwrap())
     );
-    assert!(
-        view["tail"]
-            .as_str()
-            .unwrap()
-            .contains("Preferred max context")
-    );
+    let tail = view["tail"].as_str().unwrap();
+    assert!(tail.contains("Preferred max context"));
+    assert!(tail.contains("global-skill"));
+    assert!(!tail.contains("repo-skill"));
     assert_eq!(
         view["files"],
         json!([{"path":global,"text":"global\n"},{"path":local,"text":null}])

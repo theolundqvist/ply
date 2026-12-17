@@ -117,25 +117,14 @@ fn parts(
         for dir in [
             ".agents/skills",
             ".omp/agent/skills",
+            ".omp/skills",
             ".claude/skills",
             ".codex/skills",
         ] {
             discover(&root.join(dir), &mut skills)?;
         }
     }
-    let home = home();
-    discover(&home.join("skills"), &mut skills)?;
-    let ancestors: Vec<_> = cwd.ancestors().collect();
-    for dir in std::iter::once(home.as_path()).chain(ancestors.into_iter().rev()) {
-        for root in [
-            ".agents/skills",
-            ".omp/skills",
-            ".claude/skills",
-            ".ply/skills",
-        ] {
-            discover(&dir.join(root), &mut skills)?;
-        }
-    }
+    discover(&home().join("skills"), &mut skills)?;
     if !skills.is_empty() {
         text.push_str("\nSkills:\n");
         for (name, path) in skills {
