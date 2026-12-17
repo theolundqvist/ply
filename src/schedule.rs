@@ -181,16 +181,20 @@ pub fn fire(c: &mut Connection) -> Result<i64> {
                 tx.execute("UPDATE automations SET enabled=0,error='Working directory unavailable' WHERE id=?",[id])?;
                 continue;
             }
-            let owner = job["owner"].as_str();
-            agents::create(
+            let independent = job["owner"].is_null();
+            let agent = agents::create(
                 &tx,
                 job["creator"].as_str(),
                 cwd,
                 job["model"].as_str().unwrap(),
                 job["effort"].as_str().unwrap(),
                 None,
-                owner.is_none(),
-            )?
+                independent,
+            )?;
+            if independent {
+                tx.execute("INSERT INTO background_roots VALUES(?)", [&agent])?;
+            }
+            agent
         };
         enqueue(
             &tx,

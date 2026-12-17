@@ -3080,6 +3080,45 @@ fn idle_subagents_close_individually_without_losing_work_or_history() {
 }
 
 #[test]
+fn independent_schedule_runs_without_desktop_placement() {
+    let host = Host::new("headless-schedule");
+    assert_eq!(
+        host.request(&json!({"op":"agent-panes","opened":[]})),
+        json!({"ok":true})
+    );
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+case "$*" in */v1/pi/stream*) ;; *) exit 1 ;; esac
+grep -q 'scheduled lookup' || exit 1
+touch "$PLY_HOME/lookup"
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"}],"stopReason":"stop"}}'
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(
+        &[
+            "schedule",
+            "--at",
+            "1",
+            "-m",
+            "astra",
+            "-e",
+            "high",
+            "scheduled lookup",
+        ],
+        None,
+    );
+    host.wait_for_file("lookup");
+    assert!(
+        !host
+            .db()
+            .prepare("SELECT 1 FROM placements")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[test]
 fn pane_lifetime_is_durable_and_only_the_root_owns_the_tree() {
     let mut h = Host::new("pane-life");
     let root = h.root();
