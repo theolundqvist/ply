@@ -30,18 +30,18 @@ impl Preview {
         for (id, r) in panes {
             let pane = &self.panes[&id];
             let active = id == tab.focus;
+            let border = if active { 2. } else { 1. };
             let cell = at(Rect {
-                min: r.min.map(|v| v + 10.),
-                max: r.max.map(|v| v + 5.),
+                min: r.min.map(|v| v + 11. - border),
+                max: r.max.map(|v| v + 4. + border),
             })
             .overflow_hidden()
             .flex()
             .flex_col()
-            .rounded(px(6.))
+            .rounded(px(5. + border))
             .bg(rgb(if active { 0x213628 } else { 0x262626 }))
-            .border_1()
-            .border_color(rgb(0x444444))
-            .when(active, |c| c.border_2().border_color(rgb(ACCENT)))
+            .border(px(border))
+            .border_color(rgb(if active { ACCENT } else { 0x444444 }))
             .child(
                 div()
                     .flex_none()
