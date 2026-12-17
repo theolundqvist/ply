@@ -213,6 +213,9 @@ impl Pane {
     fn is_chat(&self) -> bool {
         self.term.is_none() && !self.is_view()
     }
+    fn title_height(&self) -> f32 {
+        if self.is_chat() { 34. } else { ROW }
+    }
     fn is_view(&self) -> bool {
         self.view.is_some() || self.import_source.is_some()
     }
@@ -227,24 +230,31 @@ impl Pane {
         view: &Preview,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
-        let active = view.tabs[view.current].focus == id;
-        let ink = if active {
-            Theme::current(cx).accent()
-        } else {
+        let tab = &view.tabs[view.current];
+        let active = tab.focus == id;
+        let ink = if !active {
             DIM
+        } else if self.is_chat() {
+            FG
+        } else {
+            Theme::current(cx).accent()
         };
         let scale = view.bar_scale(cx);
+        let gutter = if r.size()[0] < 480. * view.settings.scale() {
+            12.
+        } else {
+            20.
+        };
         let title = div()
             .flex()
             .items_center()
             .gap(unit(12. * scale))
-            .h(unit(ROW * scale))
+            .h(unit(self.title_height() * scale))
             .flex_none()
-            .px(unit(9. * scale))
+            .px(unit(if self.is_chat() { gutter } else { 9. * scale }))
             .text_size(unit(14. * scale))
             .line_height(unit(ROW * scale))
-            .border_b_1()
-            .border_color(rgb(RULE))
+            .when(!self.is_chat(), |d| d.border_b_1().border_color(rgb(RULE)))
             .text_color(rgb(ink))
             .whitespace_nowrap()
             .overflow_hidden()
@@ -314,7 +324,8 @@ impl Pane {
         }
         let inset = view
             .settings
-            .chat_inset(view.tabs[view.current].zoom, r.size()[0]);
+            .chat_inset(tab.zoom, r.size()[0])
+            .max(gutter * view.settings.scale());
         let column = r.size()[0] - 2. * inset;
         let family = &view.settings.font_family;
         let output = div()
@@ -322,11 +333,8 @@ impl Pane {
             .when(!family.is_empty(), |d| d.font_family(family.clone()))
             .flex_1()
             .min_h_0()
-            .px(unit(14.))
             // Keep the gutters inside the scroll target, not outside the transcript.
-            .when(inset > 0., |d| {
-                d.px(px(inset + 14. * view.settings.scale()))
-            })
+            .px(px(inset))
             .py(unit(6.))
             .overflow_hidden()
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
@@ -337,28 +345,50 @@ impl Pane {
         let input = div()
             .flex()
             .flex_none()
+            .items_end()
+            .mx(px(inset))
+            .mt(unit(4.))
+            .mb(unit(12.))
+            .rounded(unit(16.))
+            .bg(rgb(0x252525))
+            .border_1()
+            .border_color(if active {
+                rgba((Theme::current(cx).accent() << 8) | 0x99)
+            } else {
+                rgb(0x383838)
+            })
             .when(!family.is_empty(), |d| d.font_family(family.clone()))
             .text_size(unit(16.))
             .line_height(unit(22.))
-            .w_full()
             .overflow_hidden()
-            .child(self.input.clone())
-            .when(active, |d| {
-                let size = window.viewport_size();
-                let rounded = inset == 0.
-                    && cfg!(target_os = "macos")
-                    && !window.is_fullscreen()
-                    && r.max[1] == f32::from(size.height);
+            .child(div().flex_1().min_w_0().child(self.input.clone()))
+            .when(column > 140. * view.settings.scale(), |d| {
+                // Keep the text's wrap width stable when focus moves between panes.
+                if !active {
+                    return d.child(div().flex_none().w(unit(34.)));
+                }
                 d.child(
                     div()
-                        .absolute()
-                        .inset_0()
-                        .border_1()
-                        .when(rounded && r.min[0] == 0., |d| d.rounded_bl(px(16.)))
-                        .when(rounded && r.max[0] == f32::from(size.width), |d| {
-                            d.rounded_br(px(16.))
-                        })
-                        .border_color(rgb(Theme::current(cx).accent())),
+                        .id(("send", id))
+                        .flex_none()
+                        .size(unit(28.))
+                        .mr(unit(6.))
+                        .mb(unit(5.))
+                        .rounded_full()
+                        .line_height(unit(28.))
+                        .text_center()
+                        .text_color(rgb(DIM))
+                        .hover(|d| d.bg(rgb(RULE)).text_color(rgb(FG)))
+                        .cursor_pointer()
+                        .tooltip(|_, cx| cx.new(|_| quota::Tip("Send".into())).into())
+                        .child("↑")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if v.tabs[v.current].focus == id
+                                && !v.panes[&id].input.read(cx).composing()
+                            {
+                                v.submit(cx);
+                            }
+                        })),
                 )
             });
         pane.child(output)
@@ -386,7 +416,7 @@ impl Pane {
             .when_some(self.handoff.as_ref(), |p, handoff| {
                 p.child(handoff.bar(id, view, column, cx).mx(px(inset)))
             })
-            .child(input.when(inset > 0., |d| d.mx(px(inset)).w(px(column))))
+            .child(input)
     }
 }
 

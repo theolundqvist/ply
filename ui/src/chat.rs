@@ -981,6 +981,7 @@ pub(super) enum Reply {
 pub struct Block {
     pub(super) reply: Reply,
     pub seq: i64,
+    pub time: Option<u64>,
     pub bytes: usize,
     pub user: bool,
     pub work: bool,
@@ -1050,6 +1051,7 @@ impl Block {
         };
         Self {
             seq: 0,
+            time: None,
             bytes: body.len(),
             user: kind == "user",
             work: false,
@@ -1070,6 +1072,7 @@ impl Block {
         }
         Self {
             seq: 0,
+            time: None,
             bytes: data["data"].as_str().map_or(0, str::len),
             user: false,
             work: false,
@@ -1119,6 +1122,7 @@ impl Block {
         table.files = files;
         Some(Self {
             seq: 0,
+            time: None,
             bytes,
             user: false,
             work: false,
@@ -1142,6 +1146,7 @@ impl Block {
         };
         Self {
             seq: 0,
+            time: None,
             bytes: body.len(),
             user: false,
             work: !matches!(kind, ToolKind::Notice { .. }),
@@ -1426,11 +1431,11 @@ impl Block {
             .min_w_0()
             .when(!self.user, |d| d.w_full())
             .when(self.user, |d| {
-                d.max_w(relative(0.84))
+                d.max_w(relative(0.80))
                     .bg(rgb(0x303030))
-                    .rounded(unit(9.))
-                    .px(unit(11.))
-                    .py(unit(6.))
+                    .rounded(unit(18.))
+                    .px(unit(15.))
+                    .py(unit(8.))
             });
         let index = if self.seq == 0 {
             usize::MAX

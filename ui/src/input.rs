@@ -1268,7 +1268,7 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = div()
             .flex()
             .key_context(if self.multiline {
@@ -1305,6 +1305,21 @@ impl Render for TextInput {
             .w_full()
             .overflow_hidden()
             .when(self.edits.is_some(), |d| d.h_full())
+            .when(
+                self.multiline
+                    && self.edits.is_none()
+                    && self.content.is_empty()
+                    && self.focus_handle.is_focused(window),
+                |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(unit(3.))
+                            .text_color(rgb(0x929292))
+                            .child("Reply…"),
+                    )
+                },
+            )
             .child(TextElement { input: cx.entity() });
         let field = div()
             .min_w_0()
@@ -1312,9 +1327,11 @@ impl Render for TextInput {
             .when(self.multiline, |d| {
                 d.px(unit(14.))
                     .py(unit(8.))
-                    .bg(rgb(0x252525))
-                    .border_t_1()
-                    .border_color(rgb(super::RULE))
+                    .when(self.edits.is_some(), |d| {
+                        d.bg(rgb(0x252525))
+                            .border_t_1()
+                            .border_color(rgb(super::RULE))
+                    })
             })
             .child(field);
         if self.edits.is_some() {

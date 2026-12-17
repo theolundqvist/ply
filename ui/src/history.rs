@@ -379,6 +379,7 @@ impl Pane {
             }
             for block in &mut self.blocks[start..] {
                 block.seq = e["seq"].as_i64().unwrap();
+                block.time = e["time"].as_u64();
                 block.background = automated && kind == "user";
                 self.history.bytes += block.bytes;
             }

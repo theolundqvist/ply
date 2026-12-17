@@ -206,7 +206,7 @@ const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' 
                      WHEN kind='tool_result' THEN json_extract(data,'$.observed_tool_ms') END tool_ms,
                 CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.id')
                      WHEN kind IN ('tool_call','tool_result','tool') THEN json_extract(data,'$.toolCallId') END tool_id,
-                CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.index') END tool_index";
+                CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.index') END tool_index,time";
 
 // Only a clean end confirms an answer. A tool-free response can still be
 // followed by another model request when a steer or background result arrives.
@@ -482,6 +482,7 @@ mod tests {
         let live = super::events(&db, "a", 3, false).unwrap();
         assert_eq!(live[0]["kind"], "assistant");
         assert_eq!(live[0]["previous_reply"], 2);
+        assert_eq!(live[0]["time"], 4);
         assert_eq!(live[1]["kind"], "end");
         assert_eq!(live[1]["previous_reply"], 4);
         assert!(
@@ -493,6 +494,7 @@ mod tests {
         assert_eq!(history[0]["reply_phase"], "progress");
         assert_eq!(history[1]["reply_phase"], "progress");
         assert_eq!(history[3]["reply_phase"], "final");
+        assert_eq!(history[3]["time"], live[0]["time"]);
         assert!(
             history.as_array().unwrap()[4..]
                 .iter()

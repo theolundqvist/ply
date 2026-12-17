@@ -138,7 +138,7 @@ pub(super) fn observe(
     capture.pieces.borrow_mut().clear();
     let measure = cx.processor(move |view, _, w, cx| {
         let pane = &view.panes[&id];
-        nearby(pane, id, view.settings.emphasize_final_answers, w, cx)
+        nearby(pane, id, view.row_style(id), w, cx)
     });
     let finish = cx.processor(|view, coverage, w, cx| {
         let capture = cx.global::<Capture>();
@@ -157,7 +157,7 @@ pub(super) fn observe(
 fn nearby(
     pane: &Pane,
     id: usize,
-    emphasize: bool,
+    style: transcript::RowStyle,
     w: &mut Window,
     cx: &mut Context<Preview>,
 ) -> Option<Coverage> {
@@ -184,7 +184,7 @@ fn nearby(
     // GPUI measures overdraw but only prepaints visible rows. Discard all offscreen hitboxes.
     let _ = w.transact(|w| -> Result<(), ()> {
         let mut extend = |row: Row, edge: &mut Pixels, above: bool| {
-            let mut element = pane.draw_row(row, id, emphasize, cx).into_any_element();
+            let mut element = pane.draw_row(row, id, style, cx).into_any_element();
             let height = element.layout_as_root(space, w, cx).height;
             if above {
                 *edge -= height;

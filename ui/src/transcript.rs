@@ -39,6 +39,22 @@ impl Stream {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct RowStyle {
+    emphasize: bool,
+    relaxed: bool,
+}
+
+impl Preview {
+    pub(super) fn row_style(&self, id: usize) -> RowStyle {
+        let tab = &self.tabs[self.current];
+        RowStyle {
+            emphasize: self.settings.emphasize_final_answers,
+            relaxed: self.settings.center_zoomed_chat && tab.zoom && tab.focus == id,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Row {
     Block(usize),
     Work {
@@ -55,6 +71,34 @@ fn after_work(before: &[Block]) -> bool {
         .rev()
         .find(|b| !b.background && !b.is_media())
         .is_some_and(|b| b.work || b.reply == chat::Reply::Progress)
+}
+
+// Measure delivery to final reply, not the last tool's runtime. A partial page,
+// an interrupted turn or an older host may not have both boundaries.
+fn work_duration(blocks: &[Block], start: usize, end: usize) -> Option<String> {
+    let answer = blocks.get(end)?;
+    if answer.reply != chat::Reply::Final {
+        return None;
+    }
+    let prompt = blocks[..start]
+        .iter()
+        .rev()
+        .find(|b| !b.is_media())
+        .filter(|b| b.user)
+        .or_else(|| blocks.get(start).filter(|b| b.background))?;
+    let ms = answer.time?.checked_sub(prompt.time?)?;
+    let seconds = ms / 1000;
+    Some(match seconds {
+        0 => "Worked for <1s".into(),
+        1..60 => format!("Worked for {seconds}s"),
+        60..3600 => format!("Worked for {}m {}s", seconds / 60, seconds % 60),
+        _ => format!(
+            "Worked for {}h {}m {}s",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        ),
+    })
 }
 
 impl ToolView {
@@ -292,10 +336,10 @@ impl Pane {
             list(
                 self.scroll.clone(),
                 cx.processor(move |view, position: usize, _, cx| {
-                    let emphasize = view.settings.emphasize_final_answers;
+                    let style = view.row_style(id);
                     let pane = view.transcript_pane(id);
                     if let Some(&row) = rows.get(position) {
-                        return pane.draw_row(row, id, emphasize, cx).into_any_element();
+                        return pane.draw_row(row, id, style, cx).into_any_element();
                     }
                     if stream && position == rows.len() {
                         return pane
@@ -314,10 +358,8 @@ impl Pane {
                         .flex()
                         .items_center()
                         .gap(unit(7.))
-                        .h(unit(26.))
-                        .px(unit(6.))
-                        .py(unit(2.))
-                        .text_size(unit(16.))
+                        .h(unit(30.))
+                        .text_size(unit(14.))
                         .line_height(unit(22.))
                         .text_color(rgb(status.color))
                         .when(animate, |d| d.child(spinner(14., status.color)))
@@ -334,7 +376,7 @@ impl Pane {
         &self,
         row: Row,
         id: usize,
-        emphasize: bool,
+        style: RowStyle,
         cx: &mut Context<Preview>,
     ) -> Div {
         match row {
@@ -343,19 +385,18 @@ impl Pane {
                 let row = self
                     .revision_row(i, id, cx)
                     .when(self.page == Some(block.seq), |d| d.bg(rgb(0x303030)));
-                if !emphasize || self.is_folded(block.seq) {
+                if block.user && i > 0 {
+                    return div()
+                        .pt(unit(if style.relaxed { 32. } else { 14. }))
+                        .child(row);
+                }
+                if !style.emphasize || self.is_folded(block.seq) {
                     return row;
                 }
                 match block.reply {
                     chat::Reply::Progress => row.opacity(0.75),
                     chat::Reply::Final if after_work(&self.blocks[..i]) => {
-                        div().pt(unit(8.)).child(
-                            div()
-                                .border_t_1()
-                                .border_color(rgb(RULE))
-                                .pt(unit(6.))
-                                .child(row),
-                        )
+                        div().pt(unit(8.)).child(row)
                     }
                     _ => row,
                 }
@@ -367,23 +408,26 @@ impl Pane {
                 let turn = self
                     .started
                     .filter(|_| self.state == "running" && !self.history.newer);
-                let label = Block::activity_label(group, turn);
-                div().child(
+                let label = if open {
+                    Block::activity_label(group, turn)
+                } else {
+                    work_duration(&self.blocks, start, end).unwrap_or_else(|| "Activity".into())
+                };
+                div().pt(unit(if style.relaxed { 16. } else { 6. })).child(
                     div()
                         .id(("work", start))
                         .flex()
                         .items_center()
                         .gap(unit(8.))
-                        .px(unit(6.))
-                        .py(unit(2.))
+                        .py(unit(3.))
                         .rounded(unit(5.))
                         .text_size(unit(14.))
                         .line_height(unit(22.))
                         .text_color(rgb(DIM))
                         .cursor_pointer()
                         .hover(|d| d.text_color(rgb(FG)))
-                        .child(if open { "▾" } else { "▸" })
                         .child(div().min_w_0().truncate().child(label))
+                        .child(if open { "⌄" } else { "›" })
                         .on_click(cx.listener(move |v, _, _, cx| {
                             let p = v.transcript_pane(id);
                             p.smooth = None;
@@ -450,6 +494,48 @@ impl Preview {
 mod tests {
     use super::{Block, Row, ToolView, after_work, chat::Reply, transcript_rows};
     use serde_json::json;
+
+    #[test]
+    fn duration_uses_delivered_prompt_and_final_answer_not_last_tool() {
+        use super::work_duration;
+        let mut blocks = [
+            Block::new("user", "Check this"),
+            Block::media(&json!({"name":"input.png"}), true),
+            Block::tool(&json!({"kind":"shell", "tool_ms":250}), "check"),
+            Block::new("assistant", "Done"),
+        ];
+        blocks[0].time = Some(2_000);
+        blocks[3].time = Some(714_000);
+        assert_eq!(work_duration(&blocks, 2, 3), None);
+        blocks[3].reply = Reply::Final;
+        assert_eq!(
+            work_duration(&blocks, 2, 3).as_deref(),
+            Some("Worked for 11m 52s")
+        );
+        assert_eq!(work_duration(&blocks[2..], 0, 1), None);
+        blocks[3].time = Some(1_000);
+        assert_eq!(work_duration(&blocks, 2, 3), None);
+        blocks[3].time = None;
+        assert_eq!(work_duration(&blocks, 2, 3), None);
+    }
+
+    #[test]
+    fn duration_of_an_automated_turn_excludes_idle_time() {
+        let mut blocks = [
+            Block::new("assistant", "Waiting"),
+            Block::tool(&json!({"sender":"Job"}), "done"),
+            Block::new("assistant", "Finished"),
+        ];
+        blocks[0].time = Some(0);
+        blocks[1].background = true;
+        blocks[1].time = Some(10_000_000);
+        blocks[2].time = Some(10_008_000);
+        blocks[2].reply = Reply::Final;
+        assert_eq!(
+            super::work_duration(&blocks, 1, 2).as_deref(),
+            Some("Worked for 8s")
+        );
+    }
 
     #[test]
     fn answers_group_updates_across_outputs_but_keep_attachments_and_replies() {
@@ -541,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn divider_skips_notices_but_never_crosses_a_prompt_or_answer() {
+    fn emphasis_skips_notices_but_never_crosses_a_prompt_or_answer() {
         let mut blocks = vec![Block::new("user", "Please check")];
         assert!(!after_work(&blocks));
         blocks.push(Block::tool(&json!({"kind":"tool_call"}), "check"));

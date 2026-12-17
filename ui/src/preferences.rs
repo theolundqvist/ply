@@ -287,8 +287,8 @@ mod tests {
     #[test]
     fn answer_visibility_round_trips_as_a_compatible_quiet_preference() {
         use super::ToolView;
-        let mut prefs = Preferences::default();
-        prefs.choose_tool_view(ToolView::Answers);
+        let prefs = Preferences::default();
+        assert!(prefs.tool_view() == ToolView::Answers);
         let data = json!(prefs);
         super::wire::validate(&data).unwrap();
         assert_eq!(data["tool_view"], "Quiet");

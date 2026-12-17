@@ -1061,11 +1061,13 @@ impl Preview {
         let compact = width < 320.;
         let override_level = self.settings.chat_visibility.get(&p.agent);
         let model = self.shown(Field::Model);
-        let padding = if model { 45. } else { 0. };
-        let reserve = padding + if override_level.is_some() { 80. } else { 0. };
+        let reserve = if override_level.is_some() { 80. } else { 0. };
         let remaining = width - reserve;
         let mut details = div()
             .flex()
+            .flex_1()
+            .justify_end()
+            .text_size(unit(13. * scale))
             .min_w(unit(reserve * scale))
             .overflow_hidden()
             .gap(unit(if compact { 6. } else { 10. } * scale))
@@ -1116,10 +1118,7 @@ impl Preview {
             self.shown(Field::Effort) && (!model || remaining >= 400. || p.effort == "auto");
         let context = self.shown(Field::Context);
         let spend = self.shown(Field::Spend);
-        let metrics = if self.usage.is_array()
-            && (context || spend)
-            && remaining >= if context && spend { 470. } else { 350. }
-        {
+        let metrics = if self.usage.is_array() && (context || spend) && remaining >= 300. {
             let (used, price) = usage_parts(&self.usage, &p.agent, false);
             pair(&used, &price, context, spend)
         } else {
@@ -1130,7 +1129,7 @@ impl Preview {
                 d.child(
                     div()
                         .id(("model", id))
-                        .ml(unit(padding * scale))
+                        .ml(unit(4. * scale))
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()
@@ -1151,31 +1150,34 @@ impl Preview {
                         })),
                 )
             })
-            .when_some(metrics, |d, text| {
-                d.child(
-                    div()
-                        .id(("usage", id))
-                        .cursor_pointer()
-                        .hover(|d| d.text_color(rgb(ACCENT)))
-                        .child(text)
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.tabs[v.current].focus = id;
-                            v.show(Page::SessionUsage, cx);
-                            v.refocus_needed = true;
-                        })),
-                )
-            })
             .when(self.shown(Field::Pulls) && remaining >= 520., |d| {
                 d.child(
                     div()
                         .id(("prs", id))
                         .cursor_pointer()
-                        .text_color(rgb(ACCENT))
+                        .hover(|d| d.text_color(rgb(FG)))
                         .child("PRs")
                         .on_click(cx.listener(move |v, _, w, cx| {
                             v.tabs[v.current].focus = id;
                             v.show(Page::Pulls, cx);
                             v.refocus(w, cx);
+                        })),
+                )
+            })
+            .when_some(metrics, |d, text| {
+                d.child(
+                    div()
+                        .id(("usage", id))
+                        .cursor_pointer()
+                        .flex_none()
+                        .px(unit(4. * scale))
+                        .hover(|d| d.text_color(rgb(FG)))
+                        .tooltip(move |_, cx| cx.new(|_| quota::Tip(text.clone().into())).into())
+                        .child("…")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.tabs[v.current].focus = id;
+                            v.show(Page::SessionUsage, cx);
+                            v.refocus_needed = true;
                         })),
                 )
             })

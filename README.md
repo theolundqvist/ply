@@ -77,11 +77,11 @@ If the gateway refuses a connection or Codex is temporarily at capacity, Ply sho
 
 **Choose tool visibility** sets the default for all chats. Select **Override for this chat** to pin a different level. Click **Collapse 5** (or the chosen level) in the status bar to change it or select **Use default**.
 
-**Choose tool visibility → 6** collapses tool calls, progress updates, agent messages and job wakes into one expandable row. While the agent works, its latest progress update stays visible until the next reply starts. Images, files and tables stay visible below the work row, before the final answer. This works independently of answer emphasis.
+**Choose tool visibility → 6** (the default for new desktop setups) collapses tool calls, progress updates, agent messages and job wakes into one expandable row. While the agent works, its latest progress update stays visible until the next reply starts. Images, files and tables stay visible below the work row, before the final answer. This works independently of answer emphasis. Saved visibility choices still apply. When both timestamps are available, **Worked for…** measures the time from delivery to the final answer. Click the row for the full breakdown. Hover over **…** in the pane header for context and cost, or click it for session usage.
 
-On desktop, **Settings → Center chat when zoomed** fits the transcript and composer into a centered column up to 760 px wide at default zoom level. It is off by default and leaves unzoomed panes unchanged.
+On desktop, **Settings → Center chat when zoomed** centers the transcript and compact composer in a column up to 760 px wide at default scale and adds extra space between turns. It is off by default and leaves unzoomed panes unchanged.
 
-On desktop, **Settings → Emphasize final answers** dims progress updates and adds a thin divider before a completed answer after tool use. Direct replies look the same. The setting is off by default.
+On desktop, **Settings → Emphasize final answers** dims progress updates and adds space before a completed answer after tool use. Direct replies look the same. The setting is off by default.
 
 Ply commands do one job and write to standard output. Use shell pipelines for filtering and formatting. From the agent’s Bash session, `ply view` prints the region (`before`, `visible`, `after`), sequence number, role, text and links separated by tabs. It includes half a screen above and below. For example, `ply view | grep -F 'sample/routes'` finds links without scrolling. Hidden panes and busy windows report unavailable.
 
