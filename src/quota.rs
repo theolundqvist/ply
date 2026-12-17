@@ -1,6 +1,6 @@
 mod history;
 mod providers;
-pub use providers::reset;
+pub use providers::{reset, spend_reset};
 
 use crate::{Connection, Result, db, home, now};
 use rusqlite::{OptionalExtension, Statement, TransactionBehavior, params};

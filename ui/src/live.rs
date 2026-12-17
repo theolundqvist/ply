@@ -399,7 +399,8 @@ impl Preview {
                             })
                             && quota_check.elapsed()
                                 >= Duration::from_secs(
-                                    if v.quota.data["sampled"].as_i64().unwrap_or_default() == 0
+                                    if v.quota.awaiting_sample.is_some()
+                                        || v.quota.data["sampled"].as_i64().unwrap_or_default() == 0
                                         || v.panel
                                             .as_ref()
                                             .is_some_and(|p| p.page == Page::Accounts)
@@ -740,6 +741,9 @@ impl Preview {
                                 > rows(&self.quota.data["accounts"]).len()
                         {
                             self.models.request(&self.tx);
+                        }
+                        if data["sampled"] != self.quota.data["sampled"] {
+                            self.quota.awaiting_sample = None;
                         }
                         self.quota.data = data.take();
                     }

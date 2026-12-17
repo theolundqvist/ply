@@ -28,6 +28,9 @@ pub(super) struct Usage {
     descending: bool,
     relative: bool,
     cost_day: bool,
+    resetting: bool,
+    pub(super) awaiting_sample: Option<String>,
+    reset_message: Option<String>,
 }
 
 fn price(usd: &Value, missing: &Value) -> String {
@@ -304,6 +307,7 @@ impl Render for Tip {
 }
 
 struct Account<'a> {
+    id: &'a str,
     label: &'a str,
     remaining: Option<f64>,
     reset: Option<i64>,
@@ -312,9 +316,19 @@ struct Account<'a> {
 }
 
 impl Account<'_> {
-    fn row(&self, index: usize, pool: &Pool, width: f32) -> impl IntoElement + use<> {
+    fn row(
+        &self,
+        index: usize,
+        pool: &Pool,
+        width: f32,
+        cx: &Context<Preview>,
+    ) -> impl IntoElement + use<> {
         let reset = self.reset;
         let credits = self.credits;
+        let clickable = pool.key == "codex"
+            && credits > 0
+            && !pool.usage.resetting
+            && pool.usage.awaiting_sample.is_none();
         let now = pool.now;
         let relative_time = pool.usage.relative;
         let muted = self.status.is_some() || self.remaining == Some(0.);
@@ -336,6 +350,9 @@ impl Account<'_> {
                         let noun = if credits == 1 { "credit" } else { "credits" };
                         text.push_str(&format!("  ·  {credits} reset {noun} available"));
                     }
+                    if clickable {
+                        text.push_str("  ·  Click to use a saved reset");
+                    }
                     if let Some(t) = reset {
                         let time = reset_time(t, now, relative_time, "%a %-d %b %H:%M %Z");
                         text.push_str(&format!("  ·  Scheduled reset {time}"));
@@ -344,6 +361,15 @@ impl Account<'_> {
                 })
                 .into()
             });
+        if clickable {
+            let id = self.id.to_owned();
+            let label = self.label.to_owned();
+            line = line
+                .cursor_pointer()
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    v.confirm_reset(&id, &label, w, cx);
+                }));
+        }
         if let Some(status) = self.status {
             line = line.child(space()).child(
                 label(status, if status == "Stale" { GOLD } else { DIM }).text_size(unit(13.)),
@@ -474,12 +500,16 @@ impl Usage {
                     .map(|(sum, f)| sum + f * weight);
             }
             accounts.push(Account {
+                id: s(&profile["id"]),
                 label: s(&profile["label"]),
                 remaining: fraction,
                 credits: bucket["resetCredits"]
                     .as_u64()
                     .and_then(|n| n.try_into().ok())
-                    .filter(|_| status.is_none())
+                    .filter(|_| {
+                        status.is_none()
+                            && self.awaiting_sample.as_deref() != profile["id"].as_str()
+                    })
                     .unwrap_or_default(),
                 reset: bucket["reset"].as_i64().filter(|_| !disabled),
                 status,
@@ -606,13 +636,65 @@ impl Pool<'_> {
                 ),
         );
         for (index, account) in self.accounts.iter().enumerate() {
-            panel = panel.child(account.row(index, self, width));
+            panel = panel.child(account.row(index, self, width, cx));
         }
         panel
     }
 }
 
 impl Preview {
+    fn confirm_reset(&mut self, id: &str, label: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.confirming || self.quota.resetting {
+            return;
+        }
+        self.confirming = true;
+        let id = id.to_owned();
+        let label = label.to_owned();
+        let request = json!({"op":"quota-reset","confirm":true,"id":id,"label":label});
+        let prompt = w.prompt(
+            PromptLevel::Warning,
+            &format!("Use a reset for {label}?"),
+            Some("This spends one saved reset."),
+            &["Cancel", "Use reset"],
+            cx,
+        );
+        cx.spawn_in(w, async move |view, cx| {
+            let approved = prompt.await == Ok(1);
+            if view
+                .update_in(cx, |v, _, cx| {
+                    v.confirming = false;
+                    if approved {
+                        v.quota.resetting = true;
+                        v.quota.reset_message = Some(format!("Resetting {label}…"));
+                    }
+                    cx.notify();
+                })
+                .is_err()
+                || !approved
+            {
+                return;
+            }
+            // A dedicated bridge sends this mutation once, never on reconnect.
+            let result = remote::metadata(request).await;
+            let _ = view.update_in(cx, |v, _, cx| {
+                v.quota.resetting = false;
+                v.quota.reset_message = Some(match result {
+                    Ok(data) if data["spent"] == 1 => {
+                        v.quota.awaiting_sample = Some(id);
+                        format!("Reset applied to {label}.")
+                    }
+                    Err(e) if e == "unknown operation: quota-reset" => {
+                        "Update the daemon to use saved resets.".to_owned()
+                    }
+                    Err(e) => format!("{label}: {e}"),
+                    _ => format!("Check {label}’s usage before retrying."),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn quota_header(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let link = |page, name: &'static str| {
             label(name, SOFT)
@@ -679,6 +761,9 @@ impl Preview {
     fn quota_body(&self, width: f32, cx: &Context<Self>) -> Div {
         let usage = &self.quota;
         let mut content = div().pt(unit(6.)).pb(unit(12.));
+        if let Some(message) = &usage.reset_message {
+            content = content.child(label(message.clone(), GOLD).py(unit(6.)));
+        }
         let now = Timestamp::now()
             .as_millisecond()
             .max(usage.data["now"].as_i64().unwrap_or_default());

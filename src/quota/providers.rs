@@ -139,15 +139,44 @@ pub fn reset(args: &[String]) -> Result<Value> {
         return Err("Choose a uniquely named, enabled Codex account".into());
     }
     let id = account["id"].as_str().ok_or("Missing account ID")?;
+    if confirm {
+        return crate::rpc(
+            &serde_json::json!({"op":"quota-reset","id":id,"label":account["label"],"confirm":true}),
+        );
+    }
+    let (_, available) = available_reset(id, label)?;
+    Ok(
+        serde_json::json!({"account":label,"available":available,"spent":0,"next":"Append --confirm to spend one saved reset"}),
+    )
+}
+
+fn available_reset(id: &str, label: &str) -> Result<(u64, u32)> {
     let (target, available) = reset_target(&usage("omp")?, id)?;
     if available == 0 {
         return Err(format!("No saved reset available for {label}").into());
     }
-    if !confirm {
-        return Ok(
-            serde_json::json!({"account":label,"available":available,"spent":0,"next":"Append --confirm to spend one saved reset"}),
-        );
+    Ok((target, available))
+}
+
+pub fn spend_reset(c: &super::Connection, request: &Value) -> Result<Value> {
+    static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = BUSY
+        .try_lock()
+        .map_err(|_| "A reset is already in progress")?;
+    if request["confirm"] != true {
+        return Err("Confirm the reset first".into());
     }
+    let id = request["id"].as_str().ok_or("Missing account ID")?;
+    let label = request["label"].as_str().ok_or("Missing account label")?;
+    if !c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM quota_accounts
+         WHERE id=? AND label=? AND provider='codex' AND enabled=1)",
+        [id, label],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err("Account changed. Refresh usage before resetting.".into());
+    }
+    let (target, _) = available_reset(id, label)?;
     let result = Command::new("timeout")
         .args([
             "-k",
@@ -161,11 +190,11 @@ pub fn reset(args: &[String]) -> Result<Value> {
         ])
         .stdin(Stdio::null())
         .output()?;
-    let refresh = crate::rpc(&serde_json::json!({"op":"refresh-usage"}));
+    super::refresh();
     if !result.status.success() {
         return Err("Reset not confirmed. Check the account balance before retrying.".into());
     }
-    Ok(serde_json::json!({"account":label,"spent":1,"refreshRequested":refresh.is_ok()}))
+    Ok(serde_json::json!({"account":label,"spent":1,"refreshRequested":true}))
 }
 
 fn omp_kind(provider: &str, limit: &Value) -> Option<usize> {
@@ -343,6 +372,29 @@ fn agy(rec: &mut Recorder<'_>, time: i64, name: &str, source: &Value) -> Result<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reject_unconfirmed_or_changed_reset_before_contacting_provider() -> Result<()> {
+        let c = rusqlite::Connection::open_in_memory()?;
+        c.execute_batch(crate::quota::SCHEMA)?;
+        c.execute(
+            "INSERT INTO quota_accounts(id,provider,label) VALUES('a','codex','New')",
+            [],
+        )?;
+        let request = json!({"id":"a","label":"New"});
+        assert_eq!(
+            spend_reset(&c, &request).unwrap_err().to_string(),
+            "Confirm the reset first"
+        );
+        let stale = json!({"id":"a","label":"Old","confirm":true});
+        assert!(
+            spend_reset(&c, &stale)
+                .unwrap_err()
+                .to_string()
+                .contains("Account changed")
+        );
+        Ok(())
+    }
 
     #[test]
     fn reset_requires_one_matching_codex_report() {
