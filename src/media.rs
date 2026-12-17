@@ -1,5 +1,5 @@
 use crate::{Result, home, id};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, engine::general_purpose::STANDARD, read::DecoderReader};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -134,6 +134,146 @@ pub fn mime(path: &Path) -> &'static str {
         _ => "application/octet-stream",
     }
 }
+
+fn svg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    use xmlparser::{Token, Tokenizer};
+    let text = std::str::from_utf8(bytes)
+        .unwrap_or_else(|e| std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap());
+    let length = |s: &str| {
+        let n = s.trim().trim_end_matches("px").parse::<f64>().ok()?;
+        (n > 0. && n <= u32::MAX as f64).then(|| n.round() as u32)
+    };
+    let (mut width, mut height, mut view_box) = (None, None, None);
+    for token in Tokenizer::from(text) {
+        match token.ok()? {
+            Token::ElementStart { local, .. } if local.as_str() != "svg" => return None,
+            Token::Attribute { local, value, .. } => match local.as_str() {
+                "width" => width = length(value.as_str()),
+                "height" => height = length(value.as_str()),
+                "viewBox" => {
+                    let mut parts = value
+                        .as_str()
+                        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                        .filter(|s| !s.is_empty())
+                        .skip(2);
+                    view_box = parts
+                        .next()
+                        .and_then(length)
+                        .zip(parts.next().and_then(length));
+                }
+                _ => (),
+            },
+            Token::ElementEnd { .. } => return width.zip(height).or(view_box),
+            _ => (),
+        }
+    }
+    None
+}
+
+fn header(input: impl Read, mime: &str, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut input = input.take(limit);
+    if mime == "image/jpeg" {
+        input.by_ref().take(4096).read_to_end(&mut bytes)?;
+        if bytes.len() < 4096 || imagesize::blob_size(&bytes).is_ok() {
+            return Ok(bytes);
+        }
+    }
+    input.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn dimensions(bytes: &[u8], mime: &str) -> Option<(u32, u32)> {
+    if mime == "image/svg+xml" {
+        return svg_dimensions(bytes);
+    }
+    let size = imagesize::blob_size(bytes).ok()?;
+    let (w, h) = (size.width as u32, size.height as u32);
+    if mime == "image/jpeg"
+        && let Ok(meta) = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes))
+        && let Some(field) = meta.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        && matches!(field.value.get_uint(0), Some(5..=8))
+    {
+        return Some((h, w));
+    }
+    Some((w, h))
+}
+
+pub(crate) fn add_dimensions(item: &mut Value) {
+    prepare_image(item, &mut 0);
+}
+
+pub(crate) fn prepare_image(item: &mut Value, inline: &mut usize) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = item["path"].as_str().map(Path::new);
+    let kind = match item["mime"].as_str() {
+        Some("" | "application/octet-stream") | None => path.map(mime).unwrap_or_default(),
+        Some(mime) => mime.split(';').next().unwrap().trim(),
+    };
+    let limit = match kind {
+        "image/png" | "image/gif" | "image/webp" => 32,
+        "image/jpeg" => 128 * 1024,
+        "image/svg+xml" => 16 * 1024,
+        _ => return,
+    };
+    let measured = ["width", "height"]
+        .iter()
+        .all(|&key| matches!(item[key].as_u64(), Some(1..=0xffff_ffff)));
+    let can_inline = kind == "image/svg+xml" && *inline > 0 && !item["data"].is_string();
+    if measured && !can_inline {
+        return;
+    }
+    let mut embed = None;
+    let read = if let Some(data) = item["data"].as_str() {
+        header(DecoderReader::new(data.as_bytes(), &STANDARD), kind, limit)
+    } else {
+        let Some(path) = path else { return };
+        let snapshot = path.parent() == Some(home().join("media").as_path());
+        // Imported OMP images reference content-addressed blobs, not Ply snapshots.
+        let blob = path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|s| s == "blobs")
+            && path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !snapshot && !blob {
+            return;
+        }
+        let Ok(file) = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+            .open(path)
+        else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else { return };
+        if !meta.is_file() || meta.len() == 0 {
+            return;
+        }
+        if snapshot && can_inline && meta.len() <= limit.min(*inline as u64) {
+            embed = Some(meta.len() as usize);
+        } else if measured {
+            return;
+        }
+        header(file, kind, limit)
+    };
+    let Ok(bytes) = read else { return };
+    if !measured
+        && let Some((w, h)) = dimensions(&bytes, kind)
+        && w > 0
+        && h > 0
+    {
+        item["width"] = w.into();
+        item["height"] = h.into();
+    }
+    if embed == Some(bytes.len()) {
+        *inline -= bytes.len();
+        item["data"] = STANDARD.encode(bytes).into();
+    }
+}
+
 pub fn transfer(q: &Value) -> Result<Value> {
     let dir = home().join("media");
     fs::create_dir_all(&dir)?;
@@ -166,9 +306,9 @@ pub fn transfer(q: &Value) -> Result<Value> {
                 path.set_extension(ext);
             }
             fs::rename(temp, &path)?;
-            return Ok(
-                json!({"path":path,"mime":mime(source),"name":source.file_name().and_then(|s|s.to_str())}),
-            );
+            let mut item = json!({"path":path,"mime":mime(source),"name":source.file_name().and_then(|s|s.to_str())});
+            add_dimensions(&mut item);
+            return Ok(item);
         }
         return Ok(json!({"token":key,"offset":offset+data.len() as u64}));
     }

@@ -11,8 +11,10 @@ plugins = ["dep:ply-plugin"]
 
 [dependencies]
 base64 = "0.22"
+imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 url = "2.5"
 jsonc-parser = { version = "0.34", features = ["serde"] }
+kamadak-exif = "0.6"
 libc = "0.2"
 ply-plugin = { path = "plugin-sdk", optional = true }
 rusqlite = { version = "0.37", default-features = false, features = ["modern_sqlite", "hooks"] }
@@ -22,6 +24,7 @@ sentry = { version = "=0.49.6", default-features = false, features = ["curl", "p
 sha2 = "0.10"
 shlex = "2"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+xmlparser = "0.13"
 
 # Use Apple's TLS-enabled libcurl without requiring a separate OpenSSL install.
 [target.'cfg(target_os = "macos")'.dependencies]

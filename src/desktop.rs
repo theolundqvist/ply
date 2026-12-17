@@ -1,6 +1,4 @@
 use crate::{Connection, Result, Value, agents::rows, json};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{io::Read, path::Path};
 
 pub(crate) mod agy_usage;
 pub(crate) mod dashboard;
@@ -19,33 +17,6 @@ pub(super) fn session_usage(db: &Connection, id: &str) -> Result<Value> {
     })?;
     let rows = usage::Usage::default().rows(&tx, &[json!({"id":id,"model":model})], true)?;
     Ok(rows.expect("a forced usage refresh always returns rows"))
-}
-
-fn inline_small_media(item: &mut Value, budget: &mut usize) {
-    if *budget == 0 || item["mime"] != "image/svg+xml" || item["data"].is_string() {
-        return;
-    }
-    let Some(path) = item["path"].as_str().map(Path::new) else {
-        return;
-    };
-    if path.parent() != Some(crate::home().join("media").as_path()) {
-        return;
-    }
-    let Ok(meta) = path.symlink_metadata() else {
-        return;
-    };
-    let size = meta.len() as usize;
-    if !meta.is_file() || size == 0 || size > (*budget).min(16 * 1024) {
-        return;
-    }
-    let mut bytes = vec![0; size];
-    if std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok()
-    {
-        item["data"] = STANDARD.encode(bytes).into();
-        *budget -= size;
-    }
 }
 
 // Only native turn results can be unread. Look past silent completions and
@@ -239,6 +210,9 @@ pub(crate) fn preview(db: &Connection, id: &str, req: &Value) -> Result<Value> {
     if req["windowed"] == true || req["after"].is_i64() || req["tool"].is_i64() {
         let mut page = transcript::page(db, id, req)?;
         page["more"] = page["older"].clone();
+        if let Some(events) = page["events"].as_array_mut() {
+            inline_media(events, &mut (64 * 1024));
+        }
         return Ok(page);
     }
     let mut page = events(db, id, req["before"].as_i64().unwrap_or(i64::MAX), true)?;
@@ -246,6 +220,7 @@ pub(crate) fn preview(db: &Connection, id: &str, req: &Value) -> Result<Value> {
     let more = rows.len() > 100;
     rows.truncate(100);
     rows.reverse();
+    inline_media(rows, &mut (64 * 1024));
     Ok(json!({"events":page,"more":more}))
 }
 
@@ -436,16 +411,16 @@ fn inline_media(events: &mut [Value], budget: &mut usize) {
                     .flatten()
                     .filter(|v| v.is_object())
                 {
-                    inline_small_media(cell, budget);
+                    crate::media::prepare_image(cell, budget);
                 }
             } else {
-                inline_small_media(&mut e["data"], budget);
+                crate::media::prepare_image(&mut e["data"], budget);
             }
         } else if e["kind"] == "user"
             && let Some(files) = e["data"].as_array_mut()
         {
             for item in files {
-                inline_small_media(item, budget);
+                crate::media::prepare_image(item, budget);
             }
         }
     }

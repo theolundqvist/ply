@@ -1,8 +1,8 @@
 use super::{ACCENT, DIM, FG, Preview, RULE, attachments, chat::MONO, remote, unit};
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use gpui::{
-    App, Context, RenderImage, SharedString, SvgRenderer, SvgSize, WeakEntity, canvas, div, img,
-    prelude::*, rgb, size,
+    App, Context, Div, RenderImage, SharedString, Stateful, SvgRenderer, SvgSize, WeakEntity,
+    canvas, div, img, prelude::*, px, rgb, size,
 };
 use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
 use serde_json::Value;
@@ -20,6 +20,79 @@ use tempfile::TempPath;
 const FILE_LIMIT: u64 = 512 * 1024 * 1024;
 const EDGE: u32 = 1600;
 const PREVIEW_HEIGHT: f32 = 320.;
+
+#[derive(Default)]
+struct LoadingImages(usize);
+impl gpui::Global for LoadingImages {}
+
+#[derive(Clone, Copy)]
+struct ImageSlot {
+    width: f32,
+    ratio: f32,
+}
+
+impl ImageSlot {
+    fn new((width, height): (u32, u32), thumbnail: bool, vector: bool) -> Self {
+        let ratio = width as f32 / height as f32;
+        let limit = if thumbnail {
+            256_f32.min(144. * ratio)
+        } else {
+            (EDGE as f32).min(PREVIEW_HEIGHT * ratio)
+        };
+        Self {
+            width: if vector {
+                limit
+            } else {
+                limit.min(width as f32)
+            },
+            ratio,
+        }
+    }
+
+    fn decode_edge(self, vector: bool) -> u32 {
+        // GPUI takes a width for SVGs, but the raster decoder fits the longest edge.
+        let edge = if vector {
+            self.width
+        } else {
+            self.width.max(self.width / self.ratio)
+        };
+        ((edge * 2.).ceil() as u32).clamp(1, EDGE)
+    }
+
+    fn draw(
+        self,
+        card: Stateful<Div>,
+        thumbnail: bool,
+        image: Option<&Arc<RenderImage>>,
+        id: usize,
+    ) -> Stateful<Div> {
+        let picture = image.map(|image| {
+            img(image.clone())
+                .id(("media", id))
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(gpui::ObjectFit::Contain)
+        });
+        if thumbnail {
+            return card
+                .w(px(self.width + 2.))
+                .max_w(gpui::relative(1.))
+                .h(px(self.width / self.ratio + 2.))
+                .children(picture);
+        }
+        card.max_w(px(self.width.max(160.) + 2.)).child(
+            div()
+                .relative()
+                .flex_none()
+                .self_center()
+                .w_full()
+                .max_w(px(self.width))
+                .aspect_ratio(self.ratio)
+                .children(picture),
+        )
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -114,6 +187,7 @@ pub struct Artifact {
     source: Option<Arc<Source>>,
     kind: Option<Kind>,
     document: Option<SharedString>,
+    dimensions: Option<(u32, u32)>,
     state: Rc<RefCell<State>>,
     download: Rc<RefCell<Download>>,
 }
@@ -133,6 +207,7 @@ impl Artifact {
             .or_else(|| path.map(|path| Source::Remote(path.to_owned())))
             .map(Arc::new);
         let kind = Kind::identify(mime, name.unwrap_or_default());
+        let dimension = |key: &str| u32::try_from(data[key].as_u64()?).ok().filter(|n| *n > 0);
         let name = match (name, kind) {
             (Some(name), _) => name.to_owned(),
             (None, Some(kind)) => format!("Media.{}", kind.extension()),
@@ -154,23 +229,38 @@ impl Artifact {
             name: name.into(),
             source,
             kind,
+            dimensions: dimension("width").zip(dimension("height")),
             state: Rc::new(RefCell::new(State::Idle)),
             download: Default::default(),
         }
     }
 
-    fn load(&self, view: WeakEntity<Preview>, cx: &mut App) {
-        let (Some(source), Some(kind)) = (self.source.clone(), self.kind) else {
+    fn load(&self, edge: u32, view: WeakEntity<Preview>, cx: &mut App) {
+        let (Some(source), Some(kind)) = (self.source.as_ref(), self.kind) else {
             return;
         };
+        let image = matches!(kind, Kind::Image(_));
+        if image {
+            // Leave overflow idle. The next completion repaints only the current viewport,
+            // so a fling never queues downloads for all the rows it passes.
+            let active = cx.default_global::<LoadingImages>();
+            if active.0 >= 3 {
+                return;
+            }
+            active.0 += 1;
+        }
+        let source = source.clone();
         *self.state.borrow_mut() = State::Loading;
         let state = Rc::downgrade(&self.state);
         let svg = cx.svg_renderer();
         let work = cx
             .background_executor()
-            .spawn(async move { source.load(kind, svg) });
+            .spawn(async move { source.load(kind, svg, edge) });
         cx.spawn(async move |cx| {
             let result = work.await;
+            if image {
+                cx.update(|cx| cx.global_mut::<LoadingImages>().0 -= 1);
+            }
             if let Some(state) = state.upgrade() {
                 #[cfg(target_os = "macos")]
                 let html = result
@@ -196,6 +286,8 @@ impl Artifact {
                         let _ = view.update(cx, |_, cx| cx.notify());
                     }
                 }
+            } else if image {
+                let _ = view.update(cx, |_, cx| cx.notify());
             }
         })
         .detach();
@@ -315,9 +407,12 @@ impl Artifact {
             return card;
         };
         let thumbnail = sent && matches!(kind, Kind::Image(_));
-        if thumbnail {
-            card = card.max_w(gpui::px(258.));
-        }
+        let vector = matches!(kind, Kind::Image("svg"));
+        let slot = matches!(kind, Kind::Image(_)).then(|| {
+            let fallback = if thumbnail { (256, 144) } else { (320, 160) };
+            ImageSlot::new(self.dimensions.unwrap_or(fallback), thumbnail, vector)
+        });
+        let edge = slot.map_or(EDGE, |slot| slot.decode_edge(vector));
         match &*self.state.borrow() {
             state @ (State::Idle | State::Loading) => {
                 if matches!(state, State::Idle) {
@@ -328,13 +423,21 @@ impl Artifact {
                             |_, _, _| (),
                             move |bounds, _, window, cx| {
                                 if bounds.intersects(&window.content_mask().bounds) {
-                                    artifact.load(view, cx);
+                                    artifact.load(edge, view, cx);
                                 }
                             },
                         )
                         .absolute()
                         .inset_0(),
                     );
+                }
+                if let Some(slot) = slot {
+                    let card = slot.draw(card, thumbnail, None, id);
+                    return if thumbnail {
+                        card
+                    } else {
+                        card.child(header.child(div().flex_none().child("Loading…")))
+                    };
                 }
                 card.child(header.child("Loading…"))
                     .when(!matches!(kind, Kind::Audio(_)), |d| {
@@ -343,13 +446,29 @@ impl Artifact {
             }
             State::Failed(error) => {
                 let artifact = self.clone();
-                card.cursor_pointer()
+                card = card
+                    .cursor_pointer()
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        artifact.load(cx.weak_entity(), cx);
+                        *artifact.state.borrow_mut() = State::Idle;
                         cx.notify();
-                    }))
-                    .child(header.child(div().text_color(rgb(ACCENT)).child("Retry")))
-                    .child(error_message(error))
+                    }));
+                let retry = header.child(div().flex_none().text_color(rgb(ACCENT)).child("Retry"));
+                if let Some(slot) = slot {
+                    let message = div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(error_message(error));
+                    let card = slot.draw(card, thumbnail, None, id);
+                    return if thumbnail {
+                        card.child(message.child(retry))
+                    } else {
+                        card.child(message).child(retry)
+                    };
+                }
+                card.child(retry).child(error_message(error))
             }
             State::Ready(loaded) => {
                 let artifact = self.clone();
@@ -379,7 +498,15 @@ impl Artifact {
                                 w,
                                 cx,
                             ),
-                            (Content::Image(image), _) => {
+                            (Content::Image(image), Kind::Image(format)) => {
+                                let size = image.size(0);
+                                if edge < EDGE
+                                    && (vector
+                                        || i32::from(size.width).max(i32::from(size.height))
+                                            >= edge as i32)
+                                {
+                                    enlarge(loaded.file.clone(), format, image.clone(), cx);
+                                }
                                 Ok(Viewer::Image(image.clone(), Default::default()))
                             }
                             (Content::Csv(text), _) => {
@@ -395,50 +522,19 @@ impl Artifact {
                     }));
                 card = match &loaded.content {
                     Content::Image(image) => {
-                        let dimensions = image.size(0);
-                        let width = i32::from(dimensions.width) as f32;
-                        let height = i32::from(dimensions.height) as f32;
-                        let ratio = width / height;
-                        let preview_width = if thumbnail {
-                            width.min(256.).min(144. * ratio)
-                        } else {
-                            width.min(PREVIEW_HEIGHT * ratio)
-                        };
+                        let slot = slot.unwrap_or_else(|| {
+                            let size = image.size(0);
+                            ImageSlot::new((size.width.into(), size.height.into()), false, false)
+                        });
+                        let card = slot.draw(card, thumbnail, Some(image), id);
                         if thumbnail {
-                            return card
-                                .w(gpui::px(preview_width + 2.))
-                                .max_w(gpui::relative(1.))
-                                .h(gpui::px(preview_width / ratio + 2.))
-                                .child(
-                                    img(image.clone())
-                                        .id(("media", id))
-                                        .size_full()
-                                        .object_fit(gpui::ObjectFit::Contain),
-                                );
+                            return card;
                         }
-                        // Portrait videos still need room for both footer actions.
-                        let footer_width = if matches!(kind, Kind::Video(_)) {
-                            260.
+                        if matches!(kind, Kind::Video(_)) {
+                            card.max_w(px(slot.width.max(260.) + 2.))
                         } else {
-                            160.
-                        };
-                        card.max_w(gpui::px(preview_width.max(footer_width) + 2.))
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_none()
-                                    .self_center()
-                                    .w_full()
-                                    .max_w(gpui::px(preview_width))
-                                    .aspect_ratio(ratio)
-                                    .child(
-                                        img(image.clone())
-                                            .id(("media", id))
-                                            .absolute()
-                                            .inset_0()
-                                            .size_full(),
-                                    ),
-                            )
+                            card
+                        }
                     }
                     Content::Csv(text) => card.child(
                         div()
@@ -508,7 +604,7 @@ impl Source {
         Ok(())
     }
 
-    fn load(&self, kind: Kind, svg: SvgRenderer) -> io::Result<Loaded> {
+    fn load(&self, kind: Kind, svg: SvgRenderer, edge: u32) -> io::Result<Loaded> {
         let mut file = tempfile::Builder::new()
             .prefix("ply-")
             .suffix(&format!(".{}", kind.extension()))
@@ -521,20 +617,7 @@ impl Source {
         self.write_to(&mut file, limit)?;
         let file = file.into_temp_path();
         let content = match kind {
-            Kind::Image("svg") => {
-                let bytes = std::fs::read(&file)?;
-                let tree = svg.parse_svg(&bytes).map_err(io::Error::other)?;
-                let edge = (EDGE as i32).into();
-                let image = svg
-                    .render_parsed(&tree, SvgSize::Size(size(edge, edge)))
-                    .map_err(io::Error::other)?;
-                Content::Image(image)
-            }
-            Kind::Image("gif") => Content::Image(animation(File::open(&file)?)?),
-            Kind::Image(_) => Content::Image(
-                attachments::raster_preview(BufReader::new(File::open(&file)?), EDGE)
-                    .ok_or_else(|| io::Error::other("Unable to decode image"))?,
-            ),
+            Kind::Image(format) => Content::Image(decode(&file, format, svg, edge)?),
             Kind::Csv => {
                 let mut bytes = Vec::new();
                 File::open(&file)?.take(8192).read_to_end(&mut bytes)?;
@@ -564,12 +647,61 @@ fn copy_limited(reader: impl Read, file: &mut impl io::Write, limit: u64) -> io:
     Ok(())
 }
 
-fn animation(file: File) -> io::Result<Arc<RenderImage>> {
+fn enlarge(
+    file: Arc<TempPath>,
+    format: &'static str,
+    preview: Arc<RenderImage>,
+    cx: &mut Context<Preview>,
+) {
+    let svg = cx.svg_renderer();
+    let work = cx
+        .background_executor()
+        .spawn(async move { decode(&file, format, svg, EDGE) });
+    cx.spawn(async move |view, cx| {
+        let result = work.await;
+        let _ = view.update(cx, |v, cx| {
+            if let Some(super::viewer::Viewer::Image(current, _)) = &mut v.viewer
+                && Arc::ptr_eq(current, &preview)
+            {
+                match result {
+                    Ok(image) => *current = image,
+                    Err(error) => v.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+fn decode(path: &Path, format: &str, svg: SvgRenderer, edge: u32) -> io::Result<Arc<RenderImage>> {
+    match format {
+        "svg" => {
+            let bytes = std::fs::read(path)?;
+            let tree = svg.parse_svg(&bytes).map_err(io::Error::other)?;
+            let edge = (edge as i32).into();
+            svg.render_parsed(&tree, SvgSize::Size(size(edge, edge)))
+                .map_err(io::Error::other)
+        }
+        "gif" => animation(File::open(path)?, edge),
+        _ => attachments::raster_preview(BufReader::new(File::open(path)?), edge)
+            .ok_or_else(|| io::Error::other("Unable to decode image")),
+    }
+}
+
+fn animation(file: File, edge: u32) -> io::Result<Arc<RenderImage>> {
     let decoder = GifDecoder::new(BufReader::new(file)).map_err(io::Error::other)?;
     let budget = 96 * 1024 * 1024 / decoder.total_bytes().max(1);
     let mut frames = Vec::new();
     for frame in decoder.into_frames().take(budget as usize) {
         let mut frame = frame.map_err(io::Error::other)?;
+        if frame.buffer().width().max(frame.buffer().height()) > edge {
+            let delay = frame.delay();
+            let pixels = image::DynamicImage::ImageRgba8(frame.into_buffer())
+                .thumbnail(edge, edge)
+                .into_rgba8();
+            frame = image::Frame::from_parts(pixels, 0, 0, delay);
+        }
         for pixel in frame.buffer_mut().as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }

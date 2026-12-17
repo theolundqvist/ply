@@ -296,7 +296,9 @@ fn snapshot(path: &std::path::Path, mime: &str) -> Result<Value> {
         dest.set_extension(ext);
     }
     fs::copy(path, &dest)?;
-    Ok(json!({"path":dest,"source":path,"mime":mime}))
+    let mut item = json!({"path":dest,"source":path,"mime":mime});
+    media::add_dimensions(&mut item);
+    Ok(item)
 }
 fn publish_media(item: &Value) -> Result<()> {
     if let Some(out) = env::var_os("PLY_DISPLAY_FILE") {
