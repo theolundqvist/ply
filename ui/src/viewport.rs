@@ -130,6 +130,7 @@ pub(super) fn watch(
 pub(super) fn observe(
     id: usize,
     output: Stateful<Div>,
+    inset: Pixels,
     cx: &mut Context<Preview>,
 ) -> Stateful<Div> {
     let Some(capture) = cx.try_global::<Capture>().filter(|c| c.pane == id) else {
@@ -138,7 +139,14 @@ pub(super) fn observe(
     capture.pieces.borrow_mut().clear();
     let measure = cx.processor(move |view, _, w, cx| {
         let pane = &view.panes[&id];
-        nearby(pane, id, view.row_style(id), w, cx)
+        nearby(
+            pane,
+            id,
+            view.row_style(id),
+            pane.transcript_bounds(inset),
+            w,
+            cx,
+        )
     });
     let finish = cx.processor(|view, coverage, w, cx| {
         let capture = cx.global::<Capture>();
@@ -158,10 +166,10 @@ fn nearby(
     pane: &Pane,
     id: usize,
     style: transcript::RowStyle,
+    viewport: Bounds<Pixels>,
     w: &mut Window,
     cx: &mut Context<Preview>,
 ) -> Option<Coverage> {
-    let viewport = pane.scroll.viewport_bounds();
     let screen = viewport.intersect(&w.content_mask().bounds);
     if screen.is_empty() {
         return None;

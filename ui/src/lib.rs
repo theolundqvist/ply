@@ -333,15 +333,13 @@ impl Pane {
             .when(!family.is_empty(), |d| d.font_family(family.clone()))
             .flex_1()
             .min_h_0()
-            // Keep the gutters inside the scroll target, not outside the transcript.
-            .px(px(inset))
             .py(unit(6.))
             .overflow_hidden()
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
                 v.scroll_chat(id, event, w, cx);
             }));
         self.prefill(id, window, cx);
-        let output = self.transcript(output, id, view.extensions.styled(indicator), cx);
+        let output = self.transcript(output, id, view.extensions.styled(indicator), px(inset), cx);
         let input = div()
             .flex()
             .flex_none()

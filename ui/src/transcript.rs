@@ -292,11 +292,20 @@ impl Pane {
         ))
     }
 
+    // GPUI reports the full scroll hitbox, but offscreen text must wrap at the row width.
+    pub(super) fn transcript_bounds(&self, inset: Pixels) -> Bounds<Pixels> {
+        let mut bounds = self.scroll.viewport_bounds();
+        bounds.origin.x += inset;
+        bounds.size.width = (bounds.size.width - inset * 2.).max(px(0.));
+        bounds
+    }
+
     pub(super) fn transcript(
         &self,
         output: Stateful<Div>,
         id: usize,
         status: Indicator,
+        inset: Pixels,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         let rows: Vec<_> = self.visible_rows().collect();
@@ -328,7 +337,8 @@ impl Pane {
         }
         let output = output.when_some(self.history.edits.reflow.take(), |output, old| {
             let adjust = cx.processor(move |view, _: (), w, cx| {
-                view.transcript_pane(id).anchor_replacement(id, &old, w, cx);
+                view.transcript_pane(id)
+                    .anchor_replacement(id, &old, inset, w, cx);
             });
             output.child(canvas(move |_, w, cx| adjust((), w, cx), |_, _, _, _| {}).absolute())
         });
@@ -367,9 +377,11 @@ impl Pane {
                         .into_any_element()
                 }),
             )
-            .size_full(),
+            // The list itself handles wheel and trackpad input, including in its padding.
+            .size_full()
+            .px(inset),
         );
-        viewport::observe(id, output, cx)
+        viewport::observe(id, output, inset, cx)
     }
 
     pub(super) fn draw_row(

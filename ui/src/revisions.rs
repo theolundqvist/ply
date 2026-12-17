@@ -206,6 +206,7 @@ impl Pane {
         &self,
         id: usize,
         old: &Block,
+        inset: Pixels,
         w: &mut Window,
         cx: &mut Context<Preview>,
     ) {
@@ -216,7 +217,7 @@ impl Pane {
         if !matches!(self.visible_rows().nth(top.item_ix),Some(transcript::Row::Block(j)) if j==i) {
             return;
         }
-        let width = self.scroll.viewport_bounds().size.width;
+        let width = self.transcript_bounds(inset).size.width;
         if width <= px(0.) {
             return;
         }
