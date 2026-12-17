@@ -1,4 +1,5 @@
 pub(crate) mod media;
+pub(crate) mod review;
 
 use crate::{Connection, Result, daemon, enqueue, id, now};
 use curl::easy::{Easy, List};
@@ -221,22 +222,32 @@ pub fn moved(c: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn request(http: &mut Easy, port: u16, path: &str, post: Option<&[u8]>) -> Result<Vec<u8>> {
+enum Method<'a> {
+    Get,
+    Post(&'a [u8]),
+    Delete,
+}
+
+fn request(http: &mut Easy, port: u16, path: &str, method: Method) -> Result<Vec<u8>> {
     http.reset();
     http.proxy("")?;
     http.url(&format!("http://127.0.0.1:{port}{path}"))?;
-    let detail = path.starts_with("/api/pr/") && post.is_none();
+    let detail = path.starts_with("/api/pr/") && matches!(method, Method::Get);
     let limit = if detail || path == "/api/inbox" {
         16 * 1024 * 1024
     } else {
         1024 * 1024
     };
     http.timeout(Duration::from_secs(if detail { 10 } else { 3 }))?;
-    if let Some(body) = post {
-        let mut headers = List::new();
-        headers.append("Content-Type: application/json")?;
-        http.http_headers(headers)?;
-        http.post_fields_copy(body)?;
+    match method {
+        Method::Get => (),
+        Method::Post(body) => {
+            let mut headers = List::new();
+            headers.append("Content-Type: application/json")?;
+            http.http_headers(headers)?;
+            http.post_fields_copy(body)?;
+        }
+        Method::Delete => http.custom_request("DELETE")?,
     }
     let mut bytes = Vec::new();
     {
@@ -248,10 +259,21 @@ fn request(http: &mut Easy, port: u16, path: &str, post: Option<&[u8]>) -> Resul
             bytes.extend_from_slice(chunk);
             Ok(chunk.len())
         })?;
-        transfer.perform()?;
+        if let Err(e) = transfer.perform() {
+            return Err(if e.is_write_error() {
+                "Cockpit sent more than Ply can show".into()
+            } else {
+                e.into()
+            });
+        }
     }
     if !(200..300).contains(&http.response_code()?) {
-        return Err("Cockpit unavailable".into());
+        let reason = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|reply| Some(reply["error"].as_str()?.to_owned()));
+        return Err(reason
+            .unwrap_or_else(|| "Cockpit unavailable".into())
+            .into());
     }
     Ok(bytes)
 }
@@ -281,7 +303,7 @@ pub(crate) fn session_prs(c: &Connection, focused: Option<&str>) -> Result<Value
 }
 
 pub(crate) fn inbox() -> Result<Value> {
-    let bytes = request(&mut Easy::new(), port()?, "/api/inbox", None)?;
+    let bytes = request(&mut Easy::new(), port()?, "/api/inbox", Method::Get)?;
     let mut inbox: Value = serde_json::from_slice(&bytes)?;
     let viewer = inbox["viewerLogin"].take();
     let mut prs = inbox["prs"].take();
@@ -308,7 +330,6 @@ pub(crate) fn inbox() -> Result<Value> {
                     | "unresolvedCount"
                     | "reviewScore"
                     | "reviewScoreStale"
-                    | "approvedForSafeMerge"
                     | "autoMergeEnabled"
                     | "fixerAgentState"
                     | "fixerAgentExitReason"
@@ -321,142 +342,6 @@ pub(crate) fn inbox() -> Result<Value> {
         }
     }
     Ok(prs)
-}
-
-pub(crate) fn pull_request(q: &Value) -> Result<Value> {
-    use sha2::{Digest, Sha256};
-    let (repo, number) = q["key"]
-        .as_str()
-        .and_then(reference)
-        .ok_or("Invalid PR link")?;
-    let path = format!("/api/pr/{repo}/{number}");
-    let port = port()?;
-    let mut http = Easy::new();
-    let change = q
-        .get("approved")
-        .map(|v| v.as_bool().ok_or("Expected approval state"))
-        .transpose()?;
-    let query = if change == Some(true) {
-        "?view=0&fresh=1"
-    } else {
-        "?view=0"
-    };
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Detail {
-        number: u64,
-        title: String,
-        body: Option<String>,
-        state: String,
-        head_ref_oid: Option<String>,
-        approved_for_safe_merge: bool,
-        author: Option<Author>,
-        base_ref_name: Option<String>,
-        head_ref_name: Option<String>,
-        updated_at: Option<String>,
-        additions: Option<u64>,
-        deletions: Option<u64>,
-        changed_files: Option<u64>,
-        commit_count: Option<Count>,
-        is_draft: Option<bool>,
-        #[serde(default)]
-        reviewer_scores: HashMap<String, Score>,
-        last_commit: Option<LastCommit>,
-    }
-    #[derive(Deserialize)]
-    struct Author {
-        login: String,
-    }
-    #[derive(Deserialize)]
-    struct Count {
-        #[serde(rename = "totalCount")]
-        total: u64,
-    }
-    #[derive(Deserialize)]
-    struct Score {
-        score: Option<f64>,
-        stale: bool,
-    }
-    #[derive(Deserialize)]
-    struct LastCommit {
-        nodes: Vec<CommitNode>,
-    }
-    #[derive(Deserialize)]
-    struct CommitNode {
-        commit: Commit,
-    }
-    #[derive(Deserialize)]
-    struct Commit {
-        #[serde(rename = "statusCheckRollup")]
-        checks: Option<Checks>,
-    }
-    #[derive(Deserialize)]
-    struct Checks {
-        state: Option<String>,
-    }
-    let data = request(&mut http, port, &format!("{path}{query}"), None)?;
-    let detail: Detail = serde_json::from_slice(&data)?;
-    if detail.number != number {
-        return Err("Cockpit returned a different PR".into());
-    }
-    let enabled = serde_json::from_slice::<Value>(&request(
-        &mut http,
-        port,
-        "/api/settings",
-        None,
-    )?)?["safe_merge_approval_enabled"]
-        == true;
-    let body = detail.body.unwrap_or_default();
-    let revision = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(
-            repo,
-            number,
-            &detail.head_ref_oid,
-            &detail.title,
-            &body
-        ))?)
-    );
-    let can_approve = enabled && detail.state == "OPEN" && detail.head_ref_oid.is_some();
-    let mut approved = detail.approved_for_safe_merge;
-    if let Some(next) = change {
-        if next && (!can_approve || q["revision"] != revision) {
-            return Err(
-                "The PR changed or approval is unavailable. Refresh before approving.".into(),
-            );
-        }
-        let payload = serde_json::to_vec(&json!({"approved":next}))?;
-        let result = request(
-            &mut http,
-            port,
-            &format!("{path}/merge-approval"),
-            Some(&payload),
-        )?;
-        if serde_json::from_slice::<Value>(&result)?["approvedForSafeMerge"] != next {
-            return Err("Approval not confirmed. Refresh to check the current state.".into());
-        }
-        approved = next;
-    }
-    let ci = detail
-        .last_commit
-        .and_then(|c| c.nodes.into_iter().next()?.commit.checks?.state);
-    let score = detail
-        .reviewer_scores
-        .values()
-        .filter_map(|s| s.score)
-        .reduce(f64::min);
-    let stale = detail
-        .reviewer_scores
-        .values()
-        .any(|s| s.stale && s.score == score);
-    Ok(
-        json!({"title":detail.title,"body":body,"state":detail.state,"revision":revision,
-        "author":detail.author.map(|a|a.login),"baseRef":detail.base_ref_name,"headRef":detail.head_ref_name,
-        "updatedAt":detail.updated_at,"additions":detail.additions,"deletions":detail.deletions,
-        "changedFiles":detail.changed_files,"commits":detail.commit_count.map(|c|c.total),
-        "ciStatus":ci,"isDraft":detail.is_draft,"reviewScore":score,"reviewScoreStale":stale,
-        "canApprove":can_approve,"approved":approved}),
-    )
 }
 
 fn observe(c: &mut Connection, key: &str, record: &Value) -> Result<()> {
@@ -530,7 +415,7 @@ fn watch(mut keys: Vec<(String, bool)>) -> Result<()> {
                 refs.push_str(key);
             }
             let path = format!("/api/pr-states?keys={}", http.url_encode(refs.as_bytes()));
-            let Ok(bytes) = request(&mut http, port, &path, None) else {
+            let Ok(bytes) = request(&mut http, port, &path, Method::Get) else {
                 break;
             };
             let Ok(response) = serde_json::from_slice::<Value>(&bytes) else {
@@ -548,7 +433,7 @@ fn watch(mut keys: Vec<(String, bool)>) -> Result<()> {
                     && let Some((repo, number)) = reference(key)
                 {
                     let body = serde_json::to_vec(&json!({"repo":repo,"number":number}))?;
-                    let ok = request(&mut http, port, "/register", Some(&body)).is_ok();
+                    let ok = request(&mut http, port, "/register", Method::Post(&body)).is_ok();
                     c.execute("UPDATE cockpit_pr SET registered=?,retry_at=? WHERE key=? AND NOT registered",
                         (ok, now() + 60_000, key))?;
                     registrations = if ok { registrations - 1 } else { 0 };

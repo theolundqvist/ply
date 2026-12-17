@@ -55,7 +55,7 @@ private struct QueuePR: Decodable, Identifiable {
     let viewerIsAuthor, viewerReviewRequested, isDraft, autoMergeEnabled: Bool
     let mergeable, mergeStateStatus, reviewDecision, ciStatus, fixerAgentState, fixerAgentExitReason: String?
     let reviewScore: Double?
-    let reviewScoreStale, approvedForSafeMerge, markedMerging, readyForReview: Bool?
+    let reviewScoreStale, markedMerging, readyForReview: Bool?
     var id: String { "\(repo)#\(number)" }
 
     // Match Cockpit's whoseMove ordering; a green check alone is not approval.
@@ -178,8 +178,8 @@ struct CockpitQueue: View {
                 HStack(spacing: 7) {
                     let badge = pr.badge
                     Cockpit.pill(badge.0, badge.1)
-                    if pr.approvedForSafeMerge == true { Cockpit.meta("Approved") }
-                    else if pr.markedMerging == true { Cockpit.meta("Merging") }
+                    if pr.markedMerging == true { Cockpit.meta("Merging") }
+                    else if pr.reviewDecision == "APPROVED" { Cockpit.meta("Approved") }
                     else if pr.readyForReview == true { Cockpit.meta("Marked ready") }
                     Spacer(minLength: 0)
                     Cockpit.score(pr.reviewScore, stale: pr.reviewScoreStale)

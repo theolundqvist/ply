@@ -30,7 +30,7 @@ Use the magnifying glass to search all sessions. By default, tool calls, agent m
 
 Scroll up for earlier messages and tap the down arrow to return to the latest reply. Tap an inline image or table thumbnail to open the original. The copy button beside a queued or paused message copies the full text.
 
-`prcockpit://pr/owner/repo/number` opens the PR title and description in Ply through the host’s PR Cockpit backend. Tap a GitHub image or video preview in the description to open it. Confirm **Approve for safe merge** to record consent in Cockpit, or revoke it from the same view. This does not submit a GitHub review or merge the PR.
+`prcockpit://pr/owner/repo/number` opens the PR in Ply through the host’s PR Cockpit backend: description, conversation, reviewers and changed files. Tap a GitHub image or video preview to open it. **Review** comments, approves or requests changes on GitHub as the account signed in to Cockpit. GitHub accepts no verdict on your own PR, so only **Comment** is offered there. **Edit** changes the requested reviewers and **⋯** closes or reopens the PR. Merging uses Cockpit’s method for the base branch and never bypasses merge requirements. With **GitHub stacks** enabled in Cockpit, a stacked PR lists its layers and merges together with every unmerged layer below it, or not at all. Ply refuses a review or merge if the PR changed after you loaded it; pull to refresh first.
 
 Run the Ply scheme's tests with ⌘U. The optional live read test requires a paired SSH test server on `127.0.0.1` in the simulator's preset, with at least one non-empty session. It reads the directory, latest transcript, incremental updates and tool output without sending a prompt.
 

@@ -30,6 +30,8 @@ struct PlyApp: App {
                                 case .sessions: Sessions(parent: nil)
                                 case .plugins: PluginGallery()
                                 case .pullRequest(let key): PullRequestView(key: key).id(key)
+                                case .diff(let key, let path):
+                                    if let path { PullRequestPatch(key: key, path: path) } else { PullRequestFiles(key: key) }
                                 case .installed(let name, let resource):
                                     PluginPane(source: PluginSource(installed: name, resource: resource), server: workspace.bridge.server).id(route)
                                 case .plugin(let id):
@@ -78,6 +80,7 @@ struct PlyApp: App {
 
 enum Route: Hashable {
     case pullRequest(String)
+    case diff(String, String?)
     case sessions
     case plugins
     case plugin(Int)
