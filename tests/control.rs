@@ -96,6 +96,31 @@ impl Drop for Host {
 }
 
 #[test]
+fn cancel_upload_only_removes_unfinished_bytes() {
+    let h = Host::new("cancel-upload");
+    let start = || {
+        h.request(&json!({"op":"upload","name":"video.mov","base64":"YWJj"}))["ok"]["token"].clone()
+    };
+    let discard = |token: &Value| h.request(&json!({"op":"upload","cancel":true,"token":token}));
+    let a = start();
+    let b = start();
+    assert!(a.is_string() && b.is_string());
+    assert!(discard(&json!("../other"))["error"].is_string());
+    assert!(discard(&a)["ok"].is_object());
+    let finish = |token: &Value| {
+        h.request(&json!({"op":"upload","name":"data.part","token":token,"offset":3,"base64":"ZA==","final":true}))
+    };
+    assert!(finish(&a)["error"].is_string());
+    let completed = finish(&b);
+    assert!(discard(&b)["error"].is_string());
+    assert_eq!(
+        fs::read(completed["ok"]["path"].as_str().unwrap()).unwrap(),
+        b"abcd"
+    );
+    assert_eq!(fs::read_dir(h.dir.join("media")).unwrap().count(), 1);
+}
+
+#[test]
 fn phone_chats_survive_retries_and_wait_for_desktop_save_without_replacing_drafts() {
     let host = Host::new("phone-chats");
     let phone = || {

@@ -303,7 +303,6 @@ pub fn transfer(q: &Value) -> Result<Value> {
     fs::create_dir_all(&dir)?;
     let offset = q["offset"].as_u64().unwrap_or_default();
     if q["op"] == "upload" {
-        let source = Path::new(q["name"].as_str().ok_or("expected file name")?);
         let key = if let Some(token) = q["token"].as_str() {
             if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err("invalid upload token".into());
@@ -312,7 +311,16 @@ pub fn transfer(q: &Value) -> Result<Value> {
         } else {
             id()
         };
-        let temp = dir.join(format!("{key}.part"));
+        // Keep staging paths distinct even from a completed file named *.part.
+        let temp = dir.join(format!(".{key}.part"));
+        if q["cancel"] == true {
+            if !q["token"].is_string() {
+                return Err("missing upload token".into());
+            }
+            fs::remove_file(temp)?;
+            return Ok(json!({}));
+        }
+        let source = Path::new(q["name"].as_str().ok_or("expected file name")?);
         let data = STANDARD.decode(q["base64"].as_str().ok_or("missing upload data")?)?;
         let mut file = fs::OpenOptions::new()
             .create_new(q["token"].is_null())

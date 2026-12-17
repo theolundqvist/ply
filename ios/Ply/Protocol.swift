@@ -310,25 +310,6 @@ extension SSHBridge {
         let _: Result = try await call(["op": op, "args": args])
     }
 
-    func upload(name: String, bytes: Data) async throws -> FileRef {
-        struct Chunk: Decodable { let token, path, name, mime: String?; let offset: Int? }
-        var offset = 0, token: String?
-        repeat {
-            let end = min(offset + 384 * 1024, bytes.count)
-            var fields: [String: Any] = ["op": "upload", "name": name, "offset": offset,
-                                         "base64": bytes[offset..<end].base64EncodedString(), "final": end == bytes.count]
-            fields["token"] = token
-            let reply: Chunk = try await call(fields)
-            if end == bytes.count, let path = reply.path {
-                return FileRef(path: path, source: nil, name: reply.name, mime: reply.mime)
-            }
-            guard reply.offset == end, let next = reply.token else { throw Problem("Invalid upload cursor.") }
-            token = next
-            offset = end
-        } while offset < bytes.count
-        throw Problem("Missing upload receipt.")
-    }
-
     func mediaBytes(_ file: FileRef, limitMB: Int) async throws -> Data {
         try Task.checkCancellation()
         if let encoded = file.data {
@@ -340,36 +321,51 @@ extension SSHBridge {
         return try await chunks(["op": "media", "path": file.path], limitMB: limitMB).data
     }
 
-    func chunks(_ fields: [String: Any], limitMB: Int) async throws -> (data: Data, mime: String?, kind: String?) {
+    func chunks(_ fields: [String: Any], limitMB: Int, writingTo output: FileHandle? = nil) async throws -> (data: Data, mime: String?, kind: String?) {
         struct Chunk: Decodable { let offset, size: Int; let base64: String; let mime, kind: String? }
         let limit = limitMB * 1024 * 1024
-        var bytes = Data(), size: Int?, mime: String?, kind: String?
+        var bytes = Data(), offset = 0, size: Int?, mime: String?, kind: String?
         repeat {
             var request = fields
-            request["offset"] = bytes.count
+            request["offset"] = offset
             let chunk: Chunk = try await call(request)
             try Task.checkCancellation()
             guard chunk.size <= limit else { throw Problem("Preview is larger than \(limitMB) MB.") }
             guard size == nil || size == chunk.size, let part = Data(base64Encoded: chunk.base64),
-                  chunk.offset == bytes.count + part.count, chunk.offset <= chunk.size,
+                  chunk.offset == offset + part.count, chunk.offset <= chunk.size,
                   !part.isEmpty || chunk.offset == chunk.size else { throw Problem("Invalid download cursor.") }
             if size == nil {
                 (mime, kind) = (chunk.mime, chunk.kind)
-                if chunk.offset == chunk.size { return (part, mime, kind) }
-                bytes.reserveCapacity(chunk.size)
+                if output == nil {
+                    if chunk.offset == chunk.size { return (part, mime, kind) }
+                    bytes.reserveCapacity(chunk.size)
+                }
                 size = chunk.size
             }
-            bytes.append(part)
-        } while bytes.count != size
+            if let output { try output.write(contentsOf: part) } else { bytes.append(part) }
+            offset = chunk.offset
+        } while offset != size
         return (bytes, mime, kind)
     }
 
     func download(_ file: FileRef) async throws -> URL {
-        let bytes = try await mediaBytes(file, limitMB: 64)
         let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let url = directory.appending(component: file.label)
-        try bytes.write(to: url, options: .completeFileProtection)
-        return url
+        do {
+            if file.data != nil {
+                let bytes = try await mediaBytes(file, limitMB: 64)
+                try bytes.write(to: url, options: .completeFileProtection)
+            } else {
+                try Data().write(to: url, options: .completeFileProtection)
+                let handle = try FileHandle(forWritingTo: url)
+                defer { try? handle.close() }
+                _ = try await chunks(["op": "media", "path": file.path], limitMB: ChatUpload.limitMB, writingTo: handle)
+            }
+            return url
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
     }
 }

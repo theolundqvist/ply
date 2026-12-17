@@ -20,6 +20,9 @@ struct Chat: View {
     @State private var effort = "high"
     @State private var steer = true
     @State private var busy = false
+    @State private var upload = ComposerUpload()
+    @State private var customFolder = ""
+    @State private var choosingFolder = false
     @State private var pickingMedia = false
     @State private var media: PhotosPickerItem?
     @State private var importing = false
@@ -29,6 +32,7 @@ struct Chat: View {
     @State private var follow = true
     @State private var position = ScrollPosition(idType: Int64.self)
     @State private var scrolling = false
+    @State private var nearBottom = true
     @State private var nearTop = false
     @State private var historyError = false
     @State private var earlier: History?
@@ -57,24 +61,26 @@ struct Chat: View {
             if let offline { Text(offline).font(.caption).foregroundStyle(.orange).padding(6) }
             if let draft {
                 if agent == nil {
-                    ScrollView { newSession(draft) }
-                        .scrollDismissesKeyboard(.interactively)
+                    newSession(draft)
                 } else { history }
+                composer(draft).layoutPriority(1)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let draft { composer(draft) }
-        }
         // Paint behind the keyboard's rounded corners, not just the safe content rect.
         .background { Color.canvas.ignoresSafeArea() }
         .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(busy)
+        .navigationBarBackButtonHidden(busy || upload.active)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 2) {
                     Text(current?.title ?? (split == nil ? "New session" : "New pane")).font(.headline).lineLimit(1)
-                    Text(workspace.desktop?.catalog[draft?.cwd ?? ""]?.name ?? current?.project ?? "Ply").font(.caption.monospaced()).foregroundStyle(.secondary)
+                    if let current {
+                        Text(workspace.desktop?.catalog[current.cwd]?.name ?? current.project)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    } else if split != nil, let tab {
+                        Text(tab.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -165,34 +171,55 @@ struct Chat: View {
     private func choose(_ path: String, project: String?, in draft: ChatDraft) {
         if pane == nil && split == nil && project != draft.chosenProject {
             openDraft(nil, cwd: path, project: project)
+            if self.draft?.pending == nil { self.draft?.cwd = path }
         } else {
             draft.cwd = path; draft.chosenProject = project
         }
     }
 
     private func newSession(_ draft: ChatDraft) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if split != nil, let tab {
-                Label(tab.name, systemImage: "rectangle.split.2x1").font(.headline).lineLimit(1)
-            }
-            Label("Working directory", systemImage: "folder").foregroundStyle(.secondary)
-            HStack {
-                TextField("Absolute path on server", text: Bindable(draft).cwd, axis: .vertical)
-                    .lineLimit(1...4).autocorrectionDisabled().textInputAutocapitalization(.never).font(.body.monospaced())
-                Menu("Projects and folders", systemImage: "chevron.down.circle") {
-                    if let catalog = workspace.desktop?.catalog, !catalog.isEmpty {
-                        Section("Projects") {
-                            ForEach(catalog.keys.sorted(), id: \.self) { path in
-                                Button(catalog[path]?.name ?? path) { choose(path, project: path, in: draft) }
-                            }
+        let catalog = workspace.desktop?.catalog ?? [:]
+        let project = catalog[draft.cwd]
+        return VStack(spacing: 16) {
+            Text("What should we work on?").font(.title2.weight(.semibold)).multilineTextAlignment(.center)
+            Menu {
+                if !catalog.isEmpty {
+                    Section("Projects") {
+                        ForEach(catalog.keys.sorted(), id: \.self) { path in
+                            Button(catalog[path]?.name ?? path) { choose(path, project: path, in: draft) }
                         }
                     }
+                }
+                Section("Folders") {
                     ForEach(workspace.directories, id: \.self) { path in
                         Button(path) { choose(path, project: nil, in: draft) }
                     }
-                }.labelStyle(.iconOnly)
-            }.padding().background(Color.surface, in: RoundedRectangle(cornerRadius: 14))
-        }.padding().disabled(busy || draft.pending != nil)
+                    Button("Enter path…", systemImage: "folder") {
+                        customFolder = draft.cwd
+                        choosingFolder = true
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if let project { ProjectTile(path: draft.cwd, project: project) }
+                    else { Image(systemName: "folder") }
+                    Text(project?.name ?? (draft.cwd.isEmpty ? "Choose project" : (draft.cwd as NSString).lastPathComponent))
+                        .lineLimit(1).truncationMode(.middle)
+                    Image(systemName: "chevron.down").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                }.font(.subheadline.weight(.medium)).foregroundStyle(Color.ink)
+                    .padding(.horizontal, 16).frame(minHeight: 44).background(Color.surface, in: Capsule())
+            }
+            .accessibilityLabel("Project and folder")
+            .accessibilityValue(project?.name ?? draft.cwd)
+            .disabled(busy || upload.active || draft.pending != nil)
+            .alert("Server folder", isPresented: $choosingFolder) {
+                TextField("Absolute path", text: $customFolder).autocorrectionDisabled().textInputAutocapitalization(.never)
+                Button("Cancel", role: .cancel) {}
+                Button("Use folder") { choose(customFolder, project: nil, in: draft) }.disabled(!customFolder.hasPrefix("/"))
+            }
+        }
+        .padding(.horizontal, 24).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { Color.clear.contentShape(Rectangle()).onTapGesture { focused = false } }
     }
 
     private static func idleStatus(_ item: Session, hint: Desktop.Indicator?) -> String? {
@@ -230,10 +257,10 @@ struct Chat: View {
                     Text(idleStatus).font(.footnote).foregroundStyle(.secondary)
                 }
                 queuedMessages
-                Color.clear.frame(height: 1)
+                Color.clear.frame(height: 1).id(Int64.max)
             }
             .scrollTargetLayout()
-            .padding(.horizontal, 16).padding(.top, transcript.older ? 48 : 12)
+            .padding(.top, transcript.older ? 48 : 12)
             .overlay(alignment: .top) {
                 if historyError {
                     Button("Couldn’t load earlier messages. Retry") { historyError = false }
@@ -244,6 +271,7 @@ struct Chat: View {
                 }
             }
         }
+        .contentMargins(.horizontal, 18, for: .scrollContent)
         .scrollPosition($position)
         .onScrollGeometryChange(for: Bool.self) { g in
             g.visibleRect.minY < 320 && g.visibleRect.height > 0 && g.contentSize.height > 0
@@ -268,30 +296,46 @@ struct Chat: View {
             if let head = earlier.edit_head, let current = transcript.editHead, current > head { return }
             let anchor = anchors.center
             transcript.prepend(earlier)
-            if follow { position.scrollTo(edge: .bottom) }
+            if follow { scrollToLatest() }
             else if let anchor {
                 position.scrollTo(id: anchor.key, anchor: UnitPoint(x: 0.5, y: anchor.value))
             }
         }
-        .defaultScrollAnchor(.bottomLeading, for: .initialOffset)
-        .defaultScrollAnchor(.bottomLeading, for: .alignment)
+        // A keyboard/composer resize is not a new message. Keep the bottom
+        // anchored through the resize instead of seeking an estimated lazy-stack
+        // height on focus (before the keyboard has changed the viewport).
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(.bottom, for: .alignment)
+        .defaultScrollAnchor(follow ? .bottom : nil, for: .sizeChanges)
         .scrollDismissesKeyboard(.interactively)
         .onScrollGeometryChange(for: Bool.self) { g in
-            g.contentSize.height - g.visibleRect.maxY < 70
-        } action: { _, near in if near { follow = true } }
-        .onScrollPhaseChange { _, phase in
-            scrolling = phase != .idle
-            if phase == .interacting { follow = false }
+            g.contentSize.height - g.visibleRect.maxY <= 52
+        } action: { _, near in
+            nearBottom = near
+            if scrolling { follow = near }
         }
-        .onChange(of: transcript.cursor) { _, _ in if follow { position.scrollTo(edge: .bottom) } }
-        .onChange(of: queued) { _, _ in if follow { position.scrollTo(edge: .bottom) } }
-        .onChange(of: focused) { _, value in if value && follow { position.scrollTo(edge: .bottom) } }
-        .overlay(alignment: .bottomTrailing) {
-            if !follow {
-                Button("Latest", systemImage: "arrow.down") { follow = true; position.scrollTo(edge: .bottom) }
-                    .labelStyle(.iconOnly).buttonStyle(.borderedProminent).buttonBorderShape(.circle).padding()
+        .onScrollPhaseChange { _, phase, context in
+            scrolling = phase == .interacting || phase == .decelerating
+            if scrolling || phase == .idle {
+                let g = context.geometry
+                follow = g.contentSize.height - g.visibleRect.maxY <= 52
             }
         }
+        .onChange(of: transcript.cursor) { _, _ in if follow && !scrolling { scrollToLatest() } }
+        .onChange(of: queued) { _, _ in if follow && !scrolling { scrollToLatest() } }
+        .overlay(alignment: .bottom) {
+            if !follow && !nearBottom {
+                Button { follow = true; scrollToLatest() } label: {
+                    Image(systemName: "arrow.down").font(.body.weight(.medium))
+                        .frame(width: 38, height: 38).background(.regularMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.15)))
+                }.buttonStyle(.plain).accessibilityLabel("Latest message").padding(.bottom, 8)
+            }
+        }
+    }
+
+    private func scrollToLatest() {
+        position.scrollTo(id: Int64.max, anchor: .bottom)
     }
 
     private final class ReadingAnchors {
@@ -308,7 +352,7 @@ struct Chat: View {
                       viewport.minY < g.size.height, viewport.maxY > 0 else { return nil }
                 let space = viewport.height - g.size.height
                 if space == 0 { return viewport.minY == 0 ? 0 : nil }
-                return -viewport.minY / space
+                return min(1, max(0, -viewport.minY / space))
             } action: { anchors.visible[id] = $0 }
             .onDisappear { anchors.visible[id] = nil }
             .id(id)
@@ -337,8 +381,8 @@ struct Chat: View {
 
     private func composer(_ draft: ChatDraft) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            if let error {
-                Button { self.error = nil } label: { Text(error).font(.footnote).foregroundStyle(.orange) }
+            if let error = upload.error ?? self.error {
+                Button { self.error = nil; upload.error = nil } label: { Text(error).font(.footnote).foregroundStyle(.orange) }
             }
             if let session = current, let target = session.handoff, let seq = session.handoff_seq {
                 HStack {
@@ -361,69 +405,65 @@ struct Chat: View {
                     }
                 }.font(.footnote)
             }
-            ForEach(draft.files.indices, id: \.self) { i in
-                Button { draft.files.remove(at: i) } label: { Label(draft.files[i].label, systemImage: "xmark.circle").lineLimit(1) }
-                    .font(.footnote).disabled(busy || draft.pending != nil)
-            }
+            ComposerAttachments(draft: draft, upload: upload)
             TextField("Message \(model.capitalized)…", text: Bindable(draft).input, axis: .vertical)
-                .focused($focused).lineLimit(1...7).autocorrectionDisabled()
-                .padding(.horizontal, 4).frame(maxWidth: .infinity, minHeight: 44)
+                .focused($focused).lineLimit(1...5).autocorrectionDisabled(false)
+                .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 36)
                 .contentShape(Rectangle()).onTapGesture { focused = true }
                 .onAppear { if agent == nil && draft.pending == nil { focused = true } }
-            HStack(spacing: 15) {
-                Menu {
-                    Button("Photo or Video", systemImage: "photo.on.rectangle") { pickingMedia = true }
-                    Button("File", systemImage: "paperclip") { importing = true }
-                } label: { Image(systemName: "plus.circle").font(.title2) }
-                .disabled(busy || draft.pending != nil)
-                Button("\(model) · \(effort)") { editing = true }.font(.footnote.monospaced()).lineLimit(1)
-                Spacer(minLength: 0)
-                if running, let agent {
-                    Button(steer ? "Steer" : "Queue") { steer.toggle() }.font(.footnote)
-                    Button("Stop", systemImage: "stop.fill") { command("stop", [agent]) }
-                        .labelStyle(.iconOnly).foregroundStyle(.red)
-                }
-                if busy { ProgressView() }
-                else {
-                    Button("Send", systemImage: "arrow.up.circle.fill") { send(draft) }
-                        .font(.title).labelStyle(.iconOnly)
-                        .disabled(draft.pending != nil || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.cwd.isEmpty)
-                }
-            }
+            composerControls(draft)
         }
-        .padding(.horizontal, 14).padding(.vertical, 8).background(Color.canvas)
-        .overlay(alignment: .top) { Color.rule.frame(height: 1) }
+        .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 5)
+        .background(Color.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(.white.opacity(0.10)))
+        .padding(.horizontal, 12).padding(.vertical, 6)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
-            guard let url = try? result.get() else { return }
-            upload(draft) {
-                guard url.startAccessingSecurityScopedResource() else { throw Problem("Cannot read file.") }
-                defer { url.stopAccessingSecurityScopedResource() }
-                return try ChatUpload(file: url)
-            }
+            error = nil
+            do { upload.select(try result.get(), draft: draft, bridge: bridge) }
+            catch { self.error = error.localizedDescription }
         }
         .photosPicker(isPresented: $pickingMedia, selection: $media, matching: .any(of: [.images, .videos]),
                       preferredItemEncoding: .current)
         .onChange(of: media) { _, item in
             guard let item else { return }
             media = nil
-            upload(draft) {
-                guard let file = try await item.loadTransferable(type: ChatUpload.self) else {
-                    throw Problem("Cannot read photo or video.")
-                }
-                return file
-            }
+            error = nil
+            upload.select(item, draft: draft, bridge: bridge)
         }
     }
 
-    private func upload(_ draft: ChatDraft, _ read: @escaping () async throws -> ChatUpload) {
-        error = nil
-        busy = true
-        Task { [bridge] in
-            defer { busy = false }
-            do {
-                let file = try await read()
-                draft.files.append(try await bridge.upload(name: file.name, bytes: file.bytes))
-            } catch { self.error = error.localizedDescription }
+    private func composerControls(_ draft: ChatDraft) -> some View {
+        let canSend = draft.pending == nil && !upload.active && !draft.cwd.isEmpty
+            && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(spacing: 6) {
+            Menu {
+                Button("Photo or Video", systemImage: "photo.on.rectangle") { pickingMedia = true }
+                Button("File", systemImage: "paperclip") { importing = true }
+            } label: {
+                Image(systemName: "plus").font(.title3).foregroundStyle(Color.ink)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }.accessibilityLabel("Add attachment").disabled(busy || upload.active || draft.pending != nil)
+            Button { editing = true } label: {
+                HStack(spacing: 5) {
+                    Text(model.capitalized).fontWeight(.medium)
+                    Text(effort.capitalized).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                }.font(.subheadline).lineLimit(1).minimumScaleFactor(0.8).frame(minHeight: 44)
+            }.buttonStyle(.plain).accessibilityHint("Choose model and effort")
+            Spacer(minLength: 0)
+            if running, let agent {
+                Button(steer ? "Steer" : "Queue") { steer.toggle() }.font(.footnote).frame(minHeight: 44)
+                Button("Stop", systemImage: "stop.fill") { command("stop", [agent]) }
+                    .labelStyle(.iconOnly).foregroundStyle(.red).frame(width: 36, height: 44)
+            }
+            if busy { ProgressView().frame(width: 44, height: 44) }
+            else {
+                Button { send(draft) } label: {
+                    Image(systemName: "arrow.up").font(.body.bold()).foregroundStyle(Color.canvas)
+                        .frame(width: 34, height: 34).background(canSend ? Color.white : Color.dim.opacity(0.4), in: Circle())
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel("Send").disabled(!canSend)
+            }
         }
     }
 
@@ -448,7 +488,7 @@ struct Chat: View {
     }
 
     private func send(_ draft: ChatDraft) {
-        guard !busy else { return }
+        guard !busy, !upload.active else { return }
         let delivery: Delivery
         do { delivery = try draft.begin(model: model, effort: effort, steer: steer) }
         catch { self.error = error.localizedDescription; return }

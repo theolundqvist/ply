@@ -31,7 +31,7 @@ extension Desktop.Signal {
     }
 }
 
-private struct ProjectTile: View {
+struct ProjectTile: View {
     let path: String
     let project: Desktop.Project
     var body: some View {

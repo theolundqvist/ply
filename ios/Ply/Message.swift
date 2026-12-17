@@ -62,8 +62,8 @@ struct Message: View {
                 .padding(11).background(Color.surface, in: RoundedRectangle(cornerRadius: 10))
             } else if event.kind == "user" {
                 contents
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Color(rgb: 0x303030), in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(Color(rgb: 0x303030), in: RoundedRectangle(cornerRadius: 19, style: .continuous))
                     .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in width * 0.84 }
                     .frame(maxWidth: .infinity, alignment: .trailing)
             } else if event.folded == true {
@@ -200,7 +200,7 @@ struct TranscriptRow: View {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2)
                         Text(row.summary)
                         Spacer()
-                    }.font(.subheadline.monospaced()).foregroundStyle(Color.dim)
+                    }.font(.subheadline).foregroundStyle(Color.dim)
                         .frame(minHeight: 32).contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 if expanded {
