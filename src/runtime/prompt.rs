@@ -73,7 +73,6 @@ fn parts(
     agent: &str,
     parent: Option<&str>,
     cwd: &Path,
-    title_auto: bool,
     model: &str,
     meter: &super::meter::Meter,
     marker: &str,
@@ -94,11 +93,6 @@ fn parts(
     }
     if let Some(price) = meter.cache_price() {
         writeln!(text, "Relative cache rates: {price}.")?;
-    }
-    if title_auto {
-        text.push_str(
-            "Automatic tab title: ply title --auto 'SEARCH INDEX' (1–2 uppercase words).\n",
-        );
     }
     if crate::provider::acp_profile(model).is_some() {
         text.push_str("Read images with the native image reader. AGY terminal bridge: ply shell '{\"commands\":[{\"command\":\"pwd\",\"timeout\":0,\"limit\":null}],\"parallel\":false}'. Schema: ply shell --help. Context edits start a fresh AGY session next turn.\n");
@@ -273,7 +267,6 @@ pub(super) fn prepare(
     db: &mut Connection,
     agent: &str,
     parent: Option<&str>,
-    auto: bool,
     history: &mut super::History,
     req: &mut Value,
 ) -> Result<bool> {
@@ -291,7 +284,6 @@ pub(super) fn prepare(
                 .map(|id| crate::agents::address(db, id))
                 .transpose()?,
             cwd,
-            auto,
             &history.model,
             &history.meter,
             &marker,
@@ -400,7 +392,7 @@ fn read_editor_file(path: &Path) -> Result<String> {
 
 pub(crate) fn desktop(db: &rusqlite::Connection, q: &Value) -> Result<Value> {
     let id = q["agent"].as_str().ok_or("Missing session")?;
-    let (cwd, model, auto, parent): (PathBuf, String, bool, Option<String>) = if id.is_empty() {
+    let (cwd, model, parent): (PathBuf, String, Option<String>) = if id.is_empty() {
         let path = PathBuf::from(q["cwd"].as_str().ok_or("Missing directory")?);
         (
             if path.as_os_str().is_empty() {
@@ -409,21 +401,13 @@ pub(crate) fn desktop(db: &rusqlite::Connection, q: &Value) -> Result<Value> {
                 path
             },
             q["model"].as_str().ok_or("Missing model")?.to_owned(),
-            true,
             None,
         )
     } else {
         db.query_row(
-            "SELECT cwd,model,title_source='auto',parent FROM agents WHERE id=?",
+            "SELECT cwd,model,parent FROM agents WHERE id=?",
             [id],
-            |r| {
-                Ok((
-                    PathBuf::from(r.get::<_, String>(0)?),
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                ))
-            },
+            |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get(1)?, r.get(2)?)),
         )?
     };
     let mut files = paths(&cwd)?;
@@ -454,7 +438,6 @@ pub(crate) fn desktop(db: &rusqlite::Connection, q: &Value) -> Result<Value> {
             .map(|p| crate::agents::address(db, p))
             .transpose()?,
         &cwd,
-        auto,
         &model,
         &super::meter::Meter::new(db, &model)?,
         &marker(db, id)?,

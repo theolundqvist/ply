@@ -54,7 +54,7 @@ pub fn jev(purpose: &str, response: Option<&Value>) {
     );
 }
 
-pub fn compaction(db: &Connection, model: &str, usage: &Value, failed: bool) {
+pub fn auxiliary(db: &Connection, purpose: &str, model: &str, usage: &Value, failed: bool) {
     let pricing = db
         .query_row("SELECT value FROM settings WHERE key='pricing'", [], |r| {
             r.get::<_, String>(0)
@@ -64,7 +64,7 @@ pub fn compaction(db: &Connection, model: &str, usage: &Value, failed: bool) {
         .unwrap_or(Value::Null);
     record(
         "session_equivalent",
-        "compaction",
+        purpose,
         &crate::registry::model_id(model),
         usage["input"].as_u64(),
         usage["output"].as_u64(),

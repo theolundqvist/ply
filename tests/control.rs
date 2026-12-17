@@ -12,12 +12,20 @@ use std::{
 struct Host {
     dir: PathBuf,
     child: Option<Child>,
+    title_model: String,
 }
 impl Host {
     fn new(suffix: &str) -> Self {
+        Self::with_title_model(suffix, "")
+    }
+    fn with_title_model(suffix: &str, title_model: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("pw-{}-{suffix}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let mut host = Self { dir, child: None };
+        let mut host = Self {
+            dir,
+            child: None,
+            title_model: title_model.into(),
+        };
         host.start();
         host
     }
@@ -31,7 +39,8 @@ impl Host {
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.display()))
             .env_remove("PLY_AGENT")
             .env("PLY_GATEWAY_URL", "http://127.0.0.1:0")
-            .env("PLY_GATEWAY_TOKEN_FILE", "");
+            .env("PLY_GATEWAY_TOKEN_FILE", "")
+            .env("PLY_TITLE_MODEL", &self.title_model);
         cmd
     }
     fn start(&mut self) {
@@ -3739,4 +3748,76 @@ fn notify_is_an_explicit_rate_limited_ping_not_a_transcript_message() {
     db.execute("UPDATE inbox SET state='interrupted' WHERE seq=?", [turn])
         .unwrap();
     assert_eq!(snapshot()["pings"], json!([]));
+}
+
+#[test]
+fn session_title_runs_independently_and_respects_renames() {
+    let host = Host::with_title_model("title", "test/title");
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+case "$*" in
+  */v1/chat/completions*)
+    cat >> "$PLY_HOME/titles"
+    echo >> "$PLY_HOME/titles"
+    while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
+    echo '{"choices":[{"finish_reason":"stop","message":{"content":"iCleanGreen setup"}}]}' ;;
+  */v1/pi/stream*)
+    cat > "$PLY_HOME/main"
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}],"stopReason":"stop"}}' ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let spawn = || {
+        host.call(&["spawn", "-m", "astra", "-e", "medium"], None)["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let title = |id: &str| {
+        host.db()
+            .query_row("SELECT title FROM agents WHERE id=?", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+    };
+    let a = spawn();
+    let b = spawn();
+    let prompt = "clone example/icg (icleangreen) and set up a project in Ply";
+    for id in [&a, &b] {
+        host.call(&["send", id, prompt], None);
+        host.call(&["wait", id], None);
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(host.dir.join("titles"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+        != 2
+    {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host.call(&["title", "--agent", &b, "MY NAME"], None);
+    fs::write(host.dir.join("release"), "").unwrap();
+    while title(&a) != "ICLEANGREEN SETUP" {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host.call(&["send", &a, "another task"], None);
+    host.call(&["wait", &a], None);
+    assert_eq!(title(&b), "MY NAME");
+    assert!(
+        !fs::read_to_string(host.dir.join("main"))
+            .unwrap()
+            .contains("ply title --auto")
+    );
+    let requests = fs::read_to_string(host.dir.join("titles")).unwrap();
+    assert_eq!(requests.lines().count(), 2);
+    for line in requests.lines() {
+        let req: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(req["messages"][1]["content"], prompt);
+        assert!(req.get("tools").is_none());
+    }
 }

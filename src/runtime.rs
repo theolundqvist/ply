@@ -4,6 +4,7 @@ mod history;
 mod meter;
 pub(crate) mod prompt;
 mod reply;
+mod title;
 mod tools;
 
 use crate::{Result, db, emit, home, id, provider};
@@ -331,6 +332,7 @@ fn run_loop(
         "",
         Some(&json!({"seq":seq,"model":history.model})),
     )?;
+    title::start(&db, agent, seq);
     let acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"model":history.model});
     let mut automatic: Option<(Value, &str)> = None;
@@ -361,17 +363,12 @@ fn run_loop(
         if cancel.load(Ordering::Relaxed) {
             return Err("interrupted".into());
         }
-        let (effort, cwd, auto, resolved, parent): (
-            String,
-            String,
-            bool,
-            Option<String>,
-            Option<String>,
-        ) = db.query_row(
-            "SELECT effort,cwd,title_source='auto',resolved_effort,parent FROM agents WHERE id=?",
-            [agent],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+        let (effort, cwd, resolved, parent): (String, String, Option<String>, Option<String>) = db
+            .query_row(
+                "SELECT effort,cwd,resolved_effort,parent FROM agents WHERE id=?",
+                [agent],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
         if req["cwd"] != cwd {
             req["cwd"] = cwd.into();
             history.prompt = None;
@@ -409,14 +406,7 @@ fn run_loop(
             return summarize(&mut db, agent, history, req, cancel);
         }
         history.refresh(&db, agent, false)?;
-        let updated = prompt::prepare(
-            &mut db,
-            agent,
-            parent.as_deref(),
-            auto,
-            &mut history,
-            &mut req,
-        )?;
+        let updated = prompt::prepare(&mut db, agent, parent.as_deref(), &mut history, &mut req)?;
         req["stop_check"] = checking.into();
         req["new_messages"] =
             (fresh + usize::from(updated) + usize::from(checking.is_some())).into();
@@ -538,7 +528,7 @@ fn summarize(
         Ok(())
     });
     // Record before validation/commit: even a discarded summary can be billed.
-    crate::costs::compaction(db, &history.model, &metered, answer.is_err());
+    crate::costs::auxiliary(db, "compaction", &history.model, &metered, answer.is_err());
     let mut answer = answer?;
     let text = answer["content"].take();
     let summary = text
