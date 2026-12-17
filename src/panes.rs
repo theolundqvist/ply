@@ -225,10 +225,10 @@ const MOBILE_PANE: [&str; 12] = [
     "instructions",
 ];
 
-pub fn mobile(c: &mut Connection) -> Result<(Value, Value)> {
+pub fn mobile(c: &mut Connection) -> Result<(Value, Value, Value)> {
     let mut opened = serde_json::Map::new();
     let Some(text) = workspace(c, true)?.as_str().map(str::to_owned) else {
-        return Ok((Value::Null, opened.into()));
+        return Ok((Value::Null, Value::Null, opened.into()));
     };
     let mut layout: Value = serde_json::from_str(&text)?;
     for pane in layout["panes"]
@@ -251,7 +251,11 @@ pub fn mobile(c: &mut Connection) -> Result<(Value, Value)> {
             opened.insert(agent.into(), i64::MAX.into());
         }
     }
-    Ok((layout.to_string().into(), opened.into()))
+    let layout = layout.to_string();
+    let hash = layout.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    Ok((layout.into(), format!("{hash:016x}").into(), opened.into()))
 }
 
 // A v1 desktop advertises its capabilities on polls. Newer clients also

@@ -107,6 +107,18 @@ extension Transcript {
         return stream.allSatisfy(visible) ? stream : stream.filter(visible)
     }
 
+    final class Rows {
+        private var key: (UUID, ToolView, Bool)?
+        private var value: [Row] = []
+
+        func callAsFunction(_ transcript: Transcript, _ view: ToolView, running: Bool) -> [Row] {
+            if let key, key == (transcript.version, view, running) { return value }
+            key = (transcript.version, view, running)
+            value = transcript.rows(view, running: running)
+            return value
+        }
+    }
+
     func rows(_ view: ToolView, running: Bool) -> [Row] {
         let live = view == .answers && running ? latestUpdate : nil
         var result: [Row] = []

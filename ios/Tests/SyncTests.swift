@@ -12,6 +12,20 @@ final class SyncTests: XCTestCase {
         return try JSONSerialization.data(withJSONObject: ["ok": ok])
     }
 
+    private func status(_ json: String) throws -> Desktop.Status {
+        try SSHBridge.decode(Data(json.utf8))
+    }
+
+    private var root: URL {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func inode(_ url: URL) throws -> Int {
+        try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.systemFileNumber] as? Int)
+    }
+
     func testOneReplyCarriesLayoutAndStatus() throws {
         let status: Desktop.Status = try SSHBridge.decode(reply(layout))
         XCTAssertTrue(status.synced)
@@ -19,32 +33,87 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(desktop.tabs.map(\.name), ["Work"])
         XCTAssertEqual(desktop.session(0)?.title, "Fix tabs")
         XCTAssertEqual(desktop.signal(0, seen: [:]).kind, .waiting)
-        XCTAssertEqual(try Desktop.restore(reply(layout))?.session(0)?.title, "Fix tabs")
     }
 
     func testOlderHostsOmitTheLayoutButUnsavedDesktopsSendNull() throws {
         let legacy: Desktop.Status = try SSHBridge.decode(reply(nil))
         XCTAssertFalse(legacy.synced)
-        let unsaved: Desktop.Status = try SSHBridge.decode(Data(#"{"ok":{"sessions":[],"workspace":null}}"#.utf8))
+        let unsaved = try status(#"{"ok":{"sessions":[],"workspace":null,"workspace_hash":null}}"#)
         XCTAssertTrue(unsaved.synced)
         XCTAssertNil(try unsaved.layout(previous: nil))
     }
 
-    func testLaunchCacheIsPerServer() throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
+    func testUnchangedWorkspaceReusesThePreviousLayoutWithFreshStatus() throws {
+        let first = try status(#"{"ok":{"sessions":[],"workspace_hash":"h1","workspace":"{\"current\":0,\"tabs\":[[\"Work\",{\"Pane\":0},0,false]],\"panes\":{\"0\":{\"agent\":\"abc12345\",\"cwd\":\"/tmp\"}}}"}}"#)
+        let previous = try XCTUnwrap(first.layout(previous: nil))
+        XCTAssertEqual(previous.hash, "h1")
+        let poll = try status(#"{"ok":{"sessions":[{"id":"abc12345","title":"Renamed","cwd":"/tmp","state":"idle","updated":9}],"workspace_hash":"h1","workspace_unchanged":true}}"#)
+        XCTAssertTrue(poll.synced)
+        let next = try XCTUnwrap(poll.layout(previous: previous))
+        XCTAssertEqual(next.tabs.map(\.name), ["Work"])
+        XCTAssertEqual(next.session(0)?.title, "Renamed")
+        XCTAssertEqual(next.hash, "h1")
+    }
+
+    func testLaunchCacheIsPerServerAndSkipsUnchangedWrites() throws {
+        let root = root
         let mac = Server(host: "mac", port: 22, user: "theo", hostKey: "ssh-ed25519 A")
         var other = mac
         other.hostKey = "ssh-ed25519 B"
         let hello = try JSONDecoder().decode(Hello.self, from: Data(#"{"protocol":1,"cwd":"/srv","models":{"enabled":["astra"],"default":"astra"},"plugins":["pr-cockpit"]}"#.utf8))
-        LaunchCache(mac, root: root).save(hello: hello)
-        LaunchCache(mac, root: root).save(desktop: try reply(layout))
-        let cached = LaunchCache(mac, root: root)
-        XCTAssertEqual(cached.hello?.cwd, "/srv")
-        XCTAssertEqual(cached.hello?.plugins, ["pr-cockpit"])
-        XCTAssertEqual(try cached.desktop.flatMap(Desktop.restore)?.tabs.count, 1)
+        let cache = LaunchCache(mac, root: root)
+        cache.save(hello, as: "hello.json")
+        var full = try JSONSerialization.jsonObject(with: reply(layout)) as! [String: [String: Any]]
+        full["ok"]!["workspace_hash"] = "h1"
+        let changed = try JSONSerialization.data(withJSONObject: full)
+        cache.save(desktop: try SSHBridge.decode(changed), reply: changed)
+        let workspace = cache.files.directory.appending(path: "workspace.json")
+        let status = cache.files.directory.appending(path: "status.json")
+        let saved = (try inode(workspace), try inode(status))
+        let same = Data(#"{"ok":{"sessions":[{"id":"abc12345","title":"Fix tabs","cwd":"/tmp","state":"idle","updated":5}],"workspace_hash":"h1","workspace_unchanged":true}}"#.utf8)
+        cache.save(desktop: try SSHBridge.decode(same), reply: same)
+        XCTAssertEqual(try inode(workspace), saved.0)
+        XCTAssertNotEqual(try inode(status), saved.1)
+        let written = try inode(status)
+        cache.save(desktop: try SSHBridge.decode(same), reply: same)
+        XCTAssertEqual(try inode(status), written)
+        let restored = LaunchCache(mac, root: root)
+        XCTAssertEqual(restored.hello?.plugins, ["pr-cockpit"])
+        let desktop = try XCTUnwrap(restored.desktop)
+        XCTAssertEqual(desktop.hash, "h1")
+        XCTAssertEqual(desktop.signal(0, seen: [:]).kind, .idle)
+        XCTAssertEqual(desktop.session(0)?.title, "Fix tabs")
         XCTAssertNil(LaunchCache(other, root: root).hello)
         XCTAssertNil(LaunchCache(other, root: root).desktop)
+    }
+
+    private func transcript(_ seqs: [Int64], from base: Transcript = Transcript()) throws -> Transcript {
+        var result = base
+        let events = seqs.map { #"{"seq":\#($0),"kind":"user","body":"message \#($0)"}"# }.joined(separator: ",")
+        result.apply(try JSONDecoder().decode(Snapshot.self, from: Data(#"{"sessions":[],"events":{"a":[\#(events)]}}"#.utf8)), for: "a")
+        return result
+    }
+
+    func testTranscriptsPersistAcrossLaunchesAndEvictTheOldest() throws {
+        let disk = DiskCache("chats", limit: 2, root: root)
+        var cache = TranscriptCache(disk: disk)
+        for agent in ["one", "two", "three"] {
+            cache[agent] = try transcript([1, 2])
+            TranscriptCache.writes.sync {}
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        let file = disk.directory.appending(path: "three.json")
+        let written = try inode(file)
+        cache["three"] = try transcript([], from: cache["three"]!)
+        TranscriptCache.writes.sync {}
+        XCTAssertEqual(try inode(file), written)
+        cache["three"] = try transcript([3], from: cache["three"]!)
+        TranscriptCache.writes.sync {}
+        XCTAssertNotEqual(try inode(file), written)
+        var relaunched = TranscriptCache(disk: disk)
+        XCTAssertNil(relaunched["one"])
+        XCTAssertEqual(relaunched["two"]?.events.map(\.body), ["message 1", "message 2"])
+        XCTAssertEqual(relaunched["three"]?.cursor, 3)
     }
 
     func testTranscriptCacheKeepsTheMostRecentChats() {
@@ -61,6 +130,72 @@ final class SyncTests: XCTestCase {
         XCTAssertNotNil(cache["c"])
         XCTAssertNotNil(cache["d"])
     }
+
+    private final class Link: BridgeLink, @unchecked Sendable {
+        var isActive = true
+        var fails = false
+        var closed = false
+        var lines: [String] = []
+        var timeouts: [Int64] = []
+
+        func exchange(_ line: Data, timeout: Int64) throws -> Data {
+            lines.append(String(decoding: line, as: UTF8.self))
+            timeouts.append(timeout)
+            if fails { throw Problem("SSH disconnected.") }
+            return line
+        }
+
+        func close() { closed = true }
+    }
+
+    private final class Links: @unchecked Sendable {
+        var opened: [Link] = []
+    }
+
+    func testOnlyReadsReconnectOnceWhenAReusedConnectionFails() async throws {
+        let links = Links()
+        let bridge = SSHBridge(server: Server()) { _ in
+            let link = Link()
+            links.opened.append(link)
+            return link
+        }
+        _ = try await bridge.request(Data("warm".utf8))
+        links.opened[0].fails = true
+        let read = try await bridge.request(Data("read".utf8), retryStale: true)
+        XCTAssertEqual(String(decoding: read, as: UTF8.self), "read")
+        XCTAssertEqual(links.opened.count, 2)
+        XCTAssertEqual(links.opened[0].lines, ["warm", "read"])
+        XCTAssertEqual(links.opened[1].lines, ["read"])
+        links.opened[1].fails = true
+        do { _ = try await bridge.request(Data("send".utf8)); XCTFail("mutations never retry") } catch {}
+        XCTAssertEqual(links.opened.count, 2)
+        XCTAssertEqual(links.opened[1].lines, ["read", "send"])
+    }
+
+    func testFirstReadAfterResumeFailsFastThenNormalTimeoutsReturn() async throws {
+        let links = Links()
+        let bridge = SSHBridge(server: Server()) { _ in
+            let link = Link()
+            links.opened.append(link)
+            return link
+        }
+        _ = try await bridge.request(Data("warm".utf8), retryStale: true)
+        bridge.markResumed()
+        _ = try await bridge.request(Data("poll".utf8), retryStale: true)
+        _ = try await bridge.request(Data("poll".utf8), retryStale: true)
+        XCTAssertEqual(links.opened[0].timeouts, [20, 4, 20])
+        bridge.disconnect()
+        XCTAssertTrue(links.opened[0].closed)
+    }
+
+    #if canImport(SwiftUI)
+    func testMarkdownIsParsedOncePerSource() {
+        let source = "# Cached \(UUID())\n\n- item"
+        XCTAssertNil(MarkdownBlock.parsed.object(forKey: source as NSString))
+        let blocks = MarkdownBlock.parse(source)
+        XCTAssertEqual(MarkdownBlock.parsed.object(forKey: source as NSString)?.blocks.count, blocks.count)
+    }
+    #endif
 
     private final class Box: @unchecked Sendable {
         var ran = false

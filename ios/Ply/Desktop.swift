@@ -70,8 +70,9 @@ struct Desktop: Decodable {
     private(set) var panes: [Int: Pane]
     let current: Int
     private let projects: [String: Project]?
-    struct Reads: Decodable { let baseline: Int64?; let seen: [String: Int64]? }
+    struct Reads: Decodable, Equatable { let baseline: Int64?; let seen: [String: Int64]? }
     let reads: Reads?
+    var hash: String?
     private var sessions: [String: Session] = [:]
     private var indicators: [String: Indicator] = [:]
     private enum CodingKeys: CodingKey { case tabs, panes, current, projects, reads }
@@ -84,29 +85,30 @@ struct Desktop: Decodable {
     struct Status: Decodable {
         let sessions: [Session]
         let indicators: [String: Indicator]?
-        let workspace: String?
+        let workspace, hash: String?
+        let unchanged: Bool
         // Older hosts omit the layout instead of sending null for an unsaved desktop.
         let synced: Bool
-        private enum CodingKeys: CodingKey { case sessions, indicators, workspace }
+        private enum CodingKeys: String, CodingKey {
+            case sessions, indicators, workspace, hash = "workspace_hash", unchanged = "workspace_unchanged"
+        }
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
             sessions = try fields.decode([Session].self, forKey: .sessions)
             indicators = try fields.decodeIfPresent([String: Indicator].self, forKey: .indicators)
             workspace = try fields.decodeIfPresent(String.self, forKey: .workspace)
-            synced = fields.contains(.workspace)
+            hash = try fields.decodeIfPresent(String.self, forKey: .hash)
+            unchanged = try fields.decodeIfPresent(Bool.self, forKey: .unchanged) ?? false
+            synced = unchanged || fields.contains(.workspace)
         }
 
         func layout(previous: Desktop?) throws -> Desktop? {
-            guard let workspace else { return nil }
-            var layout = try Desktop.decode(workspace)
+            guard var layout = try unchanged ? previous : workspace.map(Desktop.decode) else { return nil }
+            layout.hash = hash
             layout.update(self, previous: previous)
             return layout
         }
-    }
-
-    static func restore(_ reply: Data) throws -> Desktop? {
-        try (SSHBridge.decode(reply) as Status).layout(previous: nil)
     }
 
     static func decode(_ text: String) throws -> Desktop {
@@ -230,24 +232,26 @@ struct Desktop: Decodable {
 
 extension SSHBridge {
     func desktop(previous: Desktop?) async throws -> Desktop? {
-        let reply = try await request(Self.line(["op": "desktop", "mobile_workspace": true, "usage": false,
-                                                 "opened": [String: Int64](), "indicators": [String]()]))
+        var fields: [String: Any] = ["op": "desktop", "mobile_workspace": true, "usage": false,
+                                     "opened": [String: Int64](), "indicators": [String]()]
+        fields["workspace_hash"] = previous?.hash
+        let reply = try await request(Self.line(fields), retryStale: true)
         let status: Desktop.Status = try Self.decode(reply)
         guard status.synced else { return try await legacyDesktop(previous: previous) }
         let layout = try status.layout(previous: previous)
-        LaunchCache(server).save(desktop: reply)
+        LaunchCache(server).save(desktop: status, reply: reply)
         return layout
     }
 
     private func legacyDesktop(previous: Desktop?) async throws -> Desktop? {
         struct Reply: Decodable { let ok, error: String? }
-        let reply = try JSONDecoder().decode(Reply.self, from: await request(Data("{\"op\":\"workspace\",\"mobile\":true}\n".utf8)))
+        let reply = try JSONDecoder().decode(Reply.self, from: await request(Data("{\"op\":\"workspace\",\"mobile\":true}\n".utf8), retryStale: true))
         if let error = reply.error { throw Problem(error) }
         guard let text = reply.ok else { return nil }
         var layout = try Desktop.decode(text)
         let opened = layout.opened
         if !opened.isEmpty {
-            let status: Desktop.Status = try await call(["op": "desktop", "opened": opened, "indicators": [String](), "usage": false])
+            let status: Desktop.Status = try await call(["op": "desktop", "opened": opened, "indicators": [String](), "usage": false], retryStale: true)
             layout.update(status, previous: previous)
         }
         return layout

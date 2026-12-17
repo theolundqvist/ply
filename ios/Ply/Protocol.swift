@@ -14,7 +14,7 @@ struct Hello: Codable {
     let plugins: [String]?
 }
 
-struct Session: Decodable, Identifiable, Hashable {
+struct Session: Codable, Identifiable, Hashable {
     let id: String
     let title: String
     let cwd: String
@@ -31,8 +31,8 @@ struct Session: Decodable, Identifiable, Hashable {
     var date: Date { Date(timeIntervalSince1970: Double(updated) / 1000) }
 }
 
-struct DirectoryPage: Decodable {
-    struct Cursor: Decodable { let id: String; let updated: Int64 }
+struct DirectoryPage: Codable {
+    struct Cursor: Codable { let id: String; let updated: Int64 }
     let rows: [Session]
     let next: Cursor?
 }
@@ -86,20 +86,36 @@ extension FileRef {
     }
 }
 
-enum MediaCell: Decodable {
+enum MediaCell: Codable {
     case text(String), file(FileRef)
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         if let text = try? container.decode(String.self) { self = .text(text) }
         else { self = .file(try container.decode(FileRef.self)) }
     }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .text(let text): try container.encode(text)
+        case .file(let file): try container.encode(file)
+        }
+    }
 }
 
-enum Media: Decodable {
+enum Media: Codable {
     case files([FileRef]), table([[MediaCell]])
+    private struct Table: Codable { let table: [[MediaCell]] }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .files(let files): try container.encode(files)
+        case .table(let rows): try container.encode(Table(table: rows))
+        }
+    }
 
     init(from decoder: Decoder) throws {
-        struct Table: Decodable { let table: [[MediaCell]] }
         let value = try decoder.singleValueContainer()
         if let files = try? value.decode([FileRef].self) { self = .files(files) }
         else if let file = try? value.decode(FileRef.self) { self = .files([file]) }
@@ -107,7 +123,7 @@ enum Media: Decodable {
     }
 }
 
-struct Event: Decodable, Identifiable {
+struct Event: Codable, Identifiable {
     let seq: Int64
     let kind: String
     var body: String
@@ -157,7 +173,8 @@ struct History: Decodable {
     let older: Bool?
 }
 
-struct Transcript {
+struct Transcript: Codable {
+    private(set) var version = UUID()
     private(set) var cursor: Int64 = 0
     private(set) var editHead: Int64?
     private(set) var before: Int64?
@@ -165,8 +182,10 @@ struct Transcript {
     private(set) var stream: [Event] = []
     private(set) var windowStart: Int64 = 0
     var older: Bool { before != nil }
+    var storageKey: [Int64?] { [Int64(events.count), editHead, before] }
 
     mutating func apply(_ snapshot: Snapshot, for id: String) {
+        version = UUID()
         let incoming = snapshot.events[id] ?? []
         if cursor == 0, snapshot.older?[id] == true {
             windowStart = incoming.first?.seq ?? (snapshot.head?[id] ?? 0) + 1
@@ -213,6 +232,7 @@ struct Transcript {
     }
 
     mutating func prepend(_ page: History) {
+        version = UUID()
         let boundary = before ?? events.first?.seq ?? Int64.max
         guard let first = page.events.first?.seq, first < boundary else { before = nil; return }
         before = page.older == true ? first : nil
@@ -274,8 +294,8 @@ private struct Envelope<T: Decodable>: Decodable {
 }
 
 extension SSHBridge {
-    func call<T: Decodable>(_ fields: [String: Any]) async throws -> T {
-        try Self.decode(await request(Self.line(fields)))
+    func call<T: Decodable>(_ fields: [String: Any], retryStale: Bool = false) async throws -> T {
+        try Self.decode(await request(Self.line(fields), retryStale: retryStale))
     }
 
     static func line(_ fields: [String: Any]) throws -> Data {
@@ -292,7 +312,7 @@ extension SSHBridge {
     }
 
     func hello() async throws -> Hello {
-        let info: Hello = try await call(["op": "hello", "plugins": true])
+        let info: Hello = try await call(["op": "hello", "plugins": true], retryStale: true)
         guard info.protocol == 1 else { throw Problem("Unsupported Ply protocol.") }
         return info
     }
@@ -303,14 +323,14 @@ extension SSHBridge {
         var request: [String: Any] = ["op": "sessions", "query": search, "grouped": parent == nil, "limit": 50, "steps": false]
         request["parent"] = parent
         if let after { request["after"] = ["id": after.id, "updated": after.updated] as [String: Any] }
-        return try await call(request)
+        return try await call(request, retryStale: true)
     }
 
     func snapshot(_ id: String, after cursor: Int64, editHead: Int64? = nil) async throws -> Snapshot {
-        var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id], "indicators": [String]()]
+        var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id],
+                                      "indicators": [String](), "usage": false]
         if let editHead { request["edit_after"] = [id: editHead] }
-        if cursor == 0 { request["defer_usage"] = true }
-        return try await call(request)
+        return try await call(request, retryStale: true)
     }
 
     func command(_ op: String, _ args: [String]) async throws {

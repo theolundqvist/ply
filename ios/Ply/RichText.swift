@@ -17,7 +17,25 @@ struct MarkdownBlock {
     var depth = 0
     var marker: String?
 
+    final class Parsed {
+        let blocks: [MarkdownBlock]
+        init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
+    }
+
+    static let parsed: NSCache<NSString, Parsed> = {
+        let cache = NSCache<NSString, Parsed>()
+        cache.countLimit = 256
+        return cache
+    }()
+
     static func parse(_ source: String) -> [Self] {
+        if let hit = parsed.object(forKey: source as NSString) { return hit.blocks }
+        let blocks = build(source)
+        parsed.setObject(Parsed(blocks), forKey: source as NSString)
+        return blocks
+    }
+
+    private static func build(_ source: String) -> [Self] {
         guard let markdown = try? Self.markdown(source) else { return [Self(text: AttributedString(source))] }
         var blocks: [Self] = []
         var marked = Set<Int>()

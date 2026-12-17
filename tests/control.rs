@@ -209,6 +209,27 @@ fn mobile_desktop_returns_navigation_layout_and_open_sessions_in_one_reply() {
     assert!(reply["indicators"].is_object());
     assert!(reply.get("usage").is_none());
     assert_eq!(reply["events"], json!({}));
+    let hash = reply["workspace_hash"].clone();
+    let poll = json!({"op":"desktop","mobile_workspace":true,"usage":false,"workspace_hash":hash});
+    let same = host.request(&poll)["ok"].take();
+    assert_eq!(same["workspace_unchanged"], true);
+    assert!(same.get("workspace").is_none());
+    assert_eq!(same["workspace_hash"], hash);
+    assert_eq!(same["sessions"], reply["sessions"]);
+    let mut renamed = saved.clone();
+    renamed["tabs"][0][0] = "Renamed".into();
+    host.request(&json!({"op":"workspace","state":renamed.to_string()}));
+    let changed = host.request(&poll)["ok"].take();
+    assert!(changed.get("workspace_unchanged").is_none());
+    assert!(changed["workspace"].as_str().unwrap().contains("Renamed"));
+    assert_ne!(changed["workspace_hash"], hash);
+    let mut drafted = renamed.clone();
+    drafted["panes"]["0"]["draft"] = "another secret".into();
+    host.request(&json!({"op":"workspace","state":drafted.to_string()}));
+    let poll =
+        json!({"op":"desktop","mobile_workspace":true,"workspace_hash":changed["workspace_hash"]});
+    assert_eq!(host.request(&poll)["ok"]["workspace_unchanged"], true);
+    host.request(&json!({"op":"workspace","state":saved.to_string()}));
     let legacy = host.request(&json!({"op":"desktop","opened":{}}))["ok"].take();
     assert!(legacy.get("workspace").is_none());
     let saved = host.request(&json!({"op":"workspace"}))["ok"].take();
@@ -222,6 +243,7 @@ fn mobile_desktop_without_a_saved_layout_reports_none() {
         host.request(&json!({"op":"desktop","mobile_workspace":true,"usage":false}))["ok"].take();
     assert!(reply["workspace"].is_null());
     assert!(reply.as_object().unwrap().contains_key("workspace"));
+    assert!(reply["workspace_hash"].is_null());
     assert_eq!(reply["sessions"], json!([]));
 }
 

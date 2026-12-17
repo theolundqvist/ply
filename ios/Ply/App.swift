@@ -1,4 +1,3 @@
-import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -105,7 +104,9 @@ final class Workspace {
     var visibleChat: String?
     let tools = ToolVisibility()
     private(set) var tabsLoaded = false
-    @ObservationIgnored var transcripts = TranscriptCache()
+    @ObservationIgnored var transcripts: TranscriptCache
+    @ObservationIgnored private var launch: LaunchCache
+    @ObservationIgnored private var replies: [String: Any] = [:]
     @ObservationIgnored private var staleHello = false
     @ObservationIgnored private var lingering = UIBackgroundTaskIdentifier.invalid
     private var pendingPR: String?
@@ -125,11 +126,14 @@ final class Workspace {
 
     init() {
         let saved = UserDefaults.standard.data(forKey: "server").flatMap { try? JSONDecoder().decode(Server.self, from: $0) }
-        bridge = SSHBridge(server: saved ?? .preset)
-        let cache = LaunchCache(bridge.server)
-        guard let info = cache.hello else { return }
+        let server = saved ?? .preset
+        let launch = LaunchCache(server)
+        bridge = SSHBridge(server: server)
+        self.launch = launch
+        transcripts = TranscriptCache(disk: launch.chats)
+        guard let info = launch.hello else { return }
         adopt(info)
-        desktop = cache.desktop.flatMap { try? Desktop.restore($0) }
+        desktop = launch.desktop
         staleHello = true
     }
 
@@ -144,7 +148,9 @@ final class Workspace {
         projectFilter = nil
         tabsLoaded = false
         staleHello = false
-        transcripts = TranscriptCache()
+        launch = LaunchCache(server)
+        transcripts = TranscriptCache(disk: launch.chats)
+        replies = [:]
         adopt(info)
         settings = false
         if let key = pendingPR {
@@ -152,7 +158,7 @@ final class Workspace {
             openPR(key)
         }
         UserDefaults.standard.set(try JSONEncoder().encode(server), forKey: "server")
-        LaunchCache(server).save(hello: info)
+        launch.save(info, as: "hello.json")
     }
 
     private func adopt(_ info: Hello) {
@@ -169,8 +175,20 @@ final class Workspace {
         Task {
             guard let info = try? await loaded.hello(), loaded === bridge else { return }
             hello = info
-            LaunchCache(loaded.server).save(hello: info)
+            launch.save(info, as: "hello.json")
         }
+    }
+
+    func recall<T: Decodable>(_ name: String) -> T? {
+        if let hit = replies[name] as? T { return hit }
+        let saved: T? = launch.load(name)
+        replies[name] = saved
+        return saved
+    }
+
+    func remember<T: Encodable>(_ value: T, as name: String) {
+        replies[name] = value
+        launch.save(value, as: name)
     }
 
     func suspend() {
@@ -184,6 +202,7 @@ final class Workspace {
     }
 
     func resume() {
+        bridge.markResumed()
         guard lingering != .invalid else { return }
         UIApplication.shared.endBackgroundTask(lingering)
         lingering = .invalid
@@ -193,45 +212,6 @@ final class Workspace {
         guard cursor > seen[id, default: 0] else { return }
         seen[id] = cursor
         UserDefaults.standard.set(seen, forKey: seenKey)
-    }
-}
-
-struct LaunchCache {
-    private let directory: URL
-
-    init(_ server: Server, root: URL = .cachesDirectory) {
-        let key = SHA256.hash(data: Data("\(server.address) \(server.hostKey)".utf8)).prefix(8)
-        directory = root.appending(path: "launch-" + key.map { String(format: "%02x", $0) }.joined())
-    }
-
-    var hello: Hello? { (try? Data(contentsOf: directory.appending(path: "hello.json"))).flatMap { try? JSONDecoder().decode(Hello.self, from: $0) } }
-    var desktop: Data? { try? Data(contentsOf: directory.appending(path: "desktop.json")) }
-
-    func save(hello: Hello) { try? save(JSONEncoder().encode(hello), as: "hello.json") }
-    func save(desktop: Data) { try? save(desktop, as: "desktop.json") }
-
-    private func save(_ data: Data, as name: String) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try data.write(to: directory.appending(path: name), options: [.atomic, .completeFileProtection])
-    }
-}
-
-struct TranscriptCache {
-    private var entries: [String: Transcript] = [:]
-    private var recent: [String] = []
-    let limit: Int
-
-    init(limit: Int = 20) { self.limit = limit }
-
-    subscript(agent: String) -> Transcript? {
-        get { entries[agent] }
-        set {
-            recent.removeAll { $0 == agent }
-            entries[agent] = newValue
-            guard newValue != nil else { return }
-            recent.append(agent)
-            if recent.count > limit { entries[recent.removeFirst()] = nil }
-        }
     }
 }
 

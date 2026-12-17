@@ -11,6 +11,7 @@ struct Chat: View {
     @State private var current: Session?
     @State private var agent: String?
     @State private var transcript = Transcript()
+    @State private var rows = Transcript.Rows()
     @State private var queued: [String] = []
     @State private var queueSeqs: [Int64?] = []
     @State private var children = 0
@@ -239,7 +240,7 @@ struct Chat: View {
     private var history: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 15) {
-                ForEach(transcript.rows(level, running: running)) { row in
+                ForEach(rows(transcript, level, running: running)) { row in
                     readingRow(row.id) {
                         TranscriptRow(row: row, view: level, agent: agent ?? "", bridge: bridge) { file in
                             Task {
@@ -288,7 +289,7 @@ struct Chat: View {
             loadingBefore = before
             defer { if loadingBefore == before { loadingBefore = nil } }
             do {
-                let page: History = try await bridge.call(["op": "transcript", "agent": agent, "before": before])
+                let page: History = try await bridge.call(["op": "transcript", "agent": agent, "before": before], retryStale: true)
                 guard !Task.isCancelled, self.agent == agent, transcript.before == before else { return }
                 earlier = page
             } catch {

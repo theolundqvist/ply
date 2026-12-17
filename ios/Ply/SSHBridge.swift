@@ -4,6 +4,9 @@ import NIOCore
 import NIOPosix
 import NIOSSH
 import Security
+#if canImport(Network)
+import Network
+#endif
 
 struct Problem: LocalizedError {
     let message: String
@@ -164,7 +167,13 @@ private final class Replies: ChannelInboundHandler {
     }
 }
 
-private final class Connection {
+protocol BridgeLink: AnyObject {
+    var isActive: Bool { get }
+    func exchange(_ line: Data, timeout: Int64) throws -> Data
+    func close()
+}
+
+private final class Connection: BridgeLink {
     private static let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
     let socket: Channel
     let session: Channel
@@ -173,6 +182,7 @@ private final class Connection {
     init(_ server: Server) throws {
         let auth = try Authentication(server: server)
         let socket = try ClientBootstrap(group: Self.group).connectTimeout(.seconds(8))
+            .channelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)
             .channelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture {
                     let config = SSHClientConfiguration(userAuthDelegate: auth, serverAuthDelegate: auth)
@@ -212,11 +222,13 @@ private final class Connection {
 
     deinit { close() }
 
+    var isActive: Bool { session.isActive }
+
     func close() { socket.close(promise: nil) }
 
-    func exchange(_ line: Data) throws -> Data {
+    func exchange(_ line: Data, timeout seconds: Int64) throws -> Data {
         let loop = session.eventLoop
-        let timeout = loop.scheduleTask(in: .seconds(20)) { [socket] in socket.close(promise: nil) }
+        let timeout = loop.scheduleTask(in: .seconds(seconds)) { [socket] in socket.close(promise: nil) }
         defer { timeout.cancel() }
         let response = loop.makePromise(of: Data.self)
         loop.execute { [replies, session] in replies.send(line, on: session, promise: response) }
@@ -271,15 +283,42 @@ private final class Ticket<T>: @unchecked Sendable {
 
 final class SSHBridge: @unchecked Sendable {
     let server: Server
+    private let connect: (Server) throws -> BridgeLink
     private let lane = SerialLane("Ply.bridge")
     private let lock = NSLock()
-    private var connection: Connection?
+    private var connection: BridgeLink?
     private var generation = 0
+    private var resumed = false
+    #if canImport(Network)
+    private let monitor = NWPathMonitor()
+    private var route: String??
+    #endif
 
-    init(server: Server) { self.server = server }
+    init(server: Server, connect: ((Server) throws -> BridgeLink)? = nil) {
+        self.server = server
+        self.connect = connect ?? { try Connection($0) }
+        #if canImport(Network)
+        monitor.pathUpdateHandler = { [weak self] path in self?.follow(path) }
+        monitor.start(queue: DispatchQueue(label: "Ply.path"))
+        #endif
+    }
+
+    #if canImport(Network)
+    deinit { monitor.cancel() }
+
+    private func follow(_ path: NWPath) {
+        let current = path.status == .satisfied ? path.availableInterfaces.first?.name : nil
+        let moved = lock.withLock { () -> Bool in
+            defer { route = .some(current) }
+            guard let previous = route else { return false }
+            return previous != current
+        }
+        if moved { disconnect() }
+    }
+    #endif
 
     func disconnect() {
-        let open = lock.withLock { () -> Connection? in
+        let open = lock.withLock { () -> BridgeLink? in
             generation += 1
             defer { connection = nil }
             return connection
@@ -287,29 +326,36 @@ final class SSHBridge: @unchecked Sendable {
         open?.close()
     }
 
-    func request(_ line: Data) async throws -> Data {
+    func markResumed() { lock.withLock { resumed = true } }
+
+    func request(_ line: Data, retryStale: Bool = false) async throws -> Data {
         let since = lock.withLock { generation }
-        return try await lane.run { try self.exchange(line, since: since) }
+        return try await lane.run { try self.exchange(line, since: since, retryStale: retryStale) }
     }
 
-    private func exchange(_ line: Data, since: Int) throws -> Data {
-        let reused = try lock.withLock { () throws -> Connection? in
+    private func exchange(_ line: Data, since: Int, retryStale: Bool) throws -> Data {
+        let (reused, resumed) = try lock.withLock { () throws -> (BridgeLink?, Bool) in
             guard generation == since else { throw Problem("SSH disconnected.") }
-            return connection?.session.isActive == true ? connection : nil
+            defer { self.resumed = false }
+            return (connection?.isActive == true ? connection : nil, self.resumed)
         }
         let link = try reused ?? open(since: since)
         do {
-            return try link.exchange(line)
+            return try link.exchange(line, timeout: retryStale && resumed && reused != nil ? 4 : 20)
         } catch {
             lock.withLock { if connection === link { connection = nil } }
-            throw error
+            guard retryStale, reused != nil else { throw error }
+            return try exchange(line, since: since, retryStale: false)
         }
     }
 
-    private func open(since: Int) throws -> Connection {
-        let link = try Connection(server)
+    private func open(since: Int) throws -> BridgeLink {
+        let link = try connect(server)
         try lock.withLock {
-            guard generation == since else { throw Problem("SSH disconnected.") }
+            guard generation == since else {
+                link.close()
+                throw Problem("SSH disconnected.")
+            }
             connection = link
         }
         return link

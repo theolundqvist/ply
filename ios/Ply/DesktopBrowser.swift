@@ -39,8 +39,7 @@ struct ProjectTile: View {
         let colors = [0x476d9f, 0x9a506f, 0x88712e, 0x477f70, 0x7758a0, 0x985e43]
         let hash = path.utf8.reduce(UInt(0)) { $0 &* 31 &+ UInt($1) }
         Group {
-            if let logo = project.logo, logo.utf8.count < 256 * 1024,
-               let data = Data(base64Encoded: logo), let image = UIImage(data: data) {
+            if let logo = project.logo, logo.utf8.count < 256 * 1024, let image = Self.image(logo) {
                 Image(uiImage: image).resizable().scaledToFit()
             } else {
                 let icon = project.icon ?? ""
@@ -49,6 +48,19 @@ struct ProjectTile: View {
                     .frame(width: 20, height: 20).background(Color(rgb: colors[Int(hash % UInt(colors.count))]))
             }
         }.frame(width: 20, height: 20).clipShape(RoundedRectangle(cornerRadius: 5))
+    }
+
+    private static let logos: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    private static func image(_ logo: String) -> UIImage? {
+        if let hit = logos.object(forKey: logo as NSString) { return hit }
+        guard let data = Data(base64Encoded: logo), let image = UIImage(data: data) else { return nil }
+        logos.setObject(image, forKey: logo as NSString)
+        return image
     }
 }
 

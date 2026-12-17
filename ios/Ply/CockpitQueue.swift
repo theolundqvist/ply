@@ -49,7 +49,7 @@ private enum QueueGroup: String, CaseIterable {
     }
 }
 
-private struct QueuePR: Decodable, Identifiable {
+private struct QueuePR: Codable, Identifiable {
     let repo, title, author, baseRef, headRef, updatedAt, state: String
     let number, unresolvedCount: Int
     let viewerIsAuthor, viewerReviewRequested, isDraft, autoMergeEnabled: Bool
@@ -114,6 +114,7 @@ struct CockpitQueue: View {
         .refreshable { await load() }
         .task(id: phase) {
             guard phase == .active else { return }
+            if count == nil, let items: [QueuePR] = workspace.recall("pull-requests.json") { show(items) }
             while !Task.isCancelled {
                 await load()
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
@@ -193,13 +194,18 @@ struct CockpitQueue: View {
         loading = true
         defer { loading = false }
         do {
-            let items: [QueuePR] = try await workspace.bridge.call(["op": "pull-requests"])
+            let items: [QueuePR] = try await workspace.bridge.call(["op": "pull-requests"], retryStale: true)
             try Task.checkCancellation()
-            let repos = Set(items.map(\.repo))
-            repo = repos.count < 2 ? repos.first : "\(repos.count) repositories"
-            groups = Dictionary(grouping: items) { $0.status.0 }
-            count = items.count
+            show(items)
+            workspace.remember(items, as: "pull-requests.json")
             error = nil
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+    }
+
+    private func show(_ items: [QueuePR]) {
+        let repos = Set(items.map(\.repo))
+        repo = repos.count < 2 ? repos.first : "\(repos.count) repositories"
+        groups = Dictionary(grouping: items) { $0.status.0 }
+        count = items.count
     }
 }

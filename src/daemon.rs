@@ -515,15 +515,20 @@ fn request(
         Some("command-result") => crate::commands::finish(&q),
         Some("desktop") => {
             let workspace = if q["mobile_workspace"] == true {
-                let (layout, opened) = panes::mobile(c)?;
+                let (layout, hash, opened) = panes::mobile(c)?;
                 q["opened"] = opened;
-                Some(layout)
+                Some((layout, hash))
             } else {
                 None
             };
             let mut snapshot = desktop::snapshot(c, &q, client)?;
-            if let Some(layout) = workspace {
-                snapshot["workspace"] = layout;
+            if let Some((layout, hash)) = workspace {
+                if !hash.is_null() && q["workspace_hash"] == hash {
+                    snapshot["workspace_unchanged"] = true.into();
+                } else {
+                    snapshot["workspace"] = layout;
+                }
+                snapshot["workspace_hash"] = hash;
             }
             if q["commands"] == true {
                 push::activity(&q, &mut snapshot);

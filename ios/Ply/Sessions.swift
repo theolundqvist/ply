@@ -10,6 +10,7 @@ struct Sessions: View {
     @State private var error: String?
     @State private var loading = true
     @State private var request = UUID()
+    @State private var grouped = Grouping()
     private var active: Bool {
         phase == .active && !workspace.settings && (parent.map { workspace.path.last == .children($0) } ?? (workspace.path.last == .sessions))
     }
@@ -20,7 +21,7 @@ struct Sessions: View {
                 Label(error, systemImage: "wifi.exclamationmark").font(.callout).foregroundStyle(.orange)
             }
             if parent == nil {
-                let groups = Dictionary(grouping: rows.lazy.map(entry), by: \.group)
+                let groups = grouped(rows, seen: workspace.seen, reads: workspace.desktop?.reads, entry: entry)
                 ForEach(SessionEntry.Group.allCases, id: \.self) { group in
                     if let items = groups[group] {
                         Section("\(group.rawValue) · \(items.count)") {
@@ -56,6 +57,10 @@ struct Sessions: View {
         .refreshable { await load() }
         .task(id: "\(active)-\(query)") {
             guard active else { return }
+            if parent == nil, query.isEmpty, rows.isEmpty, let page: DirectoryPage = workspace.recall("sessions.json") {
+                rows = page.rows
+                next = page.next
+            }
             if !query.isEmpty {
                 do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
             }
@@ -99,10 +104,24 @@ struct Sessions: View {
                 next = page.next
             }
             if parent == nil && query.isEmpty {
+                if !more { workspace.remember(page, as: "sessions.json") }
                 for item in rows where !workspace.directories.contains(item.cwd) { workspace.directories.append(item.cwd) }
             }
             error = nil
         } catch { if token == request && !Task.isCancelled { self.error = error.localizedDescription } }
+    }
+}
+
+private final class Grouping {
+    private var key: ([Session], [String: Int64], Desktop.Reads?)?
+    private var value: [SessionEntry.Group: [SessionEntry]] = [:]
+
+    func callAsFunction(_ rows: [Session], seen: [String: Int64], reads: Desktop.Reads?,
+                        entry: (Session) -> SessionEntry) -> [SessionEntry.Group: [SessionEntry]] {
+        if let key, key.0 == rows, key.1 == seen, key.2 == reads { return value }
+        key = (rows, seen, reads)
+        value = Dictionary(grouping: rows.map(entry), by: \.group)
+        return value
     }
 }
 

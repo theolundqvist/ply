@@ -71,16 +71,46 @@ struct CockpitMedia: View {
         }
     }
 
+    private final class Still {
+        let image: UIImage
+        let kind: String?
+        init(_ image: UIImage, _ kind: String?) {
+            self.image = image
+            self.kind = kind
+        }
+    }
+
+    private static let stills: NSCache<NSString, Still> = {
+        let cache = NSCache<NSString, Still>()
+        cache.countLimit = 64
+        return cache
+    }()
+    private static let disk = DiskCache("cockpit-media", limit: 150)
+
     private func load() async {
         problem = nil
+        let name = DiskCache.key(bridge.server.address, bridge.server.hostKey, url.absoluteString)
+        if let hit = Self.stills.object(forKey: name as NSString) { return show(hit) }
+        let disk = Self.disk
+        if let saved = await Task.detached(operation: { disk.read(name) }).value,
+           let split = saved.firstIndex(of: 10), let image = UIImage(data: saved[(split + 1)...]) {
+            return show(Still(image, split == saved.startIndex ? nil : String(decoding: saved[..<split], as: UTF8.self)), as: name)
+        }
         do {
             let result = try await bridge.chunks(["op": "pull-request-media", "url": url.absoluteString, "as": "still"], limitMB: 8)
             guard let image = UIImage(data: result.data) else { throw Problem("Unsupported media.") }
-            kind = result.kind
-            still = image
+            show(Still(image, result.kind), as: name)
+            let blob = Data((result.kind ?? "").utf8) + [10] + result.data
+            Task.detached { disk.write(blob, as: name) }
         } catch {
             if !Task.isCancelled { problem = "Preview unavailable." }
         }
+    }
+
+    private func show(_ entry: Still, as name: String? = nil) {
+        if let name { Self.stills.setObject(entry, forKey: name as NSString) }
+        still = entry.image
+        kind = entry.kind
     }
 
     private func open() async {

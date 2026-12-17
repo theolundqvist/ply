@@ -80,6 +80,7 @@ private actor Thumbnails {
     static let shared = Thumbnails()
     private weak var session: SSHBridge?
     private let cache = NSCache<NSString, CGImage>()
+    private let disk = DiskCache("thumbnails", limit: 150)
     private var loading = false
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
@@ -91,9 +92,10 @@ private actor Thumbnails {
     func load(_ file: FileRef, bridge: SSHBridge, edge: Int) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
         let key = "\(edge):\(file.path)" as NSString
+        let name = DiskCache.key(bridge.server.address, bridge.server.hostKey, file.path, String(edge))
         // The bridge serializes individual chunks, not whole files.
         if loading {
-            if session === bridge, !file.path.isEmpty, let hit = cache.object(forKey: key) { return hit }
+            if session === bridge, !file.path.isEmpty, let hit = cache.object(forKey: key) ?? saved(name, key) { return hit }
             await withCheckedContinuation { waiting.append($0) }
         }
         loading = true
@@ -105,7 +107,7 @@ private actor Thumbnails {
             cache.removeAllObjects()
             session = bridge
         }
-        if !file.path.isEmpty, let hit = cache.object(forKey: key) { return hit }
+        if !file.path.isEmpty, let hit = cache.object(forKey: key) ?? saved(name, key) { return hit }
         let svg = file.imageExtension == "svg"
         guard let data = try? await bridge.mediaBytes(file, limitMB: svg ? 2 : 32), !Task.isCancelled else { return nil }
         let image: CGImage?
@@ -116,7 +118,20 @@ private actor Thumbnails {
         }
         if let image, !file.path.isEmpty {
             cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+            let png = NSMutableData()
+            if let output = CGImageDestinationCreateWithData(png as CFMutableData, UTType.png.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(output, image, nil)
+                if CGImageDestinationFinalize(output) { disk.write(png as Data, as: name) }
+            }
         }
+        return image
+    }
+
+    private func saved(_ name: String, _ key: NSString) -> CGImage? {
+        guard let data = disk.read(name), let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        else { return nil }
+        cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
         return image
     }
 
