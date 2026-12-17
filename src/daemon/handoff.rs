@@ -69,6 +69,28 @@ pub(crate) fn advance(db: &mut Connection, agent: &str) -> Result<()> {
     result
 }
 
+fn reject(
+    db: &mut Connection,
+    agent: &str,
+    seq: i64,
+    target: &str,
+    error: &dyn std::fmt::Display,
+) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.execute(
+        "DELETE FROM model_handoffs WHERE seq=? AND agent=?",
+        (seq, agent),
+    )? == 0
+    {
+        return Ok(());
+    }
+    let message =
+        format!("Could not prepare context for {target}. Kept the current model. {error}");
+    emit(&tx, agent, "error", &message, None)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn prepare(agent: &str, seq: i64, target: &str, cancel: &AtomicBool) -> Result<()> {
     let result = std::panic::catch_unwind(|| {
         if cancel.load(Ordering::Acquire) {
@@ -82,8 +104,7 @@ fn prepare(agent: &str, seq: i64, target: &str, cancel: &AtomicBool) -> Result<(
     if let Err(e) = result
         && !cancel.load(Ordering::Acquire)
     {
-        eprintln!("Preparing {agent} for {target}: {e}");
-        finish(&mut worker_db()?, agent, seq, None)?;
+        reject(&mut worker_db()?, agent, seq, target, &e)?;
     }
     Ok(())
 }
@@ -104,13 +125,13 @@ pub(super) fn start(
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     let name = agent.clone();
+    let destination = target.clone();
     if let Err(e) = thread::Builder::new()
         .name(format!("handoff-{seq}"))
-        .spawn(move || run(name, seq, target, cancel))
+        .spawn(move || run(name, seq, destination, cancel))
     {
         ACTIVE.lock().unwrap().turns.remove(&agent);
-        eprintln!("Starting handoff for {agent}: {e}");
-        finish(db, &agent, seq, None)?;
+        reject(db, &agent, seq, &target, &e)?;
         dispatch();
     }
     Ok(())

@@ -31,19 +31,6 @@ impl Meter {
         &self.pricing[provider][id]["cost"]
     }
 
-    pub(super) fn rates(&self, input: u64) -> Option<[f64; 4]> {
-        let custom = &self.rates[&self.model];
-        if custom["input"].is_number() {
-            return Some([
-                custom["input"].as_f64()?,
-                custom["cached"].as_f64()?,
-                custom["output"].as_f64()?,
-                custom["cache_write"].as_f64().unwrap_or_default(),
-            ]);
-        }
-        crate::catalog::api_rates(&self.model, self.api_cost(), input)
-    }
-
     fn threshold(&self) -> Option<u64> {
         crate::catalog::api_threshold(&self.model, self.api_cost())
     }

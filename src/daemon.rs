@@ -331,12 +331,8 @@ fn recover(c: &mut Connection) -> Result<()> {
     }
     jobs::recover(c)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "UPDATE agents SET model=h.target,effort=h.effort,resolved_effort=NULL
-         FROM model_handoffs h WHERE agents.id=h.agent",
-        [],
-    )?;
-    tx.execute("DELETE FROM model_handoffs", [])?;
+    // Restart incomplete preparations on the outgoing model, never publish partial edits.
+    tx.execute("DELETE FROM handoff_edits", [])?;
     tx.execute("UPDATE agents SET state='killed' WHERE id IN (SELECT agent FROM import_moves WHERE acked=1)
         AND parent IS NOT NULL AND state='idle'
         AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=agents.id)

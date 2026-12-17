@@ -9,7 +9,7 @@ mod tools;
 
 use crate::{Result, db, emit, home, id, provider};
 use bash::Batch;
-pub(crate) use handoff::{apply_handoff, cache_minutes, prepare_handoff, should_handoff};
+pub(crate) use handoff::{apply_handoff, cache_minutes, prepare_handoff};
 use history::History;
 pub use history::{context, fork};
 pub(crate) use history::{full_messages, replay_start};
@@ -174,7 +174,11 @@ fn infer(
     let mut response = provider::turn(
         db,
         req,
-        history.session.as_ref(),
+        if history.handoff.is_some() {
+            None
+        } else {
+            history.session.as_ref()
+        },
         cancel,
         &mut |kind, body, data| {
             if history.handoff.is_some() && kind != "usage" {
@@ -379,7 +383,12 @@ fn run_loop(
                     r.get::<_, bool>(5)?,
                 ))
             })?;
-        if tools.idle() && switching {
+        if switching && !tools.idle() {
+            tools.collect(&db, true)?;
+            fresh += drain(&mut db, agent, Drain::Steers, &mut notification)?;
+            continue;
+        }
+        if switching {
             crate::daemon::handoff::advance(&mut db, agent)?;
             let delivered = drain(&mut db, agent, Drain::AfterTools, &mut notification)?;
             if delivered != 0 {

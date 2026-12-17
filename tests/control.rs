@@ -3566,8 +3566,18 @@ fn switching_now_skips_active_preparation_without_repeating_the_tool() {
     check_model_handoff("instant");
 }
 
+#[test]
+fn failed_active_preparation_preserves_the_original_model_and_context() {
+    check_model_handoff("failure");
+}
+
+#[test]
+fn restart_repeats_unfinished_preparation_before_the_destination_runs() {
+    check_model_handoff("restart");
+}
+
 fn check_model_handoff(mode: &str) {
-    let host = Host::new(&format!("model-handoff-{mode}"));
+    let mut host = Host::new(&format!("model-handoff-{mode}"));
     let agent = host.root();
     fs::write(host.dir.join("mode"), mode).unwrap();
     let curl = host.dir.join("curl");
@@ -3580,6 +3590,7 @@ if grep -q 'Private model handoff' request; then
         mv request preparing
         for attempt in $(seq 1 800); do test -f proceed && break; sleep .01; done
         test -f proceed
+        if [ "$(cat mode)" = failure ]; then exit 7; fi
         command='context list'
         id=inspect
     else
@@ -3598,7 +3609,7 @@ elif ! test -f kept; then
     text='Keep this exact build reference: 71f3ad.'
 elif ! test -f latest; then
     cp request latest
-    if [ "$(cat mode)" != idle ]; then
+    if [ "$(cat mode)" != idle ] && [ "$(cat mode)" != restart ]; then
         echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"operation","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo once >> effect; while [ ! -f release ]; do sleep .01; done; printf CHECKPOINT","timeout":8}]}}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}'
         exit
     fi
@@ -3614,7 +3625,7 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
     }
     host.call(&["send", &agent, "Check the latest build."], None);
-    if mode == "idle" {
+    if matches!(mode, "idle" | "restart") {
         assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
     } else {
         host.wait_for_file("effect");
@@ -3630,13 +3641,14 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     fs::write(host.dir.join("stale"), stale.to_string()).unwrap();
     let switch = host.call(&["model", &agent, "-m", "opus", "-e", "high"], None);
     assert_eq!(switch["handoff"], "opus", "{switch}");
-    if mode != "idle" {
+    if !matches!(mode, "idle" | "restart") {
         assert!(!host.dir.join("preparing").exists());
         fs::write(host.dir.join("release"), "").unwrap();
     }
     host.wait_for_file("preparing");
+    let directory = host.dir.clone();
     let read = |file: &str| -> Value {
-        serde_json::from_slice(&fs::read(host.dir.join(file)).unwrap()).unwrap()
+        serde_json::from_slice(&fs::read(directory.join(file)).unwrap()).unwrap()
     };
     let latest = read("latest");
     let prep = read("preparing");
@@ -3658,8 +3670,14 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         &["send", &agent, "--steer", "--", "Compare the lake trail."],
         None,
     );
-    let skip = matches!(mode, "cancel" | "instant");
-    if skip {
+    let skip = matches!(mode, "cancel" | "instant" | "failure");
+    if mode == "restart" {
+        host.crash();
+        fs::rename(host.dir.join("preparing"), host.dir.join("interrupted")).unwrap();
+        host.start();
+        host.wait_for_file("preparing");
+        fs::write(host.dir.join("proceed"), "").unwrap();
+    } else if matches!(mode, "cancel" | "instant") {
         let target = if mode == "instant" { "opus" } else { "astra" };
         let result = host.request(&json!({"op":"model","args":[agent,"-m",target,"-e","high"],"instant":true,"handoff_seq":switch["handoff_seq"]}));
         assert_eq!(result["ok"]["model"], target);
@@ -3668,13 +3686,13 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     }
     assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
     let next = read("request");
-    if mode == "cancel" {
+    if matches!(mode, "cancel" | "failure") {
         assert_eq!(next["modelId"], latest["modelId"]);
     } else {
         assert_eq!(next["modelId"], "anthropic/claude-opus-5-5");
     }
     let replay = next["context"]["messages"].to_string();
-    if mode != "idle" {
+    if !matches!(mode, "idle" | "restart") {
         assert_eq!(
             fs::read_to_string(host.dir.join("effect")).unwrap(),
             "once\n"
@@ -3691,6 +3709,14 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     assert_eq!(replay.matches("Compare the lake trail.").count(), 1);
     assert!(!replay.contains("Private model handoff"));
     assert_eq!(replay.contains("obsolete track data"), skip);
+    if mode == "failure" {
+        let page = host.request(&json!({"op":"transcript","agent":agent}));
+        assert!(
+            page["ok"]["events"]
+                .to_string()
+                .contains("Kept the current model")
+        );
+    }
     if skip {
         return;
     }
@@ -3725,6 +3751,11 @@ fn model_switch_refreshes_pricing_without_repeating_advice() {
 set -eu
 cd "$PLY_HOME"
 cat > request
+if grep -q 'Private model handoff' request; then
+    echo checked >> preparations
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"}],"stopReason":"stop"}}'
+    exit
+fi
 printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply>\\nok\\n</reply>\\n<stop/>"}],"usage":{"input":%s,"cacheRead":0,"cacheWrite":0,"output":1}}}\n' "$(cat input)"
 "#).unwrap();
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
@@ -3792,6 +3823,10 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     assert!(!header.contains("272000"));
     host.call(&["model", &agent, "-m", "sol", "-e", "high"], None);
     let sol = step(10_000);
+    assert_eq!(
+        fs::read_to_string(host.dir.join("preparations")).unwrap(),
+        "checked\nchecked\n"
+    );
     let header = sol["systemPrompt"][0].as_str().unwrap();
     assert!(header.contains("openai-codex/gpt-6.2-sol") && header.contains("272000"));
 }

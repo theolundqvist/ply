@@ -349,7 +349,11 @@ fn change_model(c: &Connection, id: &str, a: &Args, req: &Value) -> Result<Value
     if changing {
         c.execute("DELETE FROM context_wakes WHERE agent=?", [id])?;
     }
-    if automatic && (state == "running" || runtime::should_handoff(c, id, &current, &model)?) {
+    if automatic
+        && (state == "running"
+            || c.prepare_cached("SELECT 1 FROM agent_prompts WHERE agent=?")?
+                .exists([id])?)
+    {
         c.execute(
             "INSERT INTO model_handoffs(agent,target,effort) VALUES(?,?,?)",
             (id, &model, &effort),

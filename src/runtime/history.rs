@@ -259,7 +259,7 @@ pub(super) fn changed(db: &Connection, agent: &str, cursor: i64) -> Result<bool>
     Ok(db.prepare_cached("SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('compaction','reset_boundary','context')")?.exists((agent, cursor))?)
 }
 
-pub(super) fn handoff_candidates(db: &Connection, agent: &str) -> Result<(Vec<i64>, u64)> {
+pub(super) fn handoff_candidates(db: &Connection, agent: &str) -> Result<Vec<i64>> {
     let mut boundary = db.prepare_cached(BOUNDARY)?;
     let mut markers = boundary.query([agent])?;
     let start = match markers.next()? {
@@ -269,8 +269,7 @@ pub(super) fn handoff_candidates(db: &Connection, agent: &str) -> Result<(Vec<i6
     let edits = Edits::load(db, agent)?;
     let mut stmt = db.prepare_cached(
         "SELECT seq,kind,CASE WHEN kind IN ('tool','tool_result','tool_call')
-             THEN coalesce(json_extract(data,'$.group'),seq) ELSE seq END,length(CAST(body AS BLOB)),
-             CASE WHEN kind IN ('tool','tool_result') THEN json_extract(data,'$.preview') IS 1 ELSE 1 END
+             THEN coalesce(json_extract(data,'$.group'),seq) ELSE seq END
          FROM events e WHERE agent=? AND seq>?
            AND (kind IN ('assistant','tool','tool_result','tool_call')
                 OR (kind='delivery' AND json_extract(data,'$.model') IS NOT NULL)
@@ -301,27 +300,15 @@ pub(super) fn handoff_candidates(db: &Connection, agent: &str) -> Result<(Vec<i6
         if (recent && replies < 3) || edits.text.contains_key(&seq) {
             protected.insert(group);
         } else {
-            let mut size = row.get::<_, u64>(3)?;
-            if !row.get::<_, bool>(4)? && size > 2 * super::bash::PREVIEW as u64 {
-                size = super::bash::PREVIEW as u64;
-            }
-            candidates.push((seq, group, size));
+            candidates.push((seq, group));
         }
         replies += usize::from(kind == "assistant");
     }
-    let mut bytes = 0;
-    let ids = candidates
+    Ok(candidates
         .into_iter()
         .rev()
-        .filter_map(|(seq, group, size)| {
-            if protected.contains(&group) {
-                return None;
-            }
-            bytes += size;
-            Some(seq)
-        })
-        .collect();
-    Ok((ids, bytes))
+        .filter_map(|(seq, group)| (!protected.contains(&group)).then_some(seq))
+        .collect())
 }
 
 impl History {
@@ -371,7 +358,7 @@ impl History {
     pub fn refresh(&mut self, db: &Connection, agent: &str, inspect: bool) -> Result<()> {
         let mode = if inspect {
             Replay::Inspect
-        } else if acp_profile(&self.model).is_some() {
+        } else if self.handoff.is_none() && acp_profile(&self.model).is_some() {
             Replay::Resume
         } else {
             Replay::Prompt
@@ -842,7 +829,7 @@ pub fn context(args: &[String]) -> Result<Value> {
                 if !matches!(op.as_str(), "drop" | "replace") {
                     return Err("Use context drop or replace when switching models".into());
                 }
-                let (allowed, _) = handoff_candidates(&conn, &agent)?;
+                let allowed = handoff_candidates(&conn, &agent)?;
                 let allowed: HashSet<_> = allowed.into_iter().collect();
                 if ids.iter().any(|id| !allowed.contains(id)) {
                     return Err(

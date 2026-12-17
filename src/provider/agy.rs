@@ -42,6 +42,7 @@ struct Acp<'a> {
     next_id: u64,
     steering: Option<&'a str>,
     steered: bool,
+    handoff: bool,
     attempt: &'a mut Attempt,
 }
 
@@ -89,7 +90,9 @@ impl Acp<'_> {
                     on_update(&mut packet["params"])?;
                 } else if !packet["id"].is_null() {
                     let mut reply = json!({"jsonrpc":"2.0","id":packet["id"]});
-                    if incoming == "session/request_permission" {
+                    if incoming == "session/request_permission" && self.handoff {
+                        reply["result"] = json!({"outcome":{"outcome":"cancelled"}});
+                    } else if incoming == "session/request_permission" {
                         self.attempt.active = true;
                         let choice = packet["params"]["options"].as_array().and_then(|choices| {
                             choices.iter().find(|c| {
@@ -208,8 +211,11 @@ fn command(profile: &str, req: &Value) -> Result<Command> {
     let bin = env::join_paths(std::iter::once(home.join("bin")).chain(env::split_paths(&path)))?;
     let mut cmd = super::agy_command(profile);
     crate::process_group::attach(&mut cmd, field(req, "agent")?);
-    cmd.args(["acp", "--stdio", "--dangerously-skip-permissions"])
-        .current_dir(field(req, "cwd")?)
+    cmd.args(["acp", "--stdio"]);
+    if req["handoff"] != true {
+        cmd.arg("--dangerously-skip-permissions");
+    }
+    cmd.current_dir(field(req, "cwd")?)
         .env("PLY_AGENT", field(req, "agent")?)
         .env("PLY_HOME", home)
         .env("PATH", bin)
@@ -448,6 +454,7 @@ fn run(
         next_id: 0,
         steering: None,
         steered: false,
+        handoff: req["handoff"] == true,
         attempt,
     };
     let init = client.call("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"ply","version":env!("CARGO_PKG_VERSION")}}), |_| Ok(()))?;

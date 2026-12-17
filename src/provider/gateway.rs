@@ -373,10 +373,6 @@ pub(super) fn turn(
 fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
     let body = request(model, req, cancel)?;
     let mut cmd = gateway("/v1/pi/stream", "Accept: text/event-stream")?;
-    if let Some(seconds) = req["handoff_timeout"].as_f64() {
-        cmd.arg("--max-time")
-            .arg(format!("{:.3}", seconds.max(0.001)));
-    }
     cmd.args([
         "--write-out",
         "\nply-http:%{http_code}:%{exitcode}:%{errormsg}\n",

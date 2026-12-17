@@ -310,7 +310,7 @@ Ply archives the original Paseo agents after saving their history. Only main age
 
 `/collapse` sets the default for current and future chats. Choose level 1 for full tool calls, 2 for inputs only, 3 for one line per call or 4 for expandable groups. Level 5 hides tool calls, agent messages and job wakes but keeps progress updates. Level 6 also hides past progress updates. The timer beside **Working** measures the entire turn. Use `/collapse-chat` to override the default for one chat.
 
-Use `/model` or click the model label to switch while a chat is running. Ply finishes the in-flight request and its tools, then lets the outgoing model trim older context when that saves more than it costs. **Switch now** skips trimming; **Cancel** keeps the current model. `/effort` changes reasoning effort for the next request. Antigravity switches between turns.
+Use `/model` or click the model label to switch while a chat is running. Ply finishes the in-flight request and its tools. Before the next turn, the outgoing model reviews eligible older context and trims it or confirms that nothing is safe to remove. A failed preparation keeps the current model. **Switch now** skips trimming; **Cancel** keeps the current model. `/effort` changes reasoning effort for the next request. Antigravity switches between turns.
 
 On the host, `ply import paseo --agent ID` copies one unarchived session by its full Paseo ID, including closed child agents. It waits for any current import and prints the destination `id` and whether it was newly `imported`. It does not stop or start either agent, send a handoff, or import other sessions. Parent links resolve when both sessions are present. Repeating the command returns the same ID without refreshing an existing conversation.
 
