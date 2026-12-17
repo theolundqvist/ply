@@ -92,7 +92,9 @@ impl Drop for DisplayFile {
 
 const QUIET: &str = "NO_REPLY";
 const STOP: &str = "[STOP]";
-const STOP_CHECK: &str = "You ended your response without explicitly stopping. Is there unfinished work you can advance now? Continue if so. Otherwise reply with [STOP] alone.";
+const STOP_CHECK: &str = "Check the user's outstanding requests against actual results. Continue unfinished work you can advance now. For a required external result, verify what will wake you or wait for it directly. If complete, blocked on the user, or already reliably waiting, reply [STOP] alone.";
+const SILENT_CHECK: &str = "Silence only controls what the user sees. ";
+const JOB_CHECK: &str = "You launched background work with completion notifications disabled. Those jobs will not wake you. ";
 
 fn without_stop(text: &str) -> Option<&str> {
     text.trim_end().strip_suffix(STOP).map(str::trim_end)
@@ -178,11 +180,11 @@ fn infer(
         flushed: Instant::now(),
         usage: None,
     };
-    let checking = req["stop_check"] == true;
-    if checking {
+    let checking = req["stop_check"].is_string();
+    if let Some(prefix) = req["stop_check"].as_str() {
         history
             .messages
-            .push(json!({"role":"user","content":STOP_CHECK}));
+            .push(json!({"role":"user","content":format!("{prefix}{STOP_CHECK}")}));
     }
     req["messages"] = Value::Array(std::mem::take(&mut history.messages));
     let started = Instant::now();
@@ -375,16 +377,17 @@ fn run_loop(
     } else {
         crate::catalog::thinking(&db, &history.model)?
     };
-    let (soft, mut notification): (bool,bool) = db.query_row(
-        "SELECT json_extract(data,'$.compact') IS 'soft',
+    let (soft, maintenance, started, mut notification):(bool,bool,i64,bool) = db.query_row(
+        "SELECT json_extract(data,'$.compact') IS 'soft',json_extract(data,'$.compact') IS 'maintenance',time,
             json_extract(data,'$.mode')='queue' AND (json_extract(data,'$.compact') IS NULL OR json_extract(data,'$.compact')='maintenance')
-         AND coalesce(json_extract(data,'$.sender') NOT LIKE 'schedule:%',0) FROM events WHERE seq=?",
-        [seq],
-        |r| Ok((r.get(0)?,r.get(1)?)),
-    )?;
+         AND coalesce(json_extract(data,'$.sender') NOT LIKE 'schedule:%',0)
+         FROM events WHERE seq=?", [seq], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     req["tools"] = Value::Array(vec![bash::schema()]);
     let mut fresh = 1;
-    let mut checking = false;
+    let mut checking: Option<&str> = None;
+    let mut worked = false;
+    let mut checked_job = 0_i64;
+    let mut checked_silence = false;
     if notification {
         fresh += drain(&mut db, agent, Drain::Notifications, &mut notification)?;
     }
@@ -453,7 +456,8 @@ fn run_loop(
             &mut req,
         )?;
         req["stop_check"] = checking.into();
-        req["new_messages"] = (fresh + usize::from(updated) + usize::from(checking)).into();
+        req["new_messages"] =
+            (fresh + usize::from(updated) + usize::from(checking.is_some())).into();
         let display = if acp {
             let file = DisplayFile::new()?;
             req["display_file"] = json!(file.path);
@@ -476,7 +480,8 @@ fn run_loop(
         let mut assistant = response?;
         let answered = assistant["calls"].as_array().is_none_or(Vec::is_empty);
         let stopped = assistant["explicit_stop"] == true;
-        let done = stopped || assistant["quiet"] == true || assistant["refused"] == true;
+        let observed = assistant["observed_tool_ms"].is_object();
+        worked |= !answered || observed;
         let body = assistant["content"].take();
         let data = assistant
             .as_object_mut()
@@ -511,12 +516,38 @@ fn run_loop(
         };
         fresh = drain(&mut db, agent, when, &mut notification)?;
         if answered && !completed && fresh == 0 {
-            if done || (checking && !assistant["observed_tool_ms"].is_object()) {
+            if assistant["refused"] == true
+                || (maintenance && notification)
+                || (checking.is_some() && !observed)
+            {
                 return Ok(());
             }
-            checking = true;
+            let job = if worked {
+                db.prepare_cached(
+                    "SELECT coalesce(max(rowid),0) FROM jobs WHERE creator=? AND created>=?
+                     AND detached=1 AND pty=0 AND rowid>?",
+                )?
+                .query_row((agent, started, checked_job), |r| r.get::<_, i64>(0))?
+            } else {
+                0
+            };
+            checking = Some(if job != 0 {
+                checked_job = job;
+                JOB_CHECK
+            } else if assistant["quiet"] == true && worked && !checked_silence {
+                SILENT_CHECK
+            } else if stopped {
+                return Ok(());
+            } else {
+                ""
+            });
+            checked_silence |= assistant["quiet"] == true;
+            worked = false;
         } else {
-            checking = false;
+            if fresh > 0 {
+                checked_silence = false;
+            }
+            checking = None;
         }
         // Both the assistant call and all its tool results are durable. Never
         // report a safe boundary while a steered shell is still running.

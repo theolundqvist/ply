@@ -1589,7 +1589,17 @@ case "$(cat scenario):$(wc -l < requests)" in
   check:2|work:4) text="[STOP]" ;;
   cancel:2) touch confirming; exec sleep 15 ;;
   unmarked:1|unmarked:2) text="Unmarked" ;;
-  silent:1) text="NO_REPLY" ;;
+  silent:1) text="NO_REPLY [STOP]" ;;
+  quiet:1) text="NO_REPLY" ;;
+  quiet:2|background:3|visible:3)
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"finish","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo finished >> $(cat scenario).result","timeout":2}]}}]}}'
+    exit ;;
+  quiet:3|background:4|visible:4) text="Done [STOP]" ;;
+  background:1|visible:1)
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"start","name":"shell","arguments":{"parallel":false,"commands":[{"command":"ply job run --detach true","timeout":2}]}}]}}'
+    exit ;;
+  background:2) text="NO_REPLY [STOP]" ;;
+  visible:2) text="Started [STOP]" ;;
   *) exit 5 ;;
 esac
 printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$text"
@@ -1602,6 +1612,9 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
         ("unmarked", 2),
         ("work", 4),
         ("silent", 1),
+        ("quiet", 3),
+        ("background", 4),
+        ("visible", 4),
         ("cancel", 2),
     ] {
         let agent = host.root();
@@ -1609,7 +1622,7 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
         fs::write(host.dir.join("scenario"), scenario).unwrap();
         host.call(
             &["send", &agent, "start"],
-            (scenario == "silent").then_some(&peer),
+            matches!(scenario, "silent" | "quiet" | "background").then_some(&peer),
         );
         if scenario == "cancel" {
             host.wait_for_file("confirming");
@@ -1632,7 +1645,12 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
             .collect();
         assert_eq!(requests.len(), attempts, "{scenario}");
         if attempts > 1 {
-            let last = requests.last().unwrap()["context"]["messages"]
+            let check = match scenario {
+                "background" | "visible" => 2,
+                "quiet" => 1,
+                _ => requests.len() - 1,
+            };
+            let last = requests[check]["context"]["messages"]
                 .as_array()
                 .unwrap()
                 .last()
@@ -1669,6 +1687,17 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
             }
             "silent" => {
                 assert!(bodies("delta").is_empty() && bodies("assistant").concat().is_empty())
+            }
+            "quiet" | "background" | "visible" => {
+                assert_eq!(
+                    fs::read_to_string(host.dir.join(format!("{scenario}.result"))).unwrap(),
+                    "finished\n"
+                );
+                assert_eq!(bodies("assistant").last(), Some(&"Done"));
+                assert!(!bodies("assistant").concat().contains("NO_REPLY"));
+                if scenario != "quiet" {
+                    assert!(requests[2].to_string().contains("will not wake you"));
+                }
             }
             _ => {}
         }
