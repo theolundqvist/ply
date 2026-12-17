@@ -20,7 +20,7 @@ struct Session: Codable, Identifiable, Hashable {
     let cwd: String
     let state: String
     let updated: Int64
-    let model, effort, resolved_effort, activity, snippet: String?
+    let model, effort, resolved_effort, activity, snippet, parent: String?
     let handoff, handoff_effort: String?
     let handoff_seq: Int64?
     let next_check: Int64?
@@ -153,7 +153,6 @@ struct ReplyChange: Decodable {
 
 struct Snapshot: Decodable {
     struct Children: Decodable { let count: Int; let running: [String] }
-    struct Usage: Decodable { let agent: String; let tokens: Int?; let usd: Double? }
     let sessions: [Session]
     let indicators: [String: Desktop.Indicator]?
     let events: [String: [Event]]
@@ -164,7 +163,6 @@ struct Snapshot: Decodable {
     let edits: [String: [ReplyChange]]?
     let edit_head: [String: Int64]?
     let children: [String: Children]?
-    let usage: [Usage]?
 }
 
 struct History: Decodable {
@@ -256,6 +254,7 @@ struct Delivery: Codable {
     let agent: String?
     var pane: Int?
     var split: PaneSplit?
+    var clear: String?
     var project: Bool?
     let text, cwd, model, effort: String
     let steer: Bool
@@ -270,7 +269,8 @@ struct Delivery: Codable {
             fields["op"] = "spawn"
             fields["cwd"] = cwd
             fields["args"] = ["-m", model, "-e", effort, "--", text]
-            if let split { fields["mobile_tab"] = split.target }
+            if let clear { fields["mobile_tab"] = ["clear": clear] }
+            else if let split { fields["mobile_tab"] = split.target }
             else { fields["mobile_tab"] = pane.map { $0 as Any } ?? "new" }
             if project == true { fields["mobile_project"] = true }
         }

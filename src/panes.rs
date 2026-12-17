@@ -151,8 +151,9 @@ pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
     if !mobile {
         return Ok(saved.into());
     }
-    let mut stmt = tx.prepare_cached("SELECT p.seq, p.data, a.title FROM placements p JOIN agents a
-        ON a.id=json_extract(p.data,'$.agents[0]') WHERE json_type(p.data,'$.mobile_tab') IS NOT NULL ORDER BY p.seq")?;
+    let mut stmt = tx.prepare_cached("SELECT p.seq, p.data, a.title FROM placements p LEFT JOIN agents a
+        ON a.id=json_extract(p.data,'$.agents[0]') WHERE json_type(p.data,'$.mobile_tab') IS NOT NULL
+        AND (a.id IS NOT NULL OR json_array_length(p.data,'$.agents')=0) ORDER BY p.seq")?;
     let mut pending = stmt.query([])?;
     let mut layout = None;
     // The Mac saves the real pane IDs and acknowledges placements in one transaction.
@@ -166,6 +167,36 @@ pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
         let state = layout.as_mut().unwrap();
         let data: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
         let agent = &data["agents"][0];
+        let clear = &data["mobile_tab"]["clear"];
+        if clear.is_string() {
+            let panes = state["panes"]
+                .as_object_mut()
+                .ok_or("invalid workspace panes")?;
+            if agent.is_null() {
+                if let Some(pane) = panes
+                    .values_mut()
+                    .find(|p| p["agent"] == *clear)
+                    .and_then(Value::as_object_mut)
+                {
+                    pane.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "cwd" | "project" | "pane_cwd" | "model" | "effort"
+                        )
+                    });
+                    pane.insert("agent".into(), "".into());
+                    pane.insert("cleared".into(), clear.clone());
+                }
+                continue;
+            }
+            if let Some(pane) = panes
+                .values_mut()
+                .find(|p| p["cleared"] == *clear && p["agent"] == "")
+            {
+                pane["agent"] = agent.clone();
+                continue;
+            }
+        }
         if let Some(id) = data["mobile_tab"].as_u64()
             && let Some(pane) = state["panes"].get_mut(id.to_string())
             && pane["agent"] == ""
@@ -264,6 +295,7 @@ pub fn mobile(c: &mut Connection) -> Result<(Value, Value, Value)> {
 pub(crate) struct Capabilities {
     dashboards: bool,
     plugins: bool,
+    clears: bool,
 }
 
 impl Capabilities {
@@ -271,16 +303,20 @@ impl Capabilities {
         Self {
             dashboards: req["dashboard_version"] == 1,
             plugins: cfg!(feature = "plugins") && req["plugin_version"] == 1,
+            clears: req["clear_version"] == 1,
         }
     }
 
     pub fn pending(&self, db: &Connection, after: i64) -> Result<Value> {
         // Filter before LIMIT: even a full page of unsupported plugins must
-        // not block a normal split, tab, or dashboard.
+        // not block a normal split, tab, or dashboard. Older desktops would
+        // open a blank pane for a phone /clear, so they skip it instead.
         let mut pending = agents::rows(
             db,
-            "SELECT seq,data FROM placements WHERE seq>? AND (? OR json_type(data,'$.plugin') IS NULL) ORDER BY seq LIMIT 64",
-            (after, self.plugins),
+            "SELECT seq,data FROM placements WHERE seq>? AND (? OR json_type(data,'$.plugin') IS NULL)
+             AND (? OR json_type(data,'$.mobile_tab.clear') IS NULL OR json_array_length(data,'$.agents')>0)
+             ORDER BY seq LIMIT 64",
+            (after, self.plugins, self.clears),
         )?;
         if !self.dashboards
             && let Some(items) = pending.as_array_mut()

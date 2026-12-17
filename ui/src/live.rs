@@ -359,6 +359,7 @@ impl Pane {
             interrupt_scroll: false,
             agent: String::new(),
             agent_cwd: None,
+            cleared: None,
             title: "New agent".into(),
             model: settings.model.clone(),
             effort: settings.effort.clone(),

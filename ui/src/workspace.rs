@@ -124,6 +124,8 @@ struct View {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pane_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleared: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     dashboard: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file: Option<String>,
@@ -163,6 +165,7 @@ impl View {
             cwd: tab.cwd.clone(),
             project: tab.project,
             pane_cwd: p.agent_cwd.clone(),
+            cleared: p.cleared.clone().filter(|_| p.agent.is_empty()),
             file: p.file_path().map(str::to_owned),
             instructions: p.instructions().map(|e| e.target.clone()),
             dashboard: p.dashboard_path().map(str::to_owned),
@@ -198,6 +201,7 @@ impl View {
             p.title = "Import".into();
         }
         p.agent_cwd = self.pane_cwd;
+        p.cleared = self.cleared;
         p.model = self.model;
         p.effort = self.effort;
         p.restore_offset = self.offset;
@@ -482,7 +486,7 @@ impl Preview {
         self.refocus_needed = true;
         Ok(())
     }
-    pub(super) fn apply_placements(&mut self, requests: &[Value], cx: &mut App) -> bool {
+    pub(super) fn apply_placements(&mut self, requests: &[Value], cx: &mut Context<Self>) -> bool {
         if requests.is_empty()
             || self.drag.is_some()
             || self.moving.is_some()
@@ -521,6 +525,34 @@ impl Preview {
                     self.workspace.placement = seq;
                     continue;
                 }
+                if let Some(cleared) = target["clear"].as_str()
+                    && let Some(pane) = self
+                        .panes
+                        .values_mut()
+                        .find(|p| p.cleared.as_deref() == Some(cleared))
+                    && pane.blank(cx)
+                {
+                    pane.agent.clone_from(agent);
+                    pane.cleared = None;
+                    self.workspace.placement = seq;
+                    continue;
+                }
+            }
+            if let Some(cleared) = data["mobile_tab"]["clear"].as_str()
+                && live::rows(&data["agents"]).is_empty()
+            {
+                if let Some(id) = self.agent_pane(cleared) {
+                    if self.panes[&id].pending() {
+                        break;
+                    }
+                    let next = self.next;
+                    self.clear_session(id, cx);
+                    if let Some(pane) = self.panes.get_mut(&next) {
+                        pane.cleared = Some(cleared.to_owned());
+                    }
+                }
+                self.workspace.placement = seq;
+                continue;
             }
             if caller.is_none()
                 && title.is_none()

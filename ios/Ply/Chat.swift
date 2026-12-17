@@ -6,6 +6,7 @@ struct Chat: View {
     let session: Session?
     var pane: Int? = nil
     var split: PaneSplit? = nil
+    var cleared: ClearedChat? = nil
     @Environment(Workspace.self) private var workspace
     @Environment(\.scenePhase) private var phase
     @State private var current: Session?
@@ -15,7 +16,6 @@ struct Chat: View {
     @State private var queued: [String] = []
     @State private var queueSeqs: [Int64?] = []
     @State private var children = 0
-    @State private var usage: Snapshot.Usage?
     @State private var draft: ChatDraft?
     @State private var model = ""
     @State private var effort = "high"
@@ -43,12 +43,13 @@ struct Chat: View {
     @State private var initialized = false
     @State private var refresh = UUID()
     @State private var preview: URL?
+    @State private var commands = ChatCommands()
     @FocusState private var focused: Bool
 
     private var bridge: SSHBridge { workspace.bridge }
     private var running: Bool { current?.running == true }
     private var level: ToolView { workspace.tools.level(for: agent) }
-    private var route: Route { split.map(Route.split) ?? pane.map(Route.blank) ?? .chat(session) }
+    private var route: Route { split.map(Route.split) ?? pane.map(Route.blank) ?? cleared.map(Route.cleared) ?? .chat(session) }
     private var active: Bool { phase == .active && initialized && workspace.path.last == route }
     private var tab: Desktop.Tab? {
         guard let desktop = workspace.desktop else { return nil }
@@ -99,8 +100,7 @@ struct Chat: View {
                             Text("Use default (level \(workspace.tools.defaultLevel.rawValue))").tag(ToolView?.none)
                         }.pickerStyle(.menu)
                         Button("Subagents (\(children))", systemImage: "person.2") { workspace.path.append(.children(agent)) }
-                        if let tokens = usage?.tokens { Text("\(tokens) context tokens") }
-                        if let usd = usage?.usd { Text(usd, format: .currency(code: "USD")) }
+                        Button("Session usage", systemImage: "chart.bar") { commands.sheet = .sessionUsage(agent) }
                         Button("Copy session ID", systemImage: "doc.on.doc") { UIPasteboard.general.string = agent }
                         if current?.state == "interrupted" {
                             Button("Resume") { command("resume", [agent]) }
@@ -109,12 +109,8 @@ struct Chat: View {
                 } label: { Image(systemName: "ellipsis") }
             }
         }
-        .sheet(isPresented: $editing) {
-            ModelPicker(model: model, effort: effort) { m, e in
-                if let agent { try await bridge.command("model", [agent, "-m", m, "-e", e]) }
-                model = m; effort = e; refresh = UUID()
-            }
-        }
+        .sheet(isPresented: $editing) { ModelPicker(model: model, effort: effort, save: switchModel) }
+        .chatCommands(commands, agent: agent, context: commandContext, draft: draft, run: slash, jump: jump, done: finish)
         .quickLookPreview($preview)
         .onChange(of: preview) { old, new in
             if let old, new == nil { try? FileManager.default.removeItem(at: old.deletingLastPathComponent()) }
@@ -123,12 +119,12 @@ struct Chat: View {
             guard !initialized else { return }
             current = session
             let saved = pane.flatMap { workspace.desktop?.panes[$0] }
-            model = session?.model ?? saved?.model ?? workspace.hello?.models.default ?? "astra"
-            effort = session?.effort ?? saved?.effort ?? "high"
+            model = session?.model ?? cleared?.model ?? saved?.model ?? workspace.hello?.models.default ?? "astra"
+            effort = session?.effort ?? cleared?.effort ?? saved?.effort ?? "high"
             let target = split.flatMap { workspace.desktop?.panes[$0.pane] }
             let directory = target?.cwd ?? workspace.projectFilter ?? workspace.hello?.cwd ?? ""
-            let cwd = session?.cwd ?? saved?.pane_cwd ?? saved?.cwd ?? directory
-            openDraft(session?.id, cwd: cwd, project: target?.project == true ? target?.cwd : workspace.projectFilter)
+            let cwd = session?.cwd ?? cleared?.cwd ?? saved?.pane_cwd ?? saved?.cwd ?? directory
+            openDraft(session?.id, cwd: cwd, project: cleared.map(\.project) ?? (target?.project == true ? target?.cwd : workspace.projectFilter))
             if let id = session?.id, let cached = workspace.transcripts[id] { transcript = cached }
             initialized = true
         }
@@ -154,7 +150,6 @@ struct Chat: View {
                     queued = page.queued?[agent] ?? []
                     queueSeqs = page.queue_seqs?[agent] ?? []
                     children = page.children?[agent]?.count ?? 0
-                    usage = page.usage?.first ?? usage
                     let restore = !follow && !scrolling && page.edits?[agent]?.isEmpty == false ? anchors.center : nil
                     transcript.apply(page, for: agent)
                     workspace.transcripts[agent] = transcript
@@ -169,13 +164,14 @@ struct Chat: View {
     }
 
     private func openDraft(_ id: String?, cwd: String, project: String?) {
-        let next = ChatDraft(server: bridge.server, agent: id, pane: pane, split: id == nil ? split : nil, cwd: cwd, project: project)
+        let next = ChatDraft(server: bridge.server, agent: id, pane: pane, split: id == nil ? split : nil,
+                             clear: id == nil ? cleared?.agent : nil, cwd: cwd, project: project)
         if let delivery = next.pending { model = delivery.model; effort = delivery.effort }
         agent = id; draft = next; error = nil
     }
 
     private func choose(_ path: String, project: String?, in draft: ChatDraft) {
-        if pane == nil && split == nil && project != draft.chosenProject {
+        if pane == nil && split == nil && cleared == nil && project != draft.chosenProject {
             openDraft(nil, cwd: path, project: project)
             if self.draft?.pending == nil { self.draft?.cwd = path }
         } else {
@@ -412,6 +408,7 @@ struct Chat: View {
                 }.font(.footnote)
             }
             ComposerAttachments(draft: draft, upload: upload)
+            CommandSuggestions(draft: draft, context: commandContext, run: slash)
             TextField("Message \(model.capitalized)…", text: Bindable(draft).input, axis: .vertical)
                 .focused($focused).lineLimit(1...5).autocorrectionDisabled(false)
                 .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 36)
@@ -447,6 +444,7 @@ struct Chat: View {
                 Image(systemName: "plus").font(.title3).foregroundStyle(Color.ink)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }.accessibilityLabel("Add attachment").disabled(busy || upload.active || draft.pending != nil)
+            CommandButton { commands.sheet = .help }
             Button { editing = true } label: {
                 HStack(spacing: 5) {
                     Text(model.capitalized).fontWeight(.medium)
@@ -502,8 +500,77 @@ struct Chat: View {
         }
     }
 
+    private var commandContext: SlashCommand.Context {
+        SlashCommand.Context(session: current, busy: busy || upload.active || draft?.pending != nil, reply: transcript.lastReply != nil,
+                             split: (split == nil || agent != nil) && tab != nil, hello: workspace.hello)
+    }
+
+    private func slash(_ text: String) {
+        switch SlashCommand.resolve(text, in: commandContext) {
+        case nil: return
+        case .error(let message): error = message
+        case .run(let command, let argument):
+            if draft?.input == text { draft?.input = "" }
+            error = nil
+            switch command.action {
+            case .clear: clear()
+            case .model, .effort:
+                guard !argument.isEmpty else { editing = true; return }
+                let next = command.action == .model ? (argument, effort) : (model, argument)
+                Task {
+                    do { try await switchModel(next.0, next.1) }
+                    catch { self.error = error.localizedDescription }
+                }
+            case .copy: UIPasteboard.general.string = transcript.lastReply
+            case .bottom: follow = true; scrollToLatest()
+            case .split: if let desktop = workspace.desktop, let tab { workspace.path.append(.split(desktop.splitTarget(tab))) }
+            default: commands.run(command, argument, agent: agent, title: current?.title, workspace: workspace, done: finish)
+            }
+        }
+    }
+
+    private func finish(_ problem: String?) {
+        if let problem { error = problem } else { refresh = UUID() }
+    }
+
+    private func switchModel(_ model: String, _ effort: String) async throws {
+        if let agent { try await bridge.command("model", [agent, "-m", model, "-e", effort]) }
+        self.model = model; self.effort = effort; refresh = UUID()
+    }
+
+    private func clear() {
+        guard let agent, let draft else { return }
+        let target = ClearedChat(agent: agent, cwd: current?.cwd ?? draft.cwd, model: model, effort: effort, catalog: workspace.desktop?.catalog)
+        Task {
+            do {
+                try await bridge.send(["op": "clear", "key": UUID().uuidString, "args": [agent]])
+                guard let index = workspace.path.lastIndex(of: route) else { return }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { workspace.path[index] = .cleared(target) }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func jump(to seq: Int64) {
+        guard let agent else { return }
+        Task {
+            do {
+                let pages = try await bridge.history(agent, before: transcript.before, through: seq)
+                guard self.agent == agent else { return }
+                pages.forEach { transcript.prepend($0) }
+                follow = false
+                if let row = rows(transcript, level, running: running).last(where: { $0.id <= seq }) {
+                    position.scrollTo(id: row.id, anchor: .center)
+                }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
     private func send(_ draft: ChatDraft) {
         guard !busy, !upload.active else { return }
+        if draft.pending == nil && draft.input.hasPrefix("//") { draft.input.removeFirst() }
+        else if draft.pending == nil && SlashCommand.resolve(draft.input, in: commandContext) != nil { return slash(draft.input) }
         let delivery: Delivery
         do { delivery = try draft.begin(model: model, effort: effort, steer: steer) }
         catch { self.error = error.localizedDescription; return }

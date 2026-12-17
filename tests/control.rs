@@ -300,6 +300,79 @@ fn mobile_split_stays_in_the_selected_tab_even_before_desktop_ack() {
 }
 
 #[test]
+fn phone_clear_frees_the_pane_for_the_next_chat_and_older_desktops_skip_it() {
+    let host = Host::new("phone-clear");
+    let (old, other, loose) = (host.root(), host.root(), host.root());
+    let saved = json!({"current":0,"tabs":[["Work",{"Split":{"horizontal":true,"ratio":0.5,
+        "first":{"Pane":1},"second":{"Pane":2}}},1,false]],"panes":{
+        "1":{"agent":old,"cwd":host.dir,"model":"sol","effort":"low","draft":"desktop draft"},
+        "2":{"agent":other,"cwd":host.dir}}});
+    host.request(&json!({"op":"workspace","state":saved.to_string()}));
+    let phone = || {
+        let reply = host.request(&json!({"op":"workspace","mobile":true}));
+        serde_json::from_str::<Value>(reply["ok"].as_str().unwrap()).unwrap()
+    };
+    let clear = |key: &str, id: &str| {
+        let request = json!({"op":"clear","key":key,"args":[id]});
+        let reply = host.request(&request);
+        assert_eq!(host.request(&request), reply);
+        assert_eq!(reply["ok"]["id"], id);
+    };
+    let spawn = |key: &str, target: Value| {
+        let request = json!({"op":"spawn","key":key,"mobile_tab":target,"cwd":host.dir,"args":["--title",key]});
+        host.request(&request)["ok"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(host.request(&json!({"op":"clear","args":[old]}))["error"].is_string());
+    clear("Clear", &old);
+    let layout = phone();
+    assert_eq!(
+        layout["panes"]["1"],
+        json!({"agent":"","cleared":old,"cwd":host.dir,"model":"sol","effort":"low"})
+    );
+    assert_eq!(layout["panes"]["2"], saved["panes"]["2"]);
+    let next = spawn("Next", json!({"clear":old}));
+    let layout = phone();
+    assert_eq!(layout["tabs"], saved["tabs"]);
+    assert_eq!(layout["panes"]["1"]["agent"], next);
+
+    clear("Loose", &loose);
+    let fresh = spawn("Fresh", json!({"clear":loose}));
+    let layout = phone();
+    assert_eq!(layout["tabs"].as_array().unwrap().len(), 2);
+    assert_eq!(layout["panes"]["-4"]["agent"], fresh);
+    let invalid = json!({"op":"spawn","key":"Bad","mobile_tab":{"clear":"zz"},"cwd":host.dir});
+    assert!(host.request(&invalid)["error"].is_string());
+
+    let poll = |clears: bool| {
+        let mut request = json!({"op":"desktop","opened":{},"placement_after":0});
+        if clears {
+            request["clear_version"] = 1.into();
+        }
+        host.request(&request)["ok"]["placements"].take()
+    };
+    let older = poll(false);
+    assert_eq!(older.as_array().unwrap().len(), 2);
+    assert_eq!(older[0]["data"]["agents"], json!([next]));
+    assert_eq!(older[0]["data"]["tab"], "New tab");
+    let newer = poll(true);
+    assert_eq!(newer.as_array().unwrap().len(), 4);
+    assert_eq!(
+        newer[0]["data"],
+        json!({"mobile_tab":{"clear":old},"agents":[]})
+    );
+
+    let mut cleared = saved.clone();
+    cleared["panes"]["1"] = json!({"agent":"","cleared":old,"cwd":host.dir});
+    host.request(
+        &json!({"op":"workspace","state":cleared.to_string(),"placement_ack":newer[0]["seq"]}),
+    );
+    assert_eq!(phone()["panes"]["1"]["agent"], next);
+}
+
+#[test]
 fn tmux_commands_move_only_named_agents_in_order() {
     let host = Host::new("tmux-panes");
     let root = host.root();

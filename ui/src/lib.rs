@@ -183,6 +183,7 @@ struct Queued {
 struct Pane {
     agent: String,
     agent_cwd: Option<String>,
+    cleared: Option<String>,
     title: SharedString,
     model: String,
     effort: String,

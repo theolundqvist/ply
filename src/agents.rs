@@ -666,7 +666,15 @@ pub fn handle(
     let stored = (op == "kill" && key.is_some())
         || matches!(
             op,
-            "send" | "spawn" | "pane" | "tab" | "dashboard" | "fork" | "schedule" | "compact"
+            "send"
+                | "spawn"
+                | "pane"
+                | "tab"
+                | "dashboard"
+                | "fork"
+                | "schedule"
+                | "compact"
+                | "clear"
         );
     let mut signature = String::new();
     if stored {
@@ -749,16 +757,18 @@ pub fn handle(
             let id = create(c, caller, cwd, &model, &effort, a.get("title"), root)?;
             if let Some(target) = req.get("mobile_tab") {
                 let split = &target["split"];
-                let valid_split = target.as_object().is_some_and(|o| o.len() == 1)
-                    && (split.is_u64()
-                        || split.as_str().is_some_and(|s| {
-                            matches!(s.len(), 8 | 32) && s.bytes().all(|b| b.is_ascii_hexdigit())
-                        }));
+                let session = |v: &Value| {
+                    v.as_str().is_some_and(|s| {
+                        matches!(s.len(), 8 | 32) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                };
+                let valid_anchor = target.as_object().is_some_and(|o| o.len() == 1)
+                    && (split.is_u64() || session(split) || session(&target["clear"]));
                 if caller.is_some()
                     || a.has("pane")
                     || direction.is_some()
                     || req.get("desktop_pane").is_some()
-                    || !(target == "new" || target.is_u64() || valid_split)
+                    || !(target == "new" || target.is_u64() || valid_anchor)
                 {
                     return Err("invalid mobile tab".into());
                 }
@@ -796,6 +806,11 @@ pub fn handle(
             } else {
                 send(c, &id, &a.text(0)?, caller, &a, key.unwrap(), req)?
             }
+        }
+        "clear" => {
+            let id = target()?;
+            let queued = enqueue_placement(c, json!({"mobile_tab":{"clear":id},"agents":[]}))?;
+            json!({"id":id,"queued":queued})
         }
         "compact" => {
             let id = target()?;

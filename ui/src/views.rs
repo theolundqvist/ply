@@ -46,6 +46,7 @@ pub(super) fn linked_plugin(url: &str) -> Option<View> {
 
 pub(super) fn capabilities(mut req: Value) -> Value {
     req["dashboard_version"] = 1.into();
+    req["clear_version"] = 1.into();
     #[cfg(feature = "plugins")]
     {
         req["plugin_version"] = ply_plugin::VERSION.into();
