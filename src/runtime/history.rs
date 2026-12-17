@@ -197,7 +197,7 @@ fn inline_image(mut item: Value) -> Option<Value> {
     Some(image)
 }
 
-pub(crate) fn image_mime(mime: &str) -> bool {
+fn image_mime(mime: &str) -> bool {
     matches!(
         mime,
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"

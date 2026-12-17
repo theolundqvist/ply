@@ -10,7 +10,6 @@ use crate::{Result, db, emit, home, id, provider};
 use bash::Batch;
 pub(crate) use handoff::{apply_handoff, cache_minutes, prepare_handoff, should_handoff};
 use history::History;
-pub(crate) use history::image_mime;
 pub use history::{context, fork};
 pub(crate) use history::{full_messages, replay_start};
 use rusqlite::{Connection, TransactionBehavior};

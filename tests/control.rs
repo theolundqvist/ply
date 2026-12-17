@@ -1103,6 +1103,63 @@ fn large_shell_streams_keep_exact_files_and_bounded_previews() {
 }
 
 #[test]
+fn inspect_and_replayed_images_use_the_bytes_not_the_filename() {
+    let host = Host::new("image-types");
+    let path = host.dir.join("photo.png");
+    fs::write(&path, b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xd9").unwrap();
+    let out = host.dir.join("inspect.json");
+    fs::write(&out, "").unwrap();
+    let inspect = || {
+        host.cmd()
+            .arg("inspect")
+            .arg(&path)
+            .env("PLY_INSPECT_FILE", &out)
+            .output()
+            .unwrap()
+    };
+    assert!(inspect().status.success());
+    let item: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    assert_eq!(item["inspect"]["mime"], "image/jpeg");
+    fs::write(&path, b"not an image").unwrap();
+    assert!(!inspect().status.success());
+    let agent = host.root();
+    let mut legacy = item["inspect"].clone();
+    legacy["mime"] = "image/png".into();
+    let db = host.db();
+    db.execute(
+        "INSERT INTO events(agent,kind,body,time,data) VALUES(?,'assistant','',1,?)",
+        (
+            &agent,
+            json!({"calls":[{"id":"one","name":"shell","arguments":{}}]}).to_string(),
+        ),
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO events(agent,kind,body,time,data) VALUES(?,'tool','pixels',2,?)",
+        (&agent, json!({"id":"one","media":[legacy]}).to_string()),
+    )
+    .unwrap();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+cat > "$PLY_HOME/request"
+printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<stop/>"}]}}'
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(&["send", &agent, "Resume"], None);
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    let request: Value =
+        serde_json::from_slice(&fs::read(host.dir.join("request")).unwrap()).unwrap();
+    let image = request["context"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["content"].as_array().unwrap())
+        .find(|b| b["type"] == "image")
+        .unwrap();
+    assert_eq!(image["mimeType"], "image/jpeg");
+}
+
+#[test]
 fn independent_shell_results_and_pipeline_failure() {
     let h = Host::new("batch");
     let id = h.root();

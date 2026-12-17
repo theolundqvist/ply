@@ -446,14 +446,7 @@ fn send(
     let mut attachments = req["attachments"].as_array().cloned().unwrap_or_default();
     if let Some(path) = a.get("image") {
         let path = PathBuf::from(req["cwd"].as_str().unwrap_or(".")).join(path);
-        let mime = media::mime(&path);
-        if !matches!(
-            mime,
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-        ) {
-            return Err("unsupported image type".into());
-        }
-        attachments.push(snapshot(&path, mime)?);
+        attachments.push(snapshot(&path, media::image_file(&path)?)?);
     }
     let data = json!({"mode":mode,"sender":caller,"attachments":attachments});
     let seq = deliver(c, target, text, mode, key, data)?;

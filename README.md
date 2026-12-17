@@ -55,7 +55,7 @@ The desktop keeps your focused pane and moves open panes with their drafts intac
 
 Each Bash command can set `limit` in characters per stream (stdout and stderr separately). The default is 16,384; `null` uses the default and `0` is unlimited. A truncated preview includes the omitted character count and a path to the full output on the host.
 
-`inspect 01.png 02.png` lets the model read images without putting them in chat. Antigravity uses its native image reader. `display result.png` shows you the file without adding its pixels to model context.
+`inspect 01.png 02.png` lets the model read images without putting them in chat. It recognizes PNG, JPEG, GIF and WebP by their contents, even if the filename is wrong. Antigravity uses its native image reader. `display result.png` shows you the file without adding its pixels to model context.
 
 `display --table old.png new.png` puts each image in its own clickable cell. For labeled rows, use `display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'`. Only the row and file counts go back to the model.
 

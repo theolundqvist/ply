@@ -339,15 +339,13 @@ fn inspect_images(args: &[String]) -> Result<Value> {
         .iter()
         .map(|arg| {
             let path = artifact_file(arg)?;
-            if !runtime::image_mime(media::mime(&path)) {
-                return Err(format!("Unsupported image: {arg}. {INSPECT_HELP}").into());
-            }
-            Ok(path)
+            let mime = media::image_file(&path)?;
+            Ok((path, mime))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut file = fs::OpenOptions::new().append(true).open(out)?;
-    for path in paths {
-        let item = snapshot(&path, media::mime(&path))?;
+    for (path, mime) in paths {
+        let item = snapshot(&path, mime)?;
         file.write_all(format!("{}\n", json!({"inspect":item})).as_bytes())?;
     }
     Ok(json!({"images":args.len()}))

@@ -105,6 +105,30 @@ pub(crate) fn prompts() -> Result<Value> {
     Ok(out.into())
 }
 
+pub(crate) fn image_type(header: &[u8]) -> Option<&'static str> {
+    use imagesize::ImageType;
+    match imagesize::image_type(header).ok()? {
+        ImageType::Jpeg => Some("image/jpeg"),
+        ImageType::Png => Some("image/png"),
+        ImageType::Gif => Some("image/gif"),
+        ImageType::Webp => Some("image/webp"),
+        _ => None,
+    }
+}
+
+pub(crate) fn image_file(path: &Path) -> Result<&'static str> {
+    let mut header = [0; 12];
+    let mut file = fs::File::open(path)?;
+    file.read_exact(&mut header)?;
+    image_type(&header).ok_or_else(|| {
+        format!(
+            "Unsupported image: {}. Expected PNG, JPEG, GIF or WebP.",
+            path.display()
+        )
+        .into()
+    })
+}
+
 pub fn mime(path: &Path) -> &'static str {
     match path
         .extension()

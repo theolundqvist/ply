@@ -1,5 +1,5 @@
 use crate::Result;
-use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
+use base64::{Engine, engine::general_purpose::STANDARD, write::EncoderWriter};
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -123,6 +123,16 @@ fn media(item: &Value, acp: bool, cancel: &AtomicBool) -> Result<Value> {
         data.to_owned()
     } else {
         encode_file(field(item, "path")?, cancel)?
+    };
+    // Older snapshots and imported inline images can carry a filename-derived MIME.
+    let mut header = [0; 12];
+    let mime = if kind == "image"
+        && let Some(prefix) = data.as_bytes().get(..16)
+        && STANDARD.decode_slice(prefix, &mut header) == Ok(header.len())
+    {
+        crate::media::image_type(&header).unwrap_or(mime)
+    } else {
+        mime
     };
     if kind == "resource" {
         let uri = format!("ply://attachments/{}", crate::id());
