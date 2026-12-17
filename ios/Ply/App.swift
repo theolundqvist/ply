@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -56,6 +57,9 @@ struct PlyApp: App {
             .onChange(of: workspace.hello == nil ? nil : ObjectIdentifier(workspace.bridge), initial: true) { _, _ in
                 notifications.alerts.attach(workspace)
             }
+            .onChange(of: workspace.tabsLoaded) { _, loaded in
+                if loaded { notifications.alerts.attach(workspace) }
+            }
             .environment(\.openURL, OpenURLAction { url in
                 if let (name, resource) = PluginSource.link(url) {
                     workspace.path.append(.installed(name, resource))
@@ -71,7 +75,8 @@ struct PlyApp: App {
             .preferredColorScheme(.dark)
             .tint(.ply)
             .onChange(of: phase) { _, value in
-                if value == .background { workspace.bridge.disconnect() }
+                if value == .background { workspace.suspend() }
+                if value == .active { workspace.resume() }
                 if value == .active && notifications.alerts.denied { notifications.alerts.refresh() }
             }
         }
@@ -99,6 +104,10 @@ final class Workspace {
     var path: [Route] = []
     var visibleChat: String?
     let tools = ToolVisibility()
+    private(set) var tabsLoaded = false
+    @ObservationIgnored var transcripts = TranscriptCache()
+    @ObservationIgnored private var staleHello = false
+    @ObservationIgnored private var lingering = UIBackgroundTaskIdentifier.invalid
     private var pendingPR: String?
 
     func openPR(_ key: String) {
@@ -117,6 +126,11 @@ final class Workspace {
     init() {
         let saved = UserDefaults.standard.data(forKey: "server").flatMap { try? JSONDecoder().decode(Server.self, from: $0) }
         bridge = SSHBridge(server: saved ?? .preset)
+        let cache = LaunchCache(bridge.server)
+        guard let info = cache.hello else { return }
+        adopt(info)
+        desktop = cache.desktop.flatMap { try? Desktop.restore($0) }
+        staleHello = true
     }
 
     func connect(_ server: Server) async throws {
@@ -128,21 +142,96 @@ final class Workspace {
         path = []
         desktop = nil
         projectFilter = nil
-        directories = [info.cwd]
-        hello = info
+        tabsLoaded = false
+        staleHello = false
+        transcripts = TranscriptCache()
+        adopt(info)
         settings = false
         if let key = pendingPR {
             pendingPR = nil
             openPR(key)
         }
         UserDefaults.standard.set(try JSONEncoder().encode(server), forKey: "server")
+        LaunchCache(server).save(hello: info)
+    }
+
+    private func adopt(_ info: Hello) {
+        directories = [info.cwd]
+        hello = info
         seen = UserDefaults.standard.dictionary(forKey: seenKey) as? [String: Int64] ?? [:]
+    }
+
+    func loadedTabs(on loaded: SSHBridge) {
+        guard loaded === bridge, !tabsLoaded else { return }
+        tabsLoaded = true
+        guard staleHello else { return }
+        staleHello = false
+        Task {
+            guard let info = try? await loaded.hello(), loaded === bridge else { return }
+            hello = info
+            LaunchCache(loaded.server).save(hello: info)
+        }
+    }
+
+    func suspend() {
+        guard lingering == .invalid else { return }
+        let open = bridge
+        lingering = UIApplication.shared.beginBackgroundTask {
+            open.disconnect()
+            MainActor.assumeIsolated { self.resume() }
+        }
+        if lingering == .invalid { open.disconnect() }
+    }
+
+    func resume() {
+        guard lingering != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(lingering)
+        lingering = .invalid
     }
 
     func markSeen(_ id: String, through cursor: Int64) {
         guard cursor > seen[id, default: 0] else { return }
         seen[id] = cursor
         UserDefaults.standard.set(seen, forKey: seenKey)
+    }
+}
+
+struct LaunchCache {
+    private let directory: URL
+
+    init(_ server: Server, root: URL = .cachesDirectory) {
+        let key = SHA256.hash(data: Data("\(server.address) \(server.hostKey)".utf8)).prefix(8)
+        directory = root.appending(path: "launch-" + key.map { String(format: "%02x", $0) }.joined())
+    }
+
+    var hello: Hello? { (try? Data(contentsOf: directory.appending(path: "hello.json"))).flatMap { try? JSONDecoder().decode(Hello.self, from: $0) } }
+    var desktop: Data? { try? Data(contentsOf: directory.appending(path: "desktop.json")) }
+
+    func save(hello: Hello) { try? save(JSONEncoder().encode(hello), as: "hello.json") }
+    func save(desktop: Data) { try? save(desktop, as: "desktop.json") }
+
+    private func save(_ data: Data, as name: String) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try data.write(to: directory.appending(path: name), options: [.atomic, .completeFileProtection])
+    }
+}
+
+struct TranscriptCache {
+    private var entries: [String: Transcript] = [:]
+    private var recent: [String] = []
+    let limit: Int
+
+    init(limit: Int = 20) { self.limit = limit }
+
+    subscript(agent: String) -> Transcript? {
+        get { entries[agent] }
+        set {
+            recent.removeAll { $0 == agent }
+            entries[agent] = newValue
+            guard newValue != nil else { return }
+            recent.append(agent)
+            if recent.count > limit { entries[recent.removeFirst()] = nil }
+        }
     }
 }
 

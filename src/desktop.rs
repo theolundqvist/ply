@@ -134,14 +134,20 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
             WHERE ");
         sql.push_str(scope);
     }
-    sql.push_str(" AND a.updated<=:updated AND (a.updated<:updated OR a.id>:id)
+    sql.push_str(
+        " AND a.updated<=:updated AND (a.updated<:updated OR a.id>:id)
         ORDER BY a.updated DESC,a.id LIMIT :limit)
         SELECT a.id,a.title,a.cwd,a.state,a.updated,a.model,a.effort,a.resolved_effort,
-            h.target handoff,h.effort handoff_effort,h.seq handoff_seq,
-            (SELECT count(*) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error')) steps,
-            substr(e.body,max(1,instr(lower(e.body),lower(:term))-44),140) snippet
+            h.target handoff,h.effort handoff_effort,h.seq handoff_seq,",
+    );
+    if req["steps"] != false {
+        sql.push_str("(SELECT count(*) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error')) steps,");
+    }
+    sql.push_str(
+        "substr(e.body,max(1,instr(lower(e.body),lower(:term))-44),140) snippet
         FROM page a LEFT JOIN model_handoffs h ON h.agent=a.id
-        LEFT JOIN events e ON e.seq=a.seq ORDER BY a.updated DESC,a.id");
+        LEFT JOIN events e ON e.seq=a.seq ORDER BY a.updated DESC,a.id",
+    );
     let mut result = rows(db, &sql, args.as_slice())?;
     let items = result.as_array_mut().unwrap();
     let mut next = Value::Null;
@@ -431,12 +437,14 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     // Remember skipped refreshes even if that poll has no new events.
     if req["defer_usage"] == true {
         client.usage_deferred = true;
-    } else if let Some(rows) = client.usage.rows(
-        &tx,
-        reply["sessions"].as_array().unwrap(),
-        refresh_usage || client.usage_deferred,
-        Some(&ids),
-    )? {
+    } else if req["usage"] != false
+        && let Some(rows) = client.usage.rows(
+            &tx,
+            reply["sessions"].as_array().unwrap(),
+            refresh_usage || client.usage_deferred,
+            Some(&ids),
+        )?
+    {
         client.usage_deferred = false;
         reply["usage"] = rows;
     }
@@ -777,6 +785,37 @@ mod tests {
                 .get("usage")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn tab_polls_skip_usage_without_deferring_it_and_lists_skip_steps() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','','',1,1);
+        INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','assistant','First',1,'{"usage":{"input":10}}');"#).unwrap();
+        let mut client = Client::default();
+        let poll = json!({"opened":{"a":i64::MAX},"usage":false});
+        let page = snapshot(&db, &poll, &mut client).unwrap();
+        assert_eq!(page["sessions"][0]["id"], "a");
+        assert!(page.get("usage").is_none());
+        assert!(!client.usage_deferred);
+        let chat = json!({"opened":{"a":0}});
+        assert_eq!(
+            snapshot(&db, &chat, &mut client).unwrap()["usage"][0]["input"],
+            10
+        );
+        let list = |extra: Value| {
+            let mut req = json!({"grouped":true,"limit":50});
+            req.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            super::sessions(&db, &req).unwrap()["rows"][0].clone()
+        };
+        assert_eq!(list(json!({}))["steps"], 1);
+        let lean = list(json!({"steps":false}));
+        assert_eq!(lean["id"], "a");
+        assert!(lean.get("steps").is_none());
     }
 
     #[test]

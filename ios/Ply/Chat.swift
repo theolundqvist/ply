@@ -128,6 +128,7 @@ struct Chat: View {
             let directory = target?.cwd ?? workspace.projectFilter ?? workspace.hello?.cwd ?? ""
             let cwd = session?.cwd ?? saved?.pane_cwd ?? saved?.cwd ?? directory
             openDraft(session?.id, cwd: cwd, project: target?.project == true ? target?.cwd : workspace.projectFilter)
+            if let id = session?.id, let cached = workspace.transcripts[id] { transcript = cached }
             initialized = true
         }
         .onChange(of: active ? agent : nil, initial: true) { previous, current in
@@ -137,10 +138,13 @@ struct Chat: View {
         .onDisappear { if workspace.visibleChat == agent { workspace.visibleChat = nil } }
         .task(id: "\(active)-\(agent ?? "")-\(refresh)") {
             guard active, let agent else { return }
+            var resumed = transcript.cursor > 0
             while !Task.isCancelled {
                 do {
                     let page = try await bridge.snapshot(agent, after: transcript.cursor, editHead: transcript.editHead)
                     try Task.checkCancellation()
+                    if resumed && page.events[agent]?.count == 200 { transcript = Transcript(); resumed = false; continue }
+                    resumed = false
                     guard let info = page.sessions.first else { throw Problem("Session not found.") }
                     current = info
                     idleStatus = Self.idleStatus(info, hint: page.indicators?[agent])
@@ -152,6 +156,7 @@ struct Chat: View {
                     usage = page.usage?.first ?? usage
                     let restore = !follow && !scrolling && page.edits?[agent]?.isEmpty == false ? anchors.center : nil
                     transcript.apply(page, for: agent)
+                    workspace.transcripts[agent] = transcript
                     if let restore { position.scrollTo(id: restore.key, anchor: UnitPoint(x: 0.5, y: restore.value)) }
                     if follow && !info.running { workspace.markSeen(agent, through: transcript.cursor) }
                     offline = nil
@@ -433,9 +438,7 @@ struct Chat: View {
     }
 
     private func composerControls(_ draft: ChatDraft) -> some View {
-        let canSend = draft.pending == nil && !upload.active && !draft.cwd.isEmpty
-            && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return HStack(spacing: 6) {
+        HStack(spacing: 6) {
             Menu {
                 Button("Photo or Video", systemImage: "photo.on.rectangle") { pickingMedia = true }
                 Button("File", systemImage: "paperclip") { importing = true }
@@ -457,13 +460,24 @@ struct Chat: View {
                     .labelStyle(.iconOnly).foregroundStyle(.red).frame(width: 36, height: 44)
             }
             if busy { ProgressView().frame(width: 44, height: 44) }
-            else {
-                Button { send(draft) } label: {
-                    Image(systemName: "arrow.up").font(.body.bold()).foregroundStyle(Color.canvas)
-                        .frame(width: 34, height: 34).background(canSend ? Color.white : Color.dim.opacity(0.4), in: Circle())
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("Send").disabled(!canSend)
-            }
+            else { SendButton(draft: draft, upload: upload) { send(draft) } }
+        }
+    }
+
+    // Read the draft text here so typing doesn't re-render the transcript.
+    private struct SendButton: View {
+        let draft: ChatDraft
+        let upload: ComposerUpload
+        let send: () -> Void
+
+        var body: some View {
+            let canSend = draft.pending == nil && !upload.active && !draft.cwd.isEmpty
+                && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            Button(action: send) {
+                Image(systemName: "arrow.up").font(.body.bold()).foregroundStyle(Color.canvas)
+                    .frame(width: 34, height: 34).background(canSend ? Color.white : Color.dim.opacity(0.4), in: Circle())
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Send").disabled(!canSend)
         }
     }
 

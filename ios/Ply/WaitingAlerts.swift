@@ -76,7 +76,7 @@ final class WaitingAlerts {
     func attach(_ workspace: Workspace) {
         guard workspace.hello != nil else { return }
         if attachedBridge === workspace.bridge {
-            refresh()
+            if workspace.tabsLoaded { refresh() }
             return
         }
         self.workspace = workspace
@@ -88,7 +88,7 @@ final class WaitingAlerts {
         token = nil
         denied = false
         busy = false
-        refresh()
+        if workspace.tabsLoaded { refresh() }
         if let tap = pendingTap {
             pendingTap = nil
             open(device: tap.device, agent: tap.agent)

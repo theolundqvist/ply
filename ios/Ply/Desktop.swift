@@ -84,6 +84,29 @@ struct Desktop: Decodable {
     struct Status: Decodable {
         let sessions: [Session]
         let indicators: [String: Indicator]?
+        let workspace: String?
+        // Older hosts omit the layout instead of sending null for an unsaved desktop.
+        let synced: Bool
+        private enum CodingKeys: CodingKey { case sessions, indicators, workspace }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            sessions = try fields.decode([Session].self, forKey: .sessions)
+            indicators = try fields.decodeIfPresent([String: Indicator].self, forKey: .indicators)
+            workspace = try fields.decodeIfPresent(String.self, forKey: .workspace)
+            synced = fields.contains(.workspace)
+        }
+
+        func layout(previous: Desktop?) throws -> Desktop? {
+            guard let workspace else { return nil }
+            var layout = try Desktop.decode(workspace)
+            layout.update(self, previous: previous)
+            return layout
+        }
+    }
+
+    static func restore(_ reply: Data) throws -> Desktop? {
+        try (SSHBridge.decode(reply) as Status).layout(previous: nil)
     }
 
     static func decode(_ text: String) throws -> Desktop {
@@ -207,6 +230,16 @@ struct Desktop: Decodable {
 
 extension SSHBridge {
     func desktop(previous: Desktop?) async throws -> Desktop? {
+        let reply = try await request(Self.line(["op": "desktop", "mobile_workspace": true, "usage": false,
+                                                 "opened": [String: Int64](), "indicators": [String]()]))
+        let status: Desktop.Status = try Self.decode(reply)
+        guard status.synced else { return try await legacyDesktop(previous: previous) }
+        let layout = try status.layout(previous: previous)
+        LaunchCache(server).save(desktop: reply)
+        return layout
+    }
+
+    private func legacyDesktop(previous: Desktop?) async throws -> Desktop? {
         struct Reply: Decodable { let ok, error: String? }
         let reply = try JSONDecoder().decode(Reply.self, from: await request(Data("{\"op\":\"workspace\",\"mobile\":true}\n".utf8)))
         if let error = reply.error { throw Problem(error) }
@@ -214,7 +247,7 @@ extension SSHBridge {
         var layout = try Desktop.decode(text)
         let opened = layout.opened
         if !opened.isEmpty {
-            let status: Desktop.Status = try await call(["op": "desktop", "opened": opened, "indicators": [String]()])
+            let status: Desktop.Status = try await call(["op": "desktop", "opened": opened, "indicators": [String](), "usage": false])
             layout.update(status, previous: previous)
         }
         return layout

@@ -2,8 +2,8 @@ import Foundation
 
 // The Rust daemon owns sessions, search, transcript windows, inference, tool
 // execution and delivery receipts. This client never writes the Mac's workspace.
-struct Hello: Decodable {
-    struct Models: Decodable {
+struct Hello: Codable {
+    struct Models: Codable {
         let enabled: [String]
         let `default`: String
         let models: [String: String]?
@@ -275,9 +275,16 @@ private struct Envelope<T: Decodable>: Decodable {
 
 extension SSHBridge {
     func call<T: Decodable>(_ fields: [String: Any]) async throws -> T {
+        try Self.decode(await request(Self.line(fields)))
+    }
+
+    static func line(_ fields: [String: Any]) throws -> Data {
         var data = try JSONSerialization.data(withJSONObject: fields)
         data.append(10)
-        let reply = try await request(data)
+        return data
+    }
+
+    static func decode<T: Decodable>(_ reply: Data) throws -> T {
         let envelope = try JSONDecoder().decode(Envelope<T>.self, from: reply)
         if let error = envelope.error { throw Problem(error) }
         guard let value = envelope.ok else { throw Problem("Invalid response from Ply.") }
@@ -293,7 +300,7 @@ extension SSHBridge {
     func sessions(query: String, parent: String?, after: DirectoryPage.Cursor? = nil) async throws -> DirectoryPage {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let search = (1...2).contains(term.unicodeScalars.count) ? "title:\(term)" : term
-        var request: [String: Any] = ["op": "sessions", "query": search, "grouped": parent == nil, "limit": 50]
+        var request: [String: Any] = ["op": "sessions", "query": search, "grouped": parent == nil, "limit": 50, "steps": false]
         request["parent"] = parent
         if let after { request["after"] = ["id": after.id, "updated": after.updated] as [String: Any] }
         return try await call(request)
@@ -302,6 +309,7 @@ extension SSHBridge {
     func snapshot(_ id: String, after cursor: Int64, editHead: Int64? = nil) async throws -> Snapshot {
         var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id], "indicators": [String]()]
         if let editHead { request["edit_after"] = [id: editHead] }
+        if cursor == 0 { request["defer_usage"] = true }
         return try await call(request)
     }
 

@@ -180,6 +180,52 @@ fn phone_chats_survive_retries_and_wait_for_desktop_save_without_replacing_draft
 }
 
 #[test]
+fn mobile_desktop_returns_navigation_layout_and_open_sessions_in_one_reply() {
+    let host = Host::new("mobile-desktop");
+    let agent = host.root();
+    let terminal = host.root();
+    let saved = json!({"current":0,"placement":3,"reads":{"baseline":7},
+        "tabs":[["Work",{"Split":{"horizontal":true,"ratio":0.5,"first":{"Pane":0},"second":{"Pane":1}}},0,false]],
+        "panes":{"0":{"agent":agent,"cwd":host.dir,"model":"astra","effort":"high","job":null,
+            "draft":"secret plan","files":[["a",[0,1],"b"]],"selection":[[0,1],false],"offset":4.0,"page":2},
+            "1":{"agent":terminal,"cwd":host.dir,"job":"j1","draft":""}}});
+    host.request(&json!({"op":"workspace","state":saved.to_string()}));
+    let reply =
+        host.request(
+            &json!({"op":"desktop","mobile_workspace":true,"usage":false,"indicators":[]}),
+        )["ok"]
+            .take();
+    let layout: Value = serde_json::from_str(reply["workspace"].as_str().unwrap()).unwrap();
+    assert_eq!(layout["tabs"], saved["tabs"]);
+    assert_eq!(layout["reads"], saved["reads"]);
+    assert_eq!(
+        layout["panes"]["0"],
+        json!({"agent":agent,"cwd":host.dir,"model":"astra","effort":"high","job":null})
+    );
+    assert_eq!(layout["panes"]["1"]["job"], "j1");
+    let sessions = reply["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["id"], agent);
+    assert!(reply["indicators"].is_object());
+    assert!(reply.get("usage").is_none());
+    assert_eq!(reply["events"], json!({}));
+    let legacy = host.request(&json!({"op":"desktop","opened":{}}))["ok"].take();
+    assert!(legacy.get("workspace").is_none());
+    let saved = host.request(&json!({"op":"workspace"}))["ok"].take();
+    assert!(saved.as_str().unwrap().contains("secret plan"));
+}
+
+#[test]
+fn mobile_desktop_without_a_saved_layout_reports_none() {
+    let host = Host::new("mobile-desktop-empty");
+    let reply =
+        host.request(&json!({"op":"desktop","mobile_workspace":true,"usage":false}))["ok"].take();
+    assert!(reply["workspace"].is_null());
+    assert!(reply.as_object().unwrap().contains_key("workspace"));
+    assert_eq!(reply["sessions"], json!([]));
+}
+
+#[test]
 fn mobile_split_stays_in_the_selected_tab_even_before_desktop_ack() {
     let host = Host::new("phone-split");
     let agent = host.root();

@@ -209,6 +209,51 @@ pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
     })
 }
 
+// Only the navigation fields the phone decodes, never drafts, attachments or scroll state.
+const MOBILE_PANE: [&str; 12] = [
+    "agent",
+    "cwd",
+    "project",
+    "model",
+    "effort",
+    "pane_cwd",
+    "job",
+    "dashboard",
+    "file",
+    "import_source",
+    "plugin",
+    "instructions",
+];
+
+pub fn mobile(c: &mut Connection) -> Result<(Value, Value)> {
+    let mut opened = serde_json::Map::new();
+    let Some(text) = workspace(c, true)?.as_str().map(str::to_owned) else {
+        return Ok((Value::Null, opened.into()));
+    };
+    let mut layout: Value = serde_json::from_str(&text)?;
+    for pane in layout["panes"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|p| p.values_mut())
+    {
+        let Some(fields) = pane.as_object_mut() else {
+            continue;
+        };
+        fields.retain(|key, _| MOBILE_PANE.contains(&key.as_str()));
+        if let Some(agent) = fields
+            .get("agent")
+            .and_then(Value::as_str)
+            .filter(|a| !a.is_empty())
+            && ["job", "dashboard", "file", "import_source", "instructions"]
+                .iter()
+                .all(|key| fields.get(*key).is_none_or(Value::is_null))
+        {
+            opened.insert(agent.into(), i64::MAX.into());
+        }
+    }
+    Ok((layout.to_string().into(), opened.into()))
+}
+
 // A v1 desktop advertises its capabilities on polls. Newer clients also
 // include them on saves, which may use a fresh bridge after reconnecting.
 #[derive(Default)]

@@ -514,7 +514,17 @@ fn request(
         }
         Some("command-result") => crate::commands::finish(&q),
         Some("desktop") => {
+            let workspace = if q["mobile_workspace"] == true {
+                let (layout, opened) = panes::mobile(c)?;
+                q["opened"] = opened;
+                Some(layout)
+            } else {
+                None
+            };
             let mut snapshot = desktop::snapshot(c, &q, client)?;
+            if let Some(layout) = workspace {
+                snapshot["workspace"] = layout;
+            }
             if q["commands"] == true {
                 push::activity(&q, &mut snapshot);
                 if let Some(request) = crate::commands::claim() {

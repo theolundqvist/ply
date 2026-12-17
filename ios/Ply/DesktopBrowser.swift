@@ -128,8 +128,10 @@ struct DesktopBrowser: View {
     private func load() async {
         let token = UUID()
         request = token
+        let bridge = workspace.bridge
+        defer { workspace.loadedTabs(on: bridge) }
         do {
-            let layout = try await workspace.bridge.desktop(previous: workspace.desktop)
+            let layout = try await bridge.desktop(previous: workspace.desktop)
             guard active, !Task.isCancelled, token == request else { return }
             if let previous = selected, let desktop = workspace.desktop, let layout {
                 anchor = layout.successor(of: previous, in: desktop)?.id

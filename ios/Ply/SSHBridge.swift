@@ -210,7 +210,9 @@ private final class Connection {
         }
     }
 
-    deinit { socket.close(promise: nil) }
+    deinit { close() }
+
+    func close() { socket.close(promise: nil) }
 
     func exchange(_ line: Data) throws -> Data {
         let loop = session.eventLoop
@@ -222,29 +224,94 @@ private final class Connection {
     }
 }
 
-// The protocol has no request IDs. Serialize complete exchanges on a dedicated
-// queue (never the main thread or NIO loop), including connection establishment.
+// The protocol has no request IDs. Run complete exchanges one at a time on a
+// dedicated queue (never the main thread or NIO loop), including connection establishment.
+final class SerialLane: @unchecked Sendable {
+    private let queue: DispatchQueue
+
+    init(_ label: String) { queue = DispatchQueue(label: label) }
+
+    func run<T>(_ work: @escaping () throws -> T) async throws -> T {
+        let ticket = Ticket<T>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard ticket.start(continuation) else { return }
+                queue.async { if ticket.waiting { ticket.finish(Result { try work() }) } }
+            }
+        } onCancel: {
+            ticket.finish(.failure(CancellationError()))
+        }
+    }
+}
+
+private final class Ticket<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    private var done = false
+
+    var waiting: Bool { lock.withLock { !done } }
+
+    func start(_ continuation: CheckedContinuation<T, Error>) -> Bool {
+        let accepted = lock.withLock { () -> Bool in
+            if !done { self.continuation = continuation }
+            return !done
+        }
+        if !accepted { continuation.resume(throwing: CancellationError()) }
+        return accepted
+    }
+
+    func finish(_ result: Result<T, Error>) {
+        let waiter = lock.withLock { () -> CheckedContinuation<T, Error>? in
+            defer { done = true; continuation = nil }
+            return done ? nil : continuation
+        }
+        waiter?.resume(with: result)
+    }
+}
+
 final class SSHBridge: @unchecked Sendable {
     let server: Server
-    private let queue = DispatchQueue(label: "Ply.bridge")
+    private let lane = SerialLane("Ply.bridge")
+    private let lock = NSLock()
     private var connection: Connection?
+    private var generation = 0
 
     init(server: Server) { self.server = server }
-    func disconnect() { queue.async { self.connection = nil } }
+
+    func disconnect() {
+        let open = lock.withLock { () -> Connection? in
+            generation += 1
+            defer { connection = nil }
+            return connection
+        }
+        open?.close()
+    }
 
     func request(_ line: Data) async throws -> Data {
-        try Task.checkCancellation()
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                do {
-                    if self.connection?.session.isActive != true { self.connection = try Connection(self.server) }
-                    let data = try self.connection!.exchange(line)
-                    continuation.resume(returning: data)
-                } catch {
-                    self.connection = nil
-                    continuation.resume(throwing: error)
-                }
-            }
+        let since = lock.withLock { generation }
+        return try await lane.run { try self.exchange(line, since: since) }
+    }
+
+    private func exchange(_ line: Data, since: Int) throws -> Data {
+        let reused = try lock.withLock { () throws -> Connection? in
+            guard generation == since else { throw Problem("SSH disconnected.") }
+            return connection?.session.isActive == true ? connection : nil
         }
+        let link = try reused ?? open(since: since)
+        do {
+            return try link.exchange(line)
+        } catch {
+            lock.withLock { if connection === link { connection = nil } }
+            throw error
+        }
+    }
+
+    private func open(since: Int) throws -> Connection {
+        let link = try Connection(server)
+        try lock.withLock {
+            guard generation == since else { throw Problem("SSH disconnected.") }
+            connection = link
+        }
+        return link
     }
 }
