@@ -73,9 +73,13 @@ struct Chat: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let draft {
                 composer(draft)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top in
+                        anchors.composerTop = top
+                        updateLatest()
+                    }
                     .overlay(alignment: .top) {
                         if agent != nil && !follow && !nearBottom {
-                            latestButton.alignmentGuide(.top) { $0[.bottom] }
+                            latestButton.offset(y: -Self.latestDiameter - 8)
                         }
                     }
             }
@@ -275,6 +279,10 @@ struct Chat: View {
                 Color.clear.frame(height: 1).id(Int64.max)
             }
             .scrollTargetLayout()
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { bottom in
+                anchors.transcriptBottom = bottom
+                updateLatest()
+            }
             .padding(.top, transcript.older ? 48 : 12)
             .overlay(alignment: .top) {
                 if historyError {
@@ -323,33 +331,35 @@ struct Chat: View {
         .defaultScrollAnchor(.bottom, for: .alignment)
         .defaultScrollAnchor(follow ? .bottom : nil, for: .sizeChanges)
         .scrollDismissesKeyboard(.interactively)
-        .onScrollGeometryChange(for: Bool.self) { g in
-            Self.isNearLatest(g)
-        } action: { _, near in
-            nearBottom = near
-            if scrolling { follow = near }
-        }
-        .onScrollPhaseChange { _, phase, context in
+        .onScrollPhaseChange { _, phase in
             scrolling = phase == .interacting || phase == .decelerating
-            if scrolling || phase == .idle {
-                follow = Self.isNearLatest(context.geometry)
-            }
+            if scrolling || phase == .idle { follow = nearBottom }
         }
         .onChange(of: transcript.cursor) { _, _ in if follow && !scrolling { scrollToLatest() } }
         .onChange(of: queued) { _, _ in if follow && !scrolling { scrollToLatest() } }
     }
 
-    nonisolated static func isNearLatest(_ geometry: ScrollGeometry) -> Bool {
-        let bottom = geometry.contentOffset.y + geometry.containerSize.height - geometry.contentInsets.bottom
-        return geometry.contentSize.height - bottom <= 52
+    // Compare the rendered edges in one coordinate space. The keyboard and
+    // composer can both contribute insets that are already reflected in layout.
+    private func updateLatest() {
+        guard let top = anchors.composerTop, let bottom = anchors.transcriptBottom else { return }
+        let near = Self.isNearLatest(transcriptBottom: bottom, composerTop: top)
+        guard near != nearBottom else { return }
+        nearBottom = near
+        if scrolling || near { follow = near }
     }
 
+    nonisolated static func isNearLatest(transcriptBottom: CGFloat, composerTop: CGFloat) -> Bool {
+        transcriptBottom - composerTop <= 52
+    }
+
+    private static let latestDiameter: CGFloat = 38
     private var latestButton: some View {
         Button { follow = true; scrollToLatest() } label: {
             Image(systemName: "arrow.down").font(.body.weight(.medium))
-                .frame(width: 38, height: 38).background(.regularMaterial, in: Circle())
+                .frame(width: Self.latestDiameter, height: Self.latestDiameter).background(.regularMaterial, in: Circle())
                 .overlay(Circle().strokeBorder(.white.opacity(0.15)))
-        }.buttonStyle(.plain).accessibilityLabel("Latest message").padding(.bottom, 8)
+        }.buttonStyle(.plain).accessibilityLabel("Latest message")
     }
 
     private func scrollToLatest() {
@@ -357,6 +367,8 @@ struct Chat: View {
     }
 
     private final class ReadingAnchors {
+        var composerTop: CGFloat?
+        var transcriptBottom: CGFloat?
         var visible: [Int64: CGFloat] = [:]
         var center: (key: Int64, value: CGFloat)? {
             visible.min { abs($0.value - 0.5) < abs($1.value - 0.5) }

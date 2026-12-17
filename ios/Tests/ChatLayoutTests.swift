@@ -5,16 +5,11 @@ import XCTest
 
 final class ChatLayoutTests: XCTestCase {
     @MainActor func testFollowingUsesTheUnobscuredBottom() {
-        for inset: CGFloat in [115, 228, 422] {
-            func geometry(remaining: CGFloat) -> ScrollGeometry {
-                ScrollGeometry(contentOffset: CGPoint(x: 0, y: 1800 + inset - 800 - remaining),
-                               contentSize: CGSize(width: 390, height: 1800),
-                               contentInsets: EdgeInsets(top: 0, leading: 0, bottom: inset, trailing: 0),
-                               containerSize: CGSize(width: 390, height: 800))
-            }
-            XCTAssertTrue(Chat.isNearLatest(geometry(remaining: 0)))
-            XCTAssertTrue(Chat.isNearLatest(geometry(remaining: -20)))
-            XCTAssertFalse(Chat.isNearLatest(geometry(remaining: 80)))
+        // Resting, with attachments, and with the keyboard up as in a short chat.
+        for top: CGFloat in [735, 655, 430] {
+            XCTAssertTrue(Chat.isNearLatest(transcriptBottom: top, composerTop: top))
+            XCTAssertTrue(Chat.isNearLatest(transcriptBottom: top - 20, composerTop: top))
+            XCTAssertFalse(Chat.isNearLatest(transcriptBottom: top + 80, composerTop: top))
         }
     }
 
