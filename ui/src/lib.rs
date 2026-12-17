@@ -1193,6 +1193,9 @@ impl Preview {
             Page::Inbox,
             Page::Commands,
         ] {
+            if page == Page::Inbox && self.ping_inbox.items.is_empty() {
+                continue;
+            }
             let name = if page == Page::Sessions && self.background_search.is_some() {
                 if self.session_results["partial"] == true {
                     "Searching…".into()

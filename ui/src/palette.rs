@@ -226,6 +226,9 @@ impl Preview {
         session_parent: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if page == Inbox && self.ping_inbox.items.is_empty() {
+            return;
+        }
         if page == Settings {
             self.authorization.check(false, cx);
         }
@@ -558,7 +561,8 @@ impl Preview {
             Commands | Slash => {
                 // Host commands are exact-input only, never fuzzy search results.
                 for c in commands::COMMANDS {
-                    if (page == Slash && c.slash.is_empty())
+                    if (matches!(c.action, Action::Show(Inbox)) && self.ping_inbox.items.is_empty())
+                        || (page == Slash && c.slash.is_empty())
                         || (!self.available(c.action, cx) && (page == Slash || q.is_empty()))
                     {
                         continue;
@@ -1745,8 +1749,13 @@ impl Preview {
                 }) = self.entries(menu, cx).get(index)
                 {
                     self.edit_ping(*id, true);
-                    self.panel.as_mut().unwrap().index =
-                        index.min(self.ping_inbox.items.len().saturating_sub(1));
+                    if self.ping_inbox.items.is_empty() {
+                        self.panel = None;
+                        self.refocus(w, cx);
+                    } else {
+                        self.panel.as_mut().unwrap().index =
+                            index.min(self.ping_inbox.items.len() - 1);
+                    }
                     cx.notify();
                 }
             }

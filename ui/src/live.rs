@@ -960,6 +960,12 @@ impl Preview {
                     p.apply_revisions(data, cx);
                 }
                 self.ping_inbox.refresh(data);
+                if self.ping_inbox.items.is_empty()
+                    && self.panel.as_ref().is_some_and(|p| p.page == Page::Inbox)
+                {
+                    self.panel = None;
+                    self.refocus_needed = true;
+                }
                 if !visible_batch {
                     self.notify_waits(data, active, cx);
                 }
