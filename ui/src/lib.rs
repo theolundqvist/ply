@@ -563,6 +563,7 @@ struct Preview {
     hard_context: u16,
     jev_status: bool,
     report_activity: bool,
+    ping_inbox: notifications::PingInbox,
     alerts: notifications::Alerts,
     authorization: notifications::Authorization,
     polling: Option<live::Poll>,
@@ -608,6 +609,7 @@ impl Preview {
             hard_context: 600,
             jev_status: false,
             report_activity: false,
+            ping_inbox: Default::default(),
             alerts: Default::default(),
             authorization: Default::default(),
             polling: None,
@@ -1182,11 +1184,13 @@ impl Preview {
                     .on_click(cx.listener(|v, _, _, cx| v.restart(cx))),
             );
         }
+        let unread = self.ping_inbox.unread();
         for page in [
             Page::Projects,
             Page::Sessions,
             Page::Subagents,
             Page::Crons,
+            Page::Inbox,
             Page::Commands,
         ] {
             let name = if page == Page::Sessions && self.background_search.is_some() {
@@ -1197,6 +1201,8 @@ impl Preview {
                 } else {
                     "Search ready".into()
                 }
+            } else if page == Page::Inbox && unread > 0 {
+                format!("Inbox · {unread}")
             } else if page == Page::Commands {
                 shortcuts::command(Action::Show(page)).hint(&self.settings)
             } else {
@@ -1207,7 +1213,8 @@ impl Preview {
                     .id(page.title())
                     .cursor_pointer()
                     .when(
-                        self.panel.as_ref().is_some_and(|menu| menu.page == page),
+                        (page == Page::Inbox && unread > 0)
+                            || self.panel.as_ref().is_some_and(|menu| menu.page == page),
                         |d| d.text_color(rgb(accent)),
                     )
                     .hover(|d| d.text_color(rgb(FG)))

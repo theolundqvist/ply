@@ -239,6 +239,23 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
         client.panes = crate::panes::Capabilities::from_request(req);
         reply["placements"] = client.panes.pending(&tx, after)?;
     }
+    if let Some(version) = req["ping_version"].as_str() {
+        // Inserts always increase the high-water mark. Otherwise rows can only
+        // disappear or transition from unread to read.
+        let current: String = tx.query_row(
+            "SELECT printf('%d:%d:%d',max(id),count(*),sum(seen)) FROM ping_inbox",
+            [],
+            |r| r.get(0),
+        )?;
+        if version != current {
+            reply["ping_version"] = current.into();
+            reply["ping_inbox"] = rows(
+                &tx,
+                "SELECT p.id,p.agent,p.since,p.message,p.seen,substr(a.title,1,100) title FROM ping_inbox p JOIN agents a ON a.id=p.agent ORDER BY p.id DESC LIMIT 100",
+                [],
+            )?;
+        }
+    }
     if req["pings"] == true {
         let now = crate::now();
         reply["ping_head"] = tx

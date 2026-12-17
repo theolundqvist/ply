@@ -424,6 +424,16 @@ fn request(
                 text,
             )
         }
+        Some("desktop-ping") => {
+            let id = q["id"].as_i64().ok_or("Missing ping ID")?;
+            let sql = match q["action"].as_str() {
+                Some("read") => "UPDATE ping_inbox SET seen=1 WHERE id=?",
+                Some("delete") => "DELETE FROM ping_inbox WHERE id=?",
+                _ => return Err("Expected read or delete".into()),
+            };
+            c.execute(sql, [id])?;
+            Ok(Value::Null)
+        }
         Some("ios-notifications") => push::settings(c, &q),
         Some("desktop-instructions") => runtime::prompt::desktop(c, &q),
         Some("desktop-preferences") => preferences::save(c, q),

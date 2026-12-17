@@ -134,6 +134,12 @@ pub(super) fn ping(
         );
     }
     tx.execute("INSERT OR REPLACE INTO agent_pings(agent,turn,head,since,message) VALUES(?,?,(SELECT max(seq) FROM events),?,?)",(agent,turn,time,text.map(str::trim)))?;
+    tx.execute(
+        "INSERT INTO ping_inbox(id,agent,since,message)
+        SELECT id,agent,since,message FROM agent_pings WHERE agent=?",
+        [agent],
+    )?;
+    tx.execute("DELETE FROM ping_inbox WHERE id <= (SELECT id FROM ping_inbox ORDER BY id DESC LIMIT 1 OFFSET 100)", [])?;
     // end_seq is an events key: the turn's user event for a ping, the
     // successful end event for automatic alerts. They can never collide.
     tx.execute("INSERT OR REPLACE INTO ios_waits(device,agent,end_seq,since) SELECT device,?,?,? FROM ios_devices",(agent,turn,time))?;
@@ -531,6 +537,50 @@ mod tests {
         emit(&db, "a", "assistant", "Could you approve?", None).unwrap();
         finish(&mut db, "a", turn, "idle", "").unwrap();
         assert_eq!(sent(&db, t + 7 * MINUTE, 0), 0);
+    }
+
+    #[test]
+    fn desktop_ping_history_is_independent_of_delivery() {
+        let mut db = fixture();
+        let mut client = desktop::Client::default();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let t = now();
+        let turn = running(&db, "a");
+        ping(&mut db, "a", t, Some("First")).unwrap();
+        finish(&mut db, "a", turn, "idle", "").unwrap();
+        running(&db, "a");
+        ping(&mut db, "a", t + 6 * MINUTE, None).unwrap();
+        let q = json!({"ping_version":"","opened":{}});
+        let snap = desktop::snapshot(&db, &q, &mut client).unwrap();
+        let rows = &snap["ping_inbox"];
+        assert_eq!(rows[1]["message"], "First");
+        assert_eq!(rows[0]["seen"], 0);
+        let delta = json!({"ping_version":snap["ping_version"],"opened":{}});
+        assert!(
+            desktop::snapshot(&db, &delta, &mut client)
+                .unwrap()
+                .get("ping_inbox")
+                .is_none()
+        );
+        for action in ["read", "delete"] {
+            request(
+                &mut db,
+                &mut client,
+                json!({"op":"desktop-ping","action":action,"id":rows[0]["id"]}),
+                &socket,
+            )
+            .unwrap();
+            let next = desktop::snapshot(&db, &delta, &mut client).unwrap();
+            if action == "read" {
+                assert_eq!(next["ping_inbox"][0]["seen"], 1);
+            } else {
+                assert_eq!(next["ping_inbox"], json!([rows[1]]));
+            }
+        }
+        assert_eq!(
+            ping(&mut db, "a", t + 7 * MINUTE, None).unwrap()["requested"],
+            false
+        );
     }
 
     #[test]

@@ -134,6 +134,7 @@ enum Pick {
     SystemNotifications,
     TestNotification,
     Project(projects::ProjectAction),
+    Ping(i64, String),
     Session(String),
     Tab(usize),
     Pane(usize),
@@ -855,6 +856,32 @@ impl Preview {
                     ));
                 }
             }
+            Inbox => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                for row in &self.ping_inbox.items {
+                    let Some(id) = row["id"].as_i64() else {
+                        continue;
+                    };
+                    let agent = s(&row["agent"]);
+                    let title = s(&row["title"]);
+                    let status = if row["seen"] == 1 { "Read" } else { "Unread" };
+                    out.push(
+                        Entry::new(
+                            row["message"].as_str().unwrap_or("Ping"),
+                            status,
+                            Pick::Ping(id, agent.to_owned()),
+                        )
+                        .detail(format!(
+                            "{}  ·  {}",
+                            if title.is_empty() { agent } else { title },
+                            age(now.saturating_sub(row["since"].as_i64().unwrap_or(now)))
+                        )),
+                    );
+                }
+            }
             Sessions => {}
             Subagents => {
                 for r in rows(&self.sessions) {
@@ -1332,6 +1359,10 @@ impl Preview {
                 self.panel = Some(menu);
                 save = true;
             }
+            Pick::Ping(id, agent) => {
+                self.edit_ping(id, false);
+                self.open(&agent, w, cx);
+            }
             Pick::Session(agent) => self.open(&agent, w, cx),
             Pick::Pane(i) => self.tabs[self.current].focus = i,
             Pick::Tab(i) if menu.page == MoveTab => self.move_to_tab(i, cx),
@@ -1706,6 +1737,19 @@ impl Preview {
             }
         }
         match key {
+            "backspace" if !cmd && menu.page == Inbox && menu.input.read(cx).value().is_empty() => {
+                let index = menu.index;
+                if let Some(Entry {
+                    pick: Pick::Ping(id, _),
+                    ..
+                }) = self.entries(menu, cx).get(index)
+                {
+                    self.edit_ping(*id, true);
+                    self.panel.as_mut().unwrap().index =
+                        index.min(self.ping_inbox.items.len().saturating_sub(1));
+                    cx.notify();
+                }
+            }
             "escape" => self.palette_back(cx),
             "up" | "down" | "tab" | "enter" => {
                 if menu.page == Sessions {
@@ -1790,39 +1834,53 @@ impl Preview {
         if tool_detail {
             list = list.child(menu.mcp_description());
         }
+        if page == Inbox && !rows.is_empty() {
+            list = list.child(
+                div()
+                    .px(unit(12.))
+                    .py(unit(6.))
+                    .text_size(unit(12.))
+                    .text_color(rgb(DIM))
+                    .child(if menu.input.read(cx).value().is_empty() {
+                        "Enter to open  ·  Backspace to delete"
+                    } else {
+                        "Enter to open  ·  Clear search to delete"
+                    }),
+            );
+        }
         if rows.is_empty() && menu.models.is_none() {
             list = list.child(
                 div()
                     .py(unit(20.))
                     .px(unit(12.))
                     .text_color(rgb(DIM))
-                    .child(
-                        if matches!(page, Find | Tools | Pulls) && menu.search.is_some() {
-                            "Searching…".to_owned()
-                        } else if page == Prompts && menu.search.is_some() {
-                            "Loading…".to_owned()
-                        } else if page == Prompts && menu.input.read(cx).value().is_empty() {
-                            "Add Markdown files to ~/.ply/prompts on the host".into()
-                        } else if matches!(page, Folder | ProjectPath) {
-                            "Use an absolute path on the session host".to_owned()
-                        } else if matches!(page, ProjectName | ProjectRename) {
-                            "Enter a project name".into()
-                        } else if page == Pulls && menu.pr_filter != 0 {
-                            "No matches".into()
-                        } else if menu.input.read(cx).value().is_empty() {
-                            if page == Mcp {
-                                "No MCP servers".into()
-                            } else if page == Pulls && !self.settings.pr_all_sessions {
-                                "No pull requests in this session".into()
-                            } else if page == Subagents {
-                                "None".into()
-                            } else {
-                                format!("No {}", page.title().to_lowercase())
-                            }
+                    .child(if page == Inbox && self.ping_inbox.items.is_empty() {
+                        "No pings yet".into()
+                    } else if matches!(page, Find | Tools | Pulls) && menu.search.is_some() {
+                        "Searching…".to_owned()
+                    } else if page == Prompts && menu.search.is_some() {
+                        "Loading…".to_owned()
+                    } else if page == Prompts && menu.input.read(cx).value().is_empty() {
+                        "Add Markdown files to ~/.ply/prompts on the host".into()
+                    } else if matches!(page, Folder | ProjectPath) {
+                        "Use an absolute path on the session host".to_owned()
+                    } else if matches!(page, ProjectName | ProjectRename) {
+                        "Enter a project name".into()
+                    } else if page == Pulls && menu.pr_filter != 0 {
+                        "No matches".into()
+                    } else if menu.input.read(cx).value().is_empty() {
+                        if page == Mcp {
+                            "No MCP servers".into()
+                        } else if page == Pulls && !self.settings.pr_all_sessions {
+                            "No pull requests in this session".into()
+                        } else if page == Subagents {
+                            "None".into()
                         } else {
-                            "No matches".into()
-                        },
-                    ),
+                            format!("No {}", page.title().to_lowercase())
+                        }
+                    } else {
+                        "No matches".into()
+                    }),
             );
         }
         for (i, e) in rows.into_iter().enumerate() {
@@ -1921,7 +1979,11 @@ impl Preview {
             let hint = div()
                 .text_size(unit(13.))
                 .text_color(rgb(
-                    if e.hint == "Selected" || e.hint == "On" || e.hint == "running" {
+                    if e.hint == "Unread"
+                        || e.hint == "Selected"
+                        || e.hint == "On"
+                        || e.hint == "running"
+                    {
                         ACCENT
                     } else {
                         0xbebebe

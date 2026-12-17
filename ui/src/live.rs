@@ -593,7 +593,7 @@ impl Preview {
             .tx
             .send((
                 SNAPSHOT,
-                views::capabilities(json!({"op":"desktop","commands":true,"recent_input":self.report_activity && recent_input(),"children":children,"read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(&self.settings),"pings":notifications::enabled(&self.settings),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
+                views::capabilities(json!({"op":"desktop","commands":true,"recent_input":self.report_activity && recent_input(),"children":children,"read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(&self.settings),"ping_version":self.ping_inbox.version,"pings":notifications::enabled(&self.settings),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
                     "directory_children":children_only,"directory_parent":parent,"live_activity":true,
                     "defer_usage":poll != Poll::Live || self.initial})),
             ))
@@ -606,6 +606,7 @@ impl Preview {
                     launch.mark("connected");
                 }
                 self.online = true;
+                self.ping_inbox = Default::default();
                 self.report_activity = false;
                 self.workspace.agents = None;
                 self.error = None;
@@ -735,6 +736,9 @@ impl Preview {
                         self.recover_import();
                     }
                     return;
+                }
+                if id == notifications::PING_EDIT {
+                    self.ping_inbox.ack();
                 }
                 let visible_batch = id == SNAPSHOT && self.polling.take() == Some(Poll::Visible);
                 if let Some(err) = reply["error"].as_str() {
@@ -955,6 +959,7 @@ impl Preview {
                     p.snapshot(id, data, cx);
                     p.apply_revisions(data, cx);
                 }
+                self.ping_inbox.refresh(data);
                 if !visible_batch {
                     self.notify_waits(data, active, cx);
                 }

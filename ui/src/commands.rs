@@ -23,6 +23,7 @@ impl Page {
             McpTool => "Arguments",
             Commands => "Commands",
             Slash => "Slash commands",
+            Inbox => "Inbox",
             Sessions => "Sessions",
             Subagents => "Subagents",
             Crons => "Crons",

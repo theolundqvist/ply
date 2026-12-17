@@ -134,3 +134,9 @@ CREATE VIEW IF NOT EXISTS active_pings AS
  WHERE a.parent IS NULL AND a.state IN ('running','idle') AND i.state IN ('running','done')
  AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=p.agent AND state='pending')
  AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=p.agent AND state IN ('running','done') AND seq>p.head);
+
+-- Independent of the one-per-agent delivery and cooldown record.
+CREATE TABLE IF NOT EXISTS ping_inbox(
+ id INTEGER PRIMARY KEY, agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+ since INTEGER NOT NULL, message TEXT, seen INTEGER NOT NULL DEFAULT 0
+);

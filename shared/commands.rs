@@ -24,6 +24,7 @@ pub enum Page {
     Commands,
     Slash,
     Sessions,
+    Inbox,
     Subagents,
     Crons,
     Model,
@@ -137,6 +138,7 @@ macro_rules! commands {
 commands![
     (New, "New session in a tab", "new", "⌘T"),
     (Show(Projects), "Change project", "project", ""),
+    (Show(Inbox), "Inbox", "inbox", ""),
     (Show(Sessions), "Open session", "sessions", ""),
     (Terminal, "Open terminal", "terminal", "⌘⇧T"),
     (DetachTerminal, "Detach terminal", "detach-terminal", ""),

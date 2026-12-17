@@ -260,9 +260,83 @@ pub(super) fn listen(handle: AnyWindowHandle, cx: &App) {
     });
 }
 
+pub(super) const PING_EDIT: usize = usize::MAX - 19;
+
+#[derive(Default)]
+pub(super) struct PingInbox {
+    pub version: String,
+    pub items: Vec<Value>,
+    pending: usize,
+}
+impl PingInbox {
+    pub fn unread(&self) -> usize {
+        self.items.iter().filter(|r| r["seen"] == 0).count()
+    }
+    pub fn refresh(&mut self, data: &mut Value) {
+        // Ignore snapshots queued before an optimistic edit on the same bridge.
+        if self.pending == 0
+            && let Some(version) = data["ping_version"].as_str()
+        {
+            self.version = version.to_owned();
+            if let Value::Array(items) = data["ping_inbox"].take() {
+                self.items = items;
+            }
+        }
+    }
+    pub fn ack(&mut self) {
+        self.pending = self.pending.saturating_sub(1);
+        self.version.clear();
+    }
+}
+impl Preview {
+    pub(super) fn edit_ping(&mut self, id: i64, delete: bool) {
+        let inbox = &mut self.ping_inbox;
+        let Some(i) = inbox.items.iter().position(|r| r["id"] == id) else {
+            return;
+        };
+        if !delete && inbox.items[i]["seen"] == 1 {
+            return;
+        }
+        let action = if delete { "delete" } else { "read" };
+        if self
+            .tx
+            .send((
+                PING_EDIT,
+                json!({"op":"desktop-ping","action":action,"id":id}),
+            ))
+            .is_err()
+        {
+            self.error = Some("Bridge stopped".into());
+            return;
+        }
+        inbox.pending += 1;
+        if delete {
+            inbox.items.remove(i);
+        } else {
+            inbox.items[i]["seen"] = 1.into();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Trigger, Wait};
+    #[test]
+    fn edits_ignore_stale_snapshots_until_acknowledged() {
+        let mut inbox = super::PingInbox::default();
+        let mut stale =
+            serde_json::json!({"ping_version":"2:2:1","ping_inbox":[{"seen":0},{"seen":1}]});
+        inbox.refresh(&mut stale.clone());
+        assert_eq!(inbox.unread(), 1);
+        inbox.pending = 1;
+        inbox.items.remove(0);
+        inbox.refresh(&mut stale);
+        assert_eq!(inbox.unread(), 0);
+        inbox.ack();
+        assert!(inbox.version.is_empty());
+        inbox.refresh(&mut stale);
+        assert_eq!(inbox.unread(), 1);
+    }
     fn ping() -> Wait {
         Wait {
             trigger: Trigger::Ping(12),
