@@ -517,6 +517,7 @@ fn run() -> Result<Value> {
         )?),
         #[cfg(not(feature = "plugins"))]
         "plugin" | "plugin-render" => Err("plugin support is disabled".into()),
+        "quota" if rest.first().is_some_and(|s| s == "reset") => quota::reset(&rest[1..]),
         "states" => states::run(rest),
         "job" => jobs::cli(rest),
         "context" => runtime::context(rest),

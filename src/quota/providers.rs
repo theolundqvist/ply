@@ -94,6 +94,80 @@ fn identity(provider: &str, meta: &Value) -> Option<String> {
     Some(key)
 }
 
+fn reset_target(source: &Value, id: &str) -> Result<(u64, u32)> {
+    let mut reports = source["reports"]
+        .as_array()
+        .ok_or("Missing usage reports")?
+        .iter()
+        .filter(|r| {
+            r["provider"] == "openai-codex"
+                && identity("openai-codex", &r["metadata"]).as_deref() == Some(id)
+        });
+    let report = reports
+        .next()
+        .ok_or("Codex account not found in current usage")?;
+    if reports.next().is_some() {
+        return Err("Multiple usage reports match this account".into());
+    }
+    let target = report["metadata"]["credentialId"]
+        .as_u64()
+        .ok_or("Missing Codex account number")?;
+    Ok((target, reset_credits("codex", report, &Value::Null)))
+}
+
+pub fn reset(args: &[String]) -> Result<Value> {
+    let (label, confirm) = match args {
+        [label] => (label, false),
+        [label, flag] if flag == "--confirm" => (label, true),
+        _ => return Err("usage: ply quota reset \"Codex 01\" [--confirm]".into()),
+    };
+    let quota = crate::rpc(&serde_json::json!({"op":"quota"}))?;
+    let mut accounts = quota["accounts"]
+        .as_array()
+        .ok_or("Missing quota accounts")?
+        .iter()
+        .filter(|a| {
+            a["provider"] == "codex"
+                && a["label"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(label))
+        });
+    let account = accounts
+        .next()
+        .ok_or("Use a Codex account label from ply quota")?;
+    if accounts.next().is_some() || account["enabled"] != true {
+        return Err("Choose a uniquely named, enabled Codex account".into());
+    }
+    let id = account["id"].as_str().ok_or("Missing account ID")?;
+    let (target, available) = reset_target(&usage("omp")?, id)?;
+    if available == 0 {
+        return Err(format!("No saved reset available for {label}").into());
+    }
+    if !confirm {
+        return Ok(
+            serde_json::json!({"account":label,"available":available,"spent":0,"next":"Append --confirm to spend one saved reset"}),
+        );
+    }
+    let result = Command::new("timeout")
+        .args([
+            "-k",
+            "2",
+            "60",
+            "omp",
+            "usage",
+            "reset",
+            &format!("openai-codex/{target}"),
+            "--redact",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    let refresh = crate::rpc(&serde_json::json!({"op":"refresh-usage"}));
+    if !result.status.success() {
+        return Err("Reset not confirmed. Check the account balance before retrying.".into());
+    }
+    Ok(serde_json::json!({"account":label,"spent":1,"refreshRequested":refresh.is_ok()}))
+}
+
 fn omp_kind(provider: &str, limit: &Value) -> Option<usize> {
     match (provider, limit["id"].as_str()?) {
         ("claude", "anthropic:7d") => Some(0),
@@ -269,6 +343,19 @@ fn agy(rec: &mut Recorder<'_>, time: i64, name: &str, source: &Value) -> Result<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reset_requires_one_matching_codex_report() {
+        let meta = json!({"accountId":"a","credentialId":42});
+        let id = identity("openai-codex", &meta).unwrap();
+        let report =
+            json!({"provider":"openai-codex","metadata":meta,"resetCredits":{"availableCount":1}});
+        let mut source = json!({"reports":[{"provider":"anthropic","metadata":meta},report]});
+        assert_eq!(reset_target(&source, &id).unwrap(), (42, 1));
+        assert!(reset_target(&source, "unknown").is_err());
+        source["reports"].as_array_mut().unwrap().push(report);
+        assert!(reset_target(&source, &id).is_err());
+    }
 
     #[test]
     fn quota_reset_credits_follow_the_latest_report_and_window() -> Result<()> {

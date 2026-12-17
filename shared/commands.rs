@@ -404,6 +404,7 @@ host! {
     "ply catalog" => "List available provider/model IDs",
     "ply costs" => "Auxiliary inference costs (24h, 7d, all recorded)",
     "ply quota" => "Read quota history",
+    "ply quota reset \"ACCOUNT\" [--confirm]" => "Preview a saved Codex reset by account label; --confirm spends one",
     "ply refresh-usage" => "Request a fresh account sample",
     "ply init" => "Initialize the host",
     "ply serve" => "Start the daemon",
