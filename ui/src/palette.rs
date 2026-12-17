@@ -147,6 +147,7 @@ enum Pick {
     Go(usize, i64),
     Search(Option<i64>),
     Link(String),
+    Prompt(usize),
     Attach(String),
     Remove(usize),
     Size(usize, f32),
@@ -394,6 +395,26 @@ impl Preview {
         }
         if page == Mcp {
             self.load_mcp(cx);
+        }
+        if page == Prompts {
+            let id = self.tabs[self.current].focus;
+            let menu = self.panel.as_mut().unwrap();
+            let target = menu.input.entity_id();
+            menu.search = Some(cx.spawn(async move |view, cx| {
+                let result = remote::metadata(json!({"op":"prompts"})).await;
+                let _ = view.update(cx, |v, cx| {
+                    if let Some(menu) = &mut v.panel
+                        && menu.input.entity_id() == target
+                    {
+                        menu.search = None;
+                        match result {
+                            Ok(list) => menu.hits = Some((id, list)),
+                            Err(error) => v.error = Some(error.into()),
+                        }
+                        cx.notify();
+                    }
+                });
+            }));
         }
         if page == Pulls {
             let focused = self.panes[&self.tabs[self.current].focus].agent.clone();
@@ -964,6 +985,25 @@ impl Preview {
                     ));
                 }
             }
+            Prompts => {
+                for (i, prompt) in menu
+                    .hits
+                    .iter()
+                    .flat_map(|(_, list)| rows(list))
+                    .enumerate()
+                {
+                    let name = s(&prompt["name"]);
+                    out.push(match prompt["error"].as_str() {
+                        Some(error) => Entry::new(name, error, Pick::Info),
+                        None => Entry::new(name, "Insert", Pick::Prompt(i)).detail(
+                            s(&prompt["text"])
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or_default(),
+                        ),
+                    });
+                }
+            }
             Files => {
                 for (i, f) in p.input.read(cx).files.iter().enumerate() {
                     out.push(Entry::new(&f.name, "Remove", Pick::Remove(i)));
@@ -1276,6 +1316,16 @@ impl Preview {
                 self.find_page(before, cx);
             }
             Pick::Link(url) => cx.open_url(&url),
+            Pick::Prompt(i) => {
+                if let Some((target, list)) = &menu.hits
+                    && *target == id
+                {
+                    let text = s(&list[i]["text"]);
+                    self.panes[&id]
+                        .input
+                        .update(cx, |field, cx| field.insert(text, w, cx));
+                }
+            }
             Pick::Attach(job) => self.terminal(Some(job), cx),
             Pick::Remove(i) => {
                 self.panes[&id]
@@ -1716,6 +1766,10 @@ impl Preview {
                     .child(
                         if matches!(page, Find | Tools | Pulls) && menu.search.is_some() {
                             "Searching…".to_owned()
+                        } else if page == Prompts && menu.search.is_some() {
+                            "Loading…".to_owned()
+                        } else if page == Prompts && menu.input.read(cx).value().is_empty() {
+                            "Add Markdown files to ~/.ply/prompts on the host".into()
                         } else if matches!(page, Folder | ProjectPath) {
                             "Use an absolute path on the session host".to_owned()
                         } else if matches!(page, ProjectName | ProjectRename) {

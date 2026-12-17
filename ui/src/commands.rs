@@ -13,6 +13,7 @@ impl Page {
             ChatCollapse => "Tool visibility · This chat",
             Terminals => "Running terminals",
             Pulls => "Pull requests",
+            Prompts => "Prompts",
             #[cfg(feature = "plugins")]
             Plugins => "Plugins",
             Files => "Remove attachment",
@@ -258,6 +259,7 @@ impl Preview {
                 p.history.older || p.history.newer || p.blocks.iter().any(Block::is_tool)
             }
             Show(Collapse) => p.is_chat(),
+            Show(Prompts) => self.online && p.is_chat(),
             Show(ChatCollapse) => p.is_chat() && !p.agent.is_empty(),
             Paste if p.is_view() => p.instruction_input().is_some(),
             Show(Model | Effort | SessionUsage) if !p.is_chat() => false,

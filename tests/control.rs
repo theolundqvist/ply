@@ -3456,6 +3456,66 @@ fn file_panes_read_bounded_host_text_only() {
 }
 
 #[test]
+fn prompts_list_owned_markdown_and_trusted_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let host = Host::new("prompts");
+    let list = || host.request(&json!({"op":"prompts"}))["ok"].clone();
+    assert_eq!(list(), json!([]));
+    let dir = host.dir.join("prompts");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let shared = host.dir.join("shared.md");
+    fs::write(&shared, "# Shared\r\nBody").unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(&shared, dir.join("linked.md")).unwrap();
+    fs::write(dir.join("local.md"), "# Local\n\n✓ Done\n").unwrap();
+    fs::write(dir.join("notes.txt"), "skip").unwrap();
+    fs::write(dir.join(".hidden.md"), "skip").unwrap();
+    fs::write(dir.join("huge.md"), vec![b'a'; 256 * 1024 + 1]).unwrap();
+    for part in ["part1", "part2", "part3", "part4", "part5"] {
+        fs::write(dir.join(format!("{part}.md")), vec![b'a'; 250 * 1024]).unwrap();
+    }
+    let open = dir.join("open.md");
+    fs::write(&open, "# Open").unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o666)).unwrap();
+    symlink(&host.dir, dir.join("folder.md")).unwrap();
+    let prompts = list();
+    let names: Vec<_> = prompts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap(), p["error"].is_string()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("folder", true),
+            ("huge", true),
+            ("linked", false),
+            ("local", false),
+            ("open", true),
+            ("part1", false),
+            ("part2", false),
+            ("part3", false),
+            ("part4", false),
+            ("part5", true)
+        ]
+    );
+    assert_eq!(prompts[2]["text"], "# Shared\r\nBody");
+    assert_eq!(prompts[3]["text"], "# Local\n\n✓ Done\n");
+    for i in 0..200 {
+        fs::write(dir.join(format!("many{i}.md")), "").unwrap();
+    }
+    assert!(host.request(&json!({"op":"prompts"}))["error"].is_string());
+    for i in 0..200 {
+        fs::remove_file(dir.join(format!("many{i}.md"))).unwrap();
+    }
+    assert_eq!(list(), prompts);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(host.request(&json!({"op":"prompts"}))["error"].is_string());
+}
+
+#[test]
 fn notify_is_an_explicit_rate_limited_ping_not_a_transcript_message() {
     let host = Host::new("agent-ping");
     let agent = host.root();

@@ -30,17 +30,79 @@ pub(crate) fn read_text(req: &Value) -> Result<Value> {
     if !file.metadata()?.is_file() {
         return Err("Expected a regular file".into());
     }
+    Ok(Value::String(utf8(file, LIMIT)?))
+}
+
+fn utf8(file: fs::File, limit: u64) -> Result<String> {
     let mut bytes = vec![];
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err("File exceeds 512 KiB".into());
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("File exceeds {} KiB", limit / 1024).into());
     }
     if bytes.contains(&0) {
         return Err("Cannot preview binary files".into());
     }
-    Ok(Value::String(
-        String::from_utf8(bytes).map_err(|_| "Expected UTF-8 text")?,
-    ))
+    Ok(String::from_utf8(bytes).map_err(|_| "Expected UTF-8 text")?)
+}
+
+pub(crate) fn prompts() -> Result<Value> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let uid = unsafe { libc::geteuid() };
+    let trusted = |m: &fs::Metadata| m.uid() == uid && m.mode() & 0o022 == 0;
+    let dir = home().join("prompts");
+    let meta = match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!([])),
+        meta => meta?,
+    };
+    if !meta.is_dir() || !trusted(&meta) {
+        return Err("Prompts folder must be a directory only you can write".into());
+    }
+    let mut entries = vec![];
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".md"))
+            .filter(|n| !n.is_empty() && !n.starts_with('.'))
+        {
+            entries.push((name.to_owned(), path.clone(), entry.metadata()?));
+        }
+    }
+    if entries.len() > 200 {
+        return Err("Keep at most 200 prompts".into());
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut budget: usize = 1024 * 1024;
+    let mut out = vec![];
+    for (name, path, link) in entries {
+        let text: Result<String> = if link.uid() != uid || !(link.is_symlink() || link.is_file()) {
+            Err("Not a file you own".into())
+        } else {
+            fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(&path)
+                .map_err(Into::into)
+                .and_then(|file| {
+                    let meta = file.metadata()?;
+                    if !meta.is_file() || !trusted(&meta) {
+                        return Err("Not a file only you can write".into());
+                    }
+                    let text = utf8(file, 256 * 1024)?;
+                    budget = budget
+                        .checked_sub(text.len())
+                        .ok_or("Prompts exceed 1 MiB in total")?;
+                    Ok(text)
+                })
+        };
+        out.push(match text {
+            Ok(text) => json!({"name": name, "text": text}),
+            Err(e) => json!({"name": name, "error": e.to_string()}),
+        });
+    }
+    Ok(out.into())
 }
 
 pub fn mime(path: &Path) -> &'static str {

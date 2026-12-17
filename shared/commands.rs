@@ -67,6 +67,7 @@ pub enum Page {
     ChatCollapse,
     Terminals,
     Pulls,
+    Prompts,
     #[cfg(feature = "plugins")]
     Plugins,
     Files,
@@ -152,6 +153,7 @@ commands![
         ""
     ),
     (Paste, "Paste from clipboard", "paste", "⌘V"),
+    (Show(Prompts), "Prompts", "prompts", ""),
     (Show(Files), "Remove attachment", "files", ""),
     (Show(Model), "Change model", "model", ""),
     (Show(Effort), "Change reasoning effort", "effort", ""),
