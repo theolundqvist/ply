@@ -25,10 +25,9 @@ impl Args {
                 }
             };
             let v = match flag {
-                "steer" | "interrupt" | "queue" | "detach" | "attention" | "all" | "auto"
-                | "left" | "up" | "right" | "down" | "pane" | "notify" | "mine" | "unread" => {
-                    String::new()
-                }
+                "steer" | "interrupt" | "queue" | "root" | "detach" | "attention" | "all"
+                | "auto" | "left" | "up" | "right" | "down" | "pane" | "notify" | "mine"
+                | "unread" => String::new(),
                 "key" | "title" | "by" | "agent" | "cron" | "every" | "at" | "kind" | "model"
                 | "effort" | "cwd" | "after" | "before" | "limit" | "offset" | "image"
                 | "enable" | "default" | "cursor" | "from" | "layout" => iter
@@ -152,7 +151,12 @@ pub(crate) fn row_value(r: &rusqlite::Row<'_>) -> Result<Value> {
         let name = r.as_ref().column_name(i)?;
         use rusqlite::types::ValueRef as V;
         let value = match r.get_ref(i)? {
-            V::Integer(n) if matches!(name, "attention" | "enabled" | "detached" | "pty") => {
+            V::Integer(n)
+                if matches!(
+                    name,
+                    "attention" | "enabled" | "detached" | "pty" | "folded"
+                ) =>
+            {
                 (n != 0).into()
             }
             V::Integer(n) => n.into(),
@@ -282,7 +286,7 @@ fn models(c: &Connection, a: &Args) -> Result<Value> {
 }
 pub fn selection(c: &Connection, a: &Args, explicit: bool) -> Result<(String, String)> {
     if explicit && (!a.has("model") || !a.has("effort")) {
-        return Err("specify both -m MODEL and -e EFFORT for every subagent".into());
+        return Err("specify both -m MODEL and -e EFFORT".into());
     }
     let model = match a.get("model") {
         Some(m) => registry::model_id(m).into_owned(),
@@ -301,6 +305,65 @@ pub fn selection(c: &Connection, a: &Args, explicit: bool) -> Result<(String, St
     }
     Ok((model, effort.into()))
 }
+fn model_reply(c: &Connection, id: &str) -> Result<Value> {
+    let mut stmt = c.prepare_cached(
+        "SELECT a.id,a.model,a.effort,h.target handoff,h.effort handoff_effort,h.seq handoff_seq
+         FROM agents a LEFT JOIN model_handoffs h ON h.agent=a.id WHERE a.id=?",
+    )?;
+    let mut rows = stmt.query([id])?;
+    row_value(rows.next()?.ok_or("agent not found")?)
+}
+
+fn change_model(c: &Connection, id: &str, a: &Args, req: &Value) -> Result<Value> {
+    let (current, state, seq, pending): (String, String, Option<i64>, Option<String>) = c.query_row(
+        "SELECT a.model,a.state,h.seq,h.target FROM agents a
+         LEFT JOIN model_handoffs h ON h.agent=a.id WHERE a.id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if let Some(expected) = req.get("handoff_seq")
+        && seq != Some(expected.as_i64().ok_or("invalid handoff sequence")?)
+    {
+        return model_reply(c, id);
+    }
+    let (model, effort) = selection(c, a, true)?;
+    let changing = registry::model_id(&current) != model;
+    if changing && state == "running" {
+        return Err("wait for current turn to finish before changing models".into());
+    }
+    let automatic =
+        changing && req["instant"] != true && !matches!(state.as_str(), "killed" | "killing");
+    if automatic && pending.as_deref() == Some(model.as_str()) {
+        c.execute(
+            "UPDATE model_handoffs SET effort=? WHERE agent=?",
+            (&effort, id),
+        )?;
+        return model_reply(c, id);
+    }
+    if seq.is_some() {
+        c.execute("DELETE FROM model_handoffs WHERE agent=?", [id])?;
+        cancel(id);
+    }
+    if changing {
+        c.execute("DELETE FROM context_wakes WHERE agent=?", [id])?;
+    }
+    if automatic && runtime::should_handoff(c, id, &current, &model)? {
+        c.execute(
+            "INSERT INTO model_handoffs(agent,target,effort) VALUES(?,?,?)",
+            (id, &model, &effort),
+        )?;
+        c.execute("UPDATE agents SET updated=? WHERE id=?", (now(), id))?;
+    } else {
+        let stored = if changing { &model } else { &current };
+        c.execute(
+            "UPDATE agents SET model=?1,effort=?2,
+             resolved_effort=CASE WHEN model=?1 AND effort=?2 THEN resolved_effort END WHERE id=?3",
+            (stored, &effort, id),
+        )?;
+    }
+    model_reply(c, id)
+}
+
 fn new_id(c: &Connection) -> Result<String> {
     let mut query = c.prepare_cached("SELECT 1 FROM agents WHERE id GLOB ? LIMIT 1")?;
     loop {
@@ -319,7 +382,7 @@ pub fn create(
     model: &str,
     effort: &str,
     title: Option<&str>,
-    detached: bool,
+    independent: bool,
 ) -> Result<String> {
     if !std::path::Path::new(cwd).is_dir() {
         return Err(format!("not a working directory: {cwd}").into());
@@ -337,7 +400,7 @@ pub fn create(
     if label.is_empty() {
         return Err("empty title".into());
     }
-    c.execute("INSERT INTO agents(id,title,title_source,cwd,model,effort,parent,creator,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",params![key,if title.is_none(){label.to_uppercase()}else{label.into()},if title.is_none(){"auto"}else{"manual"},cwd,model,effort,creator.filter(|_|!detached),creator,t,t])?;
+    c.execute("INSERT INTO agents(id,title,title_source,cwd,model,effort,parent,creator,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",params![key,if title.is_none(){label.to_uppercase()}else{label.into()},if title.is_none(){"auto"}else{"manual"},cwd,model,effort,creator.filter(|_|!independent),creator,t,t])?;
     Ok(key)
 }
 pub(crate) fn alive(c: &Connection, agent: &str) -> Result<()> {
@@ -435,6 +498,7 @@ pub fn kill(c: &Connection, id: &str) -> Result<Vec<String>> {
             "UPDATE agents SET state='killing',updated=? WHERE id=?",
             (now(), target),
         )?;
+        c.execute("DELETE FROM model_handoffs WHERE agent=?", [target])?;
         c.execute(
             "UPDATE inbox SET state='cancelled' WHERE agent=? AND state IN ('pending','held')",
             [target],
@@ -506,9 +570,36 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let op = req["op"].as_str().ok_or("missing operation")?;
     let a = Args::parse(raw)?;
     let caller = req["caller"].as_str();
+    if matches!(op, "spawn" | "send") {
+        for flag in a.flags.keys() {
+            let valid = match flag.as_str() {
+                "key" | "image" => true,
+                "queue" | "steer" | "interrupt" => op == "send",
+                "model" | "effort" | "cwd" | "title" | "root" | "detach" | "notify" | "pane"
+                | "right" | "down" | "from" => op == "spawn",
+                _ => false,
+            };
+            if !valid {
+                return Err(
+                    format!("--{flag} is not valid for ply {op}; see ply {op} --help").into(),
+                );
+            }
+        }
+        if ["queue", "steer", "interrupt"]
+            .iter()
+            .filter(|flag| a.has(flag))
+            .count()
+            > 1
+        {
+            return Err("choose one of --queue, --steer or --interrupt".into());
+        }
+    }
+    if a.has("root") && op != "spawn" {
+        return Err("--root requires ply spawn".into());
+    }
     let layout = a.get("layout");
     if layout.is_some() && op != "tab" {
-        return Err("--layout requires agent tab".into());
+        return Err("--layout requires ply tab".into());
     }
     let mut directions = ["right", "down", "left", "up"]
         .into_iter()
@@ -518,7 +609,10 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         return Err("choose one split direction".into());
     }
     if (direction.is_some() || a.has("from") || a.has("pane")) && !matches!(op, "spawn" | "pane") {
-        return Err("pane placement requires agent spawn or agent pane".into());
+        return Err("pane placement requires ply spawn or ply pane".into());
+    }
+    if a.has("pane") && (direction.is_some() || op == "pane") {
+        return Err("use --pane alone or choose a split direction".into());
     }
     if a.has("from") && direction.is_none() {
         return Err("--from requires --right or --down".into());
@@ -579,7 +673,12 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
     let mut signature = String::new();
     if stored {
         let key = key.ok_or("mutation requires a stable key")?;
-        signature = json!([op, caller, raw, cwd, req["attachments"]]).to_string();
+        signature = if op == "spawn" && req["mobile_tab"].is_object() {
+            json!([op, caller, raw, cwd, req["attachments"], req["mobile_tab"]])
+        } else {
+            json!([op, caller, raw, cwd, req["attachments"]])
+        }
+        .to_string();
         if let Some(response) = receipt(c, key, &signature)? {
             return Ok(response);
         }
@@ -603,7 +702,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         "models" => models(c, &a)?,
         "dashboard" => {
             if a.words.len() != 1 || a.flags.keys().any(|k| k != "key") {
-                return Err("expected agent dashboard /absolute/path.json".into());
+                return Err("expected ply dashboard /absolute/path.json".into());
             }
             let path = desktop::dashboard::path(a.first()?)?;
             let data = json!({"caller":caller,"cwd":cwd,"dashboard":path,"direction":"right"});
@@ -618,9 +717,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                     "key" | "right" | "down" | "left" | "up" | "from"
                 ) && !(op == "tab" && matches!(k.as_str(), "title" | "layout"))
             }) {
-                return Err(
-                    "expected agent pane ID... or agent tab [--title TITLE] [ID...]".into(),
-                );
+                return Err("expected ply pane ID... or ply tab [--title TITLE] [ID...]".into());
             }
             let mut ids = Vec::new();
             for name in &a.words {
@@ -638,7 +735,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                 );
             }
             if tab.is_none() && direction.is_none() && ids.is_empty() {
-                return Err("expected agent pane ID...".into());
+                return Err("expected ply pane ID...".into());
             }
             if direction.is_some() && ids.iter().any(|id| Some(id.as_str()) == anchor) {
                 return Err("cannot split a pane with itself".into());
@@ -646,17 +743,38 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             place(c, anchor, cwd, tab, &ids, direction, layout)?
         }
         "spawn" => {
+            if a.has("root") && a.has("detach") {
+                return Err("--detach is an alias for --root; specify only --root".into());
+            }
             let (model, effort) = selection(c, &a, caller.is_some())?;
-            let id = create(
-                c,
-                caller,
-                cwd,
-                &model,
-                &effort,
-                a.get("title"),
-                a.has("detach"),
-            )?;
-            if req["desktop_pane"] == true {
+            let root = caller.is_none() || a.has("root") || a.has("detach");
+            let id = create(c, caller, cwd, &model, &effort, a.get("title"), root)?;
+            if let Some(target) = req.get("mobile_tab") {
+                let split = &target["split"];
+                let valid_split = target.as_object().is_some_and(|o| o.len() == 1)
+                    && (split.is_u64()
+                        || split.as_str().is_some_and(|s| {
+                            matches!(s.len(), 8 | 32) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        }));
+                if caller.is_some()
+                    || a.has("pane")
+                    || direction.is_some()
+                    || req.get("desktop_pane").is_some()
+                    || !(target == "new" || target.is_u64() || valid_split)
+                {
+                    return Err("invalid mobile tab".into());
+                }
+                let mut placement = json!({"mobile_tab":target,"agents":[id],"tab":"New tab",
+                    "cwd":cwd,"project":req["mobile_project"] == true});
+                // Older desktops already support directional placement by agent. This is
+                // a layout anchor only: the new chat remains an independent root.
+                if split.is_string() {
+                    placement["caller"] = split.clone();
+                    placement["direction"] = "right".into();
+                    placement["tab"] = Value::Null;
+                }
+                enqueue_placement(c, placement)?;
+            } else if req["desktop_pane"] == true {
                 crate::lifetime::spawning(c, &id)?;
             }
             if a.has("pane") || direction.is_some() {
@@ -669,9 +787,11 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                     direction,
                     None,
                 )?;
+            } else if root && req["desktop_pane"] != true {
+                c.execute("INSERT INTO background_roots VALUES(?)", [&id])?;
             }
             if a.has("notify") {
-                subscribe(c, caller.ok_or("--notify requires a parent")?, &id)?;
+                subscribe(c, caller.ok_or("--notify requires a calling agent")?, &id)?;
             }
             if a.words.is_empty() {
                 json!({"id":id})
@@ -683,7 +803,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             let id = target()?;
             let method = a.words.get(1).map_or("manual", String::as_str);
             if a.words.len() > 2 || !matches!(method, "manual" | "soft") {
-                return Err("usage: agent compact ID [manual|soft]".into());
+                return Err("usage: ply compact ID [manual|soft]".into());
             }
             let command = if method == "soft" {
                 "/compact soft"
@@ -704,7 +824,11 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             let id = target()?;
             // Only a new user message can wake a stopped session. Keep this
             // after receipt lookup and in the same transaction as delivery.
-            if caller.is_none() {
+            if let Some(sender) = caller {
+                if lifetime::dormant_root(c, &id, sender)? {
+                    return Err("Cannot message a dormant session. Read its history with ply logs or ask the user to reopen it.".into());
+                }
+            } else {
                 resume(c, &id)?;
             }
             if a.has("interrupt") {
@@ -724,7 +848,15 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         "stop" => {
             let id = target()?;
             c.execute("DELETE FROM context_wakes WHERE agent=?", [&id])?;
-            c.execute("UPDATE inbox SET state='held' WHERE agent=?1 AND state='pending' AND EXISTS(SELECT 1 FROM agents WHERE id=?1 AND state='running')",[&id])?;
+            let switching = c.execute("DELETE FROM model_handoffs WHERE agent=?", [&id])? != 0;
+            if switching {
+                c.execute("UPDATE agents SET state='interrupted' WHERE id=?", [&id])?;
+            }
+            c.execute(
+                "UPDATE inbox SET state='held' WHERE agent=?1 AND state='pending'
+                 AND (?2 OR EXISTS(SELECT 1 FROM agents WHERE id=?1 AND state='running'))",
+                (&id, switching),
+            )?;
             interrupt = Some(id.clone());
             json!({"stopping":id})
         }
@@ -751,29 +883,9 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
             }
             json!({"id":id})
         }
-        "model" => {
-            let id = target()?;
-            let (m, e) = selection(c, &a, true)?;
-            let current: String =
-                c.query_row("SELECT model FROM agents WHERE id=?", [&id], |r| r.get(0))?;
-            let stored = if registry::model_id(&current) == m {
-                &current
-            } else {
-                &m
-            };
-            if c.execute(
-                "UPDATE agents SET model=?1,effort=?2,
-                 resolved_effort=CASE WHEN model=?1 AND effort=?2 THEN resolved_effort END
-                 WHERE id=?3 AND (state!='running' OR model=?1)",
-                (stored, &e, &id),
-            )? == 0
-            {
-                return Err("wait for current turn to finish before changing models".into());
-            }
-            json!({"id":id,"model":m,"effort":e})
-        }
+        "model" => change_model(c, &target()?, &a, req)?,
         "cwd" => {
-            let agent = caller.ok_or("agent cwd must run inside an agent")?;
+            let agent = caller.ok_or("ply cwd must run inside an agent")?;
             match a.words.as_slice() {
                 [] => Value::String(c.query_row(
                     "SELECT cwd FROM agents WHERE id=?",
@@ -789,7 +901,7 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
                     c.execute("UPDATE agents SET cwd=? WHERE id=?", (path, agent))?;
                     path.into()
                 }
-                _ => return Err("usage: agent cwd [DIR]".into()),
+                _ => return Err("usage: ply cwd [DIR]".into()),
             }
         }
         "title" | "status" => {
@@ -834,8 +946,14 @@ pub fn handle(connection: &mut Connection, req: &Value, raw: &[String]) -> Resul
         )?;
     }
     if let Some(id) = interrupt {
-        c.execute("INSERT OR REPLACE INTO settings(key,value) SELECT 'stop:' || seq, '1' FROM inbox WHERE agent=? AND state='running'", [&id])?;
-        cancel(&id);
+        let running = c.execute(
+            "INSERT OR REPLACE INTO settings(key,value)
+             SELECT 'stop:' || seq, '1' FROM inbox WHERE agent=? AND state='running'",
+            [&id],
+        )?;
+        if op == "stop" || running != 0 {
+            cancel(&id);
+        }
     }
     tx.commit()?;
     finish_kill(connection, &killed)?;

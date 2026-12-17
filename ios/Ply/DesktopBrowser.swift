@@ -1,22 +1,34 @@
 import SwiftUI
 
-private enum Signal: Int, Comparable {
-    case waiting, error, working, unread, other, idle
-    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
-    init(_ state: String, unread: Bool) {
-        switch state {
-        case "waiting_user": self = .waiting
-        case "error", "erroring": self = .error
-        case "working", "running": self = .working
-        case "waiting_other": self = .other
-        case "interrupted", "killed", "killing": self = .idle
-        default: self = unread ? .unread : .idle
+extension Desktop.Signal {
+    var color: Color {
+        switch kind {
+        case .waiting: Color(rgb: 0xffa64d)
+        case .error: Color(rgb: 0xff8078)
+        case .working: Color(rgb: 0x64b5ff)
+        case .done: Color(rgb: 0x64dc91)
+        case .other: Color(rgb: 0xc39aff)
+        case .idle, .stopped: Color(rgb: 0x9299a4)
         }
     }
-    var color: Color {
-        Color(rgb: [0xffc15c, 0xff8078, 0x64b5ff, 0x64dc91, 0xc39aff, 0x9299a4][rawValue])
+
+    var label: String {
+        switch kind {
+        case .waiting: "Waiting on you"
+        case .error: "Errored"
+        case .working: "Working"
+        case .done: "Done"
+        case .other: "Waiting on something else"
+        case .idle: "Idle"
+        case .stopped: "Stopped"
+        }
     }
-    var label: String { ["Waiting for you", "Error", "Working", "Unread", "Waiting", "Idle"][rawValue] }
+
+    @MainActor var dot: some View {
+        Circle().fill(color).frame(width: 9, height: 9)
+            .overlay { if unread && kind != .done { Circle().strokeBorder(.white, lineWidth: 1) } }
+            .accessibilityLabel(unread ? "\(label) · Unread" : label)
+    }
 }
 
 private struct ProjectTile: View {
@@ -78,12 +90,29 @@ struct DesktopBrowser: View {
         .toolbar {
             if tabID == nil {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Server", systemImage: "server.rack") { workspace.settings = true }
+                    Button("Settings", systemImage: "gearshape") { workspace.settings = true }
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if tabID == nil, let plugins = workspace.hello?.plugins {
+                    if plugins.contains("pr-cockpit") {
+                        Button("PR Cockpit", systemImage: "tray.full") { workspace.path.append(.installed("pr-cockpit")) }
+                    }
+                    Menu("Plugins", systemImage: "puzzlepiece.extension") {
+                        Button("Browse plugins", systemImage: "square.grid.2x2") { workspace.path.append(.plugins) }
+                        ForEach(plugins, id: \.self) { name in
+                            Button(name == "pr-cockpit" ? "PR Cockpit" : name) { workspace.path.append(.installed(name)) }
+                        }
+                    }
+                }
                 Button("All sessions", systemImage: "magnifyingglass") { workspace.path.append(.sessions) }
-                Button("New session", systemImage: "plus") { workspace.path.append(.chat(nil)) }
+                if tabID == nil {
+                    Button("New session", systemImage: "plus") { workspace.path.append(.chat(nil)) }
+                } else if let desktop = workspace.desktop, let selected {
+                    Button("New pane in this tab", systemImage: "plus") {
+                        workspace.path.append(.split(desktop.splitTarget(selected)))
+                    }
+                }
             }
         }
         .refreshable { await load() }
@@ -100,14 +129,10 @@ struct DesktopBrowser: View {
         let token = UUID()
         request = token
         do {
-            let layout = try await workspace.bridge.desktop()
+            let layout = try await workspace.bridge.desktop(previous: workspace.desktop)
             guard active, !Task.isCancelled, token == request else { return }
-            if let previous = selected, let layout {
-                // A tab has no persistent ID. Keep following it across splits,
-                // renames and reorders by matching its surviving pane IDs.
-                let old = Set(previous.ids)
-                let matches = layout.tabs.map { ($0, old.intersection($0.ids).count) }
-                if let best = matches.max(by: { $0.1 < $1.1 }), best.1 > 0 { anchor = best.0.id }
+            if let previous = selected, let desktop = workspace.desktop, let layout {
+                anchor = layout.successor(of: previous, in: desktop)?.id
             }
             workspace.desktop = layout
             if let filter = workspace.projectFilter, layout?.catalog[filter] == nil { workspace.projectFilter = nil }
@@ -131,10 +156,12 @@ struct DesktopBrowser: View {
             LazyVStack(spacing: 0) {
                 ForEach(visible, id: \.self) { index in
                     let tab = desktop.tabs[index]
-                    let signal = tab.ids.map { Signal(desktop.state($0), unread: desktop.unread($0, seen: workspace.seen)) }.min() ?? .idle
+                    let signal = desktop.signal(tab, seen: workspace.seen)
                     let single = tab.ids.count == 1 ? desktop.session(tab.id) : nil
                     Button {
                         if let single { workspace.path.append(.chat(single)) }
+                        else if tab.ids.count == 1, desktop.panes[tab.id]?.source != nil { workspace.path.append(.plugin(tab.id)) }
+                        else if tab.ids.count == 1, desktop.panes[tab.id]?.blank == true { workspace.path.append(.blank(tab.id)) }
                         else { workspace.path.append(.panes(tab.id)) }
                     } label: {
                         line(index + 1, signal, index == desktop.current) {
@@ -146,6 +173,11 @@ struct DesktopBrowser: View {
                             if tab.ids.count > 1 { Text("\(tab.ids.count) panes").font(.caption).foregroundStyle(Color.dim) }
                         }
                     }.buttonStyle(.plain)
+                    .contextMenu {
+                        Button("New pane in this tab", systemImage: "rectangle.split.2x1") {
+                            workspace.path.append(.split(desktop.splitTarget(tab)))
+                        }
+                    }
                 }
                 if visible.isEmpty {
                     ContentUnavailableView("No open tabs", systemImage: "rectangle.split.2x1", description: Text("Start a session with + or open a tab on your Mac."))
@@ -171,28 +203,35 @@ struct DesktopBrowser: View {
                 ForEach(tab.ids.indices, id: \.self) { index in
                     let id = tab.ids[index]
                     let session = desktop.session(id)
-                    let signal = Signal(desktop.state(id), unread: desktop.unread(id, seen: workspace.seen))
-                    Button { if let session { workspace.path.append(.chat(session)) } } label: {
+                    let signal = desktop.signal(id, seen: workspace.seen)
+                    let plugin = desktop.panes[id]?.source
+                    let blank = desktop.panes[id]?.blank == true
+                    Button {
+                        if let session { workspace.path.append(.chat(session)) }
+                        else if plugin != nil { workspace.path.append(.plugin(id)) }
+                        else if blank { workspace.path.append(.blank(id)) }
+                    } label: {
                         line(index + 1, signal, id == tab.focus) {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text(session?.title ?? desktop.panes[id]?.unavailable ?? "Unavailable session").lineLimit(2)
+                                Text(session?.title ?? plugin?.name ?? (blank ? "New session" : desktop.panes[id]?.unavailable) ?? "Unavailable session").lineLimit(2)
                                 if let session {
-                                    Text([session.model, session.effort, session.activity ?? signal.label].compactMap { $0 }.joined(separator: " · "))
+                                    let detail = signal.kind == .working ? session.activity ?? signal.label : signal.label
+                                    Text([session.model, session.effort, detail].compactMap { $0 }.joined(separator: " · "))
                                         .font(.caption.monospaced()).foregroundStyle(Color.dim)
-                                } else { Text("Desktop only").font(.caption).foregroundStyle(Color.dim) }
+                                } else { Text(plugin != nil ? "Plugin" : blank ? "Empty chat" : "Desktop only").font(.caption).foregroundStyle(Color.dim) }
                             }
                             Spacer()
                         }
-                    }.buttonStyle(.plain).disabled(session == nil)
+                    }.buttonStyle(.plain).disabled(session == nil && plugin == nil && !blank)
                 }
             }
         }
     }
 
-    private func line<Content: View>(_ n: Int, _ signal: Signal, _ focused: Bool, @ViewBuilder content: () -> Content) -> some View {
+    private func line<Content: View>(_ n: Int, _ signal: Desktop.Signal, _ focused: Bool, @ViewBuilder content: () -> Content) -> some View {
         HStack(spacing: 11) {
             Text("\(n)").font(.caption.monospaced()).foregroundStyle(Color.dim).frame(width: 21, alignment: .trailing)
-            Circle().fill(signal.color).frame(width: 8, height: 8).accessibilityLabel(signal.label)
+            signal.dot
             content()
             Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Color.dim)
         }

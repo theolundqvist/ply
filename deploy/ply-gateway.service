@@ -8,6 +8,7 @@ WorkingDirectory=%h
 Environment=PATH=%h/.local/bin:%h/.cargo/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
 ExecCondition=/bin/sh -c 'command -v omp >/dev/null'
 ExecStart=/usr/bin/env omp auth-gateway serve --bind=127.0.0.1:46387
+ExecStartPost=/usr/bin/curl --disable --silent --show-error --fail --retry-connrefused --retry 10 --retry-delay 1 --max-time 2 --output /dev/null http://127.0.0.1:46387/healthz
 Restart=on-failure
 RestartSec=5s
 UMask=0077

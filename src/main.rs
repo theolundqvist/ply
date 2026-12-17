@@ -6,6 +6,8 @@ mod costs;
 mod daemon;
 mod desktop;
 mod filters;
+#[path = "../shared/telemetry.rs"]
+mod telemetry;
 use ply::{Result, hub, id};
 mod import;
 mod jobs;
@@ -72,9 +74,13 @@ fn init_home() -> Result<()> {
         .mode(0o700)
         .create(&bin)?;
     let exe = env::current_exe()?;
-    for name in [
-        "ply", "agent", "ui", "context", "job", "display", "inspect", "mcp",
-    ] {
+    let legacy = bin.join("agent");
+    if let Ok(target) = fs::read_link(&legacy)
+        && (target == exe || fs::read_link(bin.join("ply")).as_ref().ok() == Some(&target))
+    {
+        fs::remove_file(legacy)?;
+    }
+    for name in ["ply", "ui", "context", "job", "display", "inspect", "mcp"] {
         let link = bin.join(name);
         if fs::read_link(&link).ok().as_ref() != Some(&exe) {
             if link.exists() && !link.is_symlink() {
@@ -92,6 +98,12 @@ fn init_schema(c: &Connection) -> Result<()> {
     c.execute_batch(include_str!("schema.sql"))?;
     if !c.column_exists(None, "agents", "resolved_effort")? {
         c.execute_batch("ALTER TABLE agents ADD COLUMN resolved_effort TEXT")?;
+    }
+    if !c.column_exists(None, "ios_devices", "automatic")? {
+        c.execute_batch("ALTER TABLE ios_devices ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0; DELETE FROM ios_waits;")?;
+    }
+    if !c.column_exists(None, "agent_pings", "message")? {
+        c.execute_batch("ALTER TABLE agent_pings ADD COLUMN message TEXT")?;
     }
     c.execute_batch(quota::SCHEMA)?;
     jobs::init(c)
@@ -401,20 +413,17 @@ fn run() -> Result<Value> {
     let mut a = env::args();
     let exe = a.next().unwrap();
     let mut args: Vec<_> = a.collect();
-    if let Some(name @ ("agent" | "ui" | "job" | "context" | "mcp" | "display" | "inspect")) =
+    if let Some(name @ ("ui" | "job" | "context" | "mcp" | "display" | "inspect")) =
         exe.rsplit('/').next()
     {
         args.insert(0, name.into());
-    }
-    if args.first().is_some_and(|s| s == "agent") {
-        args.remove(0);
     }
     panes::normalize(&mut args)?;
     if args.first().is_some_and(|s| s == "split") {
         let direction = match args.get(1).map(String::as_str) {
             Some("right") => "--right",
             Some("down") => "--down",
-            _ => return Err("expected agent split right|down [ID...] [--from ID]".into()),
+            _ => return Err("expected ply split right|down [ID...] [--from ID]".into()),
         };
         args[0] = "pane".into();
         args[1] = direction.into();
@@ -422,45 +431,43 @@ fn run() -> Result<Value> {
     let Some((op, rest)) = args.split_first() else {
         return Ok(commands::help());
     };
+    let wants_help = matches!(
+        rest.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    );
     match op.as_str() {
         "help" | "--help" | "-h" => match rest.first().map(String::as_str) {
             Some(
                 "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
                 | "split-window" | "new-window" | "join-pane" | "break-pane",
             ) => Ok(panes::help().into()),
+            Some("notify") => Ok(commands::NOTIFY_HELP.into()),
+            Some("spawn") => Ok(commands::SPAWN_HELP.into()),
             Some("ui") => Ok(commands::UI_HELP.into()),
+            Some("view" | "revise" | "fold" | "unfold") => Ok(commands::VIEW_HELP.into()),
             Some("display") => Ok(DISPLAY_HELP.into()),
             Some("inspect") => Ok(INSPECT_HELP.into()),
             Some("filter" | "filters") => Ok(filters::HELP.into()),
             Some("project" | "projects") => Ok(projects::HELP.into()),
-            _ => Ok(commands::help()),
+            Some(topic) => Ok(commands::usage(topic).unwrap_or_else(commands::help)),
+            None => Ok(commands::help()),
         },
-        "project" | "projects"
-            if matches!(
-                rest.first().map(String::as_str),
-                Some("help" | "--help" | "-h")
-            ) =>
-        {
-            Ok(projects::HELP.into())
+        "project" | "projects" if wants_help => Ok(projects::HELP.into()),
+        "filter" | "filters" if wants_help => Ok(filters::HELP.into()),
+        "tab" | "pane" if wants_help => Ok(panes::help().into()),
+        "notify" if wants_help => Ok(commands::NOTIFY_HELP.into()),
+        "spawn" if wants_help => Ok(commands::SPAWN_HELP.into()),
+        "commands" => Ok(commands::list(rest, None)),
+        "view" | "revise" | "fold" | "unfold" if wants_help => Ok(commands::VIEW_HELP.into()),
+        "ui" if rest.is_empty() || wants_help => Ok(commands::UI_HELP.into()),
+        "ui" if rest[0] == "commands" => {
+            let prefix = if exe.rsplit('/').next() == Some("ui") {
+                "ui"
+            } else {
+                "ply ui"
+            };
+            Ok(commands::list(&rest[1..], Some(prefix)))
         }
-        "filter" | "filters"
-            if matches!(
-                rest.first().map(String::as_str),
-                Some("help" | "--help" | "-h")
-            ) =>
-        {
-            Ok(filters::HELP.into())
-        }
-        "commands" => Ok(commands::list(rest, false)),
-        "ui" if rest.is_empty()
-            || matches!(
-                rest.first().map(String::as_str),
-                Some("help" | "--help" | "-h")
-            ) =>
-        {
-            Ok(commands::UI_HELP.into())
-        }
-        "ui" if rest[0] == "commands" => Ok(commands::list(&rest[1..], true)),
         "init" => {
             init()?;
             Ok(json!({"home":home(),"bin":home().join("bin")}))
@@ -476,6 +483,7 @@ fn run() -> Result<Value> {
                 env::set_var("PATH", path);
                 env::set_var("PLY_HOME", fs::canonicalize(home())?);
             }
+            let _guard = telemetry::init("server", option_env!("PLY_REVISION").map(str::to_owned));
             daemon::serve()?;
             Ok(Value::Null)
         }
@@ -509,6 +517,7 @@ fn run() -> Result<Value> {
         )?),
         #[cfg(not(feature = "plugins"))]
         "plugin" | "plugin-render" => Err("plugin support is disabled".into()),
+        "quota" if rest.first().is_some_and(|s| s == "reset") => quota::reset(&rest[1..]),
         "states" => states::run(rest),
         "job" => jobs::cli(rest),
         "context" => runtime::context(rest),
@@ -552,6 +561,11 @@ fn run() -> Result<Value> {
             Ok(answer)
         }
         _ => {
+            if matches!(rest, [flag] if matches!(flag.as_str(), "--help" | "-h"))
+                && let Some(usage) = commands::usage(op)
+            {
+                return Ok(usage);
+            }
             let mut q = json!({"op":op,"args":rest,"caller":env::var("PLY_AGENT").ok(),"cwd":env::current_dir()?});
             if matches!(
                 op.as_str(),

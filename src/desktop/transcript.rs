@@ -1,15 +1,34 @@
-use super::{Connection, EVENT_FIELDS, Result, Value, json};
+use super::{Connection, EVENT_FIELDS, Result, SUCCESSFUL_END, Value, json, revisions};
 use crate::agents::row_value;
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 
 const PAGE: usize = 100;
-const VISIBLE: &str = "(kind IN ('user','shell','error','tool_call','media','end') OR (kind='assistant' AND body<>'') OR seq=?3)";
+const VISIBLE: &str = "(kind IN ('user','shell','error','tool_call','media') OR (kind='assistant' AND body<>'') OR seq=?3)";
 
 pub(crate) fn transcript(db: &Connection, req: &Value) -> Result<Value> {
     let id = req["agent"].as_str().ok_or("Missing session")?;
+    if let Some(seq) = req["message"].as_i64() {
+        let body: String = db.query_row(
+            "SELECT body FROM events WHERE agent=? AND seq=? AND kind='user' AND json_extract(data,'$.sender') IS NULL",
+            (id, seq), |r| r.get(0),
+        )?;
+        return Ok(Value::String(body));
+    }
     let tx = db.unchecked_transaction()?;
+    let legacy = tx.is_readonly(rusqlite::MAIN_DB)?
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='desktop_events')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if legacy {
+        tx.execute_batch("CREATE TEMP VIEW IF NOT EXISTS desktop_events AS SELECT *,0 revision,0 folded FROM chat_events")?;
+    }
     let mut reply = page(&tx, id, req)?;
+    if !legacy {
+        reply["edit_head"] = revisions::head(&tx, id)?.into();
+    }
     tx.commit()?;
     if let Some(events) = reply["events"].as_array_mut() {
         super::inline_media(events, &mut (64 * 1024));
@@ -30,8 +49,16 @@ fn slice(
     } else {
         ">?2 ORDER BY seq"
     };
+    // Windowed history omits end events. Use the completed_streams index
+    // to check the next boundary even when it's outside the requested page.
     let mut stmt = db.prepare_cached(&format!(
-        "{EVENT_FIELDS} FROM chat_events AS events WHERE agent=?1 AND {VISIBLE} AND seq{ordering} LIMIT ?4"
+        "{EVENT_FIELDS},revision,folded,
+         CASE WHEN kind='assistant' AND key IS NULL AND body<>'' THEN (
+             SELECT CASE WHEN {SUCCESSFUL_END} THEN 'final' WHEN b.kind='assistant' THEN 'progress' END FROM events b
+             WHERE b.agent=events.agent AND b.seq>events.seq AND b.kind IN ('assistant','error','end')
+             ORDER BY b.seq LIMIT 1
+         ) END reply_phase
+         FROM desktop_events AS events WHERE agent=?1 AND {VISIBLE} AND seq{ordering} LIMIT ?4"
     ))?;
     let mut rows = stmt.query((id, cursor, delta, limit + 1))?;
     let mut out = Vec::new();
@@ -187,7 +214,7 @@ fn find(db: &Connection, id: &str, query: &str, before: i64, tools: bool) -> Res
         CASE WHEN kind IN ('shell','output') OR (kind='tool' AND json_extract(data,'$.role')='bashExecution') THEN json_extract(data,'$.id') WHEN kind IN ('tool_call','tool_result','tool') THEN json_extract(data,'$.toolCallId') END,
         CASE WHEN kind IN ('shell','output') THEN json_extract(data,'$.index') END,
         CASE WHEN kind='user' THEN json_extract(data,'$.sender') END
-        FROM chat_events WHERE agent=?1 AND (seq<?4 OR ?3) AND (kind IN ('shell','tool_call')
+        FROM desktop_events WHERE agent=?1 AND (seq<?4 OR ?3) AND (kind IN ('shell','tool_call')
             OR (?2 AND (kind IN ('user','error','media') OR (kind='assistant' AND body<>'')))
             OR (?3 AND (kind IN ('output','tool_result') OR (kind='tool' AND key GLOB 'i:*')))) ORDER BY seq DESC")?;
     let mut rows = stmt.query((id, !tools, !query.is_empty(), before))?;

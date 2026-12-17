@@ -7,11 +7,20 @@ mod analytics;
 mod filters;
 mod mcp;
 pub(super) mod models;
+#[cfg(feature = "plugins")]
+mod plugins;
+#[cfg(feature = "plugins")]
+pub(super) use plugins::PluginCatalog;
 pub(super) mod projects;
 mod sessions;
 mod typography;
 pub(crate) use sessions::{SessionGroups, session_request};
 
+const PR_MODIFIER: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl+"
+};
 const PR_FILTERS: [&str; 6] = ["All", "Open", "Ready", "Merging", "Merged", "Closed"];
 const GRID_COLS: usize = 6;
 const INITIAL_GRID_ROWS: usize = 4;
@@ -53,6 +62,7 @@ pub struct Palette {
     parent: Option<Box<Palette>>,
     pub page: Page,
     pub input: Entity<TextInput>,
+    recalled: Option<usize>,
     index: usize,
     grid_rows: usize,
     scroll: ScrollHandle,
@@ -60,6 +70,8 @@ pub struct Palette {
     session: sessions::SessionState,
     pub(super) session_parent: Option<String>,
     models: Option<models::List>,
+    fonts: Vec<String>,
+    pub(super) backdrop: Option<Entity<AnalyticsBackdrop>>,
     mcp: mcp::Browser,
     pub(super) reading: Option<Box<import::Reading>>,
     _watch: Subscription,
@@ -68,10 +80,24 @@ pub struct Palette {
     slider: Option<typography::Slider>,
     logo: Option<Result<projects::Logo, String>>,
     account: String,
+    pub(super) pulls: Vec<cockpit::Pull>,
     pr_filter: usize,
     breakdown: bool,
     analytics: Option<analytics::State>,
+    pub(crate) phone: Option<phone::Pairing>,
     capture: Option<Capture>,
+}
+impl Palette {
+    fn is_plugins(&self) -> bool {
+        #[cfg(feature = "plugins")]
+        {
+            self.page == Plugins
+        }
+        #[cfg(not(feature = "plugins"))]
+        {
+            false
+        }
+    }
 }
 struct Capture {
     command: &'static commands::Command,
@@ -92,11 +118,20 @@ impl Capture {
 #[derive(Clone)]
 enum Pick {
     Host(&'static registry::HostCommand, Vec<String>),
+    #[cfg(feature = "plugins")]
+    Install(std::sync::Arc<plugins::Listing>),
     Run(Action),
     Visibility(ToolView),
+    InheritVisibility,
+    ToggleFinalAnswers,
+    ToggleCenterZoomedChat,
     Filter(crate::filters::FilterAction),
     CompleteFilter(std::ops::Range<usize>, String),
     ToggleField(extensions::Field),
+    Notifications,
+    AutomaticNotifications,
+    SystemNotifications,
+    TestNotification,
     Project(projects::ProjectAction),
     Session(String),
     Tab(usize),
@@ -112,6 +147,7 @@ enum Pick {
     Go(usize, i64),
     Search(Option<i64>),
     Link(String),
+    Prompt(usize),
     Attach(String),
     Remove(usize),
     Size(usize, f32),
@@ -188,6 +224,9 @@ impl Preview {
         session_parent: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if page == Settings {
+            self.authorization.check(false, cx);
+        }
         self.apply_name(cx);
         self.leader = None;
         self.drag = None;
@@ -205,6 +244,7 @@ impl Preview {
                 .to_owned()
                 .into(),
             Font => self.settings.font.to_string().into(),
+            StatusBarScale => self.settings.status_bar_scale.to_string().into(),
             PreferredContext => format!("{}000", self.preferred_context).into(),
             HardContext => format!("{}000", self.hard_context).into(),
             Colour(i) => format!("#{:06X}", self.settings.colours.0[i]).into(),
@@ -278,6 +318,7 @@ impl Preview {
             parent: None,
             page,
             input,
+            recalled: None,
             index: 0,
             grid_rows: INITIAL_GRID_ROWS,
             scroll: ScrollHandle::new(),
@@ -285,6 +326,17 @@ impl Preview {
             session: Default::default(),
             session_parent: session_parent.clone(),
             models: matches!(page, Model | DefaultModel).then(models::List::default),
+            fonts: if page == FontFamily {
+                let mut fonts = cx.text_system().all_font_names();
+                fonts.sort_by_key(|s| match s.as_str() {
+                    "0xProto Nerd Font Mono" => 0,
+                    chat::MONO => 1,
+                    _ => 2,
+                });
+                fonts
+            } else {
+                Vec::new()
+            },
             mcp: Default::default(),
             reading: None,
             _watch: watch,
@@ -293,9 +345,15 @@ impl Preview {
             slider: typography::Slider::new(page),
             logo: None,
             account: String::new(),
+            pulls: Vec::new(),
             pr_filter: 0,
             breakdown: false,
             analytics: None,
+            backdrop: (page == Analytics).then(|| {
+                let owner = cx.weak_entity();
+                cx.new(|_| AnalyticsBackdrop(owner))
+            }),
+            phone: None,
             capture: None,
         });
         if matches!(page, Model | DefaultModel) {
@@ -321,6 +379,9 @@ impl Preview {
         if page == Import {
             self.show_import(cx);
         }
+        if page == ConnectPhone {
+            self.begin_pairing(cx);
+        }
         if page == Analytics {
             self.load_analytics(cx);
         }
@@ -335,8 +396,54 @@ impl Preview {
         if page == Mcp {
             self.load_mcp(cx);
         }
+        if page == Prompts {
+            let id = self.tabs[self.current].focus;
+            let menu = self.panel.as_mut().unwrap();
+            let target = menu.input.entity_id();
+            menu.search = Some(cx.spawn(async move |view, cx| {
+                let result = remote::metadata(json!({"op":"prompts"})).await;
+                let _ = view.update(cx, |v, cx| {
+                    if let Some(menu) = &mut v.panel
+                        && menu.input.entity_id() == target
+                    {
+                        menu.search = None;
+                        match result {
+                            Ok(list) => menu.hits = Some((id, list)),
+                            Err(error) => v.error = Some(error.into()),
+                        }
+                        cx.notify();
+                    }
+                });
+            }));
+        }
         if page == Pulls {
-            self.refresh_prs(cx);
+            let focused = self.panes[&self.tabs[self.current].focus].agent.clone();
+            let pulls = self.pr_links(&Value::Null);
+            let menu = self.panel.as_mut().unwrap();
+            menu.pulls = pulls;
+            let target = menu.input.entity_id();
+            menu.search = Some(cx.spawn(async move |view, cx| {
+                let saved = remote::metadata(json!({"op":"session-prs", "focused": focused}))
+                    .await
+                    .unwrap_or_default();
+                let _ = view.update(cx, |v, cx| {
+                    if v.panel
+                        .as_ref()
+                        .is_some_and(|menu| menu.input.entity_id() == target)
+                    {
+                        let pulls = v.pr_links(&saved);
+                        let menu = v.panel.as_mut().unwrap();
+                        menu.pulls = pulls;
+                        menu.search = None;
+                        v.refresh_prs(cx);
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        #[cfg(feature = "plugins")]
+        if page == Plugins {
+            self.load_plugins(cx);
         }
     }
     fn find_page(&mut self, before: Option<i64>, cx: &mut Context<Self>) {
@@ -425,6 +532,27 @@ impl Preview {
         }
         let model_name = |id: &str| self.models.name(id).to_owned();
         match page {
+            #[cfg(feature = "plugins")]
+            Plugins => match &self.plugin_catalog.entries {
+                None => return vec![Entry::new("Loading plugins…", "", Pick::Info)],
+                Some(Err(error)) => return vec![Entry::new(error, "", Pick::Info)],
+                Some(Ok(list)) => {
+                    for plugin in list {
+                        out.push(
+                            Entry::new(
+                                &plugin.title,
+                                if plugin.installed {
+                                    "Customize with agent"
+                                } else {
+                                    "Install with agent"
+                                },
+                                Pick::Install(plugin.clone()),
+                            )
+                            .detail(&plugin.byline),
+                        );
+                    }
+                }
+            },
             Commands | Slash => {
                 // Host commands are exact-input only, never fuzzy search results.
                 for c in commands::COMMANDS {
@@ -472,6 +600,15 @@ impl Preview {
                         format!("{}k tokens", self.hard_context),
                         HardContext,
                     ),
+                    (
+                        FontFamily.title(),
+                        if pref.font_family.is_empty() {
+                            "Default".into()
+                        } else {
+                            pref.font_family.to_string()
+                        },
+                        FontFamily,
+                    ),
                     (Font.title(), format!("{} px", pref.font), Font),
                     (StatusBar.title(), "Customise".into(), StatusBar),
                     (Colours.title(), "Customise".into(), Colours),
@@ -486,10 +623,66 @@ impl Preview {
                     out.push(Entry::new(label, value, Pick::Run(Action::Show(sub))));
                 }
                 out.push(Entry::new(
+                    "Center chat when zoomed",
+                    if pref.center_zoomed_chat { "On" } else { "Off" },
+                    Pick::ToggleCenterZoomedChat,
+                ));
+                out.push(Entry::new(
+                    "Emphasize final answers",
+                    if pref.emphasize_final_answers {
+                        "On"
+                    } else {
+                        "Off"
+                    },
+                    Pick::ToggleFinalAnswers,
+                ));
+                out.push(Entry::new(
                     "Waiting for you (Jev)",
                     if self.jev_status { "On" } else { "Off" },
                     Pick::Run(Action::ToggleJevStatus),
                 ));
+                if cfg!(target_os = "macos") {
+                    out.push(Entry::new(
+                        "Mac notifications",
+                        self.authorization
+                            .status
+                            .label(pref.notification_minutes != 0),
+                        Pick::Notifications,
+                    ));
+                    if matches!(
+                        self.authorization.status,
+                        notifications::Permission::Denied
+                            | notifications::Permission::Quiet
+                            | notifications::Permission::Unavailable
+                    ) {
+                        out.push(Entry::new(
+                            "Open macOS Notification Settings",
+                            "Allow banners for Ply",
+                            Pick::SystemNotifications,
+                        ));
+                    }
+                    if pref.notification_minutes != 0
+                        && matches!(
+                            self.authorization.status,
+                            notifications::Permission::Allowed | notifications::Permission::Ask
+                        )
+                    {
+                        out.push(Entry::new(
+                            "Send test notification",
+                            "This Mac only",
+                            Pick::TestNotification,
+                        ));
+                    }
+                    out.push(Entry::new(
+                        "Inferred waits",
+                        if pref.automatic_notifications {
+                            "On"
+                        } else {
+                            "Off"
+                        },
+                        Pick::AutomaticNotifications,
+                    ));
+                }
                 out.push(Entry::new(
                     "Reopen workspace",
                     if pref.reopen { "On" } else { "Off" },
@@ -502,7 +695,16 @@ impl Preview {
                 ));
             }
             StatusBar => {
+                out.push(Entry::new(
+                    StatusBarScale.title(),
+                    format!("{}%", pref.status_bar_scale),
+                    Pick::Run(Action::Show(StatusBarScale)),
+                ));
                 for (field, name) in extensions::Field::ALL {
+                    // The sidebar has no numbered tabs to tint.
+                    if field == extensions::Field::TabDots {
+                        continue;
+                    }
                     out.push(Entry::new(
                         name,
                         if self.shown(field) { "On" } else { "Off" },
@@ -516,8 +718,23 @@ impl Preview {
                     return out;
                 }
             }
-            Grid | Model | DefaultModel | Font | LineSpacing | PreferredContext | HardContext
-            | Colour(_) => {}
+            Grid | Model | DefaultModel | Font | StatusBarScale | LineSpacing
+            | PreferredContext | HardContext | Colour(_) => {}
+            FontFamily => {
+                for family in std::iter::once("").chain(menu.fonts.iter().map(String::as_str)) {
+                    let hint = match (family, family == pref.font_family.as_ref()) {
+                        ("0xProto Nerd Font Mono", true) => "OMP · Selected",
+                        ("0xProto Nerd Font Mono", false) => "OMP",
+                        (_, true) => "Selected",
+                        _ => "",
+                    };
+                    out.push(Entry::new(
+                        if family.is_empty() { "Default" } else { family },
+                        hint,
+                        Pick::Choose(family.into()),
+                    ));
+                }
+            }
             Colours => {
                 for (i, &name) in colours::NAMES.iter().enumerate() {
                     out.push(Entry::new(
@@ -528,7 +745,13 @@ impl Preview {
                 }
                 out.push(Entry::new("Reset colours", "Defaults", Pick::ResetColours));
             }
-            Collapse => {
+            Collapse | ChatCollapse => {
+                let local = pref.chat_visibility.get(&p.agent).copied();
+                let selected = if page == ChatCollapse {
+                    local
+                } else {
+                    Some(pref.tool_view())
+                };
                 for (level, label) in [
                     (ToolView::Full, "1   Show inputs and outputs"),
                     (ToolView::Inputs, "2   Show inputs only"),
@@ -536,13 +759,37 @@ impl Preview {
                     (ToolView::Grouped, "4   Group tool calls into one row"),
                     (
                         ToolView::Quiet,
-                        "5   Group tools and hide agent, job and schedule activity",
+                        "5   Group calls, agent messages and job wakes together",
+                    ),
+                    (
+                        ToolView::Answers,
+                        "6   Collapse all work before the final answer",
                     ),
                 ] {
                     out.push(Entry::new(
                         label,
-                        if level == p.tool_view { "Selected" } else { "" },
+                        if Some(level) == selected {
+                            "Selected"
+                        } else {
+                            ""
+                        },
                         Pick::Visibility(level),
+                    ));
+                }
+                if page == ChatCollapse {
+                    out.push(Entry::new(
+                        format!("Use default (level {})", pref.tool_view().level()),
+                        if local.is_none() { "Selected" } else { "" },
+                        Pick::InheritVisibility,
+                    ));
+                } else if !p.agent.is_empty() {
+                    out.push(Entry::new(
+                        "Override for this chat",
+                        local.map_or_else(
+                            || "Use default".to_owned(),
+                            |v| format!("Level {}", v.level()),
+                        ),
+                        Pick::Run(Action::Show(ChatCollapse)),
                     ));
                 }
             }
@@ -747,6 +994,25 @@ impl Preview {
                     ));
                 }
             }
+            Prompts => {
+                for (i, prompt) in menu
+                    .hits
+                    .iter()
+                    .flat_map(|(_, list)| rows(list))
+                    .enumerate()
+                {
+                    let name = s(&prompt["name"]);
+                    out.push(match prompt["error"].as_str() {
+                        Some(error) => Entry::new(name, error, Pick::Info),
+                        None => Entry::new(name, "Insert", Pick::Prompt(i)).detail(
+                            s(&prompt["text"])
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or_default(),
+                        ),
+                    });
+                }
+            }
             Files => {
                 for (i, f) in p.input.read(cx).files.iter().enumerate() {
                     out.push(Entry::new(&f.name, "Remove", Pick::Remove(i)));
@@ -772,20 +1038,32 @@ impl Preview {
                 }
             }
             Pulls => {
-                for (key, url) in self.pr_links() {
-                    let state = &self.pr_states[&key];
-                    let title = state["title"].as_str().unwrap_or(&key);
+                for pull in menu
+                    .pulls
+                    .iter()
+                    .filter(|p| pref.pr_all_sessions || p.current)
+                {
+                    let key = &pull.key;
+                    let state = &self.pr_states[key];
+                    let title = state["title"].as_str().unwrap_or(key);
                     let status = cockpit::Badge::from_record(state).map_or("", |b| b.label);
                     if menu.pr_filter != 0 && status != PR_FILTERS[menu.pr_filter] {
                         continue;
                     }
-                    out.push(Entry::new(title, status, Pick::Link(url)).detail(key));
+                    let detail = if title == key {
+                        pull.session.clone()
+                    } else {
+                        format!("{key} · {}", pull.session)
+                    };
+                    out.push(
+                        Entry::new(title, status, Pick::Link(pull.url.clone())).detail(detail),
+                    );
                 }
             }
             Accounts | AddAccount | EditAccount => {
                 accounts::entries(&self.quota.data, &mut out, page, &menu.account, input)
             }
-            Usage | Import | Analytics => {}
+            Usage | Import | Analytics | ConnectPhone => {}
             SessionUsage => {
                 if !p.agent.is_empty() {
                     out.push(Entry::new(
@@ -825,6 +1103,11 @@ impl Preview {
         if !q.is_empty() && !page.editing() && !matches!(page, Find | Tools | Sessions) {
             out.retain(|e| {
                 let mut hay = format!("{} {} {}", e.title, e.detail, e.hint).to_lowercase();
+                #[cfg(feature = "plugins")]
+                if let Pick::Install(plugin) = &e.pick {
+                    hay.push(' ');
+                    hay.push_str(&plugin.description.to_lowercase());
+                }
                 if matches!(e.pick, Pick::Run(Action::Detach)) {
                     hay.push_str(" detach from parent");
                 }
@@ -862,9 +1145,22 @@ impl Preview {
             return;
         };
         let id = self.tabs[self.current].focus;
+        if menu.page == Commands {
+            let input = menu.input.read(cx).value();
+            if !input.trim().is_empty()
+                && self.command_history.last().is_none_or(|last| last != input)
+            {
+                if self.command_history.len() == 50 {
+                    self.command_history.remove(0);
+                }
+                self.command_history.push(input.to_owned());
+            }
+        }
         let mut save = false;
         match pick {
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
+            #[cfg(feature = "plugins")]
+            Pick::Install(plugin) => self.install_plugin(plugin.prompt.clone(), cx),
             Pick::CompleteFilter(range, replacement) => {
                 menu.input
                     .update(cx, |field, cx| field.complete(range, &replacement, w, cx));
@@ -882,16 +1178,64 @@ impl Preview {
                     self.panel = Some(menu);
                 }
             }
+            Pick::AutomaticNotifications => {
+                self.settings.automatic_notifications = !self.settings.automatic_notifications;
+                self.alerts.reset_inferred(cx);
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::TestNotification => {
+                self.panel = Some(menu);
+                self.authorization.test(cx);
+            }
+            Pick::SystemNotifications => {
+                self.panel = Some(menu);
+                cx.open_url("x-apple.systempreferences:com.apple.Notifications-Settings.extension");
+            }
+            Pick::Notifications => {
+                if self.settings.notification_minutes != 0 {
+                    self.settings.notification_minutes = 0;
+                    self.alerts.clear(cx);
+                } else {
+                    self.settings.notification_minutes = notifications::IMMEDIATE;
+                    self.authorization.check(true, cx);
+                }
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::ToggleCenterZoomedChat => {
+                self.settings.center_zoomed_chat = !self.settings.center_zoomed_chat;
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::ToggleFinalAnswers => {
+                self.settings.emphasize_final_answers = !self.settings.emphasize_final_answers;
+                self.panel = Some(menu);
+                save = true;
+            }
             Pick::ToggleField(field) => {
                 self.extensions.status_bar.toggle(&mut self.settings, field);
                 self.panel = Some(menu);
                 save = true;
             }
-            Pick::Visibility(level) => self
-                .panes
-                .get_mut(&id)
-                .unwrap()
-                .set_tool_view(level, id, cx),
+            Pick::InheritVisibility => {
+                self.settings.chat_visibility.remove(&self.panes[&id].agent);
+                self.apply_tool_view();
+                save = true;
+            }
+            Pick::Visibility(level) => {
+                if menu.page == ChatCollapse {
+                    let agent = &self.panes[&id].agent;
+                    if agent.is_empty() {
+                        return;
+                    }
+                    self.settings.chat_visibility.insert(agent.clone(), level);
+                } else {
+                    self.settings.choose_tool_view(level);
+                }
+                self.apply_tool_view();
+                save = true;
+            }
             Pick::Project(action) => save = self.pick_project(menu, action, cx),
             Pick::Breakdown => {
                 let mut menu = menu;
@@ -984,6 +1328,16 @@ impl Preview {
                 self.find_page(before, cx);
             }
             Pick::Link(url) => cx.open_url(&url),
+            Pick::Prompt(i) => {
+                if let Some((target, list)) = &menu.hits
+                    && *target == id
+                {
+                    let text = s(&list[i]["text"]);
+                    self.panes[&id]
+                        .input
+                        .update(cx, |field, cx| field.insert(text, w, cx));
+                }
+            }
             Pick::Attach(job) => self.terminal(Some(job), cx),
             Pick::Remove(i) => {
                 self.panes[&id]
@@ -994,11 +1348,19 @@ impl Preview {
             Pick::Choose(value) => {
                 let p = self.panes.get_mut(&id).unwrap();
                 match menu.page {
+                    FontFamily => {
+                        self.settings.font_family = value.into();
+                        self.panel = Some(menu);
+                        save = true;
+                    }
                     Model | Effort => {
                         let (model, effort) = if menu.page == Model {
                             (value, p.effort.clone())
                         } else {
-                            (p.model.clone(), value)
+                            (
+                                p.handoff.as_ref().map_or(&p.model, |h| &h.target).clone(),
+                                value,
+                            )
                         };
                         if p.agent.is_empty() {
                             p.model = model;
@@ -1032,11 +1394,68 @@ impl Preview {
                 }
             }
         }
-        if save && let Err(e) = self.settings.save() {
+        if save && let Err(e) = self.preferences.save(&self.settings, &self.tx) {
             self.error = Some(e.to_string().into());
         }
         self.refocus(w, cx);
     }
+    fn set_pr_scope(&mut self, all: bool, cx: &mut Context<Self>) {
+        if all == self.settings.pr_all_sessions {
+            return;
+        }
+        self.settings.pr_all_sessions = all;
+        if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
+            self.error = Some(e.to_string().into());
+        }
+        if let Some(menu) = &self.panel {
+            self.filter_prs(menu.pr_filter, cx);
+        }
+    }
+
+    fn pr_scope(&self, cx: &mut Context<Self>) -> Div {
+        let options = ["This session", "All sessions"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let all = i == 1;
+                let selected = all == self.settings.pr_all_sessions;
+                div()
+                    .id(("pr-scope", i))
+                    .px(unit(9.))
+                    .rounded(unit(4.))
+                    .cursor_pointer()
+                    .text_color(rgb(if selected { ACCENT } else { FG }))
+                    .when(selected, |d| d.bg(rgb(0x383838)))
+                    .when(!selected, |d| d.hover(|d| d.bg(rgb(RULE))))
+                    .child(label)
+                    .on_click(cx.listener(move |v, _, _, cx| v.set_pr_scope(all, cx)))
+            });
+        div()
+            .flex()
+            .items_center()
+            .gap(unit(8.))
+            .px(unit(12.))
+            .py(unit(8.))
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .text_size(unit(13.))
+            .child(
+                div()
+                    .flex()
+                    .gap(unit(2.))
+                    .p(unit(2.))
+                    .rounded(unit(6.))
+                    .bg(rgb(0x191919))
+                    .children(options),
+            )
+            .child(
+                div()
+                    .text_size(unit(11.))
+                    .text_color(rgb(DIM))
+                    .child(format!("{PR_MODIFIER}S")),
+            )
+    }
+
     fn filter_prs(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(menu) = &mut self.panel {
             menu.pr_filter = index;
@@ -1108,7 +1527,11 @@ impl Preview {
             let result = self
                 .settings
                 .rebind(capture.command, capture.prefix.as_ref(), stroke)
-                .and_then(|_| self.settings.save().map_err(|e| e.to_string()));
+                .and_then(|_| {
+                    self.preferences
+                        .save(&self.settings, &self.tx)
+                        .map_err(|e| e.to_string())
+                });
             if let Err(error) = result {
                 self.settings.shortcuts = previous;
                 capture.error = Some(error);
@@ -1147,8 +1570,33 @@ impl Preview {
         if menu.input.read(cx).composing() {
             return false;
         }
+        if menu.page == Commands && !cmd && matches!(key, "up" | "down") && menu.index == 0 {
+            let value = menu.input.read(cx).value();
+            let history = &self.command_history;
+            let position = menu
+                .recalled
+                .filter(|&i| history.get(i).is_some_and(|q| q == value));
+            if let Some(i) = match (key, position) {
+                ("up", Some(i)) => Some(i.saturating_sub(1)),
+                ("up", None) if value.is_empty() => history.len().checked_sub(1),
+                ("down", Some(i)) => Some(i + 1),
+                _ => None,
+            } {
+                let menu = self.panel.as_mut().unwrap();
+                menu.recalled = (i < history.len()).then_some(i);
+                let next = history.get(i).map_or("", String::as_str);
+                menu.input.update(cx, |field, cx| {
+                    field.complete(0..field.value().len(), next, w, cx)
+                });
+                return true;
+            }
+        }
         if menu.page == ProjectIcon && cmd && key == "v" {
             return self.paste_logo(cx);
+        }
+        if menu.page == Pulls && cmd && key == "s" {
+            self.set_pr_scope(!self.settings.pr_all_sessions, cx);
+            return true;
         }
         if menu.page == Pulls
             && cmd
@@ -1289,6 +1737,10 @@ impl Preview {
         if page == Usage {
             return self.overlay(self.quota_panel(w, cx), cx).items_center();
         }
+        if page == ConnectPhone {
+            let card = self.phone_panel(menu, w, cx);
+            return self.overlay(card, cx).items_center();
+        }
         if page == Analytics {
             let card = self.analytics_panel(menu, w, cx);
             return self.overlay(card, cx).items_center();
@@ -1305,7 +1757,7 @@ impl Preview {
         let small = matches!(page, Effort | DefaultEffort);
         let height = f32::from(w.viewport_size().height);
         let max_h = (height * 0.8
-            - (if page == Pulls { 110. } else { 64. }) * self.settings.scale())
+            - (if page == Pulls { 152. } else { 64. }) * self.settings.scale())
         .max(96.);
         let mut list = div()
             .id("results")
@@ -1323,23 +1775,33 @@ impl Preview {
                     .py(unit(20.))
                     .px(unit(12.))
                     .text_color(rgb(DIM))
-                    .child(if matches!(page, Find | Tools) && menu.search.is_some() {
-                        "Searching…".to_owned()
-                    } else if matches!(page, Folder | ProjectPath) {
-                        "Use an absolute path on the session host".to_owned()
-                    } else if matches!(page, ProjectName | ProjectRename) {
-                        "Enter a project name".into()
-                    } else if menu.input.read(cx).value().is_empty() {
-                        if page == Mcp {
-                            "No MCP servers".into()
-                        } else if page == Subagents {
-                            "None".into()
+                    .child(
+                        if matches!(page, Find | Tools | Pulls) && menu.search.is_some() {
+                            "Searching…".to_owned()
+                        } else if page == Prompts && menu.search.is_some() {
+                            "Loading…".to_owned()
+                        } else if page == Prompts && menu.input.read(cx).value().is_empty() {
+                            "Add Markdown files to ~/.ply/prompts on the host".into()
+                        } else if matches!(page, Folder | ProjectPath) {
+                            "Use an absolute path on the session host".to_owned()
+                        } else if matches!(page, ProjectName | ProjectRename) {
+                            "Enter a project name".into()
+                        } else if page == Pulls && menu.pr_filter != 0 {
+                            "No matches".into()
+                        } else if menu.input.read(cx).value().is_empty() {
+                            if page == Mcp {
+                                "No MCP servers".into()
+                            } else if page == Pulls && !self.settings.pr_all_sessions {
+                                "No pull requests in this session".into()
+                            } else if page == Subagents {
+                                "None".into()
+                            } else {
+                                format!("No {}", page.title().to_lowercase())
+                            }
                         } else {
-                            format!("No {}", page.title().to_lowercase())
-                        }
-                    } else {
-                        "No matches".into()
-                    }),
+                            "No matches".into()
+                        },
+                    ),
             );
         }
         for (i, e) in rows.into_iter().enumerate() {
@@ -1364,6 +1826,17 @@ impl Preview {
                 .when(!matches!(e.pick, Pick::Info), |d| {
                     d.hover(|h| h.bg(rgb(0x303030))).cursor_pointer()
                 });
+            #[cfg(feature = "plugins")]
+            if let Pick::Install(plugin) = &e.pick {
+                line = line.child(
+                    img(plugin.image())
+                        .w(unit(245.))
+                        .h(unit(138.))
+                        .flex_none()
+                        .object_fit(ObjectFit::Contain)
+                        .rounded(unit(5.)),
+                );
+            }
             if let Pick::Project(action) = &e.pick
                 && let Some(tile) = menu.project_icon(action, &self.settings, cx)
             {
@@ -1372,6 +1845,10 @@ impl Preview {
             let mut label = div()
                 .flex_1()
                 .min_w_0()
+                .when(
+                    page == FontFamily && selected && e.title != "Default",
+                    |d| d.font_family(e.title.clone()),
+                )
                 .child(div().truncate().child(e.title));
             if shortcut || !e.detail.is_empty() {
                 if shortcut {
@@ -1389,6 +1866,18 @@ impl Preview {
                             .child(e.detail),
                     );
                 }
+            }
+            #[cfg(feature = "plugins")]
+            if let Pick::Install(plugin) = &e.pick
+                && !plugin.description.is_empty()
+            {
+                label = label.child(
+                    div()
+                        .mt(unit(6.))
+                        .text_size(unit(14.))
+                        .line_height(unit(19.))
+                        .child(plugin.description.clone()),
+                );
             }
             if page == Colours
                 && let Pick::Run(Action::Show(Colour(slot))) = &e.pick
@@ -1497,6 +1986,8 @@ impl Preview {
                             d.child(div().absolute().left_0().text_color(rgb(DIM)).child(
                                 if page == Commands {
                                     "Search commands, shortcuts or projects…"
+                                } else if menu.is_plugins() {
+                                    "Search plugins…"
                                 } else if page == FilterTabs {
                                     "Type a filter or pick a field…"
                                 } else if page == FilterName {
@@ -1657,13 +2148,9 @@ impl Preview {
         } else {
             div()
                 .child(header)
+                .when(page == Pulls, |d| d.child(self.pr_scope(cx)))
                 .child(list)
                 .when(page == Pulls, |d| {
-                    let modifier = if cfg!(target_os = "macos") {
-                        "⌘"
-                    } else {
-                        "Ctrl+"
-                    };
                     d.child(
                         div()
                             .flex()
@@ -1690,7 +2177,7 @@ impl Preview {
                                         div()
                                             .text_color(rgb(DIM))
                                             .text_size(unit(11.))
-                                            .child(format!("{modifier}{i}")),
+                                            .child(format!("{PR_MODIFIER}{i}")),
                                     )
                                     .child(*label)
                                     .on_click(cx.listener(move |v, _, _, cx| v.filter_prs(i, cx)))
@@ -1704,6 +2191,8 @@ impl Preview {
             .occlude()
             .w(unit(if page == Sessions {
                 850.
+            } else if menu.is_plugins() {
+                790.
             } else if nested_mcp {
                 740.
             } else if small {
@@ -1736,7 +2225,10 @@ impl Preview {
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x00000080))
+                    .when(
+                        !self.panel.as_ref().is_some_and(|p| p.page == Analytics),
+                        |d| d.bg(rgba(0x00000080)),
+                    )
                     .occlude()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1765,19 +2257,17 @@ mod host_tests {
             assert_eq!(cmd.name, command.name);
             assert_eq!(args.join(" "), command.name);
         }
-        let Pick::Host(_, args) = host_entry("agent send abc 'one | two; $HOME'")
-            .unwrap()
-            .pick
+        let Pick::Host(_, args) = host_entry("ply send abc 'one | two; $HOME'").unwrap().pick
         else {
             panic!()
         };
-        assert_eq!(args, ["agent", "send", "abc", "one | two; $HOME"]);
-        for query in ["", "agent", "agent sp", "job", "pane", "agent sender"] {
+        assert_eq!(args, ["ply", "send", "abc", "one | two; $HOME"]);
+        for query in ["", "ply", "ply sp", "job", "pane", "ply sender"] {
             assert!(host_entry(query).is_none(), "{query}");
         }
         assert!(host_entry("bash -c anything").is_none());
         assert!(matches!(
-            host_entry("agent send 'unfinished").unwrap().pick,
+            host_entry("ply send 'unfinished").unwrap().pick,
             Pick::Info
         ));
     }

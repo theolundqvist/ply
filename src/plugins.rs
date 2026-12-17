@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod scape;
+
 const MAX_OUTPUT: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -47,6 +49,96 @@ fn resolve(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(crate) fn catalog(known: &Value) -> Result<Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let managed = PathBuf::from(std::env::var_os("HOME").ok_or("Missing HOME")?)
+        .join(".cache/ply/daemon/source");
+    let source = if managed.join(".ply-snapshot").is_file() {
+        managed
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    };
+    let mut plugins = Vec::new();
+    for dir in fs::read_dir(source.join("plugins"))? {
+        let dir = dir?;
+        let Ok(name) = dir.file_name().into_string() else {
+            continue;
+        };
+        if !dir.file_type()?.is_dir() || ply_plugin::validate_name(&name).is_err() {
+            continue;
+        }
+        let path = dir.path();
+        let image = path.join("preview.png");
+        if !image.is_file() || image.is_symlink() || image.metadata()?.len() > MAX_OUTPUT as u64 {
+            continue;
+        }
+        let manifest = path.join("Cargo.toml");
+        let metadata: Value = if manifest.is_file()
+            && !manifest.is_symlink()
+            && manifest.metadata()?.len() <= MAX_OUTPUT as u64
+        {
+            toml::from_str(&fs::read_to_string(manifest)?).unwrap_or_default()
+        } else if path.join("main.rs").is_file() {
+            Value::Null
+        } else {
+            continue;
+        };
+        let package = &metadata["package"];
+        let authors = package["authors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|s| s.split('<').next().unwrap_or_default().trim())
+            .filter(|s| !s.is_empty() && !s.contains('@'))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let title = name
+            .split(['-', '_'])
+            .map(|word| {
+                if word.len() <= 2 {
+                    word.to_ascii_uppercase()
+                } else {
+                    format!("{}{}", word[..1].to_ascii_uppercase(), &word[1..])
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let prompt = format!(
+            "Install plugin {name}, customize the code as much as needed and open it in a pane beside this one with `ply plugin {name} --right`.\n\nWork from a private copy of `{}`. See `../README.md` for installation.",
+            path.display()
+        );
+        let image = fs::read(image)?;
+        let mut item = json!({
+            "name":name, "title":title, "prompt":prompt, "authors":authors,
+            "version":package["version"].as_str(), "description":package["description"].as_str(),
+            "installed":resolve(&name).is_ok()
+        });
+        if !known[&name]
+            .as_str()
+            .is_some_and(|digest| digest == format!("{:x}", Sha256::digest(&image)))
+        {
+            item["preview"] = STANDARD.encode(image).into();
+        }
+        plugins.push(item);
+    }
+    plugins.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(Value::Array(plugins))
+}
+
+pub(crate) fn installed() -> Vec<String> {
+    let Ok(files) = fs::read_dir(home().join("plugins")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = files
+        .flatten()
+        .filter_map(|file| file.file_name().into_string().ok())
+        .filter(|name| resolve(name).is_ok())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 // Opening a view never submits agent work. Check installation outside the
 // sessions writer lock; recheck the receipt inside it for concurrent retries.
 pub(crate) fn place(db: &mut Connection, req: &Value, raw: &[String]) -> Result<Value> {
@@ -59,7 +151,7 @@ pub(crate) fn place(db: &mut Connection, req: &Value, raw: &[String]) -> Result<
             )
         })
     {
-        return Err("expected agent plugin NAME [--right|--down] [--from ID]".into());
+        return Err("expected ply plugin NAME [--right|--down] [--from ID]".into());
     }
     let mut directions = ["left", "right", "up", "down"]
         .into_iter()
@@ -259,14 +351,26 @@ pub(crate) fn render(mut q: Value) -> Result<Value> {
         })
         .map_err(|_| "plugin workers are busy")?;
     let _slot = Slot;
-    let path = resolve(q["plugin"].as_str().ok_or("missing plugin name")?)?;
+    let name = q["plugin"]
+        .as_str()
+        .ok_or("missing plugin name")?
+        .to_owned();
     let input = Request {
         version: VERSION,
+        viewport: serde_json::from_value::<Option<ply_plugin::Viewport>>(q["viewport"].take())?
+            .unwrap_or_default(),
         state: q["state"].take(),
         action: serde_json::from_value(q["action"].take())?,
     };
     validate_input(&input.state, input.action.as_deref())?;
-    let bytes = invoke(&path, input)?;
+    let bytes = if name == "scape-draft" {
+        if q["revision"].is_string() && input.action.is_none() {
+            return Ok(Value::Null);
+        }
+        serde_json::to_vec(&scape::draft(input)?)?
+    } else {
+        invoke(&resolve(&name)?, input)?
+    };
     let revision = format!("{:x}", Sha256::digest(&bytes));
     let view: Value = serde_json::from_slice(&bytes)?;
     if let Some(error) = view["error"].as_str() {

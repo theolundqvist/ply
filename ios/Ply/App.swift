@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension Color {
     init(rgb: Int) {
@@ -16,6 +17,7 @@ extension Color {
 struct PlyApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var workspace = Workspace()
+    @UIApplicationDelegateAdaptor(NotificationDelegate.self) private var notifications
 
     var body: some Scene {
         WindowGroup {
@@ -26,8 +28,18 @@ struct PlyApp: App {
                             .navigationDestination(for: Route.self) { route in
                                 switch route {
                                 case .sessions: Sessions(parent: nil)
+                                case .plugins: PluginGallery()
+                                case .pullRequest(let key): PullRequestView(key: key).id(key)
+                                case .installed(let name, let resource):
+                                    PluginPane(source: PluginSource(installed: name, resource: resource), server: workspace.bridge.server).id(route)
+                                case .plugin(let id):
+                                    if let source = workspace.desktop?.panes[id]?.source {
+                                        PluginPane(source: source, server: workspace.bridge.server)
+                                    } else { Text("Plugin unavailable") }
                                 case .panes(let id): DesktopBrowser(tabID: id)
                                 case .chat(let session): Chat(session: session)
+                                case .blank(let id): Chat(session: nil, pane: id)
+                                case .split(let target): Chat(session: nil, split: target)
                                 case .children(let id): Sessions(parent: id)
                                 }
                             }
@@ -38,19 +50,42 @@ struct PlyApp: App {
                 }
             }
             .environment(workspace)
+            .environment(notifications.alerts)
+            .onChange(of: workspace.hello == nil ? nil : ObjectIdentifier(workspace.bridge), initial: true) { _, _ in
+                notifications.alerts.attach(workspace)
+            }
+            .environment(\.openURL, OpenURLAction { url in
+                if let (name, resource) = PluginSource.link(url) {
+                    workspace.path.append(.installed(name, resource))
+                    return .handled
+                }
+                guard let key = PullRequestView.key(from: url) else { return .systemAction }
+                workspace.openPR(key)
+                return .handled
+            })
+            .onOpenURL { url in
+                if let key = PullRequestView.key(from: url) { workspace.openPR(key) }
+            }
             .preferredColorScheme(.dark)
             .tint(.ply)
             .onChange(of: phase) { _, value in
                 if value == .background { workspace.bridge.disconnect() }
+                if value == .active && notifications.alerts.denied { notifications.alerts.refresh() }
             }
         }
     }
 }
 
 enum Route: Hashable {
+    case pullRequest(String)
     case sessions
+    case plugins
+    case plugin(Int)
+    case installed(String, String? = nil)
     case panes(Int)
     case chat(Session?)
+    case blank(Int)
+    case split(PaneSplit)
     case children(String)
 }
 
@@ -59,6 +94,16 @@ final class Workspace {
     var bridge: SSHBridge
     var hello: Hello?
     var path: [Route] = []
+    var visibleChat: String?
+    let tools = ToolVisibility()
+    private var pendingPR: String?
+
+    func openPR(_ key: String) {
+        guard hello != nil else { pendingPR = key; return }
+        settings = false
+        if case .pullRequest = path.last { path.removeLast() }
+        path.append(.pullRequest(key))
+    }
     var settings = false
     var desktop: Desktop?
     var projectFilter: String?
@@ -83,6 +128,10 @@ final class Workspace {
         directories = [info.cwd]
         hello = info
         settings = false
+        if let key = pendingPR {
+            pendingPR = nil
+            openPR(key)
+        }
         UserDefaults.standard.set(try JSONEncoder().encode(server), forKey: "server")
         seen = UserDefaults.standard.dictionary(forKey: seenKey) as? [String: Int64] ?? [:]
     }
@@ -95,84 +144,247 @@ final class Workspace {
 }
 
 struct Setup: View {
+    private enum Step {
+        case setup
+        case approval(Pairing)
+        case ssh(Server)
+
+        var target: Server? {
+            switch self {
+            case .setup: nil
+            case .approval(let pairing): pairing.server
+            case .ssh(let server): server
+            }
+        }
+    }
+
     @Environment(Workspace.self) private var workspace
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
     @State private var server = Server()
-    @State private var publicKey = ""
+    @State private var identity: Identity?
     @State private var copied = false
-    @State private var connecting = false
+    @State private var advanced = false
+    @State private var scanning = false
+    @State private var step = Step.setup
+    @State private var operation: Task<Void, Never>?
+    @State private var retryOnReturn = false
     @State private var error: String?
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    HStack(spacing: 16) {
-                        Image(systemName: "square.3.layers.3d").font(.largeTitle).foregroundStyle(Color.ply)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("ply").font(.title.bold())
-                            Text("Connect to your agent server over SSH.").foregroundStyle(.secondary).font(.subheadline)
-                        }
-                    }.padding(.vertical, 8)
-                }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-                Section("Server") {
-                    LabeledContent("Host") {
-                        TextField("Host or IP", text: $server.host).keyboardType(.URL)
-                    }
-                    LabeledContent("Port") {
-                        TextField("22", value: $server.port, format: .number.grouping(.never)).keyboardType(.numberPad)
-                    }
-                    LabeledContent("User") { TextField("Username", text: $server.user) }
-                }.multilineTextAlignment(.trailing)
-                Section {
-                    TextField("ssh-ed25519 …", text: $server.hostKey, axis: .vertical)
-                        .lineLimit(1...4).font(.footnote.monospaced())
-                } header: { Text("Trusted host public key") } footer: {
-                    Text("Copy /etc/ssh/ssh_host_ed25519_key.pub from the server using a trusted connection.")
-                }
-                Section {
-                    Button {
-                        UIPasteboard.general.string = publicKey
-                        copied = true
-                    } label: {
-                        Label(copied ? "Public key copied" : "Copy device public key", systemImage: copied ? "checkmark" : "key")
-                    }.disabled(publicKey.isEmpty)
-                } footer: {
-                    Text("Add this line to ~/.ssh/authorized_keys on the server. It allows this phone to use ply, including running agents. The private key stays in Keychain.")
-                }
+                HStack(spacing: 16) {
+                    Image(systemName: "square.3.layers.3d").font(.largeTitle).foregroundStyle(Color.ply)
+                    Text("Ply").font(.title.bold())
+                }.padding(.vertical, 8).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
                 if let error { Text(error).font(.callout).foregroundStyle(.orange) }
-                Button { Task { await connect() } } label: {
-                    HStack {
-                        Spacer()
-                        if connecting { ProgressView() } else { Text("Connect").bold() }
-                        Spacer()
+                switch step {
+                case .setup:
+                    if workspace.hello != nil { WaitingAlertSettings() }
+                    ToolVisibilitySettings()
+                    if !advanced && workspace.bridge.server.valid {
+                        Section {
+                            LabeledContent("Server", value: workspace.bridge.server.address)
+                            if workspace.hello == nil {
+                                Button("Connect") { connect(.ssh(workspace.bridge.server)) }.disabled(identity == nil)
+                            }
+                        }
                     }
-                }.disabled(!server.valid || connecting || publicKey.isEmpty)
+                    setup
+                case .approval(let pairing):
+                    if let identity { approval(pairing, identity: identity) }
+                case .ssh(let target):
+                    Section {
+                        Text(target.address).font(.body.monospaced())
+                        if operation != nil { ProgressView("Connecting over SSH…") }
+                        else { Button("Retry SSH") { connect(step) } }
+                        Button("Cancel", role: .cancel) { reset() }
+                    }
+                    if operation == nil { setup } else { twingate }
+                }
             }
-            .disabled(connecting)
             .autocorrectionDisabled().textInputAutocapitalization(.never)
             .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden).background(Color.canvas)
             .toolbar {
-                if workspace.hello != nil { Button("Cancel") { dismiss() } }
+                if workspace.hello != nil { Button("Close") { reset(); dismiss() } }
+            }
+            .sheet(isPresented: $scanning) {
+                NavigationStack {
+                    PairingScanner { result in
+                        guard scanning else { return }
+                        scanning = false
+                        switch result {
+                        case .success(let pairing): step = .approval(pairing)
+                        case .failure(let problem): error = problem.message
+                        }
+                    }
+                    .navigationTitle("Scan the code on your Mac").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Cancel") { scanning = false } }
+                }
             }
             .task {
+                guard identity == nil else { return }
                 server = workspace.bridge.server
                 do {
-                    publicKey = try Identity.publicLine()
-                    // Development installs can retrieve this public line with devicectl.
-                    try publicKey.write(to: URL.documentsDirectory.appending(path: "ply.pub"), atomically: true, encoding: .utf8)
-                    if workspace.hello == nil && server.valid { await connect() }
+                    let key = try await Identity.prepare()
+                    guard !Task.isCancelled else { return }
+                    identity = key
+                    if workspace.hello == nil && server.valid { connect(.ssh(server)) }
                 } catch { self.error = error.localizedDescription }
+            }
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .seconds(2))
+                if !Task.isCancelled { copied = false }
+            }
+            .onDisappear { operation?.cancel() }
+            .onChange(of: phase) { _, phase in
+                if phase == .background {
+                    scanning = false
+                    if operation != nil { retryOnReturn = true }
+                    if case .ssh = step { retryOnReturn = true }
+                    operation?.cancel()
+                    operation = nil
+                } else if phase == .active && retryOnReturn {
+                    retryOnReturn = false
+                    connect(step)
+                }
             }
         }
     }
 
-    private func connect() async {
-        connecting = true
+    @ViewBuilder private var setup: some View {
+        Section {
+            Button("Scan QR code", systemImage: "qrcode.viewfinder") {
+                reset()
+                advanced = false
+                if PairingScanner.available { scanning = true }
+                else { error = PairingScanner.unavailable.message }
+            }.font(.headline).disabled(identity == nil)
+        } footer: {
+            Text("In Ply on your Mac, run /connect-phone and scan the QR code here. This phone connects directly to your server over SSH.")
+        }
+        twingate
+        Button {
+            reset()
+            advanced.toggle()
+        } label: {
+            HStack {
+                Text("Advanced")
+                Spacer()
+                Image(systemName: advanced ? "chevron.up" : "chevron.down").font(.caption)
+            }
+        }.disabled(identity == nil)
+        if advanced { manual }
+    }
+
+    private var twingate: some View {
+        Section {
+            Link(destination: URL(string: "https://apps.apple.com/app/twingate/id1501686317")!) {
+                Label("Get Twingate", systemImage: "arrow.up.right.square")
+            }
+        } footer: {
+            Text("If your server uses Twingate, open Twingate and sign in on this device. Return to Ply to retry the SSH connection.")
+        }
+    }
+
+    @ViewBuilder private func approval(_ pairing: Pairing, identity: Identity) -> some View {
+        let payload = "ply-phone:" + identity.publicKey
+        Section {
+            Text(pairing.server.address).font(.body.monospaced())
+            replacementWarning(pairing.server)
+        } header: { Text("Confirm server") } footer: {
+            Text("Continue only if you scanned your own Mac. Ply trusts the server’s SSH host key from this QR code.")
+        }
+        Section {
+            LabeledContent("Phone fingerprint") {
+                Text(identity.pairingCode).font(.title2.monospaced().bold()).foregroundStyle(Color.ply)
+            }
+            Button {
+                UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: payload]], options: [
+                    .localOnly: false, .expirationDate: Date().addingTimeInterval(120)
+                ])
+                copied = true
+            } label: {
+                Label(copied ? "Pairing code copied" : "Copy pairing code", systemImage: copied ? "checkmark" : "doc.on.doc")
+            }
+            ShareLink(item: payload) { Label("Share pairing code", systemImage: "square.and.arrow.up") }
+        } footer: {
+            Text("Paste the code in Ply on your Mac within 2 minutes. If Universal Clipboard isn’t available, share the code instead. Approve access to your files and agents only if the fingerprints match.")
+        }
+        Section {
+            if operation != nil { ProgressView("Connecting over SSH…") }
+            else { Button(error == nil ? "Connect to server" : "Retry connection") { connect(step) } }
+        } footer: {
+            Text("If this phone is already approved, skip copying and connect directly.")
+        }
+        Button("Cancel pairing", role: .cancel) { reset() }
+        twingate
+    }
+
+    @ViewBuilder private var manual: some View {
+        Section("Server") {
+            LabeledContent("Host") {
+                TextField("Host or IP", text: $server.host).keyboardType(.URL)
+            }
+            LabeledContent("Port") {
+                TextField("22", value: $server.port, format: .number.grouping(.never)).keyboardType(.numberPad)
+            }
+            LabeledContent("User") { TextField("Username", text: $server.user) }
+        }.multilineTextAlignment(.trailing)
+        Section {
+            TextField("ssh-ed25519 …", text: $server.hostKey, axis: .vertical)
+                .lineLimit(1...4).font(.footnote.monospaced())
+        } header: { Text("Trusted host public key") } footer: {
+            Text("Copy /etc/ssh/ssh_host_ed25519_key.pub from the server using a trusted connection.")
+        }
+        Section {
+            Button {
+                UIPasteboard.general.string = identity?.publicLine
+                copied = true
+            } label: {
+                Label(copied ? "Public key copied" : "Copy device public key", systemImage: copied ? "checkmark" : "key")
+            }.disabled(identity == nil)
+        } footer: {
+            Text("Add this line to ~/.ssh/authorized_keys on the server. It allows this phone to use Ply, including running agents. The private key stays in Keychain.")
+        }
+        Section {
+            replacementWarning(server)
+            Button("Connect") { connect(.ssh(server)) }.disabled(!server.valid || identity == nil)
+        }
+    }
+
+    @ViewBuilder private func replacementWarning(_ target: Server) -> some View {
+        let current = workspace.bridge.server
+        if current.valid && current != target {
+            Text("Connecting will replace the saved settings for \(current.address) after SSH succeeds.")
+                .font(.callout).foregroundStyle(.orange)
+        }
+    }
+
+    private func reset() {
+        operation?.cancel()
+        operation = nil
+        retryOnReturn = false
+        copied = false
+        step = .setup
         error = nil
-        defer { connecting = false }
-        do { try await workspace.connect(server) }
-        catch { self.error = error.localizedDescription }
+    }
+
+    private func connect(_ next: Step) {
+        guard let target = next.target, identity != nil, operation == nil else { return }
+        advanced = false
+        error = nil
+        step = next
+        operation = Task {
+            do { try await workspace.connect(target) }
+            catch {
+                guard !Task.isCancelled else { return }
+                self.error = error.localizedDescription
+            }
+            operation = nil
+        }
     }
 }

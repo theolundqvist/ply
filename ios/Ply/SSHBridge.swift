@@ -34,29 +34,57 @@ struct Server: Codable, Equatable {
 // SSH non-interactive shells need not include the user install directory in PATH.
 private let bridgeCommand = "~/.local/bin/ply bridge"
 
-enum Identity {
-    // One device-local key. The server only needs the public half; no laptop keys are copied.
+struct Identity {
+    let publicKey: String
+    var publicLine: String { "restrict,command=\"\(bridgeCommand)\" \(publicKey) ply-ios" }
+    var pairingCode: String {
+        SHA256.hash(data: Data(publicKey.utf8)).prefix(4).map { String(format: "%02X", $0) }.joined()
+    }
+
+    static func prepare() async throws -> Identity {
+        let identity = Identity(publicKey: String(openSSHPublicKey: try load().publicKey))
+        try identity.publicLine.write(to: URL.documentsDirectory.appending(path: "ply.pub"), atomically: true, encoding: .utf8)
+        return identity
+    }
+
     static func load() throws -> NIOSSHPrivateKey {
-        // Keep the Keychain identifier stable across the app rename.
         let query: [CFString: Any] = [kSecClass: kSecClassGenericPassword,
-                                     kSecAttrService: "Plywake SSH", kSecAttrAccount: "device"]
+                                     kSecAttrAccount: "device", kSecAttrService: "Ply SSH"]
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query.merging([kSecReturnData: true]) { $1 } as CFDictionary, &result)
         if status == errSecSuccess, let bytes = result as? Data {
             return try NIOSSHPrivateKey(ed25519Key: .init(rawRepresentation: bytes))
         }
         guard status == errSecItemNotFound else { throw Problem("Could not read the device key (\(status)).") }
+        // Only migrate a prior device key whose public half matches this install.
+        if let prior = try? String(contentsOf: URL.documentsDirectory.appending(path: "ply.pub"), encoding: .utf8) {
+            var lookup = query
+            lookup.removeValue(forKey: kSecAttrService)
+            lookup[kSecReturnPersistentRef] = true
+            lookup[kSecReturnData] = true
+            lookup[kSecMatchLimit] = kSecMatchLimitAll
+            let found = SecItemCopyMatching(lookup as CFDictionary, &result)
+            guard found == errSecSuccess || found == errSecItemNotFound else {
+                throw Problem("Could not check the existing device key (\(found)).")
+            }
+            for item in result as? [[CFString: Any]] ?? [] {
+                guard let bytes = item[kSecValueData] as? Data,
+                      let ref = item[kSecValuePersistentRef] as? Data,
+                      let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: bytes) else { continue }
+                let identity = NIOSSHPrivateKey(ed25519Key: key)
+                guard Identity(publicKey: String(openSSHPublicKey: identity.publicKey)).publicLine == prior else { continue }
+                let updated = SecItemUpdate([kSecValuePersistentRef: ref] as CFDictionary,
+                                            [kSecAttrService: "Ply SSH"] as CFDictionary)
+                guard updated == errSecSuccess else { throw Problem("Could not migrate the device key (\(updated)).") }
+                return identity
+            }
+        }
         let key = Curve25519.Signing.PrivateKey()
         let item = query.merging([kSecValueData: key.rawRepresentation,
                                   kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]) { $1 }
         let saved = SecItemAdd(item as CFDictionary, nil)
         guard saved == errSecSuccess else { throw Problem("Could not save the device key (\(saved)).") }
         return NIOSSHPrivateKey(ed25519Key: key)
-    }
-
-    static func publicLine() throws -> String {
-        let key = String(openSSHPublicKey: try load().publicKey)
-        return "restrict,command=\"\(bridgeCommand)\" \(key) ply-ios"
     }
 }
 

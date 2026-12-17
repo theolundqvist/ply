@@ -1,0 +1,393 @@
+use super::*;
+use std::{fs, io, sync::mpsc::Sender};
+#[path = "../../shared/preferences.rs"]
+mod wire;
+
+pub const SAVE: usize = usize::MAX - 18;
+
+// Map entries are independent: forgetting one project or resetting a shortcut
+// must not replace the rest of the catalog on a second desktop.
+fn changes(base: &Value, current: &Value) -> Value {
+    let mut patch = json!({});
+    for (field, value) in current.as_object().unwrap() {
+        let old = &base[field];
+        if old == value {
+            continue;
+        }
+        if wire::MAPS.contains(&field.as_str()) {
+            for k in old
+                .as_object()
+                .unwrap()
+                .keys()
+                .chain(value.as_object().unwrap().keys())
+            {
+                if old[k] != value[k] {
+                    patch[field][k] = value[k].clone();
+                }
+            }
+        } else {
+            patch[field] = value.clone();
+        }
+    }
+    patch
+}
+
+fn legacy(path: &std::path::Path, projects: &Value) -> io::Result<(Preferences, bool)> {
+    let (mut prefs, mut migrate) = match fs::read(path) {
+        Ok(data) => (serde_json::from_slice::<Preferences>(&data)?, true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Preferences::default(), false),
+        Err(e) => return Err(e),
+    };
+    if prefs.projects.is_empty() && projects.is_object() {
+        prefs.projects = serde_json::from_value(projects.clone())?;
+    }
+    if let Ok(bytes) = fs::read(path.with_file_name("extensions.json"))
+        && bytes.len() <= wire::LAYOUT_LIMIT
+        && extensions::Extensions::parse(&bytes).is_ok()
+    {
+        prefs.extensions = serde_json::from_slice(&bytes)?;
+        migrate = true;
+    }
+    Ok((prefs, migrate))
+}
+
+pub struct Sync {
+    // Canonical desktop values, not the daemon's raw JSON. Unknown fields in
+    // a newer daemon are therefore never removed by an older desktop.
+    base: Value,
+    sent: Option<Value>,
+    ready: bool,
+    seeded: bool,
+    chat_visibility_patch: bool,
+    pub pending: bool,
+}
+
+impl Sync {
+    pub fn new(prefs: &Preferences) -> Self {
+        Self {
+            base: json!(prefs),
+            sent: None,
+            ready: false,
+            seeded: false,
+            chat_visibility_patch: false,
+            pending: false,
+        }
+    }
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
+    pub fn unsaved(&self) -> bool {
+        self.pending && self.sent.is_none()
+    }
+    pub fn offline(&mut self) {
+        self.ready = false;
+        // The bridge reports a failed write before Offline. A remaining write
+        // is still queued and will run on the next connection.
+    }
+    // Rebase edits made while disconnected or while a save was in flight.
+    fn receive(
+        &mut self,
+        prefs: &mut Preferences,
+        mut remote: Preferences,
+        cwd: &str,
+    ) -> io::Result<()> {
+        if remote.folder.is_empty() {
+            remote.folder = cwd.to_owned();
+        }
+        // GPUI spells the same platform modifier cmd on Mac and super on Linux.
+        for binding in remote.shortcuts.values_mut() {
+            if let Ok(keys) = binding
+                .split_whitespace()
+                .map(|k| {
+                    Keystroke::parse_with_os(k, shortcuts::OS).map(|key| key.unparse(shortcuts::OS))
+                })
+                .collect::<Result<Vec<_>, _>>()
+            {
+                *binding = keys.join(" ");
+            }
+        }
+        let mut next = json!(remote);
+        wire::validate(&next).map_err(io::Error::other)?;
+        let base = next.clone();
+        if self.pending {
+            let patch = changes(self.sent.as_ref().unwrap_or(&self.base), &json!(prefs));
+            wire::apply(&mut next, &patch).map_err(io::Error::other)?;
+        }
+        *prefs = serde_json::from_value(next)?;
+        self.base = base;
+        self.sent = None;
+        Ok(())
+    }
+    pub fn save(&mut self, prefs: &Preferences, tx: &Sender<remote::Request>) -> io::Result<()> {
+        self.pending = true;
+        self.flush(prefs, tx, false)
+    }
+    fn flush(
+        &mut self,
+        prefs: &Preferences,
+        tx: &Sender<remote::Request>,
+        migrate: bool,
+    ) -> io::Result<()> {
+        if !self.ready || self.sent.is_some() {
+            return Ok(());
+        }
+        let current = json!(prefs);
+        wire::validate(&current).map_err(io::Error::other)?;
+        let mut patch = changes(&self.base, &current);
+        // Older daemons replace unknown fields wholesale rather than merging map entries.
+        if !self.chat_visibility_patch && patch.get("chat_visibility").is_some() {
+            patch["chat_visibility"] = current["chat_visibility"].clone();
+        }
+        self.pending = migrate || patch != json!({});
+        if !self.pending {
+            return Ok(());
+        }
+        let mut request = json!({"op":"desktop-preferences", "changes":patch});
+        if !self.seeded {
+            request["seed"] = self.base.clone();
+        }
+        tx.send((SAVE, request))
+            .map_err(|_| io::Error::other("Desktop bridge stopped"))?;
+        self.sent = Some(current);
+        Ok(())
+    }
+}
+
+impl Preview {
+    pub(super) fn apply_tool_view(&mut self) {
+        for pane in self.panes.values_mut() {
+            let level = self.settings.visibility_for(&pane.agent);
+            if pane.is_chat() && pane.tool_view != level {
+                pane.set_tool_view(level);
+            }
+        }
+    }
+
+    pub(super) fn load_preferences(&mut self, info: &mut Value) -> io::Result<()> {
+        let data = info["preferences"].take();
+        self.preferences.chat_visibility_patch = data["chat_visibility_patch"] == true;
+        if self.preferences.sent.is_some() {
+            self.preferences.ready = data.is_object();
+            return Ok(());
+        }
+        let (prefs, migrate) = if data["saved"].is_null() {
+            legacy(&Preferences::path(), &data["projects"])?
+        } else {
+            (serde_json::from_value(data["saved"].clone())?, false)
+        };
+        self.preferences
+            .receive(&mut self.settings, prefs, live::s(&info["cwd"]))?;
+        self.preferences.ready = data.is_object();
+        self.preferences.seeded = !data["saved"].is_null();
+        let layout = if data["extensions"].is_null() {
+            &self.settings.extensions
+        } else {
+            &data["extensions"]
+        };
+        self.extensions = extensions::Extensions::parse(&serde_json::to_vec(layout)?)
+            .unwrap_or_else(|_| extensions::Extensions::default());
+        if !self.workspace.loaded {
+            for p in self.panes.values_mut().filter(|p| p.agent.is_empty()) {
+                p.model = self.settings.model.clone();
+                p.effort = self.settings.effort.clone();
+            }
+            for tab in &mut self.tabs {
+                if tab.cwd.is_empty() {
+                    tab.cwd = self.settings.folder.clone();
+                }
+            }
+        }
+        self.preferences.flush(&self.settings, &self.tx, migrate)
+    }
+
+    pub(super) fn preferences_reply(&mut self, mut reply: Value) -> io::Result<()> {
+        if let Some(message) = reply["error"].as_str() {
+            self.preferences.sent = None;
+            return Err(io::Error::other(message.to_owned()));
+        }
+        let received = serde_json::from_value(reply["ok"].take())
+            .map_err(io::Error::from)
+            .and_then(|remote| self.preferences.receive(&mut self.settings, remote, ""));
+        self.preferences.sent = None;
+        received?;
+        self.preferences.seeded = true;
+        self.preferences.flush(&self.settings, &self.tx, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Preferences, Sync, fs, json, legacy};
+
+    #[test]
+    fn centered_chat_is_opt_in_and_only_insets_wide_zoomed_panes() {
+        let mut stored = json!(Preferences::default());
+        stored.as_object_mut().unwrap().remove("center_zoomed_chat");
+        let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(prefs.chat_inset(true, 1800.), 0.);
+        super::wire::apply(&mut stored, &json!({"center_zoomed_chat": true})).unwrap();
+        let prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(prefs.chat_inset(false, 1800.), 0.);
+        assert_eq!(prefs.chat_inset(true, 500. * prefs.scale()), 0.);
+        assert_eq!(prefs.chat_inset(true, 760. * prefs.scale() + 400.), 200.);
+        stored["center_zoomed_chat"] = json!("on");
+        assert!(super::wire::validate(&stored).is_err());
+    }
+
+    #[test]
+    fn pr_scope_defaults_to_this_session_and_syncs_independently() {
+        let mut stored = json!(Preferences::default());
+        stored.as_object_mut().unwrap().remove("pr_all_sessions");
+        let mut prefs: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert!(!prefs.pr_all_sessions);
+        let mut sync = Sync::new(&prefs);
+        sync.ready = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        prefs.pr_all_sessions = true;
+        sync.save(&prefs, &tx).unwrap();
+        let changes = rx.try_recv().unwrap().1["changes"].take();
+        assert_eq!(changes, json!({"pr_all_sessions": true}));
+        super::wire::apply(&mut stored, &changes).unwrap();
+        let restored: Preferences = serde_json::from_value(stored.clone()).unwrap();
+        assert!(restored.pr_all_sessions);
+        stored["pr_all_sessions"] = json!("all");
+        assert!(super::wire::validate(&stored).is_err());
+    }
+
+    #[test]
+    fn chat_visibility_is_pinned_until_removed_and_syncs_independently() {
+        use super::ToolView;
+        let mut prefs = Preferences::default();
+        prefs.choose_tool_view(ToolView::Answers);
+        let mut sync = Sync::new(&prefs);
+        sync.ready = true;
+        sync.chat_visibility_patch = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        prefs.chat_visibility.insert("a".into(), ToolView::Quiet);
+        assert!(prefs.visibility_for("a") == ToolView::Quiet);
+        assert!(prefs.visibility_for("b") == ToolView::Answers);
+        sync.save(&prefs, &tx).unwrap();
+        assert_eq!(
+            rx.recv().unwrap().1["changes"],
+            json!({"chat_visibility":{"a":"Quiet"}})
+        );
+        let remote = serde_json::from_value(json!(prefs)).unwrap();
+        sync.receive(&mut prefs, remote, "/home").unwrap();
+        prefs.choose_tool_view(ToolView::Full);
+        assert!(prefs.visibility_for("a") == ToolView::Quiet);
+        prefs.chat_visibility.remove("a");
+        assert!(prefs.visibility_for("a") == ToolView::Full);
+        sync.save(&prefs, &tx).unwrap();
+        assert_eq!(
+            rx.recv().unwrap().1["changes"]["chat_visibility"],
+            json!({"a":null})
+        );
+    }
+
+    #[test]
+    fn answer_visibility_round_trips_as_a_compatible_quiet_preference() {
+        use super::ToolView;
+        let prefs = Preferences::default();
+        assert!(prefs.tool_view() == ToolView::Answers);
+        let data = json!(prefs);
+        super::wire::validate(&data).unwrap();
+        assert_eq!(data["tool_view"], "Quiet");
+        let mut restored: Preferences = serde_json::from_value(data).unwrap();
+        assert!(restored.tool_view() == ToolView::Answers);
+        restored.choose_tool_view(ToolView::Quiet);
+        assert!(restored.tool_view() == ToolView::Quiet);
+    }
+
+    #[test]
+    fn mac_and_linux_platform_keys_follow_the_desktop() {
+        let mut prefs = Preferences::default();
+        let mut sync = Sync::new(&prefs);
+        let mut remote = Preferences::default();
+        remote.shortcuts.insert("New".into(), "cmd-u".into());
+        remote.shortcuts.insert("Fork".into(), "super-y b".into());
+        sync.receive(&mut prefs, remote, "/home").unwrap();
+        let platform = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "super"
+        };
+        assert_eq!(prefs.shortcuts["New"], format!("{platform}-u"));
+        assert_eq!(prefs.shortcuts["Fork"], format!("{platform}-y b"));
+    }
+
+    #[test]
+    fn legacy_import_includes_projects_layout_and_bindings_but_new_laptops_do_not_seed_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let projects = json!({"/repo":{"name":"Code","icon":"C"}});
+        let (fresh, migrate) = legacy(&path, &projects).unwrap();
+        assert!(!migrate);
+        assert_eq!(json!(fresh.projects), projects);
+        assert!(!path.exists());
+        fs::write(&path, br#"{"model":"opus","effort":"high","folder":"/repo","font":22,"reopen":false,"metrics":true,"shortcuts":{"New":"ctrl-b b"},"filters":{"Work":"repo"}}"#).unwrap();
+        fs::write(
+            dir.path().join("extensions.json"),
+            br##"{"colors":{"done":"#abcdef"}}"##,
+        )
+        .unwrap();
+        let (old, migrate) = legacy(&path, &projects).unwrap();
+        assert!(migrate);
+        assert!(!old.emphasize_final_answers);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut prefs = Preferences::default();
+        let mut sync = Sync::new(&prefs);
+        sync.receive(&mut prefs, old, "/home").unwrap();
+        sync.ready = true;
+        sync.flush(&prefs, &tx, migrate).unwrap();
+        let (_, request) = rx.recv().unwrap();
+        assert_eq!(request["changes"], json!({}));
+        let saved = &request["seed"];
+        assert_eq!(saved["projects"], projects);
+        assert_eq!(saved["filters"]["Work"], "repo");
+        assert_eq!(saved["extensions"]["colors"]["done"], "#abcdef");
+        assert_eq!(saved["reopen"], false);
+        assert_eq!(saved["shortcuts"]["New"], "ctrl-b b");
+        assert_eq!(saved["folder"], "/repo");
+    }
+
+    #[test]
+    fn coalesces_inflight_edits_and_rebases_offline_edits_without_resurrecting_deletions() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut prefs = Preferences::default();
+        prefs.shortcuts.insert("New".into(), "f7".into());
+        let mut sync = Sync::new(&prefs);
+        sync.ready = true;
+        sync.seeded = true;
+        prefs.font = 20;
+        sync.save(&prefs, &tx).unwrap();
+        assert_eq!(
+            rx.recv().unwrap().1,
+            json!({"op":"desktop-preferences","changes":{"font":20}})
+        );
+        let mut remote = json!(prefs);
+        remote["shortcuts"]["Fork"] = json!("f8");
+        prefs.shortcuts.clear();
+        sync.save(&prefs, &tx).unwrap();
+        assert!(rx.try_recv().is_err());
+        sync.receive(&mut prefs, serde_json::from_value(remote).unwrap(), "")
+            .unwrap();
+        sync.flush(&prefs, &tx, false).unwrap();
+        assert_eq!(
+            rx.recv().unwrap().1["changes"],
+            json!({"shortcuts":{"New":null}})
+        );
+        assert_eq!(json!(prefs.shortcuts), json!({"Fork":"f8"}));
+        sync.sent = None; // write failed before the bridge went offline
+        sync.offline();
+        prefs.spacing = 185;
+        sync.save(&prefs, &tx).unwrap();
+        let mut updated = Preferences::default();
+        updated.font = 23;
+        sync.receive(&mut prefs, updated, "/home").unwrap();
+        sync.ready = true;
+        sync.flush(&prefs, &tx, false).unwrap();
+        assert_eq!(rx.recv().unwrap().1["changes"], json!({"spacing":185}));
+        assert_eq!(prefs.font, 23);
+        assert!(prefs.shortcuts.is_empty());
+    }
+}

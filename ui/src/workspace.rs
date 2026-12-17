@@ -6,32 +6,18 @@ use std::{fs, io, ops::Range};
 pub const AGENTS: usize = usize::MAX - 14;
 pub const LOAD: usize = usize::MAX - 4;
 pub const SAVE: usize = usize::MAX - 5;
-// The updater installed before the rename still packages a Plywake.app.
-// Keep its preferences, SSH host and restart target together until migration.
-pub(crate) fn legacy_bundle() -> bool {
-    cfg!(target_os = "macos")
-        && std::env::current_exe().is_ok_and(|p| p.ends_with("Contents/MacOS/Plywake"))
-}
 
 #[cfg(target_os = "macos")]
 fn installed_app() -> io::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(
         std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
     )
-    .join(if legacy_bundle() {
-        "Applications/Plywake.app"
-    } else {
-        "Applications/Ply.app"
-    }))
+    .join("Applications/Ply.app"))
 }
 
 fn installed_exe() -> io::Result<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
-    return Ok(installed_app()?.join(if legacy_bundle() {
-        "Contents/MacOS/Plywake"
-    } else {
-        "Contents/MacOS/Ply"
-    }));
+    return Ok(installed_app()?.join("Contents/MacOS/Ply"));
     #[cfg(not(target_os = "macos"))]
     {
         // After an atomic install Linux appends " (deleted)" to the running executable path.
@@ -100,16 +86,16 @@ pub struct Sync {
     pub placement: i64,
     pub reads: indicator::Reads,
     saving: bool,
-    quitting: bool,
+    pub(super) quitting: bool,
     warned_quit: Option<std::time::Instant>,
-    restarting: bool,
+    pub(super) restarting: bool,
     last: String,
     cached: std::collections::BTreeSet<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Workspace {
-    // Publish the desktop project catalog alongside its tab assignments. The
-    // desktop still owns preferences; never replace them on workspace restore.
+    // Mirror daemon preferences for iOS. Never restore this potentially stale
+    // copy over the preferences loaded before the workspace.
     #[serde(skip_deserializing)]
     projects: BTreeMap<std::path::PathBuf, palette::projects::Project>,
     #[serde(default)]
@@ -128,6 +114,8 @@ struct View {
     #[serde(deserialize_with = "commands::read_model")]
     model: String,
     effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title_pane: Option<usize>,
     // Desktop defaults only. The session itself has its own cwd on the host.
     cwd: String,
     #[serde(default)]
@@ -136,6 +124,10 @@ struct View {
     pane_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dashboard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions: Option<instructions::Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // Decode separately: a bad or newer extension must not break the workspace.
     plugin: Option<Box<serde_json::value::RawValue>>,
@@ -147,10 +139,6 @@ struct View {
     files: Vec<(String, Range<usize>, String)>,
     offset: Option<f32>,
     anchor: Option<history::Anchor>,
-    #[serde(default)]
-    tool_view: ToolView,
-    #[serde(default, skip_serializing, rename = "hide_activity")]
-    legacy_hide_activity: bool,
     expanded: std::collections::BTreeSet<i64>,
     page: Option<i64>,
 }
@@ -168,9 +156,12 @@ impl View {
             import_source: p.import_source.clone(),
             model: p.model.clone(),
             effort: p.effort.clone(),
+            title_pane: tab.title_pane.filter(|&id| tab.tree.contains(id)),
             cwd: tab.cwd.clone(),
             project: tab.project,
             pane_cwd: p.agent_cwd.clone(),
+            file: p.file_path().map(str::to_owned),
+            instructions: p.instructions().map(|e| e.target.clone()),
             dashboard: p.dashboard_path().map(str::to_owned),
             plugin: p.view.as_ref().and_then(views::View::saved),
             job: p.term.as_ref().map(|t| t.job.clone()),
@@ -191,8 +182,6 @@ impl View {
                     .then(|| p.anchor())
                     .flatten()
             }),
-            tool_view: p.tool_view,
-            legacy_hide_activity: false,
             expanded: p.expanded.clone(),
             page: p.page,
         }
@@ -210,15 +199,14 @@ impl View {
         p.restore_offset = self.offset;
         p.history.restore = self.anchor;
         p.following = self.offset.is_none() && self.anchor.is_none();
-        p.tool_view = if self.legacy_hide_activity {
-            ToolView::Quiet
-        } else {
-            self.tool_view
-        };
         p.expanded = self.expanded;
         p.page = self.page;
         if let Some(path) = self.dashboard {
             p.open_view(views::View::Dashboard(dashboard::Dashboard::new(path)));
+        } else if let Some(path) = self.file {
+            p.open_view(views::View::file(path));
+        } else if let Some(target) = self.instructions {
+            p.open_view(target.open());
         } else if let Some(job) = self.job {
             let mut term = terminal::Terminal::new(Some(job));
             term.owned = self.owned;
@@ -264,6 +252,9 @@ impl Preview {
         self.close(id, false, true, cx)
     }
     fn close(&mut self, id: usize, detach: bool, replace: bool, cx: &mut Context<Self>) {
+        if self.defer_instruction_close(id, cx) {
+            return;
+        }
         let p = self.panes.get_mut(&id).unwrap();
         if let Some(t) = &mut p.term {
             if detach && !t.job.is_empty() && !t.closing {
@@ -326,13 +317,13 @@ impl Preview {
             let next = self.new_pane(cx);
             let fresh = self.panes.get_mut(&next).unwrap();
             fresh.agent_cwd = previous.agent_cwd;
-            fresh.tool_view = previous.tool_view;
             fresh.model = previous.model;
             fresh.effort = previous.effort;
             let tab = &mut self.tabs[index];
             tab.tree.swap(id, next);
             tab.focus = next;
-            if ids.len() == 1 && tab.title == previous.title {
+            if ids.len() == 1 && tab.title_pane == Some(id) {
+                tab.title_pane = Some(next);
                 tab.title = "New tab".into();
             }
             self.refocus_needed = true;
@@ -398,6 +389,7 @@ impl Preview {
             self.tabs[i].focus = id;
             if self.tabs[i].tree == Layout::Pane(id) {
                 self.tabs[i].title = tab.title;
+                self.tabs[i].title_pane = tab.title_pane;
             }
             self.select(i);
         } else if !remaining.close(id) {
@@ -439,6 +431,7 @@ impl Preview {
                         .projects
                         .contains_key(std::path::Path::new(&view.cwd)),
                 title: title.into(),
+                title_pane: view.title_pane.filter(|&id| tree.contains(id)),
                 tree,
                 focus,
                 zoom,
@@ -504,8 +497,38 @@ impl Preview {
             let data = &request["data"];
             let active = self.tabs[self.current].focus;
             let caller = data["caller"].as_str();
-            let anchor = caller.and_then(|agent| self.agent_pane(agent));
-            let title = data["tab"].as_str();
+            let (anchor, title, direction) =
+                placement_target(data, &self.tabs, |agent| self.agent_pane(agent));
+            if let Some(target) = data.get("mobile_tab")
+                && let [Value::String(agent)] = live::rows(&data["agents"])
+            {
+                if self.agent_pane(agent).is_some() {
+                    self.workspace.placement = seq;
+                    continue;
+                }
+                if let Some(id) = target.as_u64().map(|n| n as usize)
+                    && let Some(tab) = self.tabs.iter().find(|t| t.tree.contains(id))
+                    && let Some(pane) = self.panes.get_mut(&id)
+                    && pane.blank(cx)
+                    && pane.working_directory(tab) == live::s(&data["cwd"])
+                {
+                    pane.agent.clone_from(agent);
+                    self.workspace.placement = seq;
+                    continue;
+                }
+            }
+            if caller.is_none()
+                && title.is_none()
+                && direction.is_none()
+                && data["layout"].is_null()
+                && let [Value::String(agent)] = live::rows(&data["agents"])
+                && self.panes[&active].blank(cx)
+                && self.agent_pane(agent).is_none()
+            {
+                self.panes.get_mut(&active).unwrap().agent.clone_from(agent);
+                self.workspace.placement = seq;
+                continue;
+            }
             let mut ids = Vec::new();
             // A hidden caller gets its own tab instead of rearranging an unrelated tab.
             if title.is_none()
@@ -530,7 +553,12 @@ impl Preview {
                     .and_then(|id| self.tabs.iter().find(|t| t.tree.contains(id)))
                     .map(|t| t.sibling("New tab", ids[0]))
                     .unwrap_or_else(|| Tab::new("New tab", ids[0], live::s(&data["cwd"]).into()));
-                tab.title = title.unwrap_or("Agents").to_owned().into();
+                if data["project"] == true && self.settings.projects.contains_key(tab.directory()) {
+                    tab.project = true;
+                }
+                if let Some(name) = title.filter(|&name| name != "New tab") {
+                    tab.rename(name.to_owned().into());
+                }
                 self.tabs.push(tab);
                 self.tabs.len() - 1
             } else {
@@ -538,9 +566,8 @@ impl Preview {
                     .and_then(|id| self.tabs.iter().position(|t| t.tree.contains(id)))
                     .unwrap_or(self.current)
             };
-            let split = data["direction"]
-                .as_str()
-                .map(|direction| (anchor.unwrap_or(self.tabs[target].focus), direction));
+            let split =
+                direction.map(|direction| (anchor.unwrap_or(self.tabs[target].focus), direction));
             tile_agents(&mut self.tabs, target, &ids, split, &data["layout"]);
             self.current = self
                 .tabs
@@ -640,7 +667,10 @@ impl Preview {
         .unwrap();
         if state == self.workspace.last {
             self.acknowledge_moves();
-            if std::mem::take(&mut self.workspace.quitting) {
+            if !self.preferences.pending
+                && std::mem::take(&mut self.workspace.quitting)
+                && !self.defer_instruction_quit(cx)
+            {
                 if !std::mem::take(&mut self.workspace.restarting) {
                     cx.quit();
                 } else if let Err(err) = relaunch(cx) {
@@ -703,7 +733,9 @@ impl Preview {
                 self.workspace.reads = snap.reads;
             }
             self.workspace.loaded = true;
-            self.error = None;
+            if self.error.is_none() && !self.preferences.ready() {
+                self.error = Some("Use Update daemon to save desktop settings".into());
+            }
             if self.settings.reopen {
                 let keep = self
                     .panes
@@ -730,21 +762,24 @@ impl Preview {
                     }
                 }
             }
-            self.poll();
+            self.poll_workspace();
         } else if self.workspace.quitting {
             self.save_workspace(cx);
         }
     }
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        if !self.workspace.loaded || !self.online || self.initial {
-            if self.panes.values().any(|p| !p.outbox.is_empty())
+        if self.defer_instruction_quit(cx) {
+            return;
+        }
+        if !self.workspace.loaded || !self.online || self.initial || self.preferences.unsaved() {
+            if (self.preferences.pending || self.panes.values().any(|p| !p.outbox.is_empty()))
                 && self
                     .workspace
                     .warned_quit
                     .is_none_or(|t| t.elapsed().as_secs() >= 5)
             {
                 self.workspace.warned_quit = Some(std::time::Instant::now());
-                self.error = Some("Messages queued · quit again within 5s to abandon them".into());
+                self.error = Some("Unsaved changes · quit again within 5s to abandon them".into());
                 cx.notify();
                 return;
             }
@@ -766,8 +801,9 @@ impl Preview {
         });
     }
     pub fn restart(&mut self, cx: &mut Context<Self>) {
-        if !self.workspace.loaded || self.initial || !self.online {
-            self.error = Some("Reconnect to save your workspace before restarting".into());
+        if !self.workspace.loaded || self.initial || !self.online || self.preferences.unsaved() {
+            self.error =
+                Some("Reconnect to save your workspace and settings before restarting".into());
             return;
         }
         self.workspace.restarting = true;
@@ -775,6 +811,26 @@ impl Preview {
     }
 
     pub fn watch_updates(cx: &mut Context<Self>) {
+        // Pre-icon LaunchAgents package newer executables using an old local script.
+        // Only migrate stock copies when running from the managed Ply.app.
+        #[cfg(target_os = "macos")]
+        if std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| installed_exe().is_ok_and(|installed| exe == installed))
+        {
+            cx.background_executor()
+                .spawn(async {
+                    let _ = std::process::Command::new("/bin/bash")
+                        .args([
+                            "-c",
+                            include_str!("../../deploy/refresh-mac-updater.sh"),
+                            "refresh-mac-updater",
+                            include_str!("../../deploy/update-mac.sh"),
+                        ])
+                        .status();
+                })
+                .detach();
+        }
         cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor()
@@ -879,6 +935,30 @@ fn remove_from_tab(tabs: &mut Vec<Tab>, index: usize, id: usize, ids: &[usize]) 
         }
     }
 }
+// Phone splits name a pane, never the active desktop tab. If its tab closed
+// in the meantime, keep just the new chat rather than reopening the old one.
+fn placement_target<'a>(
+    data: &'a Value,
+    tabs: &[Tab],
+    agent_pane: impl Fn(&str) -> Option<usize>,
+) -> (Option<usize>, Option<&'a str>, Option<&'a str>) {
+    if let Some(target) = data["mobile_tab"].get("split") {
+        let id = target
+            .as_str()
+            .and_then(agent_pane)
+            .or_else(|| target.as_u64().map(|n| n as usize));
+        return match id.filter(|&id| tabs.iter().any(|tab| tab.tree.contains(id))) {
+            Some(id) => (Some(id), None, Some("right")),
+            None => (None, Some("New tab"), None),
+        };
+    }
+    (
+        data["caller"].as_str().and_then(agent_pane),
+        data["tab"].as_str(),
+        data["direction"].as_str(),
+    )
+}
+
 fn tile_agents(
     tabs: &mut Vec<Tab>,
     target: usize,
@@ -941,7 +1021,51 @@ fn tile_agents(
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{Layout, Tab, Value, json, tile_agents};
+    use super::{Layout, Tab, Value, json, placement_target, tile_agents};
+
+    #[test]
+    fn phone_splits_only_the_requested_tab_and_never_uses_an_unrelated_blank() {
+        let mut tabs = vec![
+            Tab::new("Active", 0, "/".into()),
+            Tab::new("Work", 7, "/work".into()),
+        ];
+        tabs[1].tree.split(7, 9, false);
+        tabs[1].zoom = true;
+        let request =
+            json!({"mobile_tab":{"split":"abc12345"},"caller":"abc12345","direction":"right"});
+        let (anchor, title, direction) =
+            placement_target(&request, &tabs, |id| (id == "abc12345").then_some(9));
+        assert_eq!((anchor, title, direction), (Some(9), None, Some("right")));
+        tile_agents(&mut tabs, 1, &[10], anchor.zip(direction), &Value::Null);
+        assert!(tabs[0].tree == Layout::Pane(0));
+        assert!(
+            tabs[1].tree == Layout::pair(Layout::Pane(7), Layout::grid(&[9, 10], 2), false, 0.5)
+        );
+        assert_eq!(tabs[1].focus, 7);
+        assert!(!tabs[1].zoom);
+        assert_eq!(
+            placement_target(&request, &tabs, |_| None),
+            (None, Some("New tab"), None)
+        );
+        assert_eq!(
+            placement_target(&json!({"mobile_tab":{"split":0}}), &tabs, |_| None),
+            (Some(0), None, Some("right"))
+        );
+    }
+    #[test]
+    fn tab_follows_first_session_until_manually_named() {
+        let mut tab = Tab::new("New session", 7, "/".into());
+        tab.session_title(7, &"WORKSPACE".into());
+        assert_eq!(tab.title, "WORKSPACE");
+        tab.tree.split(7, 8, true);
+        tab.focus = 8;
+        tab.session_title(7, &"SEARCH INDEX".into());
+        tab.session_title(8, &"OTHER".into());
+        assert_eq!(tab.title, "SEARCH INDEX");
+        tab.rename("My tab".into());
+        tab.session_title(7, &"UPDATED".into());
+        assert_eq!(tab.title, "My tab");
+    }
     #[test]
     fn two_stacks_of_workers_left_of_their_respective_main_agents() {
         let mut tabs = vec![Tab::new("DB", 7, "/".into())];
@@ -1046,6 +1170,19 @@ mod restore_tests {
             assert!(round_trip.panes[&1].plugin.is_none());
             assert_eq!(round_trip.panes[&2].plugin.as_ref().unwrap().get(), invalid);
         }
+    }
+
+    #[test]
+    fn another_laptops_draft_attachment_does_not_prevent_workspace_restore() {
+        let token = crate::remote::key().unwrap();
+        let file =
+            crate::attachments::Attachment::recover(token, 0..1, "image.png".into()).unwrap();
+        assert!(file.missing());
+        file.persist().unwrap();
+        assert!(file.with_reader(|_, _| Ok(())).is_err());
+        assert!(
+            crate::attachments::Attachment::recover("../bad".into(), 0..1, "bad".into()).is_err()
+        );
     }
 
     #[test]

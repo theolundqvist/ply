@@ -13,8 +13,8 @@ const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind)
          ELSE e.data END,e.time,
     CASE WHEN e.kind IN ('compaction','reset_boundary') THEN
         CASE WHEN e.key IS NULL THEN json_extract(e.data,'$.keep_from')
-             WHEN e.kind='reset_boundary' THEN coalesce(json_extract(e.data,'$.plyAfter'),json_extract(e.data,'$.plywakeAfter'))
-             ELSE coalesce(json_extract(e.data,'$.plyKeep'),json_extract(e.data,'$.plywakeKeep'),json_extract(e.data,'$.firstKeptEntryId')) END END,
+             WHEN e.kind='reset_boundary' THEN json_extract(e.data,'$.plyAfter')
+             ELSE coalesce(json_extract(e.data,'$.plyKeep'),json_extract(e.data,'$.firstKeptEntryId')) END END,
     e.key IS NOT NULL, e.key IS ('i:'||?1||':agy:usage'),
     CASE WHEN e.kind='assistant' THEN length(CAST(json_extract(e.data,'$.calls') AS BLOB)) END,
     CASE WHEN e.kind IN ('delivery','user') THEN json_type(coalesce(u.data,e.data),'$.attachments[0]') IS NOT NULL END
@@ -243,6 +243,7 @@ struct Episode {
     after_point: Option<usize>,
     edits: usize,
     calls: usize,
+    requests: Vec<usize>,
     #[serde(flatten)]
     spend: Spend,
 }
@@ -272,6 +273,7 @@ impl Timeline {
             }
             let turn = &self.points[self.turn_start..];
             episode.calls = turn.len();
+            episode.requests.extend(self.turn_start..self.points.len());
             episode.spend = turn
                 .iter()
                 .map(|p| p.spend)
@@ -435,6 +437,9 @@ impl Timeline {
             }
             for episode in &mut self.compactions {
                 episode.point = episode.point.map(|i| position[i]);
+                for index in &mut episode.requests {
+                    *index = position[*index];
+                }
                 episode.after_point = episode.after_point.map(|i| position[i]);
             }
             self.points.sort_unstable_by_key(|p| (p.time, p.seq));
@@ -510,7 +515,7 @@ fn commands(command: &str, mut emit: impl FnMut(&'static str)) {
             let part = &command[start..i];
             let mut words = part.split_ascii_whitespace();
             let mut binary = words.next();
-            if matches!(binary, Some("ply" | "plywake" | "command")) {
+            if matches!(binary, Some("ply" | "command")) {
                 binary = words.next();
             }
             if binary == Some("context")
@@ -629,7 +634,7 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
             .map(serde_json::from_slice)
             .transpose()?
             .unwrap_or(Value::Null);
-        let inactive = data.get("plyInactive").unwrap_or(&data["plywakeInactive"]) == true;
+        let inactive = data["plyInactive"] == true;
         if inactive {
             timeline
                 .gaps
@@ -727,6 +732,7 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                     if let Some(i) = compact_call.take() {
                         episode.point = Some(i);
                         episode.calls = 1;
+                        episode.requests.push(i);
                         episode.spend = timeline.points[i].spend;
                     }
                     let u = &data["usage"];
@@ -751,6 +757,7 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                             };
                             episode.point = Some(i);
                             episode.calls += 1;
+                            episode.requests.push(i);
                         }
                     }
                     timeline.compactions.push(episode);
@@ -759,11 +766,7 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                     continue;
                 }
                 replay.summary = Some(cursor);
-                if let Some(s) = data
-                    .get("plyReplacement")
-                    .unwrap_or(&data["plywakeReplacement"])
-                    .as_str()
-                {
+                if let Some(s) = data["plyReplacement"].as_str() {
                     bytes = s.len();
                 }
                 SYSTEM
@@ -899,6 +902,7 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                             {
                                 episode.point = Some(i);
                                 episode.calls = 1;
+                                episode.requests.push(i);
                                 episode.spend = timeline.points[i].spend;
                             } else {
                                 compact_call = Some(i);

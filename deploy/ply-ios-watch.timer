@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch Ply main for iOS changes
+
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

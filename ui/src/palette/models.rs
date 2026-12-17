@@ -124,7 +124,7 @@ impl Preview {
         } else {
             favorites.push(id);
         }
-        if let Err(e) = self.settings.save() {
+        if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
             self.error = Some(e.to_string().into());
         }
         self.filter_models(cx);

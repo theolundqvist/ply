@@ -7,6 +7,7 @@ import subprocess
 
 root = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--push', action='store_true', help='Require a push-enabled signing profile')
 parser.add_argument('alias', nargs='?', help='Existing SSH alias, e.g. my-linux-host')
 args = parser.parse_args()
 if args.alias:
@@ -23,7 +24,10 @@ if args.alias:
     preset = dict(host=fields['hostname'], user=fields['user'], port=int(fields['port']), hostKey=host_key)
     (root / 'Ply/Server.json').write_text(json.dumps(preset))
 
-subprocess.run(['xcodegen', 'generate'], cwd=root, check=True)
+# The worker uses pre-existing profiles and cannot request new capabilities.
+marker = Path.home() / 'Library/Application Support/Ply/Push.enabled'
+spec = 'project-push.yml' if args.push or marker.is_file() else 'project.yml'
+subprocess.run(['xcodegen', 'generate', '--spec', spec], cwd=root, check=True)
 packages = root / 'Ply.xcodeproj/project.xcworkspace/xcshareddata/swiftpm'
 packages.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(root / 'Package.resolved', packages / 'Package.resolved')

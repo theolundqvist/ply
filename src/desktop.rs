@@ -4,6 +4,7 @@ use std::{io::Read, path::Path};
 
 pub(crate) mod agy_usage;
 pub(crate) mod dashboard;
+pub(crate) mod revisions;
 mod transcript;
 pub(crate) use transcript::transcript;
 pub(crate) mod analytics;
@@ -66,6 +67,9 @@ pub(crate) fn notice(db: &Connection, agent: &str) -> Result<i64> {
         .query_row([agent], |r| r.get(0))?)
 }
 
+const OPEN_CHILD: &str = "a.source IS NULL AND a.state NOT IN ('killed','killing') AND
+    (a.state='running' OR EXISTS(SELECT 1 FROM agent_panes p WHERE p.agent=a.id AND p.deadline IS NULL))";
+
 pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     let query = req["query"].as_str().unwrap_or("").trim();
     let title = query.strip_prefix("title:").map(str::trim);
@@ -83,15 +87,17 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     .to_vec();
     let parent = req["parent"].as_str();
     let grouped = parent.is_none() && req["grouped"] == true;
+    let open;
     let scope = if parent.is_some() {
         args.push((":parent", &parent));
         if query.is_empty() {
-            "a.parent=:parent AND a.source IS NULL AND a.state!='killed'"
+            open = format!("a.parent=:parent AND {OPEN_CHILD}");
+            &open
         } else {
             "a.parent=:parent AND a.source IS NULL"
         }
     } else if grouped && query.is_empty() {
-        // Match `agent states`: imported history only joins the inbox once
+        // Match `ply states`: imported history only joins the inbox once
         // it has had a Ply turn. Search still reaches archived conversations.
         "a.parent IS NULL AND (a.source IS NULL OR EXISTS(SELECT 1 FROM inbox WHERE agent=a.id))"
     } else if grouped || term.is_empty() {
@@ -100,6 +106,19 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         "(a.parent IS NULL OR a.source IS NOT NULL)"
     };
     let phrase = format!("\"{}\"", term.replace('"', "\"\""));
+    let indexed = term.chars().nth(2).is_some() && !term.contains('\0');
+    // Sparse searches are cheapest starting at the matching event IDs. For
+    // common phrases that would read thousands of large messages just to
+    // discard them after grouping. Probe the FTS index only, not the bodies.
+    let broad = grouped
+        && limit.is_some()
+        && title.is_none()
+        && indexed
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM search WHERE search MATCH ? LIMIT 1 OFFSET 1024)",
+            [&phrase],
+            |r| r.get::<_, bool>(0),
+        )?;
     let mut sql = String::new();
     if term.is_empty() || title.is_some() {
         // In particular, opening the picker uses by_parent in activity order,
@@ -109,6 +128,21 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         if !term.is_empty() {
             sql.push_str(" AND instr(lower(a.title),lower(:term))>0");
         }
+    } else if broad {
+        // Walk recent roots until the page fills. Unary + keeps SQLite from
+        // doing a separate (agent,seq) seek for *every* hit for every root;
+        // instead test membership while walking its activity index backwards.
+        sql.push_str(
+            "WITH page AS (SELECT a.*, (
+            SELECT e.seq FROM events e INDEXED BY activity
+            WHERE e.agent=a.id AND e.kind IN ('user','assistant','shell','tool_call','error')
+            AND +e.seq IN (SELECT rowid FROM search WHERE search MATCH :phrase)
+            AND ((e.kind='user' AND json_extract(e.data,'$.sender') IS NULL)
+                OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*'))
+            ORDER BY e.seq DESC LIMIT 1) seq FROM agents a
+            WHERE a.parent IS NULL AND (instr(lower(a.title),lower(:term))>0 OR seq IS NOT NULL)",
+        );
+        args.push((":phrase", &phrase));
     } else {
         sql.push_str("WITH hits AS (SELECT a.id, NULL seq FROM agents a WHERE ");
         sql.push_str(scope);
@@ -116,7 +150,7 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
             " AND instr(lower(a.title),lower(:term))>0
             UNION ALL SELECT e.agent, max(e.seq) FROM events e ",
         );
-        if term.chars().nth(2).is_some() && !term.contains('\0') {
+        if indexed {
             sql.push_str("JOIN search ON search.rowid=e.seq WHERE search MATCH :phrase");
             args.push((":phrase", &phrase));
         } else {
@@ -131,9 +165,11 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     sql.push_str(" AND a.updated<=:updated AND (a.updated<:updated OR a.id>:id)
         ORDER BY a.updated DESC,a.id LIMIT :limit)
         SELECT a.id,a.title,a.cwd,a.state,a.updated,a.model,a.effort,a.resolved_effort,
+            h.target handoff,h.effort handoff_effort,h.seq handoff_seq,
             (SELECT count(*) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error')) steps,
             substr(e.body,max(1,instr(lower(e.body),lower(:term))-44),140) snippet
-        FROM page a LEFT JOIN events e ON e.seq=a.seq ORDER BY a.updated DESC,a.id");
+        FROM page a LEFT JOIN model_handoffs h ON h.agent=a.id
+        LEFT JOIN events e ON e.seq=a.seq ORDER BY a.updated DESC,a.id");
     let mut result = rows(db, &sql, args.as_slice())?;
     let items = result.as_array_mut().unwrap();
     let mut next = Value::Null;
@@ -142,7 +178,7 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
         let last = items.last().unwrap();
         next = json!({"updated":last["updated"],"id":last["id"]});
     }
-    if grouped {
+    if grouped || (parent.is_some() && limit.is_some()) {
         crate::states::session_labels(db, items);
     }
     if limit.is_some() || grouped {
@@ -170,11 +206,12 @@ const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' 
                      WHEN kind='tool_result' THEN json_extract(data,'$.observed_tool_ms') END tool_ms,
                 CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.id')
                      WHEN kind IN ('tool_call','tool_result','tool') THEN json_extract(data,'$.toolCallId') END tool_id,
-                CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.index') END tool_index,
-                CASE WHEN kind='end' AND json_extract(data,'$.state')='idle' AND NOT coalesce(json_extract(data,'$.stopped'),0) THEN
-                    time-coalesce((SELECT d.time FROM events d WHERE d.agent=events.agent AND d.kind='delivery' AND d.seq<events.seq
-                        AND json_extract(d.data,'$.seq')=json_extract(events.data,'$.seq') ORDER BY d.seq DESC LIMIT 1),
-                        (SELECT u.time FROM events u WHERE u.seq=json_extract(events.data,'$.seq'))) END worked_ms";
+                CASE WHEN kind IN ('shell','output','shell_end') THEN json_extract(data,'$.index') END tool_index,time";
+
+// Only a clean end confirms an answer. A tool-free response can still be
+// followed by another model request when a steer or background result arrives.
+const SUCCESSFUL_END: &str = "kind='end' AND json_extract(data,'$.state')='idle'
+    AND NOT coalesce(json_extract(data,'$.stopped'),0)";
 
 fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> {
     let order = if older {
@@ -185,7 +222,13 @@ fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> 
     rows(
         db,
         &format!(
-            "{EVENT_FIELDS} FROM chat_events AS events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
+            "{EVENT_FIELDS},revision,folded,
+             CASE WHEN (kind='assistant' AND key IS NULL) OR ({SUCCESSFUL_END}) THEN (
+                 SELECT CASE WHEN b.kind='assistant' AND b.key IS NULL THEN b.seq END FROM events b
+                 WHERE b.agent=events.agent AND b.seq<events.seq AND b.kind IN ('assistant','error','end')
+                 ORDER BY b.seq DESC LIMIT 1
+             ) END previous_reply
+             FROM desktop_events AS events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
              OR (kind='tool' AND key GLOB 'i:*')) AND seq{order}"
         ),
         (id, cursor),
@@ -209,15 +252,29 @@ pub(crate) fn preview(db: &Connection, id: &str, req: &Value) -> Result<Value> {
 #[derive(Default)]
 pub(crate) struct Client {
     usage: usage::Usage,
+    usage_deferred: bool,
     pub panes: crate::panes::Capabilities,
 }
 
 pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
-    let mut reply = json!({"sessions":[],"events":{}});
+    let mut reply = json!({"sessions":[],"events":{},"edits":{},"edit_head":{}});
     if let Some(after) = req["placement_after"].as_i64() {
         client.panes = crate::panes::Capabilities::from_request(req);
         reply["placements"] = client.panes.pending(&tx, after)?;
+    }
+    if req["pings"] == true {
+        let now = crate::now();
+        reply["ping_head"] = tx
+            .query_row("SELECT coalesce(max(id),0) FROM agent_pings", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .into();
+        reply["pings"] = rows(
+            &tx,
+            "SELECT id,agent,?1-since age,message FROM active_pings WHERE since>=?1-7200000 ORDER BY since DESC LIMIT 80",
+            [now],
+        )?;
     }
     if req["read_baseline"] == true {
         reply["read_baseline"] = tx
@@ -235,11 +292,11 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
         reply["children"] = json!({});
     }
     if let Some(parents) = req["children"].as_array().filter(|ids| !ids.is_empty()) {
-        let mut stmt = tx.prepare_cached(
+        let mut stmt = tx.prepare_cached(&format!(
             "SELECT parent,count(*),json_group_array(id) FILTER (WHERE state='running')
-             FROM agents WHERE parent IN (SELECT value FROM json_each(?)) AND source IS NULL AND state!='killed'
-             GROUP BY parent",
-        )?;
+             FROM agents a WHERE parent IN (SELECT value FROM json_each(?)) AND {OPEN_CHILD}
+             GROUP BY parent"
+        ))?;
         let mut groups = stmt.query([serde_json::to_string(parents)?])?;
         while let Some(group) = groups.next()? {
             let parent = group.get_ref(0)?.as_str()?;
@@ -248,15 +305,21 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
             reply["children"][parent] = json!({"count":count,"running":running});
         }
     }
+    // Keep every open pane live, but only fold historical usage for directory
+    // entries the current menu can show. Legacy clients request all entries.
+    let children_only = req["directory_children"] == true;
+    let parent = req["directory_parent"].as_str();
     reply["sessions"] = rows(
         &tx,
         "SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.created,a.updated,
+            h.target handoff,h.effort handoff_effort,h.seq handoff_seq,
             (SELECT title FROM agents WHERE id=a.parent) parent_title,
             (SELECT e.time FROM events e WHERE e.agent=a.id
                 AND e.kind IN ('user','assistant','shell','tool_call','error') AND e.kind='user'
                 AND json_extract(e.data,'$.sender') IS NULL
                 ORDER BY e.seq DESC LIMIT 1) sent,
-            CASE WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
+            CASE WHEN a.state='idle' THEN coalesce((SELECT min(next) FROM automations WHERE target=a.id AND enabled=1 AND next IS NOT NULL),0) END next_check,
+            CASE WHEN h.seq IS NOT NULL THEN a.updated WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
             CASE WHEN a.state='running' THEN coalesce((
                 SELECT CASE
                     WHEN e.kind IN ('shell','output','shell_end','tool_call') THEN 'Running tool'
@@ -265,8 +328,8 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
                     WHEN e.kind='background' THEN 'Background tool'
                     WHEN e.kind='activity' AND json_extract(e.data,'$.retryAt') IS NOT NULL THEN
                         CASE WHEN json_extract(e.data,'$.retryAt')>?3
-                            THEN printf('Codex busy · retrying in %ds', (json_extract(e.data,'$.retryAt')-?3+999)/1000)
-                            ELSE 'Retrying Codex' END
+                            THEN printf('%s · retrying in %ds', e.body, (json_extract(e.data,'$.retryAt')-?3+999)/1000)
+                            ELSE 'Retrying' END
                     WHEN e.kind='activity' AND json_extract(e.data,'$.sessionUpdate')='tool_call_update' THEN 'Running tool'
                     ELSE 'Working' END
                 FROM events e WHERE e.agent=a.id AND e.seq>=d.seq AND e.kind!='user'
@@ -275,16 +338,17 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
             ),'Thinking')
             WHEN EXISTS(SELECT 1 FROM inbox WHERE agent=a.id AND state='pending') THEN 'Queued'
             END activity
-         FROM agents a
+         FROM agents a LEFT JOIN model_handoffs h ON h.agent=a.id
          LEFT JOIN events d ON d.seq=CASE WHEN a.state='running' THEN (
              SELECT t.seq FROM inbox i CROSS JOIN events t
              WHERE i.agent=a.id AND i.state='running'
                  AND t.agent=i.agent AND t.kind='delivery' AND t.seq>i.seq AND json_extract(t.data,'$.seq')=i.seq
              ORDER BY t.seq LIMIT 1
          ) END
-         WHERE a.id IN (SELECT key FROM json_each(?1) UNION SELECT id FROM agents WHERE ?2 AND source IS NULL)
+         WHERE a.id IN (SELECT key FROM json_each(?1) UNION SELECT id FROM agents
+             WHERE ?2 AND source IS NULL AND (NOT ?4 OR (parent IS NOT NULL AND (?5 IS NULL OR parent=?5))))
          ORDER BY a.updated DESC",
-        (&ids, directory, crate::now()),
+        (&ids, directory, crate::now(), children_only, parent),
     )?;
     if directory {
         reply["crons"] = crate::schedule::list(&tx, None)?;
@@ -292,7 +356,12 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     let mut refresh_usage = directory;
     for (id, cursor) in opened.as_object().ok_or("expected open sessions")? {
         let cursor = cursor.as_i64().ok_or("invalid cursor")?;
-        let mut pending=tx.prepare_cached("SELECT substr(m.body,1,160),q.state FROM inbox q JOIN events m ON m.seq=q.seq
+        let head = revisions::head(&tx, id)?;
+        reply["edit_head"][id] = head.into();
+        if let Some(after) = req["edit_after"][id].as_i64().filter(|n| *n < head) {
+            reply["edits"][id] = revisions::changes(&tx, id, after)?;
+        }
+        let mut pending=tx.prepare_cached("SELECT substr(m.body,1,160),q.state,q.seq,m.body<>'' FROM inbox q JOIN events m ON m.seq=q.seq
             WHERE q.agent=? AND q.state IN ('pending','held') AND json_extract(m.data,'$.sender') IS NULL ORDER BY q.seq")?;
         let mut queue = pending.query([id])?;
         while let Some(row) = queue.next()? {
@@ -308,10 +377,17 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
                 text.trim()
             };
             let line = Value::String(format!("{label} · {}", text.replace(['\n', '\r'], " ")));
-            if let Some(lines) = reply["queued"][id].as_array_mut() {
-                lines.push(line);
+            let seq = if row.get::<_, bool>(3)? {
+                Value::from(row.get::<_, i64>(2)?)
             } else {
-                reply["queued"][id] = Value::Array(vec![line]);
+                Value::Null
+            };
+            for (field, value) in [("queued", line), ("queue_seqs", seq)] {
+                if let Some(lines) = reply[field][id].as_array_mut() {
+                    lines.push(value);
+                } else {
+                    reply[field][id] = Value::Array(vec![value]);
+                }
             }
         }
         let events = if cursor == 0 && req["windowed"] == true {
@@ -329,11 +405,17 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
             reply["events"][id] = events;
         }
     }
-    if let Some(rows) =
-        client
-            .usage
-            .rows(&tx, reply["sessions"].as_array().unwrap(), refresh_usage)?
-    {
+    // Restoring panes only needs recent transcript windows. The first usage
+    // rollup reads historical replies, so let it run on the next live poll.
+    // Remember skipped refreshes even if that poll has no new events.
+    if req["defer_usage"] == true {
+        client.usage_deferred = true;
+    } else if let Some(rows) = client.usage.rows(
+        &tx,
+        reply["sessions"].as_array().unwrap(),
+        refresh_usage || client.usage_deferred,
+    )? {
+        client.usage_deferred = false;
         reply["usage"] = rows;
     }
     tx.commit()?;
@@ -375,7 +457,165 @@ fn inline_media(events: &mut [Value], budget: &mut usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Connection, notice};
+    use super::{Client, Connection, json, notice, snapshot};
+
+    #[test]
+    fn final_answer_requires_a_clean_end_in_live_and_windowed_history() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','','',1,1);
+        INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','assistant','Checking',1,'{"calls":[{}]}'),
+         ('a','assistant','First attempt',2,'{"calls":[]}'),
+         ('a','user','More work',3,'{"sender":"job:1"}'),
+         ('a','assistant','Answer',4,NULL);"#).unwrap();
+        let req = json!({"agent":"a"});
+        let page = || super::transcript(&db, &req).unwrap()["events"].take();
+        assert!(page()[3]["reply_phase"].is_null());
+        db.execute_batch(
+            r#"INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','end','',5,'{"state":"idle","stopped":false}'),
+         ('a','assistant','Stopped',6,NULL),
+         ('a','end','',7,'{"state":"idle","stopped":true}'),
+         ('a','assistant','Interrupted',8,NULL),
+         ('a','end','',9,'{"state":"interrupted"}'),
+         ('a','assistant','Failed',10,NULL),
+         ('a','error','Failure',11,NULL);"#,
+        )
+        .unwrap();
+        let live = super::events(&db, "a", 3, false).unwrap();
+        assert_eq!(live[0]["kind"], "assistant");
+        assert_eq!(live[0]["previous_reply"], 2);
+        assert_eq!(live[0]["time"], 4);
+        assert_eq!(live[1]["kind"], "end");
+        assert_eq!(live[1]["previous_reply"], 4);
+        assert!(
+            live.as_array().unwrap()[2..]
+                .iter()
+                .all(|e| e["previous_reply"].is_null())
+        );
+        let history = page();
+        assert_eq!(history[0]["reply_phase"], "progress");
+        assert_eq!(history[1]["reply_phase"], "progress");
+        assert_eq!(history[3]["reply_phase"], "final");
+        assert_eq!(history[3]["time"], live[0]["time"]);
+        assert!(
+            history.as_array().unwrap()[4..]
+                .iter()
+                .all(|e| e["reply_phase"].is_null())
+        );
+        let before = super::transcript(&db, &json!({"agent":"a","before":5})).unwrap();
+        assert_eq!(before["events"][3]["reply_phase"], "final");
+    }
+
+    #[test]
+    fn broad_session_search_matches_sparse_path_across_pages() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated,parent) VALUES
+            ('a','','','','',1,5,NULL),('b','needle','','','',1,5,NULL),
+            ('c','','','','',1,3,NULL),('child','','','','',1,8,'a'),
+            ('excluded','','','','',1,9,NULL);
+            INSERT INTO events(agent,kind,body,time,key,data) VALUES
+            ('a','user','needle old',1,NULL,NULL),('a','user','needle latest',2,NULL,NULL),
+            ('a','user','needle hidden',3,NULL,'{"sender":"server"}'),
+            ('excluded','assistant','needle native',1,NULL,NULL),
+            ('c','assistant','needle imported',1,'i:1',NULL);"#,
+        )
+        .unwrap();
+        let req = json!({"query":"needle","limit":2,"grouped":true});
+        let first = super::sessions(&db, &req).unwrap();
+        let next = json!({"query":"needle","limit":2,"grouped":true,"after":first["next"]});
+        let second = super::sessions(&db, &next).unwrap();
+        assert_eq!(first["rows"][0]["snippet"], "needle latest");
+        assert_eq!(first["rows"][1]["id"], "b");
+        assert_eq!(second["rows"][0]["snippet"], "needle imported");
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1030)
+            INSERT INTO events(agent,kind,body,time) SELECT 'child','user','needle',i FROM n;",
+        )
+        .unwrap();
+        for (request, expected) in [(req, first), (next, second)] {
+            let actual = super::sessions(&db, &request).unwrap();
+            assert_eq!(actual["rows"], expected["rows"]);
+            assert_eq!(actual["next"], expected["next"]);
+        }
+    }
+
+    #[test]
+    fn directory_scope_keeps_open_chats_and_matching_child_totals() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            "INSERT INTO agents(id,title,cwd,model,effort,created,updated,parent) VALUES
+            ('open','','','','',1,5,NULL),('other','','','','',1,4,NULL),
+            ('child','','','','',1,3,'open'),('sibling','','','','',1,2,'other'),
+            ('nested','','','','',1,1,'child');",
+        )
+        .unwrap();
+        let mut client = Client::default();
+        let mut req = json!({"opened":{"open":0},"directory":true,"directory_children":true,"directory_parent":"open"});
+        for expected in [
+            vec!["open", "child"],
+            vec!["open", "child", "sibling", "nested"],
+            vec!["open", "other", "child", "sibling", "nested"],
+        ] {
+            let data = snapshot(&db, &req, &mut client).unwrap();
+            for (field, key) in [("sessions", "id"), ("usage", "agent")] {
+                let ids = data[field]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r[key].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(ids, expected);
+            }
+            if req["directory_parent"].take().is_null() {
+                req.as_object_mut().unwrap().remove("directory_children");
+            }
+        }
+    }
+
+    #[test]
+    fn restore_defers_usage_without_losing_replies_or_totals() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','','',1,1);
+        INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','assistant','First',1,'{"usage":{"input":10}}');"#).unwrap();
+        let mut client = Client::default();
+        let mut req = json!({"opened":{"a":0},"windowed":true,"defer_usage":true});
+        let page = snapshot(&db, &req, &mut client).unwrap();
+        assert_eq!(page["events"]["a"][0]["body"], "First");
+        assert!(page.get("usage").is_none());
+        req["opened"] = page["head"].clone();
+        req.as_object_mut().unwrap().remove("defer_usage");
+        let next = snapshot(&db, &req, &mut client).unwrap();
+        assert_eq!(next["events"], json!({}));
+        assert_eq!(next["usage"][0]["input"], 10);
+        db.execute_batch(
+            r#"INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','assistant','Second',2,'{"usage":{"input":3}}');"#,
+        )
+        .unwrap();
+        req["defer_usage"] = true.into();
+        let second = snapshot(&db, &req, &mut client).unwrap();
+        assert_eq!(second["events"]["a"][0]["body"], "Second");
+        assert!(second.get("usage").is_none());
+        req["opened"]["a"] = second["events"]["a"][0]["seq"].clone();
+        req["defer_usage"] = false.into();
+        assert_eq!(
+            snapshot(&db, &req, &mut client).unwrap()["usage"][0]["input"],
+            13
+        );
+        assert!(
+            snapshot(&db, &req, &mut client)
+                .unwrap()
+                .get("usage")
+                .is_none()
+        );
+    }
 
     #[test]
     fn only_visible_turn_results_advance_notices() {

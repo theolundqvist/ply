@@ -24,6 +24,8 @@ impl Host {
     fn cmd(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ply"));
         cmd.current_dir(&self.dir)
+            .env("HOME", self.dir.canonicalize().unwrap())
+            .env_remove("XDG_CONFIG_HOME")
             .env("PLY_HOME", &self.dir)
             .env("PASEO_HOME", self.dir.join("paseo-home"))
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.display()))
@@ -94,6 +96,108 @@ impl Drop for Host {
 }
 
 #[test]
+fn phone_chats_survive_retries_and_wait_for_desktop_save_without_replacing_drafts() {
+    let host = Host::new("phone-chats");
+    let phone = || {
+        let reply = host.request(&json!({"op":"workspace","mobile":true}));
+        serde_json::from_str::<Value>(reply["ok"].as_str().expect("mobile workspace")).unwrap()
+    };
+    host.request(&json!({"op":"agent-panes","opened":[]}));
+    let spawn = |key: &str, target: Value| {
+        let request = json!({"op":"spawn","key":key,"mobile_tab":target,"mobile_project":true,
+                             "cwd":host.dir,"args":["--title",key]});
+        let reply = host.request(&request);
+        assert_eq!(host.request(&request), reply);
+        reply["ok"]["id"].as_str().unwrap().to_string()
+    };
+    let first = spawn("Phone", json!("new"));
+    let layout = phone();
+    assert_eq!(layout["tabs"][0][0], "Phone");
+    assert_eq!(layout["panes"]["-1"]["agent"], first);
+    assert_eq!(layout["panes"]["-1"]["project"], true);
+    assert!(host.request(&json!({"op":"workspace"}))["ok"].is_null());
+    let saved = json!({"current":0,"tabs":[["Work",{"Pane":4},4,false],["Draft",{"Pane":5},5,false]],
+        "panes":{"4":{"agent":"","cwd":host.dir},"5":{"agent":"","cwd":host.dir,"draft":"unsent"}}});
+    host.request(&json!({"op":"workspace","state":saved.to_string()}));
+    let second = spawn("Blank", json!(4));
+    let third = spawn("Draft", json!(5));
+    let layout = phone();
+    assert_eq!(layout["tabs"].as_array().unwrap().len(), 4);
+    assert_eq!(layout["panes"]["4"]["agent"], second);
+    assert_eq!(layout["panes"]["5"], saved["panes"]["5"]);
+    assert_eq!(layout["panes"]["-3"]["agent"], third);
+    let pending =
+        host.request(&json!({"op":"desktop","opened":{},"placement_after":0}))["ok"]["placements"]
+            .take();
+    assert_eq!(pending.as_array().unwrap().len(), 3);
+    assert_eq!(pending[1]["data"]["mobile_tab"], 4);
+    assert_eq!(pending[1]["data"]["agents"], json!([second]));
+    assert_eq!(
+        host.db()
+            .query_row("SELECT count(*) FROM background_roots", [], |r| r
+                .get::<_, usize>(0))
+            .unwrap(),
+        3
+    );
+    host.request(
+        &json!({"op":"workspace","state":saved.to_string(),"placement_ack":pending[2]["seq"]}),
+    );
+    assert_eq!(phone(), saved);
+}
+
+#[test]
+fn mobile_split_stays_in_the_selected_tab_even_before_desktop_ack() {
+    let host = Host::new("phone-split");
+    let agent = host.root();
+    let saved = json!({"current":0,"tabs":[["Active",{"Pane":0},0,false],["Work",{"Pane":1},1,true]],
+        "panes":{"0":{"agent":"","cwd":host.dir,"draft":"leave alone"},"1":{"agent":agent,"cwd":host.dir}}});
+    host.request(&json!({"op":"workspace","state":saved.to_string()}));
+    let split = |key: &str, target: Value| {
+        let request = json!({"op":"spawn","key":key,"mobile_tab":{"split":target},
+                             "cwd":host.dir,"args":["--title",key]});
+        let reply = host.request(&request);
+        assert_eq!(host.request(&request), reply);
+        reply
+    };
+    let first = split("First", json!(agent))["ok"]["id"].clone();
+    assert!(first.is_string());
+    assert!(split("First", json!(0))["error"].is_string());
+    let second = split("Second", first.clone())["ok"]["id"].clone();
+    let by_id = split("By id", json!(0))["ok"]["id"].clone();
+    let closed = split("Closed", json!(999))["ok"]["id"].clone();
+    assert!(split("Invalid", json!(-1))["error"].is_string());
+    let reply = host.request(&json!({"op":"workspace","mobile":true}));
+    let phone: Value = serde_json::from_str(reply["ok"].as_str().unwrap()).unwrap();
+    assert_eq!(phone["current"], 0);
+    assert_eq!(phone["tabs"].as_array().unwrap().len(), 3);
+    assert_eq!(phone["tabs"][1][0], "Work");
+    assert_eq!(phone["tabs"][1][2], 1);
+    assert_eq!(phone["tabs"][1][3], false);
+    let tree = &phone["tabs"][1][1]["Split"];
+    assert_eq!(tree["first"]["Pane"], 1);
+    assert_eq!(tree["second"]["Split"]["first"]["Pane"], -1);
+    assert_eq!(tree["second"]["Split"]["second"]["Pane"], -2);
+    assert_eq!(phone["panes"]["-1"]["agent"], first);
+    assert_eq!(phone["panes"]["-2"]["agent"], second);
+    assert_eq!(phone["panes"]["0"], saved["panes"]["0"]);
+    assert_eq!(phone["tabs"][0][1]["Split"]["second"]["Pane"], -3);
+    assert_eq!(phone["panes"]["-3"]["agent"], by_id);
+    assert_eq!(phone["panes"]["-4"]["agent"], closed);
+    let placements =
+        host.request(&json!({"op":"desktop","opened":{},"placement_after":0}))["ok"]["placements"]
+            .take();
+    assert_eq!(placements.as_array().unwrap().len(), 4);
+    assert_eq!(placements[0]["data"]["caller"], agent);
+    assert_eq!(placements[0]["data"]["direction"], "right");
+    assert!(placements[0]["data"]["tab"].is_null());
+    assert_eq!(placements[1]["data"]["mobile_tab"]["split"], first);
+    assert_eq!(
+        host.request(&json!({"op":"workspace"}))["ok"],
+        saved.to_string()
+    );
+}
+
+#[test]
 fn tmux_commands_move_only_named_agents_in_order() {
     let host = Host::new("tmux-panes");
     let root = host.root();
@@ -135,6 +239,101 @@ fn tmux_commands_move_only_named_agents_in_order() {
             .status
             .success()
     );
+}
+
+#[test]
+fn spawn_help_and_discovery_explain_parentage_without_spawning() {
+    let host = Host::new("spawn-help");
+    let help = host.call(&["spawn", "--help"], None);
+    assert_eq!(help, host.call(&["help", "spawn"], None));
+    assert_eq!(help, host.call(&["spawn", "-h"], None));
+    assert_eq!(help, host.call(&["spawn", "help"], None));
+    let rows = host.call(&["commands", "spawn"], None);
+    let spawn = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["command"] == "ply spawn")
+        .unwrap();
+    let usage = spawn["usage"].as_str().unwrap();
+    for term in [
+        "background subagent",
+        "hidden",
+        "--root",
+        "independent root",
+        "--pane",
+        "parentage",
+    ] {
+        assert!(usage.contains(term), "{term}");
+        assert!(help.as_str().unwrap().contains(term), "{term}");
+    }
+    assert!(!usage.contains("--detach"));
+    assert_eq!(
+        host.call(&["send", "--help"], None),
+        host.call(&["help", "send"], None)
+    );
+    for (op, args) in [
+        ("spawn", vec!["--pane", "--right"]),
+        ("spawn", vec!["--queue"]),
+        ("spawn", vec!["--from", "self"]),
+        ("send", vec!["self", "--queue", "--interrupt", "hello"]),
+    ] {
+        let reply = host.request(&json!({"op":op,"args":args,"key":"invalid"}));
+        assert!(reply["error"].as_str().unwrap().contains("--"));
+    }
+    let layout = host.call(&["help", "tab"], None);
+    assert_eq!(layout, host.call(&["tab", "--help"], None));
+    assert!(
+        layout
+            .as_str()
+            .unwrap()
+            .contains("never selects an existing tab")
+    );
+    assert!(!host.dir.join("bin/agent").is_symlink());
+    assert_eq!(host.call(&["list", "--all"], None), json!([]));
+}
+
+#[test]
+fn spawn_root_is_independent_of_notifications_and_pane_placement() {
+    let host = Host::new("spawn-root");
+    let caller = host.root();
+    let spawn = |flags: &[&str]| {
+        let mut args = vec!["spawn", "-m", "astra", "-e", "high"];
+        args.extend_from_slice(flags);
+        let spawned = host.call(&args, Some(&caller));
+        let agent = host.call(&["show", spawned["id"].as_str().unwrap()], None);
+        assert_eq!(agent["creator"], caller);
+        agent
+    };
+    let child = spawn(&["--notify"]);
+    assert_eq!(child["parent"], caller);
+    let root = spawn(&["--root", "--notify", "--down"]);
+    assert!(root["parent"].is_null());
+    assert!(spawn(&["--detach"])["parent"].is_null());
+    let subscriptions: i64 = host
+        .db()
+        .query_row(
+            "SELECT count(*) FROM subscriptions WHERE owner=? AND target IN (?,?)",
+            [
+                &caller,
+                child["id"].as_str().unwrap(),
+                root["id"].as_str().unwrap(),
+            ],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(subscriptions, 2);
+    let placements =
+        host.request(&json!({"op":"desktop","opened":{},"placement_after":0}))["ok"]["placements"]
+            .take();
+    assert_eq!(placements.as_array().unwrap().len(), 1);
+    assert_eq!(placements[0]["data"]["agents"], json!([root["id"]]));
+    assert_eq!(placements[0]["data"]["direction"], "down");
+    host.call(&["kill", &caller], None);
+    let state =
+        |agent: &Value| host.call(&["show", agent["id"].as_str().unwrap()], None)["state"].take();
+    assert_eq!(state(&child), "killed");
+    assert_eq!(state(&root), "idle");
 }
 
 #[test]
@@ -422,13 +621,102 @@ fn typed_search_and_dedup_across_reconnect() {
 }
 
 #[test]
+fn peer_send_cannot_reactivate_dormant_history() {
+    let h = Host::new("peer-history");
+    let peer = h.root();
+    let history = h.root();
+    let native = h.root();
+    let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&peer));
+    let db = h.db();
+    db.execute(
+        "UPDATE agents SET source='omp',external_id='archive' WHERE id=?",
+        [&history],
+    )
+    .unwrap();
+    assert_eq!(
+        h.request(&json!({"op":"agent-panes","opened":[peer]}))["ok"],
+        true
+    );
+    // Keep accepted controls queued without contacting a provider.
+    h.request(&json!({"op":"prepare-update"}));
+    let send = |id: &str, mode: &str| {
+        let mut args = vec![id];
+        if !mode.is_empty() {
+            args.push(mode);
+        }
+        args.extend(["--", "overlap?"]);
+        json!({"op":"send","caller":peer,"key":format!("{id}:{mode}"),"args":args})
+    };
+    for id in [&history, &native] {
+        for mode in ["", "--queue", "--interrupt", "--steer"] {
+            let response = h.request(&send(id, mode));
+            assert!(
+                response["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("dormant")),
+                "{response}"
+            );
+        }
+    }
+    for table in ["inbox", "placements", "events WHERE kind='user'"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    let scheduled = h.root();
+    h.call(
+        &[
+            "schedule",
+            "--at",
+            "1",
+            "--agent",
+            &scheduled,
+            "scheduled work",
+        ],
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !db
+        .prepare("SELECT 1 FROM inbox WHERE agent=? AND state='pending'")
+        .unwrap()
+        .exists([&scheduled])
+        .unwrap()
+    {
+        assert!(Instant::now() < deadline, "scheduled delivery missing");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        h.request(&send(child["id"].as_str().unwrap(), "--queue"))["ok"]["accepted"],
+        true
+    );
+    assert_eq!(
+        h.request(&json!({"op":"send","key":"user","args":[native,"resume"]}))["ok"]["accepted"],
+        true
+    );
+    assert_eq!(
+        h.request(&json!({"op":"agent-panes","opened":[peer,history]}))["ok"],
+        true
+    );
+    assert_eq!(
+        h.request(&send(&history, "--queue"))["ok"]["accepted"],
+        true
+    );
+}
+
+#[test]
 fn only_a_new_user_send_resumes_a_killed_session() {
     let h = Host::new("resume-on-send");
-    let root = h.root();
+    let root = h.call(&["spawn", "--pane"], None)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let other = h.root();
     let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&root));
     let child = child["id"].as_str().unwrap();
-    // Leave the root without a pane so accepted messages stay pending.
+    // Leave the requested pane unacknowledged so accepted messages stay pending.
     assert_eq!(
         h.request(&json!({"op":"agent-panes","opened":[]}))["ok"],
         true
@@ -549,7 +837,7 @@ cat >/dev/null
 echo request >> "$PLY_HOME/requests"
 while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
 touch "$PLY_HOME/sent"
-echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}],"stopReason":"stop"}}'
 "#,
     )
     .unwrap();
@@ -844,7 +1132,7 @@ case "$*" in
     cat >> "$PLY_HOME/requests"
     echo >> "$PLY_HOME/requests"
     while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
-    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}' ;;
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}],"stopReason":"stop"}}' ;;
   *) exit 1 ;;
 esac
 "#).unwrap();
@@ -953,7 +1241,7 @@ if [ ! -f first ]; then
     echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"true","timeout":1}]}}]}}'
 else
     cat > second
-    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}'
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done [STOP]"}]}}'
 fi
 "#,
     )
@@ -990,7 +1278,7 @@ fn agent_cwd_persists_across_shells_and_is_local_to_one_agent() {
     let other = h.root();
     let dir = h.dir.join("new dir");
     fs::create_dir(&dir).unwrap();
-    let batch = json!({"commands":[{"command":"agent cwd 'new dir'"},{"command":"pwd"}]});
+    let batch = json!({"commands":[{"command":"ply cwd 'new dir'"},{"command":"pwd"}]});
     let result = h.call(&["shell", &batch.to_string()], Some(&id));
     assert_eq!(
         result["results"][1]["stdout"],
@@ -1018,7 +1306,7 @@ echo >> requests
 case "$(cat scenario):$(wc -l < requests)" in
   partial:*) echo 'data: {"type":"text_delta","delta":"partial"}' ;;
   recover:1) ;;
-  recover:*) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}]}}'; exit ;;
+  recover:*) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}]}}'; exit ;;
 esac
 echo 'data: {"type":"error","error":{"errorMessage":"Input too long (code=context_length_exceeded)"}}'
 "#).unwrap();
@@ -1095,19 +1383,52 @@ busy() {
     echo "data: {\"type\":\"error\",\"error\":{\"errorMessage\":\"Codex error event: Codex is at capacity, please try again later (code=turn_rate_limit_exceeded) retry-after-ms=$1\"}}"
 }
 case "$(cat scenario)" in
+  refused)
+    if [ "$(wc -l < requests)" -eq 1 ]; then
+        echo 'ply-http:000:7:Failed to connect to gateway'
+        exit 7
+    fi
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"connected [STOP]"}]}}' ;;
+  ambiguous) echo 'ply-http:000:52:Empty reply from server'; exit 52 ;;
   recover)
     if [ ! -f first ]; then
         mv latest first
         busy 500
     else
-        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"recovered"}]}}'
+        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"recovered [STOP]"}]}}'
     fi ;;
   fallback)
     case "$(wc -l < requests)" in
       1) echo 'data: {"type":"error","error":{"errorMessage":"Codex is at capacity (code=turn_rate_limit_exceeded)"}}' ;;
       2) busy invalid ;;
-      *) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok"}]}}' ;;
+      *) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}]}}' ;;
     esac ;;
+  whitespace|whitespace_partial|whitespace_reset|whitespace_stuck)
+    scenario=$(cat scenario)
+    if [ "$scenario" = whitespace_partial ]; then
+        case "$(wc -l < requests)" in
+          1)
+            sleep .06
+            echo 'data: {"type":"text_delta","delta":"visible"}'
+            echo 'data: {"type":"text_delta","delta":" [ST"}' ;;
+          2)
+            echo 'data: {"type":"text_delta","delta":"replacement"}'
+            echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"replacement"},{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo once >> performed","timeout":2}]}}]}}'
+            exit ;;
+          *) echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"complete [STOP]"}]}}'; exit ;;
+        esac
+    fi
+    if [ "$scenario" = whitespace_stuck ]; then
+        echo 'data: {"type":"text_delta","delta":"still trying"}'
+    fi
+    if [ "$scenario" != whitespace ] || [ "$(wc -l < requests)" -eq 1 ]; then
+        awk 'BEGIN{for(i=0;i<31;i++) print "data: {\"type\":\"toolcall_delta\",\"contentIndex\":1,\"delta\":\"   \"}"}'
+        if [ "$scenario" = whitespace_reset ]; then
+            echo 'data: {"type":"toolcall_delta","contentIndex":1,"delta":"x"}'
+        fi
+        echo 'data: {"type":"toolcall_delta","contentIndex":1,"delta":"   "}'
+    fi
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"complete [STOP]"}]}}' ;;
   cancel) busy 26000 ;;
   partial) echo 'data: {"type":"text_delta","delta":"partial"}'; busy 500 ;;
   permanent) echo 'data: {"type":"error","error":{"errorMessage":"Input too long (code=context_length_exceeded)"}}' ;;
@@ -1152,6 +1473,65 @@ esac
             .collect::<Vec<_>>()
     };
     assert_eq!(delays(&agent), [500]);
+    let agent = submit("refused");
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert_eq!(requests(), 2);
+    assert_eq!(delays(&agent), [1000]);
+    assert!(
+        host.call(&["logs", &agent], None)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "assistant" && e["body"] == "connected")
+    );
+    for (scenario, attempts, success) in [
+        ("whitespace", 2, true),
+        ("whitespace_reset", 1, true),
+        ("whitespace_partial", 3, true),
+        ("whitespace_stuck", 3, false),
+    ] {
+        let agent = submit(scenario);
+        host.call(&["wait", &agent], None);
+        let events = host.call(&["logs", &agent], None);
+        let events = events.as_array().unwrap();
+        assert_eq!(requests(), attempts, "{scenario}");
+        if scenario == "whitespace_partial" {
+            assert_eq!(delays(&agent), [250]);
+            assert_eq!(
+                fs::read_to_string(host.dir.join("performed")).unwrap(),
+                "once\n"
+            );
+            let mut deltas = String::new();
+            for e in events.iter().take_while(|e| e["kind"] != "assistant") {
+                if e["kind"] == "delta" {
+                    deltas.push_str(e["body"].as_str().unwrap());
+                }
+            }
+            assert_eq!(deltas, "visible");
+            let page = host.request(&json!({"op":"transcript","agent":agent}));
+            let replies = page["ok"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == "assistant")
+                .map(|e| e["body"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(replies, ["replacement", "complete"]);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "assistant" && e["body"] == "complete"),
+            success,
+            "{scenario}"
+        );
+        assert_eq!(
+            events.iter().any(|e| e["kind"] == "error"
+                && e["body"].as_str().unwrap().contains("repeated whitespace")),
+            !success,
+            "{scenario}"
+        );
+    }
     let agent = submit("fallback");
     assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
     assert_eq!(delays(&agent), [1000, 2000]);
@@ -1172,10 +1552,126 @@ esac
     assert_eq!(host.call(&["wait", &agent], None)["state"], "interrupted");
     assert_eq!(requests(), 1);
     assert_eq!(delays(&agent), [26000]);
-    for (scenario, attempts) in [("partial", 1), ("permanent", 1), ("limited", 11)] {
+    for (scenario, attempts) in [
+        ("partial", 1),
+        ("permanent", 1),
+        ("ambiguous", 1),
+        ("limited", 11),
+    ] {
         let agent = submit(scenario);
         assert_eq!(host.call(&["wait", &agent], None)["state"], "error");
         assert_eq!(requests(), attempts, "{scenario}");
+    }
+}
+
+#[test]
+fn stop_confirmation_is_private_bounded_and_rearmed_by_work() {
+    let host = Host::new("stop-check");
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat >> requests
+echo >> requests
+case "$(cat scenario):$(wc -l < requests)" in
+  marked:1)
+    echo 'data: {"type":"text_delta","delta":"Look at [STOP] here. [ST"}'
+    sleep .08
+    echo 'data: {"type":"text_delta","delta":"O"}'
+    sleep .08
+    echo 'data: {"type":"text_delta","delta":"P]  "}'
+    text="Look at [STOP] here. [STOP]  " ;;
+  check:1|work:1|cancel:1) text="First reply" ;;
+  work:2)
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo performed >> work","timeout":2}]}}]}}'
+    exit ;;
+  work:3) text="Completed the work" ;;
+  check:2|work:4) text="[STOP]" ;;
+  cancel:2) touch confirming; exec sleep 15 ;;
+  unmarked:1|unmarked:2) text="Unmarked" ;;
+  silent:1) text="NO_REPLY" ;;
+  *) exit 5 ;;
+esac
+printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$text"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let peer = host.root();
+    for (scenario, attempts) in [
+        ("marked", 1),
+        ("check", 2),
+        ("unmarked", 2),
+        ("work", 4),
+        ("silent", 1),
+        ("cancel", 2),
+    ] {
+        let agent = host.root();
+        fs::write(host.dir.join("requests"), "").unwrap();
+        fs::write(host.dir.join("scenario"), scenario).unwrap();
+        host.call(
+            &["send", &agent, "start"],
+            (scenario == "silent").then_some(&peer),
+        );
+        if scenario == "cancel" {
+            host.wait_for_file("confirming");
+            host.call(&["stop", &agent], None);
+        }
+        let state = host.call(&["wait", &agent], None);
+        assert_eq!(
+            state["state"],
+            if scenario == "cancel" {
+                "interrupted"
+            } else {
+                "idle"
+            },
+            "{scenario}"
+        );
+        let requests: Vec<Value> = fs::read_to_string(host.dir.join("requests"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(requests.len(), attempts, "{scenario}");
+        if attempts > 1 {
+            let last = requests.last().unwrap()["context"]["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap();
+            assert!(
+                last["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unfinished work")
+            );
+        }
+        let log = host.call(&["logs", &agent], None);
+        let events = log.as_array().unwrap();
+        assert_eq!(events.iter().filter(|e| e["kind"] == "user").count(), 1);
+        let bodies = |kind| {
+            events
+                .iter()
+                .filter(|e| e["kind"] == kind)
+                .map(|e| e["body"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        match scenario {
+            "marked" => {
+                assert_eq!(bodies("delta").concat(), "Look at [STOP] here.");
+                assert_eq!(bodies("assistant"), ["Look at [STOP] here."]);
+            }
+            "check" => assert_eq!(bodies("assistant"), ["First reply"]),
+            "work" => {
+                assert_eq!(
+                    fs::read_to_string(host.dir.join("work")).unwrap(),
+                    "performed\n"
+                );
+                assert_eq!(bodies("assistant").last(), Some(&"Completed the work"));
+            }
+            "silent" => {
+                assert!(bodies("delta").is_empty() && bodies("assistant").concat().is_empty())
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1194,7 +1690,7 @@ if [ ! -f first ]; then
 else
     cat >> later
     echo >> later
-    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}'
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done [STOP]"}]}}'
 fi
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1245,7 +1741,7 @@ fn grouped_sessions_include_all_ply_roots_and_search_archives_without_children()
          INSERT INTO events(seq,agent,kind,body,time,data) VALUES
          (1,'continued','user','prompt',0,NULL),
          (2,'root','delivery','',0,NULL),
-         (3,'root','assistant','Which option?',0,NULL),
+         (3,'root','assistant','I need your approval to merge.',0,NULL),
          (4,'root','end','',0,'{\"state\":\"idle\",\"seq\":2}');
          INSERT INTO inbox(seq,agent,mode,state) VALUES(1,'continued','queue','done');",
         )
@@ -1330,10 +1826,16 @@ fn desktop_counts_direct_children_without_loading_the_directory() {
     let host = Host::new("children");
     let parent = host.root();
     let child = host.root();
+    let open = host.root();
     let db = host.db();
+    db.execute(
+        "INSERT OR REPLACE INTO agent_panes(agent) VALUES(?)",
+        [&open],
+    )
+    .unwrap();
     for (id, up, state) in [
         (child.clone(), &parent, "running"),
-        (host.root(), &parent, "idle"),
+        (open.clone(), &parent, "idle"),
         (host.root(), &child, "running"),
     ] {
         db.execute(
@@ -1381,7 +1883,12 @@ fn desktop_counts_direct_children_without_loading_the_directory() {
     );
     db.execute("UPDATE agents SET state='idle' WHERE id=?", [&child])
         .unwrap();
-    assert_eq!(poll()["children"][&parent], json!({"count":2,"running":[]}));
+    assert_eq!(poll()["children"][&parent], json!({"count":1,"running":[]}));
+    db.execute("DELETE FROM agent_panes WHERE agent=?", [open])
+        .unwrap();
+    assert_eq!(poll()["children"], json!({}));
+    let picker = host.request(&json!({"op":"sessions","parent":parent,"query":""}));
+    assert_eq!(picker["ok"]["rows"], json!([]));
     db.execute("UPDATE agents SET state='killed' WHERE parent=?", [&parent])
         .unwrap();
     assert_eq!(poll()["children"], json!({}));
@@ -1458,7 +1965,7 @@ cd "$PLY_HOME"
 input=$(cat)
 case "$input" in
     *'server updated'*|*'queued message'*)
-        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished"}]}}' ;;
+        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished [STOP]"}]}}' ;;
     *)
         echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo running >> running; while [ ! -f release ]; do sleep .01; done; echo completed >> completed","timeout":8}]}}]}}' ;;
 esac
@@ -1560,7 +2067,7 @@ set -eu
 cd "$PLY_HOME"
 input=$(cat)
 case "$input" in
-    *'server updated'*) echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}' ;;
+    *'server updated'*) echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done [STOP]"}]}}' ;;
     *'pause here'*) touch paused; exec sleep 15 ;;
     *) touch working; exec sleep 15 ;;
 esac
@@ -1598,7 +2105,7 @@ fn abandoned_update_releases_scheduling_and_recovers_unseen_input() {
     let curl = host.dir.join("curl");
     fs::write(&curl,r#"#!/bin/sh
 cat >> "$PLY_HOME/requests"
-echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished"}]}}'
+echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished [STOP]"}]}}'
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
@@ -1690,7 +2197,7 @@ fn filter_cli_preserves_quoted_queries_and_returns_desktop_json() {
     let query = r#"(status:waiting_user status:errored) AND -project:"My games""#;
     let child = host
         .cmd()
-        .args(["agent", "filter", "save", "needs me", query])
+        .args(["filter", "save", "needs me", query])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1752,14 +2259,93 @@ fn project_cli_targets_the_callers_tab_and_returns_desktop_json() {
 }
 
 #[test]
+fn display_edits_preserve_originals_scope_and_incremental_delivery() {
+    let host = Host::new("revisions");
+    let agent = host.root();
+    let other = host.root();
+    let db = host.db();
+    let event = |kind: &str, body: &str| {
+        db.execute(
+            "INSERT INTO events(agent,kind,body,time) VALUES(?,?,?,1)",
+            (&agent, kind, body),
+        )
+        .unwrap();
+        db.last_insert_rowid()
+    };
+    let imported = event("assistant", "Before this session");
+    let human = event("user", "Which route?");
+    event("delivery", "");
+    let first = event("assistant", "Take the north route");
+    let second = event("assistant", "Old trail, old trail");
+    let command =
+        |op: &str, args: Value| host.request(&json!({"op":op,"args":args,"caller":agent}));
+    let snap = |after: i64| {
+        host.request(&json!({"op":"desktop","opened":{(agent.as_str()):second},"edit_after":{(agent.as_str()):after},"windowed":true}))["ok"].clone()
+    };
+    assert!(command("fold", json!([first.to_string(), human.to_string()]))["error"].is_string());
+    assert!(command("fold", json!([imported.to_string()]))["error"].is_string());
+    assert!(
+        host.request(&json!({"op":"fold","args":[first.to_string()],"caller":other}))["error"]
+            .is_string()
+    );
+    assert!(command("revise", json!([second.to_string(), "trail", "bridge"]))["error"].is_string());
+    assert_eq!(snap(0)["edit_head"][&agent], 0);
+    host.call(
+        &["revise", &first.to_string(), "north", "south"],
+        Some(&agent),
+    );
+    let cursor = snap(0)["edit_head"][&agent].as_i64().unwrap();
+    host.call(
+        &["fold", &first.to_string(), &second.to_string()],
+        Some(&agent),
+    );
+    let changes = snap(cursor);
+    let edit = &changes["edits"][&agent][0];
+    assert_eq!(edit["body"], "Take the south route");
+    assert_eq!(edit["folded"], true);
+    let head = changes["edit_head"][&agent].as_i64().unwrap();
+    assert!(snap(head)["edits"][&agent].is_null());
+    host.call(&["unfold", &first.to_string()], Some(&agent));
+    let history = host.call(&["revise", &first.to_string()], Some(&agent));
+    assert_eq!(history["versions"][0]["body"], "Take the north route");
+    assert_eq!(history["folded"], false);
+    assert_eq!(history["body"], "Take the south route");
+    let page = host.request(&json!({"op":"transcript","agent":agent}));
+    let shown = page["ok"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["seq"] == first)
+        .unwrap();
+    assert_eq!(shown["body"], history["body"]);
+    assert_eq!(shown["folded"], false);
+    let original: String = db
+        .query_row("SELECT body FROM events WHERE seq=?", [first], |r| r.get(0))
+        .unwrap();
+    assert_eq!(original, "Take the north route");
+}
+
+#[test]
 fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     let host = Host::new("commands");
     let agent = host.root();
     let rows = host.call(&["commands", "pane"], None);
     let rows = rows.as_array().unwrap();
-    assert!(rows.iter().any(|r| r["command"] == "agent join-pane"));
+    assert!(rows.iter().any(|r| r["command"] == "ply join-pane"));
+    let rows = host.call(&["commands", "ui"], None);
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["command"] == "ply ui")
+    );
+    let help = host.call(&["ui", "--help"], None);
+    assert_eq!(help, host.call(&["help", "ui"], None));
+    assert!(help.as_str().unwrap().contains("ply ui commands"));
     let actions = host.call(&["ui", "commands", "session-usage"], None);
-    assert_eq!(actions[0]["command"], "ui session-usage");
+    assert_eq!(actions[0]["command"], "ply ui session-usage");
+    let actions = host.call(&["ui", "commands", "help"], None);
+    assert_eq!(actions[0]["command"], "ply ui -- help");
     assert!(
         host.call(&["commands", "session-usage"], None)
             .as_array()
@@ -1774,17 +2360,29 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
         host.request(&json!({"op":"desktop","opened":{},"commands":true}))["ok"]["command"].take()
     };
     assert!(poll().is_null());
-    for (name, expected, success) in [
-        ("session-usage", "Show(SessionUsage)", true),
-        ("balance", "Balance", true),
-        ("promote", "Detach", true),
-        ("detach", "Detach", true),
-        ("Split down", "Split(false)", false),
+    let other = host.root();
+    for (args, expected, target, success) in [
+        (
+            &["ui", "session-usage"][..],
+            "Show(SessionUsage)",
+            &agent,
+            true,
+        ),
+        (
+            &["ui", "--agent", &other, "balance"],
+            "Balance",
+            &other,
+            true,
+        ),
+        (&["ui", "--", "help"], "Show(Commands)", &agent, true),
+        (&["ui", "promote"], "Detach", &agent, true),
+        (&["ui", "detach"], "Detach", &agent, true),
+        (&["ui", "Split down"], "Split(false)", &agent, false),
     ] {
         let child = host
             .cmd()
             .env("PLY_AGENT", &agent)
-            .args(["ui", name])
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1799,7 +2397,7 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(request["command"], expected);
-        assert_eq!(request["target"], agent);
+        assert_eq!(request["target"], *target);
         assert!(poll().is_null());
         let mut response = json!({"op":"command-result","id":request["id"]});
         if success {
@@ -1895,7 +2493,7 @@ fn plugin_renders_with_cli_and_round_trips_only_explicit_state() {
     fs::write(&path, r#"#!/bin/sh
 set -eu
 cat > request
-agent list --all > sessions
+ply list --all > sessions
 case "$(cat request)" in
   *'"action":"add"'*) count=1 ;;
   *'"state":1'*) count=1 ;;
@@ -2209,9 +2807,76 @@ fn promoted_subtree_follows_its_own_pane_instead_of_the_old_root() {
 }
 
 #[test]
-fn hidden_root_waits_for_a_pane_but_child_runs_and_kill_stops_its_shell() {
+fn cli_roots_run_without_opening_a_tab_until_placed() {
+    let h = Host::new("background-roots");
+    let caller = h.root();
+    let sync = |ids: &[&str]| {
+        assert_eq!(
+            h.request(&json!({"op":"agent-panes","opened":ids}))["ok"],
+            true
+        );
+    };
+    sync(&[&caller]);
+    let curl = h.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+cat >/dev/null
+echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done [STOP]"}]}}'
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let raw = h.call(&["rpc", &json!({"op":"spawn","key":"hidden-rpc","cwd":h.dir,"args":["-m","astra","-e","high","--","review"]}).to_string()], None);
+    let id = raw["id"].as_str().unwrap();
+    assert_eq!(h.call(&["wait", id], None)["state"], "idle");
+    assert_eq!(
+        h.request(&json!({"op":"desktop","opened":{},"placement_after":0}))["ok"]["placements"],
+        json!([])
+    );
+    for (owner, flag) in [
+        (None, "--"),
+        (Some(caller.as_str()), "--root"),
+        (None, "--detach"),
+    ] {
+        let root = h.call(&["spawn", "-m", "sol", "-e", "medium", flag, "go"], owner);
+        let id = root["id"].as_str().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let poll = h.request(&json!({"op":"desktop","opened":{},"placement_after":0}));
+            assert_eq!(poll["ok"]["placements"], json!([]));
+            let logs = h.call(&["logs", id], None);
+            if logs.as_array().unwrap().iter().any(|e| e["kind"] == "end") {
+                break;
+            }
+            assert!(Instant::now() < until, "hidden root did not finish: {logs}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(h.call(&["wait", id], None)["state"], "idle");
+        if let Some(creator) = owner {
+            h.call(&["send", id, "again"], Some(creator));
+            assert_eq!(h.call(&["wait", id], None)["state"], "idle");
+        }
+        let job = h.call(&["job", "run", "--detach", "true"], Some(id));
+        assert_eq!(
+            h.call(&["job", "wait", job["id"].as_str().unwrap()], None)["code"],
+            0
+        );
+        sync(&[&caller, id]);
+        sync(&[&caller]);
+        assert!(
+            h.db()
+                .prepare("SELECT 1 FROM agent_panes WHERE agent=? AND deadline IS NOT NULL")
+                .unwrap()
+                .exists([id])
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn explicit_pane_root_waits_for_placement_but_child_runs_and_kill_stops_its_shell() {
     let h = Host::new("pane-start");
-    let root = h.root();
+    let root = h.call(&["spawn", "--pane"], None)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&root));
     let child = child["id"].as_str().unwrap();
     let curl = h.dir.join("curl");
@@ -2284,4 +2949,619 @@ fn plugin_crash_memory_limit_and_bad_output_leave_host_alive() {
     }
     let ok = render(r#"echo '{"version":1,"title":"OK","root":{"kind":"text"}}'"#);
     assert_eq!(ok["ok"]["view"]["title"], "OK");
+}
+
+#[test]
+fn desktop_preferences_migrate_once_and_survive_restarts_and_stale_clients() {
+    let mut host = Host::new("preferences");
+    let hello = json!({"op":"hello","preferences":true});
+    let projects = json!({"/repo":{"name":"Code","icon":"C"}});
+    let state = json!({"projects":projects}).to_string();
+    host.request(&json!({"op":"workspace","state":state}));
+    assert!(
+        host.request(&json!({"op":"hello"}))["ok"]
+            .get("preferences")
+            .is_none()
+    );
+    let initial = host.request(&hello);
+    assert_eq!(initial["ok"]["preferences"]["projects"], projects);
+    assert_eq!(initial["ok"]["preferences"]["saved"], Value::Null);
+    let seed = json!({"model":"astra","effort":"high","folder":"/repo","font":18,"spacing":165,
+        "metrics":true,"reopen":false,"shortcuts":{"New":"ctrl-b b"},"projects":projects,
+        "filters":{"Work":"repo"},"status_bar":{"spend":false}});
+    assert_eq!(
+        host.request(&json!({"op":"desktop-preferences","seed":seed,"changes":{}}))["ok"],
+        seed
+    );
+    host.crash();
+    host.start();
+    assert_eq!(host.request(&hello)["ok"]["preferences"]["saved"], seed);
+    let edit = host.request(&json!({"op":"desktop-preferences","seed":{"shortcuts":{}},
+        "changes":{"shortcuts":{"Fork":"f9"},"projects":{"/two":{"name":"Other","icon":""}}}}));
+    assert_eq!(
+        edit["ok"]["shortcuts"],
+        json!({"New":"ctrl-b b","Fork":"f9"})
+    );
+    assert_eq!(edit["ok"]["projects"]["/repo"], projects["/repo"]);
+    let reset = host.request(&json!({"op":"desktop-preferences","changes":{
+        "shortcuts":{"New":null},"projects":{"/repo":null},"filters":{"Work":null},"font":22}}));
+    assert_eq!(reset["ok"]["shortcuts"], json!({"Fork":"f9"}));
+    assert_eq!(reset["ok"]["filters"], json!({}));
+    assert_eq!(reset["ok"]["font"], 22);
+    assert_eq!(
+        reset["ok"]["projects"],
+        json!({"/two":{"name":"Other","icon":""}})
+    );
+    for invalid in [
+        json!({"chat_visibility":{"b":"unknown"}}),
+        json!({"font":0}),
+        json!({"shortcuts":{"New":"a b c"}}),
+        json!({"projects":{"relative":{"name":"bad","icon":""}}}),
+        json!({"extensions":{"x":"x".repeat(65536)}}),
+    ] {
+        assert!(
+            host.request(&json!({"op":"desktop-preferences","changes":invalid}))["error"]
+                .is_string()
+        );
+    }
+    assert_eq!(
+        host.request(&hello)["ok"]["preferences"]["saved"],
+        reset["ok"]
+    );
+    assert_eq!(initial["ok"]["preferences"]["chat_visibility_patch"], true);
+    for (patch, expected) in [
+        (json!({"a":"Quiet"}), json!({"a":"Quiet"})),
+        (json!({"b":"Answers"}), json!({"a":"Quiet","b":"Answers"})),
+        (json!({"a":null}), json!({"b":"Answers"})),
+    ] {
+        let edited =
+            host.request(&json!({"op":"desktop-preferences","changes":{"chat_visibility":patch}}));
+        assert_eq!(edited["ok"]["chat_visibility"], expected);
+    }
+}
+
+#[test]
+fn mcp_discovery_and_search_use_one_connection_but_keep_explicit_routes() {
+    let host = Host::new("mcp");
+    let ply = host.dir.join(".config/ply");
+    fs::create_dir_all(&ply).unwrap();
+    fs::write(
+        host.dir.join("server.py"),
+        r#"import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg: continue
+    if msg['method'] == 'initialize':
+        result = {'protocolVersion':'2025-03-26','capabilities':{'tools':{}}}
+    else:
+        result = {'tools':[{'name':sys.argv[1]}]}
+    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
+"#,
+    )
+    .unwrap();
+    let server = |tool: &str| json!({"command":"python3","args":["server.py",tool]});
+    fs::write(
+        ply.join("mcp.json"),
+        json!({"mcpServers":{
+            "db":server("primary"), "db-1":server("separate")
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        host.dir.join(".claude.json"),
+        json!({"mcpServers":{
+            "db":server("secondary"), "db-1":server("separate"),
+            "hub":{"command":"/usr/local/bin/ply-mcp"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        host.request(&json!({"op":"services"}))["ok"],
+        json!([
+            {"name":"db","source":"Ply"}, {"name":"db-1","source":"Ply, Claude Code"}
+        ])
+    );
+    let list = host.call(&["mcp"], None);
+    assert!(!list.as_str().unwrap().contains("db-2"));
+    let search = host.call(&["mcp", "search", "db"], None);
+    let hits = search.as_str().unwrap();
+    assert!(
+        hits.contains("db primary") && hits.contains("db-1 separate"),
+        "{hits}"
+    );
+    assert!(!hits.contains("db-2"), "{hits}");
+    let all = host.call(&["mcp", "--all"], None);
+    assert!(
+        all.as_str()
+            .unwrap()
+            .contains("db-2 — Claude Code (alternate)")
+    );
+    let other = host.call(&["mcp", "db-2"], None);
+    assert!(other.as_str().unwrap().contains("secondary"));
+}
+
+#[test]
+fn instruction_changes_preserve_the_cached_prefix_and_survive_restart() {
+    let mut host = Host::new("prompt-diff");
+    let curl = host.dir.join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+set -eu
+cat > "$PLY_HOME/request.json"
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}],"stopReason":"stop"}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = host.dir.join("AGENTS.md");
+    let stable = "Keep the whole document out of the follow-up message.\n".repeat(50);
+    fs::write(&file, format!("{stable}Use north.\n")).unwrap();
+    let agent = host.root();
+    let turn = |host: &Host, prompt: &str| {
+        host.call(&["send", &agent, prompt], None);
+        assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+        let body = fs::read(host.dir.join("request.json")).unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["context"].take()
+    };
+    let first = turn(&host, "first");
+    assert!(
+        first["systemPrompt"][0]
+            .as_str()
+            .unwrap()
+            .contains("Use north.")
+    );
+    fs::write(&file, format!("{stable}Use south instead.\n")).unwrap();
+    let second = turn(&host, "second");
+    assert_eq!(second["systemPrompt"], first["systemPrompt"]);
+    assert_eq!(second["messages"][0], first["messages"][0]);
+    let messages = second["messages"].to_string();
+    assert!(
+        messages.contains("AGENTS.md")
+            && messages.contains("Use north.")
+            && messages.contains("Use south instead.")
+    );
+    assert!(messages.matches("Keep the whole document").count() < 5);
+    host.crash();
+    host.start();
+    let third = turn(&host, "third");
+    assert_eq!(third["systemPrompt"], first["systemPrompt"]);
+    let prefix = second["messages"].as_array().unwrap();
+    assert!(third["messages"].as_array().unwrap().starts_with(prefix));
+    assert_eq!(
+        third["messages"]
+            .to_string()
+            .matches("Use south instead.")
+            .count(),
+        1
+    );
+    fs::remove_file(file).unwrap();
+    let fourth = turn(&host, "fourth");
+    let tail =
+        &fourth["messages"].as_array().unwrap()[third["messages"].as_array().unwrap().len()..];
+    assert!(serde_json::to_string(tail).unwrap().contains("AGENTS.md"));
+    let chat = host.request(&json!({"op":"transcript","agent":agent}));
+    assert!(
+        !chat["ok"]["events"]
+            .to_string()
+            .contains("Use south instead.")
+    );
+}
+
+#[test]
+fn model_handoff_preserves_the_prefix_and_delivers_new_work_to_the_destination() {
+    let host = Host::new("model-handoff");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > request
+if grep -q 'Private model handoff' request; then
+    if ! test -f preparing; then
+        mv request preparing
+        for attempt in $(seq 1 800); do test -f proceed && break; sleep .01; done
+        test -f proceed
+        command='context list'
+        id=inspect
+    else
+        grep -q 'obsolete track data' request
+        grep -q '"role":"toolResult"' request
+        command="context drop $(cat stale)"
+        id=reduce
+    fi
+    printf 'data: {"type":"done","message":{"content":[{"type":"toolCall","id":"%s","name":"shell","arguments":{"commands":[{"command":"%s","timeout":5,"limit":null}],"parallel":false}}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}\n' "$id" "$command"
+    exit 0
+elif ! test -f first; then
+    touch first
+    text=$(awk 'BEGIN { for (i=0;i<35000;i++) printf "obsolete track data " }')
+elif ! test -f kept; then
+    touch kept
+    text='Keep this exact build reference: 71f3ad.'
+elif ! test -f latest; then
+    cp request latest
+    text='Route checked.'
+else
+    text='Finished.'
+fi
+printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"%s [STOP]"}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}\n' "$text"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    for message in [
+        "Preserve all trail names.",
+        "Check the route.",
+        "Check the latest build.",
+    ] {
+        host.call(&["send", &agent, message], None);
+        assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    }
+    let stale: i64 = host
+        .db()
+        .query_row(
+            "SELECT seq FROM events WHERE kind='assistant' AND body LIKE 'obsolete track data%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    fs::write(host.dir.join("stale"), stale.to_string()).unwrap();
+    let switch = host.call(&["model", &agent, "-m", "opus", "-e", "high"], None);
+    assert_eq!(switch["handoff"], "opus", "{switch}");
+    host.wait_for_file("preparing");
+    let read = |file: &str| -> Value {
+        serde_json::from_slice(&fs::read(host.dir.join(file)).unwrap()).unwrap()
+    };
+    let latest = read("latest");
+    let prep = read("preparing");
+    assert_eq!(prep["modelId"], latest["modelId"]);
+    for key in ["systemPrompt", "tools"] {
+        assert_eq!(prep["context"][key], latest["context"][key]);
+    }
+    let prefix = latest["context"]["messages"].as_array().unwrap();
+    let preparing = prep["context"]["messages"].as_array().unwrap();
+    assert!(preparing.starts_with(prefix));
+    assert!(
+        preparing
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("Private model handoff")
+    );
+    host.call(
+        &["send", &agent, "--steer", "--", "Compare the lake trail."],
+        None,
+    );
+    fs::write(host.dir.join("proceed"), "").unwrap();
+    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    let next = read("request");
+    assert_eq!(next["modelId"], "anthropic/claude-opus-5-5");
+    let replay = next["context"]["messages"].to_string();
+    for expected in [
+        "Preserve all trail names.",
+        "71f3ad",
+        "Compare the lake trail.",
+    ] {
+        assert!(replay.contains(expected), "missing {expected}");
+    }
+    assert_eq!(replay.matches("Compare the lake trail.").count(), 1);
+    assert!(!replay.contains("obsolete track data") && !replay.contains("Private model handoff"));
+    let page = host.request(&json!({"op":"transcript","agent":agent}));
+    let visible = page["ok"]["events"].to_string();
+    assert!(visible.contains("obsolete track data"));
+    assert!(visible.contains("context list") && visible.contains(&format!("context drop {stale}")));
+    assert!(!visible.contains("Private model handoff"));
+    let edits: Vec<String> = host
+        .db()
+        .prepare("SELECT kind FROM events WHERE kind IN ('compaction','context','custom_message')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(edits, ["context"]);
+}
+
+#[test]
+fn model_switch_refreshes_pricing_without_repeating_advice() {
+    let host = Host::new("switch-rates");
+    let agent = host.root();
+    host.db()
+        .execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('preferred_context','350')",
+            [],
+        )
+        .unwrap();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > request
+printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}],"usage":{"input":%s,"cacheRead":0,"cacheWrite":0,"output":1}}}\n' "$(cat input)"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let step = |tokens: usize| {
+        fs::write(host.dir.join("input"), tokens.to_string()).unwrap();
+        host.call(&["send", &agent, "continue"], None);
+        assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+        let body = fs::read(host.dir.join("request")).unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["context"].take()
+    };
+    let first = step(249_999);
+    let system = &first["systemPrompt"];
+    assert!(
+        system[0]
+            .as_str()
+            .unwrap()
+            .contains("openai-codex/gpt-6.3-astra")
+    );
+    assert!(
+        system[0]
+            .as_str()
+            .unwrap()
+            .contains("Above 272000 input tokens")
+    );
+    assert!(
+        system[0]
+            .as_str()
+            .unwrap()
+            .contains("cached reads 2×, output 1.5×")
+    );
+    for (input, notices) in [
+        (250_000, 0),
+        (272_000, 1),
+        (272_001, 1),
+        (315_000, 1),
+        (350_000, 1),
+        (365_000, 2),
+        (400_000, 2),
+    ] {
+        let turn = step(input);
+        assert_eq!(&turn["systemPrompt"], system);
+        assert_eq!(
+            turn["messages"]
+                .to_string()
+                .matches("context_reminder")
+                .count(),
+            notices
+        );
+    }
+    host.call(&["model", &agent, "-m", "opus", "-e", "high"], None);
+    let flat = step(10_000);
+    let header = flat["systemPrompt"][0].as_str().unwrap();
+    let transition = "Ply model switch: openai-codex/gpt-6.3-astra → anthropic/claude-opus-5-5";
+    assert!(flat["messages"].to_string().contains(transition));
+    assert_eq!(
+        step(11_000)["messages"]
+            .to_string()
+            .matches(transition)
+            .count(),
+        1
+    );
+    let page = host.request(&json!({"op":"transcript","agent":agent}));
+    assert!(!page["ok"]["events"].to_string().contains(transition));
+    assert!(header.contains("anthropic/claude-opus-5-5"));
+    assert!(!header.contains("272000"));
+    host.call(&["model", &agent, "-m", "sol", "-e", "high"], None);
+    let sol = step(10_000);
+    let header = sol["systemPrompt"][0].as_str().unwrap();
+    assert!(header.contains("openai-codex/gpt-6.2-sol") && header.contains("272000"));
+}
+
+#[test]
+fn desktop_instructions_follow_session_scope_and_reject_stale_writes() {
+    let h = Host::new("instructions");
+    let agent = h.root();
+    let dir = h.dir.join("project");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(h.dir.join(".config")).unwrap();
+    for (root, name) in [(&h.dir, "global-skill"), (&dir, "repo-skill")] {
+        let skill = root.join(".agents/skills").join(name);
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\ndescription: test\n---\n").unwrap();
+    }
+    let global = h.dir.join(".config/AGENTS.md");
+    let local = dir.join("AGENTS.md");
+    fs::write(&global, "global\n").unwrap();
+    std::os::unix::fs::symlink(&global, h.dir.join("AGENTS.md")).unwrap();
+    h.call(&["cwd", dir.to_str().unwrap()], Some(&agent));
+    let mut request = json!({"op":"desktop-instructions","agent":agent,"cwd":"/ignored"});
+    let reply = h.request(&request);
+    let view = &reply["ok"];
+    assert!(
+        view["header"]
+            .as_str()
+            .unwrap()
+            .contains(dir.to_str().unwrap())
+    );
+    let tail = view["tail"].as_str().unwrap();
+    assert!(tail.contains("Preferred max context"));
+    assert!(tail.contains("global-skill"));
+    assert!(!tail.contains("repo-skill"));
+    assert_eq!(
+        view["files"],
+        json!([{"path":global,"text":"global\n"},{"path":local,"text":null}])
+    );
+    assert!(!local.exists());
+    request["edit"] = json!({"path":local,"before":null,"text":"first"});
+    assert_eq!(h.request(&request)["ok"], true);
+    assert!(h.request(&request)["error"].is_string());
+    request["edit"] = json!({"path":local,"before":"first","text":"next 🦀\n"});
+    assert_eq!(h.request(&request)["ok"], true);
+    assert_eq!(fs::read_to_string(&local).unwrap(), "next 🦀\n");
+    fs::write(&local, "external").unwrap();
+    assert!(h.request(&request)["error"].is_string());
+    assert_eq!(fs::read_to_string(&local).unwrap(), "external");
+    request["edit"] = json!({"path":dir.join("other.md"),"before":null,"text":"no"});
+    assert!(h.request(&request)["error"].is_string());
+    assert_eq!(fs::read_to_string(&global).unwrap(), "global\n");
+}
+
+#[test]
+fn ios_notification_settings_require_a_matching_provider_and_survive_restart() {
+    let mut host = Host::new("ios-notifications");
+    let mut q = json!({"op":"ios-notifications","device":"b".repeat(32),"topic":"test.ply","action":"status"});
+    assert_eq!(
+        host.request(&q)["ok"],
+        json!({"available":false,"minutes":null,"automatic":false})
+    );
+    q["action"] = "enable".into();
+    q["token"] = "a".repeat(64).into();
+    q["minutes"] = 2.into();
+    assert!(host.request(&q)["error"].is_string());
+    fs::write(
+        host.dir.join("apns.json"),
+        r#"{"topic":"test.ply","production":false}"#,
+    )
+    .unwrap();
+    fs::write(host.dir.join("apns.pem"), "fixture").unwrap();
+    let saved = json!({"available":true,"minutes":2,"automatic":false});
+    assert_eq!(host.request(&q)["ok"], saved);
+    host.crash();
+    fs::remove_file(host.dir.join("server.sock")).unwrap();
+    host.start();
+    q["action"] = "status".into();
+    assert_eq!(host.request(&q)["ok"], saved);
+    let desktop = json!({"op":"desktop","opened":{},"commands":true,"recent_input":true});
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while host.request(&desktop)["ok"]["report_activity"] != true {
+        assert!(Instant::now() < deadline, "Mac heartbeat not requested");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    q["action"] = "disable".into();
+    assert_eq!(
+        host.request(&q)["ok"],
+        json!({"available":true,"minutes":null,"automatic":false})
+    );
+}
+
+#[test]
+fn file_panes_read_bounded_host_text_only() {
+    let host = Host::new("file-read");
+    let read = |path: &std::path::Path| host.request(&json!({"op":"file-read","path":path}));
+    let file = host.dir.join("My Notes.md");
+    let text = "# Notes\n\n✓ Done";
+    fs::write(&file, text).unwrap();
+    assert_eq!(read(&file)["ok"], text);
+    let link = host.dir.join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(read(&link)["error"].is_string());
+    assert!(read(&host.dir)["error"].is_string());
+    assert!(read(std::path::Path::new("relative.md"))["error"].is_string());
+    for invalid in [vec![0xff], vec![0], vec![b'a'; 512 * 1024 + 1]] {
+        fs::write(&file, invalid).unwrap();
+        assert!(read(&file)["error"].is_string());
+    }
+}
+
+#[test]
+fn prompts_list_owned_markdown_and_trusted_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let host = Host::new("prompts");
+    let list = || host.request(&json!({"op":"prompts"}))["ok"].clone();
+    assert_eq!(list(), json!([]));
+    let dir = host.dir.join("prompts");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let shared = host.dir.join("shared.md");
+    fs::write(&shared, "# Shared\r\nBody").unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(&shared, dir.join("linked.md")).unwrap();
+    fs::write(dir.join("local.md"), "# Local\n\n✓ Done\n").unwrap();
+    fs::write(dir.join("notes.txt"), "skip").unwrap();
+    fs::write(dir.join(".hidden.md"), "skip").unwrap();
+    fs::write(dir.join("huge.md"), vec![b'a'; 256 * 1024 + 1]).unwrap();
+    for part in ["part1", "part2", "part3", "part4", "part5"] {
+        fs::write(dir.join(format!("{part}.md")), vec![b'a'; 250 * 1024]).unwrap();
+    }
+    let open = dir.join("open.md");
+    fs::write(&open, "# Open").unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o666)).unwrap();
+    symlink(&host.dir, dir.join("folder.md")).unwrap();
+    let prompts = list();
+    let names: Vec<_> = prompts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap(), p["error"].is_string()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("folder", true),
+            ("huge", true),
+            ("linked", false),
+            ("local", false),
+            ("open", true),
+            ("part1", false),
+            ("part2", false),
+            ("part3", false),
+            ("part4", false),
+            ("part5", true)
+        ]
+    );
+    assert_eq!(prompts[2]["text"], "# Shared\r\nBody");
+    assert_eq!(prompts[3]["text"], "# Local\n\n✓ Done\n");
+    for i in 0..200 {
+        fs::write(dir.join(format!("many{i}.md")), "").unwrap();
+    }
+    assert!(host.request(&json!({"op":"prompts"}))["error"].is_string());
+    for i in 0..200 {
+        fs::remove_file(dir.join(format!("many{i}.md"))).unwrap();
+    }
+    assert_eq!(list(), prompts);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(host.request(&json!({"op":"prompts"}))["error"].is_string());
+}
+
+#[test]
+fn notify_is_an_explicit_rate_limited_ping_not_a_transcript_message() {
+    let host = Host::new("agent-ping");
+    let agent = host.root();
+    let db = host.db();
+    let snapshot = || host.request(&json!({"op":"desktop","opened":{},"pings":true}))["ok"].clone();
+    assert_eq!(snapshot()["ping_head"], 0);
+    assert!(!host.cmd().arg("notify").output().unwrap().status.success());
+    let notify = || host.call(&["notify"], Some(&agent));
+    assert!(host.request(&json!({"op":"notify","caller":agent}))["error"].is_string());
+    db.execute(
+        "INSERT INTO events(agent,kind,body,time) VALUES(?,'user','private',1)",
+        [&agent],
+    )
+    .unwrap();
+    let turn = db.last_insert_rowid();
+    db.execute(
+        "INSERT INTO inbox VALUES(?,?,'queue','running')",
+        (turn, &agent),
+    )
+    .unwrap();
+    db.execute("UPDATE agents SET state='running' WHERE id=?", [&agent])
+        .unwrap();
+    assert!(
+        host.request(&json!({"op":"notify","caller":agent,"args":["--agent","other"]}))["error"]
+            .is_string()
+    );
+    assert!(
+        host.request(&json!({"op":"notify","caller":agent,"args":["one\ntwo"]}))["error"]
+            .is_string()
+    );
+    assert_eq!(
+        host.call(&["notify", "Build failed — check signing"], Some(&agent))["requested"],
+        true
+    );
+    assert_eq!(notify()["requested"], false);
+    let page = snapshot();
+    assert_eq!(page["ping_head"], 1);
+    assert_eq!(page["pings"][0]["message"], "Build failed — check signing");
+    assert_eq!(page["pings"][0]["agent"], agent);
+    assert!(!page["pings"].to_string().contains("private"));
+    assert!(
+        host.request(&json!({"op":"desktop","opened":{}}))["ok"]
+            .get("pings")
+            .is_none()
+    );
+    db.execute("UPDATE inbox SET state='interrupted' WHERE seq=?", [turn])
+        .unwrap();
+    assert_eq!(snapshot()["pings"], json!([]));
 }

@@ -52,7 +52,8 @@ pub fn sync(c: &mut Connection, opened: &Value) -> Result<Value> {
             SELECT id FROM agents WHERE state='running'
             UNION SELECT owner FROM jobs WHERE ended IS NULL
             UNION SELECT parent FROM agents JOIN live ON agents.id=live.id WHERE parent IS NOT NULL
-        ) INSERT OR IGNORE INTO agent_panes(agent) SELECT id FROM live WHERE id IS NOT NULL",
+        ) INSERT OR IGNORE INTO agent_panes(agent) SELECT id FROM live WHERE id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM background_roots WHERE agent=live.id)",
             [],
         )?;
     }
@@ -61,7 +62,11 @@ pub fn sync(c: &mut Connection, opened: &Value) -> Result<Value> {
     tx.execute(
         "UPDATE agent_panes SET deadline=?
         WHERE deadline IS NULL AND agent NOT IN (SELECT value FROM json_each(?))",
-        (now() + UNDO_MS, snapshot),
+        (now() + UNDO_MS, &snapshot),
+    )?;
+    tx.execute(
+        "DELETE FROM background_roots WHERE agent IN (SELECT value FROM json_each(?))",
+        [&snapshot],
     )?;
     for id in ids {
         tx.execute("INSERT OR REPLACE INTO agent_panes VALUES(?,NULL)", [id])?;
@@ -84,13 +89,27 @@ pub fn spawning(c: &Connection, agent: &str) -> Result<()> {
     Ok(())
 }
 
-// Once a workspace manages lifetimes, CLI and scheduled roots must get a
-// pane before running. Don't move a pane that was explicitly requested.
+// Check before delivery, inside the send transaction. Once a message is in
+// the inbox, ready() would treat it like user or scheduled work and open a tab.
+pub fn dormant_root(c: &Connection, agent: &str, sender: &str) -> Result<bool> {
+    Ok(c.prepare_cached(
+        "SELECT 1 FROM agents WHERE id=?1 AND parent IS NULL
+         AND state IN ('idle','interrupted','error')
+         AND (source IS NOT NULL OR EXISTS (SELECT 1 FROM settings WHERE key='pane_lifetime'))
+         AND NOT EXISTS (SELECT 1 FROM background_roots WHERE agent=?1 AND agents.creator=?2)
+         AND NOT EXISTS (SELECT 1 FROM agent_panes WHERE agent=?1 AND deadline IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=?1 AND state IN ('running','pending'))
+         AND NOT EXISTS (SELECT 1 FROM placements p,json_each(p.data,'$.agents') j WHERE j.value=?1)"
+    )?.exists([agent, sender])?)
+}
+
+// A background root only becomes pane-owned once the desktop actually opens it.
 pub fn ready(c: &Connection, agent: &str) -> Result<bool> {
     if !c
         .prepare_cached(
             "SELECT 1 FROM agents WHERE id=?1 AND parent IS NULL
         AND EXISTS(SELECT 1 FROM settings WHERE key='pane_lifetime')
+        AND NOT EXISTS(SELECT 1 FROM background_roots WHERE agent=?1)
         AND NOT EXISTS(SELECT 1 FROM agent_panes WHERE agent=?1)",
         )?
         .exists([agent])?

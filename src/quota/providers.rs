@@ -54,6 +54,8 @@ pub(super) fn save(
     sources: Sources,
     errors: &mut Vec<String>,
 ) -> Result<()> {
+    // Credits are a snapshot, not part of the historical capacity curve.
+    recorder.c.execute("DELETE FROM quota_reset_credits", [])?;
     for (name, source) in sources {
         let reason = match source {
             Err(reason) => reason,
@@ -92,6 +94,109 @@ fn identity(provider: &str, meta: &Value) -> Option<String> {
     Some(key)
 }
 
+fn reset_target(source: &Value, id: &str) -> Result<(u64, u32)> {
+    let mut reports = source["reports"]
+        .as_array()
+        .ok_or("Missing usage reports")?
+        .iter()
+        .filter(|r| {
+            r["provider"] == "openai-codex"
+                && identity("openai-codex", &r["metadata"]).as_deref() == Some(id)
+        });
+    let report = reports
+        .next()
+        .ok_or("Codex account not found in current usage")?;
+    if reports.next().is_some() {
+        return Err("Multiple usage reports match this account".into());
+    }
+    let target = report["metadata"]["credentialId"]
+        .as_u64()
+        .ok_or("Missing Codex account number")?;
+    Ok((target, reset_credits("codex", report, &Value::Null)))
+}
+
+pub fn reset(args: &[String]) -> Result<Value> {
+    let (label, confirm) = match args {
+        [label] => (label, false),
+        [label, flag] if flag == "--confirm" => (label, true),
+        _ => return Err("usage: ply quota reset \"Codex 01\" [--confirm]".into()),
+    };
+    let quota = crate::rpc(&serde_json::json!({"op":"quota"}))?;
+    let mut accounts = quota["accounts"]
+        .as_array()
+        .ok_or("Missing quota accounts")?
+        .iter()
+        .filter(|a| {
+            a["provider"] == "codex"
+                && a["label"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(label))
+        });
+    let account = accounts
+        .next()
+        .ok_or("Use a Codex account label from ply quota")?;
+    if accounts.next().is_some() || account["enabled"] != true {
+        return Err("Choose a uniquely named, enabled Codex account".into());
+    }
+    let id = account["id"].as_str().ok_or("Missing account ID")?;
+    if confirm {
+        return crate::rpc(
+            &serde_json::json!({"op":"quota-reset","id":id,"label":account["label"],"confirm":true}),
+        );
+    }
+    let (_, available) = available_reset(id, label)?;
+    Ok(
+        serde_json::json!({"account":label,"available":available,"spent":0,"next":"Append --confirm to spend one saved reset"}),
+    )
+}
+
+fn available_reset(id: &str, label: &str) -> Result<(u64, u32)> {
+    let (target, available) = reset_target(&usage("omp")?, id)?;
+    if available == 0 {
+        return Err(format!("No saved reset available for {label}").into());
+    }
+    Ok((target, available))
+}
+
+pub fn spend_reset(c: &super::Connection, request: &Value) -> Result<Value> {
+    static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = BUSY
+        .try_lock()
+        .map_err(|_| "A reset is already in progress")?;
+    if request["confirm"] != true {
+        return Err("Confirm the reset first".into());
+    }
+    let id = request["id"].as_str().ok_or("Missing account ID")?;
+    let label = request["label"].as_str().ok_or("Missing account label")?;
+    if !c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM quota_accounts
+         WHERE id=? AND label=? AND provider='codex' AND enabled=1)",
+        [id, label],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err("Account changed. Refresh usage before resetting.".into());
+    }
+    let (target, _) = available_reset(id, label)?;
+    let result = Command::new("timeout")
+        .args([
+            "-k",
+            "2",
+            "60",
+            "omp",
+            "usage",
+            "reset",
+            &format!("openai-codex/{target}"),
+            "--redact",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    super::refresh();
+    if !result.status.success() {
+        return Err("Reset not confirmed. Check the account balance before retrying.".into());
+    }
+    Ok(serde_json::json!({"account":label,"spent":1,"refreshRequested":true}))
+}
+
 fn omp_kind(provider: &str, limit: &Value) -> Option<usize> {
     match (provider, limit["id"].as_str()?) {
         ("claude", "anthropic:7d") => Some(0),
@@ -112,6 +217,29 @@ fn omp_kind(provider: &str, limit: &Value) -> Option<usize> {
 
 fn fraction(left: Option<f64>) -> Option<f64> {
     left.filter(|v| (0.0..=1.0).contains(v))
+}
+
+fn reset_credits(provider: &str, report: &Value, limit: &Value) -> u32 {
+    let credits = &report["resetCredits"];
+    if provider == "codex" {
+        return credits["availableCount"]
+            .as_u64()
+            .and_then(|n| n.try_into().ok())
+            .unwrap_or(0);
+    }
+    // Claude grants can cover Fable and 5h without clearing the weekly limit.
+    credits["credits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            c["status"] == "available"
+                && c["clears"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&limit["id"]))
+        })
+        .filter_map(|c| u32::try_from(c["remainingCount"].as_u64()?).ok())
+        .fold(0, u32::saturating_add)
 }
 
 fn omp(rec: &mut Recorder<'_>, time: i64, source: &Value) -> Result<bool> {
@@ -169,6 +297,13 @@ fn omp(rec: &mut Recorder<'_>, time: i64, source: &Value) -> Result<bool> {
                 fraction(amount["remainingFraction"].as_f64())
                     .or_else(|| fraction(amount["usedFraction"].as_f64()).map(|v| 1.0 - v))
             };
+            let available = reset_credits(provider, entry, limit);
+            if available > 0 && !disabled && left.is_some() {
+                rec.c.execute(
+                    "INSERT INTO quota_reset_credits(account,kind,available) VALUES(?,?,?)",
+                    (num, kind, available),
+                )?;
+            }
             complete &= disabled || (left.is_some() && fetched > 0);
             rec.record(
                 time,
@@ -231,4 +366,80 @@ fn agy(rec: &mut Recorder<'_>, time: i64, name: &str, source: &Value) -> Result<
         )?;
     }
     Ok(complete)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reject_unconfirmed_or_changed_reset_before_contacting_provider() -> Result<()> {
+        let c = rusqlite::Connection::open_in_memory()?;
+        c.execute_batch(crate::quota::SCHEMA)?;
+        c.execute(
+            "INSERT INTO quota_accounts(id,provider,label) VALUES('a','codex','New')",
+            [],
+        )?;
+        let request = json!({"id":"a","label":"New"});
+        assert_eq!(
+            spend_reset(&c, &request).unwrap_err().to_string(),
+            "Confirm the reset first"
+        );
+        let stale = json!({"id":"a","label":"Old","confirm":true});
+        assert!(
+            spend_reset(&c, &stale)
+                .unwrap_err()
+                .to_string()
+                .contains("Account changed")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reset_requires_one_matching_codex_report() {
+        let meta = json!({"accountId":"a","credentialId":42});
+        let id = identity("openai-codex", &meta).unwrap();
+        let report =
+            json!({"provider":"openai-codex","metadata":meta,"resetCredits":{"availableCount":1}});
+        let mut source = json!({"reports":[{"provider":"anthropic","metadata":meta},report]});
+        assert_eq!(reset_target(&source, &id).unwrap(), (42, 1));
+        assert!(reset_target(&source, "unknown").is_err());
+        source["reports"].as_array_mut().unwrap().push(report);
+        assert!(reset_target(&source, &id).is_err());
+    }
+
+    #[test]
+    fn quota_reset_credits_follow_the_latest_report_and_window() -> Result<()> {
+        let c = rusqlite::Connection::open_in_memory()?;
+        c.execute_batch(crate::quota::SCHEMA)?;
+        let mut recorder = Recorder::new(&c)?;
+        let mut report = json!({"reports":[
+            {"provider":"openai-codex","metadata":{"credentialId":1},"fetchedAt":100,
+             "limits":[{"id":"openai-codex:primary","amount":{"remainingFraction":0.0}}],
+             "resetCredits":{"availableCount":1}},
+            {"provider":"anthropic","metadata":{"credentialId":2},"fetchedAt":100,
+             "limits":[{"id":"anthropic:7d","amount":{"remainingFraction":0.5}},
+                       {"id":"anthropic:7d:fable","amount":{"remainingFraction":0.2}}],
+             "resetCredits":{"credits":[
+                {"status":"available","remainingCount":2,"clears":["anthropic:7d:fable"]},
+                {"status":"unavailable","remainingCount":1,"clears":["anthropic:7d:fable"]}]}}
+        ]});
+        for (time, expected) in [(100, vec![(1, 1), (3, 2)]), (101, vec![(3, 2)])] {
+            c.execute("INSERT INTO quota_ticks(time) VALUES(?)", [time])?;
+            save(
+                &mut recorder,
+                time,
+                vec![("omp".into(), Ok(report.clone()))],
+                &mut vec![],
+            )?;
+            let counts = c
+                .prepare("SELECT kind,available FROM quota_reset_credits ORDER BY kind")?
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(counts, expected);
+            report["reports"][0]["resetCredits"] = Value::Null;
+        }
+        Ok(())
+    }
 }

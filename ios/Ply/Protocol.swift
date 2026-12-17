@@ -11,6 +11,7 @@ struct Hello: Decodable {
     let `protocol`: Int
     let cwd: String
     let models: Models
+    let plugins: [String]?
 }
 
 struct Session: Decodable, Identifiable, Hashable {
@@ -20,7 +21,11 @@ struct Session: Decodable, Identifiable, Hashable {
     let state: String
     let updated: Int64
     let model, effort, resolved_effort, activity, snippet: String?
+    let handoff, handoff_effort: String?
+    let handoff_seq: Int64?
+    let next_check: Int64?
     let notice: Int64?
+    let inferred: String?
     var running: Bool { state == "running" }
     var project: String { URL(fileURLWithPath: cwd).lastPathComponent }
     var date: Date { Date(timeIntervalSince1970: Double(updated) / 1000) }
@@ -35,7 +40,50 @@ struct DirectoryPage: Decodable {
 struct FileRef: Codable, Hashable {
     let path: String
     let source, name, mime: String?
-    var label: String { URL(fileURLWithPath: name ?? source ?? path).lastPathComponent }
+    var data: String?
+
+    var html: Bool {
+        let type = mime?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased()
+        if type == "text/html" { return true }
+        guard type == nil || type == "application/octet-stream" else { return false }
+        return ["html", "htm"].contains(((name ?? source ?? path) as NSString).pathExtension.lowercased())
+    }
+    var imageExtension: String? {
+        switch mime?.split(separator: ";", maxSplits: 1).first?.lowercased() {
+        case "image/png": return "png"
+        case "image/jpeg", "image/jpg": return "jpg"
+        case "image/gif": return "gif"
+        case "image/webp": return "webp"
+        case "image/svg+xml": return "svg"
+        case nil, "application/octet-stream":
+            let ext = ((name ?? source ?? path) as NSString).pathExtension.lowercased()
+            return ["png", "jpg", "jpeg", "gif", "webp", "svg"].contains(ext) ? ext : nil
+        default: return nil
+        }
+    }
+
+    var label: String {
+        let file = name ?? source ?? path
+        let label = file.isEmpty ? "Attachment" : URL(fileURLWithPath: file).lastPathComponent
+        if html && !["htm", "html"].contains((label as NSString).pathExtension.lowercased()) { return "\(label).html" }
+        if (label as NSString).pathExtension.isEmpty, let ext = imageExtension { return "\(label).\(ext)" }
+        return label
+    }
+}
+
+extension FileRef {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        data = try fields.decodeIfPresent(String.self, forKey: .data)
+        if data != nil {
+            path = try fields.decodeIfPresent(String.self, forKey: .path) ?? ""
+        } else {
+            path = try fields.decode(String.self, forKey: .path)
+        }
+        source = try fields.decodeIfPresent(String.self, forKey: .source)
+        name = try fields.decodeIfPresent(String.self, forKey: .name)
+        mime = try fields.decodeIfPresent(String.self, forKey: .mime)
+    }
 }
 
 enum MediaCell: Decodable {
@@ -47,20 +95,27 @@ enum MediaCell: Decodable {
     }
 }
 
-struct Media: Decodable {
-    let rows: [[MediaCell]]
+enum Media: Decodable {
+    case files([FileRef]), table([[MediaCell]])
+
     init(from decoder: Decoder) throws {
         struct Table: Decodable { let table: [[MediaCell]] }
         let value = try decoder.singleValueContainer()
-        if let files = try? value.decode([FileRef].self) { rows = files.map { [.file($0)] } }
-        else if let file = try? value.decode(FileRef.self) { rows = [[.file(file)]] }
-        else { rows = (try? value.decode(Table.self).table) ?? [] }
+        if let files = try? value.decode([FileRef].self) { self = .files(files) }
+        else if let file = try? value.decode(FileRef.self) { self = .files([file]) }
+        else { self = .table((try? value.decode(Table.self).table) ?? []) }
     }
 }
 
 struct Event: Decodable, Identifiable {
     let seq: Int64
-    let kind, body: String
+    let kind: String
+    var body: String
+    var revision: Int64?
+    var folded: Bool?
+    var reply_phase: String?
+    let calls: Int?
+    let previous_reply: Int64?
     let sender, tool_id: String?
     let tool_index: Int?
     let tool_started: Int64?
@@ -70,33 +125,55 @@ struct Event: Decodable, Identifiable {
     var tool: Bool { kind == "shell" || kind == "tool_call" }
 }
 
+struct ReplyChange: Decodable {
+    let seq, revision: Int64
+    let body: String
+    let folded: Bool
+}
+
 struct Snapshot: Decodable {
     struct Children: Decodable { let count: Int; let running: [String] }
     struct Usage: Decodable { let agent: String; let tokens: Int?; let usd: Double? }
     let sessions: [Session]
+    let indicators: [String: Desktop.Indicator]?
     let events: [String: [Event]]
     let head: [String: Int64]?
     let older: [String: Bool]?
     let queued: [String: [String]]?
+    let queue_seqs: [String: [Int64?]]?
+    let edits: [String: [ReplyChange]]?
+    let edit_head: [String: Int64]?
     let children: [String: Children]?
     let usage: [Usage]?
 }
 
 struct History: Decodable {
     let events: [Event]
+    let edit_head: Int64?
     let older: Bool?
 }
 
 struct Transcript {
     private(set) var cursor: Int64 = 0
-    private(set) var older = false
+    private(set) var editHead: Int64?
+    private(set) var before: Int64?
     private(set) var events: [Event] = []
     private(set) var stream = ""
+    private(set) var windowStart: Int64 = 0
+    var older: Bool { before != nil }
 
     mutating func apply(_ snapshot: Snapshot, for id: String) {
-        if cursor == 0 { older = snapshot.older?[id] ?? false }
-        for event in snapshot.events[id] ?? [] where event.seq > cursor {
+        let incoming = snapshot.events[id] ?? []
+        if cursor == 0, snapshot.older?[id] == true {
+            windowStart = incoming.first?.seq ?? (snapshot.head?[id] ?? 0) + 1
+            before = windowStart
+        }
+        for event in incoming where event.seq > cursor {
             cursor = event.seq
+            if let previous = event.previous_reply,
+               let i = events.lastIndex(where: { $0.seq == previous }), events[i].reply_phase == nil {
+                events[i].reply_phase = event.kind == "end" ? "final" : "progress"
+            }
             switch event.kind {
             case "delta": stream += event.body
             case "end": stream = ""
@@ -113,18 +190,43 @@ struct Transcript {
         }
         // The first window elides old tool output and already includes the current delta.
         if let head = snapshot.head?[id] { cursor = max(cursor, head) }
+        if let head = snapshot.edit_head?[id] { editHead = head }
+        if let changes = snapshot.edits?[id] {
+            for change in changes {
+                guard let i = events.lastIndex(where: { $0.seq == change.seq && $0.kind == "assistant" }),
+                      change.revision > (events[i].revision ?? 0) else { continue }
+                events[i].body = change.body
+                events[i].revision = change.revision
+                events[i].folded = change.folded
+            }
+        }
     }
 
     mutating func prepend(_ page: History) {
-        let first = events.first?.seq ?? Int64.max
-        events.insert(contentsOf: page.events.filter { $0.seq < first && $0.kind != "delta" && $0.body != "NO_REPLY" }, at: 0)
-        older = page.older ?? false
+        let boundary = before ?? events.first?.seq ?? Int64.max
+        guard let first = page.events.first?.seq, first < boundary else { before = nil; return }
+        before = page.older == true ? first : nil
+        events.insert(contentsOf: page.events.lazy.filter {
+            $0.seq < boundary && $0.kind != "delta" && $0.body != "NO_REPLY"
+        }, at: 0)
     }
+}
+
+// Prefer the session ID: phone-only panes have temporary negative IDs until
+// the desktop saves the layout. Non-chat tabs have a real pane ID instead.
+struct PaneSplit: Codable, Hashable {
+    let pane: Int
+    let agent: String?
+    var draftSlot: String { agent.map { "split:agent:\($0)" } ?? "split:pane:\(pane)" }
+    var target: [String: Any] { ["split": agent.map { $0 as Any } ?? pane] }
 }
 
 struct Delivery: Codable {
     let key: String
     let agent: String?
+    var pane: Int?
+    var split: PaneSplit?
+    var project: Bool?
     let text, cwd, model, effort: String
     let steer: Bool
     let attachments: [FileRef]
@@ -138,6 +240,9 @@ struct Delivery: Codable {
             fields["op"] = "spawn"
             fields["cwd"] = cwd
             fields["args"] = ["-m", model, "-e", effort, "--", text]
+            if let split { fields["mobile_tab"] = split.target }
+            else { fields["mobile_tab"] = pane.map { $0 as Any } ?? "new" }
+            if project == true { fields["mobile_project"] = true }
         }
         if !attachments.isEmpty {
             fields["attachments"] = attachments.map { ["path": $0.path, "name": $0.label, "mime": $0.mime ?? "application/octet-stream"] }
@@ -170,20 +275,24 @@ extension SSHBridge {
     }
 
     func hello() async throws -> Hello {
-        let info: Hello = try await call(["op": "hello"])
+        let info: Hello = try await call(["op": "hello", "plugins": true])
         guard info.protocol == 1 else { throw Problem("Unsupported Ply protocol.") }
         return info
     }
 
     func sessions(query: String, parent: String?, after: DirectoryPage.Cursor? = nil) async throws -> DirectoryPage {
-        var request: [String: Any] = ["op": "sessions", "query": query, "limit": 50]
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let search = (1...2).contains(term.unicodeScalars.count) ? "title:\(term)" : term
+        var request: [String: Any] = ["op": "sessions", "query": search, "grouped": parent == nil, "limit": 50]
         request["parent"] = parent
         if let after { request["after"] = ["id": after.id, "updated": after.updated] as [String: Any] }
         return try await call(request)
     }
 
-    func snapshot(_ id: String, after cursor: Int64) async throws -> Snapshot {
-        try await call(["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id]])
+    func snapshot(_ id: String, after cursor: Int64, editHead: Int64? = nil) async throws -> Snapshot {
+        var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id], "indicators": [String]()]
+        if let editHead { request["edit_after"] = [id: editHead] }
+        return try await call(request)
     }
 
     func command(_ op: String, _ args: [String]) async throws {
@@ -210,46 +319,47 @@ extension SSHBridge {
         throw Problem("Missing upload receipt.")
     }
 
-    func download(_ file: FileRef) async throws -> URL {
-        struct Chunk: Decodable { let offset, size: Int; let base64: String }
-        var bytes = Data(), size: Int?
+    func mediaBytes(_ file: FileRef, limitMB: Int) async throws -> Data {
+        try Task.checkCancellation()
+        if let encoded = file.data {
+            let limit = limitMB * 1024 * 1024
+            guard encoded.utf8.count <= (limit + 2) / 3 * 4 else { throw Problem("Preview is larger than \(limitMB) MB.") }
+            guard let data = Data(base64Encoded: encoded), data.count <= limit else { throw Problem("Invalid attachment.") }
+            return data
+        }
+        return try await chunks(["op": "media", "path": file.path], limitMB: limitMB).data
+    }
+
+    func chunks(_ fields: [String: Any], limitMB: Int) async throws -> (data: Data, mime: String?, kind: String?) {
+        struct Chunk: Decodable { let offset, size: Int; let base64: String; let mime, kind: String? }
+        let limit = limitMB * 1024 * 1024
+        var bytes = Data(), size: Int?, mime: String?, kind: String?
         repeat {
-            let chunk: Chunk = try await call(["op": "media", "path": file.path, "offset": bytes.count])
-            guard chunk.size <= 64 * 1024 * 1024 else { throw Problem("Preview is larger than 64 MB.") }
+            var request = fields
+            request["offset"] = bytes.count
+            let chunk: Chunk = try await call(request)
+            try Task.checkCancellation()
+            guard chunk.size <= limit else { throw Problem("Preview is larger than \(limitMB) MB.") }
             guard size == nil || size == chunk.size, let part = Data(base64Encoded: chunk.base64),
                   chunk.offset == bytes.count + part.count, chunk.offset <= chunk.size,
                   !part.isEmpty || chunk.offset == chunk.size else { throw Problem("Invalid download cursor.") }
-            size = chunk.size
+            if size == nil {
+                (mime, kind) = (chunk.mime, chunk.kind)
+                if chunk.offset == chunk.size { return (part, mime, kind) }
+                bytes.reserveCapacity(chunk.size)
+                size = chunk.size
+            }
             bytes.append(part)
         } while bytes.count != size
+        return (bytes, mime, kind)
+    }
+
+    func download(_ file: FileRef) async throws -> URL {
+        let bytes = try await mediaBytes(file, limitMB: 64)
         let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let url = directory.appending(component: file.label)
         try bytes.write(to: url, options: .completeFileProtection)
         return url
-    }
-}
-
-extension Transcript {
-    struct Row: Identifiable {
-        let event: Event
-        var tools: [Event]
-        var id: Int64 { event.seq }
-    }
-
-    // Group after merging pages so a run spanning a page boundary stays one row.
-    var rows: [Row] {
-        var result: [Row] = []
-        var group: Int?
-        for event in events {
-            if event.tool, let group {
-                result[group].tools.append(event)
-                continue
-            }
-            // Media stays visible without splitting a run of commands.
-            if event.kind != "media" { group = event.tool ? result.count : nil }
-            result.append(Row(event: event, tools: event.tool ? [event] : []))
-        }
-        return result
     }
 }

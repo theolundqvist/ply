@@ -291,7 +291,16 @@ impl Scan<'_> {
 
 pub(super) fn scan(mut progress: impl FnMut(Value)) -> Result<Value> {
     let (home, paseo) = roots(None)?;
-    let mut store = Store::new(cache()?)?;
+    let cache = cache()?;
+    let previous: Option<String> = cache
+        .query_row("SELECT result FROM summary WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if let Some(raw) = previous.as_deref() {
+        progress(serde_json::from_str(raw)?);
+    }
+    let mut store = Store::new(cache)?;
     let metadata = store.paseo(&paseo.join("agents"));
     let journals = [
         ("omp", omp::files(&mut store, &home, &paseo, None)?),
@@ -354,29 +363,25 @@ pub(super) fn scan(mut progress: impl FnMut(Value)) -> Result<Value> {
         }
     }
     scan.changed |= db.execute("DELETE FROM files WHERE id NOT IN live", [])? != 0;
-    let cached: Option<String> = if scan.changed {
-        None
+    let unchanged = !scan.changed
+        && db
+            .prepare("SELECT 1 FROM summary WHERE owners=?")?
+            .exists([owner_key])?;
+    let mut result = if let Some(raw) = previous.as_deref().filter(|_| unchanged) {
+        serde_json::from_str(raw)?
     } else {
-        db.query_row(
-            "SELECT result FROM summary WHERE owners=?",
-            [owner_key],
-            |r| r.get(0),
-        )
-        .optional()?
-    };
-    let mut result = if let Some(cached) = cached {
-        serde_json::from_str(&cached)?
-    } else {
-        let result = owners.totals(&db)?;
-        db.execute(
-            "INSERT OR REPLACE INTO summary VALUES(1,?,?,?)",
-            params![price_key, owner_key, result.to_string()],
-        )?;
-        result
+        owners.totals(&db)?
     };
     result["files"] = scan.files.into();
     result["scanned"] = scan.scanned.into();
     result["errors"] = scan.errors.into();
+    let encoded = result.to_string();
+    if !unchanged || previous.as_ref() != Some(&encoded) {
+        db.execute(
+            "INSERT OR REPLACE INTO summary VALUES(1,?,?,?)",
+            params![price_key, owner_key, encoded],
+        )?;
+    }
     db.commit()?;
     Ok(result)
 }

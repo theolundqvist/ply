@@ -1,15 +1,19 @@
-use super::{ACCENT, DIM, FG, Preview, RULE, cockpit::normalize, selection, unit};
+use super::{ACCENT, DIM, FG, Preview, RULE, cockpit::normalize, selection, unit, viewport};
 use gpui::{prelude::*, *};
 use markdown::{
     ParseOptions,
     mdast::{AlignKind, Node, Table as MdTable},
     to_mdast,
 };
-use std::{cell::OnceCell, cmp::Ordering, mem, ops::Range, rc::Rc};
+use std::{borrow::Cow, cell::OnceCell, cmp::Ordering, mem, ops::Range, rc::Rc, time::Instant};
+
+mod syntax;
 
 // Use the bundled face on every platform. Missing system fonts fall back to
 // proportional text, breaking column alignment in code and box drawings.
 pub const MONO: &str = "JetBrains Mono";
+pub(super) struct Typeface(pub SharedString);
+impl Global for Typeface {}
 pub const UI: &str = if cfg!(target_os = "macos") {
     ".SystemUIFont"
 } else {
@@ -18,11 +22,23 @@ pub const UI: &str = if cfg!(target_os = "macos") {
 pub(super) const CODE: u32 = 0xa5c497;
 pub(super) const LINK: u32 = 0x8aa9e6;
 
-type Links = Vec<(Range<usize>, String)>;
+pub(super) type Links = Vec<(Range<usize>, String)>;
+
+fn plugin_link(url: &str) -> bool {
+    #[cfg(feature = "plugins")]
+    {
+        super::views::plugin_target(url).is_some()
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        let _ = url;
+        false
+    }
+}
 
 fn bare_prs(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
     text.match_indices("://").filter_map(move |(colon, _)| {
-        let scheme = ["prcockpit", "https", "http", "pr"]
+        let scheme = ["prcockpit", "https", "http", "pr", "ply"]
             .into_iter()
             .find(|s| text[..colon].ends_with(s))?;
         let start = colon - scheme.len();
@@ -30,7 +46,9 @@ fn bare_prs(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
             .split(|c: char| c.is_whitespace() || "<>\"'`|[](){}\\".contains(c))
             .next()?
             .trim_end_matches(['.', ',', ':', ';', '!', '?', '*']);
-        normalize(url).map(|target| (start..start + url.len(), target))
+        normalize(url)
+            .or_else(|| plugin_link(url).then(|| url.to_owned()))
+            .map(|target| (start..start + url.len(), target))
     })
 }
 
@@ -85,22 +103,64 @@ impl Draft {
             text: self.text.into(),
             runs: self.runs,
             links: (!self.links.is_empty()).then(|| Rc::new(self.links)),
+            flash: None,
         }
     }
+}
+
+struct Flash {
+    at: Instant,
+    range: Range<usize>,
 }
 
 struct Rich {
     text: SharedString,
     runs: Vec<TextRun>,
     links: Option<Rc<Links>>,
+    flash: Option<Box<Flash>>,
 }
 impl Rich {
+    fn flash_changes(&mut self, previous: Option<&Self>, at: Instant) {
+        let old = previous.map_or("", |rich| &rich.text[..]);
+        let new = &self.text[..];
+        let shared = |(a, b): &(char, char)| a == b;
+        let prefix: usize = new
+            .chars()
+            .zip(old.chars())
+            .take_while(shared)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        let suffix: usize = new[prefix..]
+            .chars()
+            .rev()
+            .zip(old[prefix..].chars().rev())
+            .take_while(shared)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        let range = prefix..new.len() - suffix;
+        self.flash = (!range.is_empty()).then(|| Box::new(Flash { at, range }));
+    }
+
     fn draw(&self, key: selection::Key, cx: &App) -> AnyElement {
+        self.draw_with_flash(key, self.flash.as_deref(), cx)
+    }
+
+    fn draw_with_flash(&self, key: selection::Key, flash: Option<&Flash>, cx: &App) -> AnyElement {
+        let mut runs = Cow::Borrowed(self.runs.as_slice());
+        if let Some(flash) = flash {
+            let remaining = 1. - flash.at.elapsed().as_secs_f32() / 1.5;
+            if remaining > 0. {
+                let blue = rgba(0x358aff00 | (140. * remaining) as u32);
+                selection::shade(runs.to_mut(), flash.range.clone(), blue.into());
+            }
+        }
         let Some(links) = &self.links else {
-            let mut runs = self.runs.clone();
+            let mut runs = runs.into_owned();
             super::Theme::current(cx).paint(&mut runs);
             let body = selection::styled(key, self.text.clone(), runs, cx);
+            let watch = viewport::watch(key, &self.text, body.layout(), None, cx);
             return selection::selectable(key, self.text.clone(), body.layout().clone(), body)
+                .when_some(watch, Div::on_children_prepainted)
                 .into_any_element();
         };
         let links = links.clone();
@@ -108,7 +168,7 @@ impl Rich {
         let mut decorated = Draft::default();
         let mut badges = Vec::new();
         let mut offset = 0;
-        for run in &self.runs {
+        for run in runs.iter() {
             let end = offset + run.len;
             decorated.push(&self.text[offset..end], run);
             offset = end;
@@ -134,14 +194,30 @@ impl Rich {
         let content: SharedString = decorated.text.into();
         let text = selection::styled(key, content.clone(), decorated.runs, cx);
         let layout = text.layout().clone();
+        let watch = viewport::watch(key, &content, &layout, Some((&links, &ranges)), cx);
         let body = InteractiveText::new(("link", key[2] + key[4]), text).on_click(
             ranges,
-            move |i, _, cx| {
+            move |i, window, cx| {
                 cx.stop_propagation();
-                cx.open_url(&links[i].1);
+                let url = &links[i].1;
+                #[cfg(feature = "plugins")]
+                if let Some(plugin) = super::views::linked_plugin(url) {
+                    if let Some(view) = window.root::<Preview>().flatten() {
+                        view.update(cx, |v, cx| v.open_adjacent(key[0], plugin, window, cx));
+                    }
+                    return;
+                }
+                if let Some(path) = super::views::file_link(url) {
+                    if let Some(view) = window.root::<Preview>().flatten() {
+                        view.update(cx, |v, cx| v.open_file(key[0], path, window, cx));
+                    }
+                } else {
+                    cx.open_url(url);
+                }
             },
         );
-        let body = selection::selectable(key, content, layout.clone(), body);
+        let body = selection::selectable(key, content, layout.clone(), body)
+            .when_some(watch, Div::on_children_prepainted);
         if badges.is_empty() {
             return body.into_any_element();
         }
@@ -190,6 +266,7 @@ impl Rich {
 
 enum Section {
     Text(Rich),
+    Code(syntax::Code),
     Bullet(usize, Rich),
     Table(Table),
 }
@@ -240,8 +317,12 @@ impl<'a> Markdown<'a> {
                 Some(t.value.as_str())
             }
             Node::Code(t) => {
-                run.font.family = MONO.into();
-                Some(t.value.as_str())
+                self.flush();
+                self.sections.push(Section::Code(syntax::Code::new(
+                    &t.value,
+                    t.lang.as_deref(),
+                )));
+                return;
             }
             Node::Break(_) => Some("\n"),
             Node::Html(t) if matches!(t.value.as_str(), "<br>" | "<br/>" | "<br />") => Some("\n"),
@@ -291,6 +372,8 @@ impl<'a> Markdown<'a> {
             ["https://", "http://", "prcockpit://", "pr://"]
                 .iter()
                 .any(|prefix| url.starts_with(prefix))
+                || plugin_link(url)
+                || super::views::file_link(url).is_some()
         });
         let start = self.draft.text.len();
         if target.is_some() {
@@ -330,7 +413,7 @@ impl<'a> Markdown<'a> {
             }
             if i > 0
                 && !self.draft.text.is_empty()
-                && !matches!(child, Node::Table(_))
+                && !matches!(child, Node::Table(_) | Node::Code(_))
                 && !matches!(child,Node::List(list) if !list.ordered)
             {
                 match node {
@@ -542,7 +625,7 @@ impl Table {
                         return cell
                             .items_center()
                             .justify_center()
-                            .child(file.draw(false, cx))
+                            .child(file.draw(pane, false, cx))
                             .into_any_element();
                     }
                     let label = div()
@@ -571,8 +654,15 @@ impl Table {
                         .hover(|s| s.bg(rgb(0x414141)))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             let p = v.transcript_pane(pane);
-                            if let Some(block) = p.index(index as i64)
-                                && let Body::Message(sections) = &mut p.blocks[block].body
+                            let block = if let Some(super::views::View::File(file)) = &mut p.view {
+                                file.block_mut()
+                            } else {
+                                p.index(index as i64).map(|i| &mut p.blocks[i])
+                            };
+                            if let Some(Block {
+                                body: Body::Message(sections),
+                                ..
+                            }) = block
                                 && let Some(Section::Table(table)) = sections.get_mut(part)
                             {
                                 table.sort(i);
@@ -878,12 +968,22 @@ enum Body {
     Tool(Tool),
     Media(super::artifact::Artifact, bool),
 }
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Reply {
+    Plain,
+    Progress,
+    Final,
+}
+
 pub struct Block {
+    pub(super) reply: Reply,
     pub seq: i64,
+    pub time: Option<u64>,
     pub bytes: usize,
     pub user: bool,
     pub work: bool,
     pub background: bool,
+    prose: bool,
     body: Body,
     prs: OnceCell<Vec<String>>,
 }
@@ -929,7 +1029,11 @@ impl super::Pane {
 
 impl Block {
     pub fn new(kind: &str, body: &str) -> Self {
-        let sections = if kind != "error"
+        let sections = if kind == "text-file" {
+            let mut draft = Draft::default();
+            draft.push(body, &style(MONO, FG));
+            vec![Section::Text(draft.finish())]
+        } else if kind != "error"
             && let Ok(root) = to_mdast(body, &ParseOptions::gfm())
         {
             Markdown::parse(&root)
@@ -944,31 +1048,14 @@ impl Block {
         };
         Self {
             seq: 0,
+            time: None,
             bytes: body.len(),
             user: kind == "user",
             work: false,
             background: false,
+            reply: Reply::Plain,
+            prose: matches!(kind, "user" | "assistant"),
             body: Body::Message(sections),
-            prs: OnceCell::new(),
-        }
-    }
-
-    pub fn worked(ms: i64) -> Self {
-        let s = ms.max(0) / 1000;
-        let text = match s {
-            0..60 => format!("Worked for {s}s"),
-            60..3600 => format!("Worked for {}m {}s", s / 60, s % 60),
-            _ => format!("Worked for {}h {}m", s / 3600, s / 60 % 60),
-        };
-        let mut draft = Draft::default();
-        draft.literal(&text, &style(UI, super::rail::FAINT));
-        Self {
-            seq: 0,
-            bytes: text.len(),
-            user: false,
-            work: false,
-            background: false,
-            body: Body::Message(vec![Section::Text(draft.finish())]),
             prs: OnceCell::new(),
         }
     }
@@ -982,10 +1069,13 @@ impl Block {
         }
         Self {
             seq: 0,
+            time: None,
             bytes: data["data"].as_str().map_or(0, str::len),
             user: false,
             work: false,
             background: false,
+            reply: Reply::Plain,
+            prose: false,
             body: Body::Media(super::artifact::Artifact::new(data), sent),
             prs: OnceCell::new(),
         }
@@ -1029,10 +1119,13 @@ impl Block {
         table.files = files;
         Some(Self {
             seq: 0,
+            time: None,
             bytes,
             user: false,
             work: false,
             background: false,
+            reply: Reply::Plain,
+            prose: false,
             body: Body::Message(vec![Section::Table(table)]),
             prs: OnceCell::new(),
         })
@@ -1050,10 +1143,13 @@ impl Block {
         };
         Self {
             seq: 0,
+            time: None,
             bytes: body.len(),
             user: false,
             work: !matches!(kind, ToolKind::Notice { .. }),
             background: false,
+            reply: Reply::Plain,
+            prose: false,
             body: Body::Tool(Tool {
                 kind,
                 started: event["tool_started"].as_u64(),
@@ -1078,53 +1174,111 @@ impl Block {
         }
     }
 
-    pub(super) fn notice_counts(group: &[Self]) -> String {
-        let (mut messages, mut wakes) = (0, 0);
-        for block in group {
-            if let Body::Tool(Tool {
-                kind: ToolKind::Notice { wake },
-                ..
-            }) = &block.body
-            {
-                if *wake {
-                    wakes += 1;
-                } else {
-                    messages += 1;
-                }
-            }
-        }
-        let mut label = match messages {
-            0 => String::new(),
-            1 => "1 agent message".into(),
-            n => format!("{n} agent messages"),
+    pub(super) fn flash_changes(&mut self, previous: &Self, at: Instant) {
+        let (Body::Message(sections), Body::Message(old)) = (&mut self.body, &previous.body) else {
+            return;
         };
-        if wakes > 0 {
-            if messages > 0 {
-                label.push_str(" · ");
-            }
-            use std::fmt::Write;
-            let _ = write!(
-                label,
-                "{wakes} job wake{}",
-                if wakes == 1 { "" } else { "s" }
-            );
-        }
-        if label.is_empty() {
-            "Background activity".into()
-        } else {
-            label
+        for (i, section) in sections.iter_mut().enumerate() {
+            let before = old.get(i);
+            let text = match section {
+                Section::Text(text) | Section::Bullet(_, text) => text,
+                Section::Code(code) => &mut code.plain,
+                Section::Table(table) => {
+                    for (r, row) in table.rows.iter_mut().enumerate() {
+                        for (c, cell) in row.iter_mut().enumerate() {
+                            let old = match before {
+                                Some(Section::Table(t)) => t.rows.get(r).and_then(|row| row.get(c)),
+                                _ => None,
+                            };
+                            cell.flash_changes(old, at);
+                        }
+                    }
+                    continue;
+                }
+            };
+            let old = match before {
+                Some(Section::Text(text) | Section::Bullet(_, text)) => Some(text),
+                Some(Section::Code(code)) => Some(&code.plain),
+                _ => None,
+            };
+            text.flash_changes(old, at);
         }
     }
 
-    pub(super) fn running_start(&self, turn_start: Option<u64>) -> Option<u64> {
-        let Body::Tool(t) = &self.body else {
-            return None;
-        };
-        let turn = turn_start?;
-        t.started.filter(|&start| start >= turn)
+    pub(super) fn published(&self) -> bool {
+        self.prose && self.seq > 0
     }
+
+    pub(super) fn activity_label(group: &[Self], turn: Option<u64>) -> String {
+        use std::fmt::Write;
+        let (mut calls, mut messages, mut wakes) = (0, 0, 0);
+        let mut last = None;
+        let mut running = 0;
+        let mut earliest = None;
+        for block in group {
+            let Body::Tool(tool) = &block.body else {
+                continue;
+            };
+            match tool.kind {
+                ToolKind::Notice { wake: true } => wakes += 1,
+                ToolKind::Notice { wake: false } => messages += 1,
+                _ => {
+                    calls += 1;
+                    last = tool.elapsed;
+                    if let Some(start) = tool.started.filter(|&s| turn.is_some_and(|t| s >= t)) {
+                        running += 1;
+                        earliest = Some(earliest.map_or(start, |first: u64| first.min(start)));
+                    }
+                }
+            }
+        }
+        let mut label = String::new();
+        for (n, name) in [
+            (calls, "tool call"),
+            (
+                group.iter().filter(|b| b.reply == Reply::Progress).count(),
+                "update",
+            ),
+            (messages, "agent message"),
+            (wakes, "job wake"),
+        ] {
+            if n == 0 {
+                continue;
+            }
+            if !label.is_empty() {
+                label.push_str(" · ");
+            }
+            let _ = write!(label, "{n} {name}{}", if n == 1 { "" } else { "s" });
+        }
+        if let Some(start) = earliest {
+            let now = std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let _ = write!(
+                label,
+                " · {running} running · {:.1}s",
+                now.saturating_sub(start) as f64 / 1000.
+            );
+        } else if let Some(ms) = last {
+            let _ = write!(
+                label,
+                " · {}{:.1}s",
+                if calls > 1 { "last " } else { "" },
+                ms as f64 / 1000.
+            );
+        }
+        label
+    }
+
     pub fn is_tool(&self) -> bool {
         self.work && matches!(self.body, Body::Tool(_))
+    }
+
+    pub(super) fn is_output(&self) -> bool {
+        matches!(self.body, Body::Media(_, false))
+            || !self.prose
+                && matches!(&self.body, Body::Message(s) if matches!(s.as_slice(), [Section::Table(_)]))
     }
 
     pub fn is_media(&self) -> bool {
@@ -1208,6 +1362,22 @@ impl Block {
         }
     }
 
+    pub(super) fn miniature(&self) -> Option<SharedString> {
+        let Body::Message(sections) = &self.body else {
+            return None;
+        };
+        let text = sections.iter().find_map(|section| match section {
+            Section::Text(r) | Section::Bullet(_, r) => Some(&r.text),
+            Section::Code(c) => Some(&c.plain.text),
+            Section::Table(table) => table.rows.first()?.first().map(|r| &r.text),
+        })?;
+        Some(if text.len() > 600 {
+            text[..text.floor_char_boundary(600)].to_owned().into()
+        } else {
+            text.clone()
+        })
+    }
+
     pub fn pr_links(&self) -> &[String] {
         self.prs.get_or_init(|| {
             let mut prs = Vec::new();
@@ -1215,7 +1385,7 @@ impl Block {
                 Body::Media(..) => (),
                 Body::Tool(tool) => {
                     for (_, url) in bare_prs(&tool.body) {
-                        if !prs.contains(&url) {
+                        if url.starts_with("prcockpit://") && !prs.contains(&url) {
                             prs.push(url);
                         }
                     }
@@ -1224,7 +1394,7 @@ impl Block {
                     let mut collect = |rich: &Rich| {
                         if let Some(links) = &rich.links {
                             for (_, url) in links.iter() {
-                                if url.starts_with("prcockpit://pr/") && !prs.contains(url) {
+                                if url.starts_with("prcockpit://") && !prs.contains(url) {
                                     prs.push(url.clone());
                                 }
                             }
@@ -1233,6 +1403,7 @@ impl Block {
                     for section in sections {
                         match section {
                             Section::Text(text) | Section::Bullet(_, text) => collect(text),
+                            Section::Code(code) => collect(&code.plain),
                             Section::Table(table) => {
                                 table.rows.iter().flatten().for_each(&mut collect)
                             }
@@ -1251,16 +1422,17 @@ impl Block {
         turn_start: Option<u64>,
         cx: &mut Context<Preview>,
     ) -> Div {
+        viewport::drawing(pane, self, cx);
         let bubble = div()
             .id(("message", index))
             .min_w_0()
             .when(!self.user, |d| d.w_full())
             .when(self.user, |d| {
-                d.max_w(relative(0.84))
+                d.max_w(relative(0.80))
                     .bg(rgb(0x303030))
-                    .rounded(unit(9.))
-                    .px(unit(11.))
-                    .py(unit(6.))
+                    .rounded(unit(18.))
+                    .px(unit(15.))
+                    .py(unit(8.))
             });
         let index = if self.seq == 0 {
             usize::MAX
@@ -1270,7 +1442,7 @@ impl Block {
         let bubble = match &self.body {
             Body::Media(artifact, sent) => bubble
                 .when(*sent, |d| d.flex().justify_end())
-                .child(artifact.draw(*sent, cx)),
+                .child(artifact.draw(pane, *sent, cx)),
             Body::Tool(tool) => bubble.child(tool.draw(index, pane, turn_start, cx)),
             Body::Message(sections) => bubble
                 .flex()
@@ -1283,6 +1455,7 @@ impl Block {
                 .children(sections.iter().enumerate().map(|(part, section)| {
                     match section {
                         Section::Text(text) => text.draw([pane, index, part, 0, 0], cx),
+                        Section::Code(code) => code.draw([pane, index, part, 0, 0], cx),
                         Section::Bullet(depth, text) => div()
                             .flex()
                             .items_start()
@@ -1320,5 +1493,29 @@ impl Block {
             .when(self.user, |d| d.justify_end())
             .py(unit(if self.is_tool() { 1. } else { 6. }))
             .child(bubble)
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::{Block, Body, Section};
+
+    #[test]
+    fn markdown_links_keep_files_clickable_but_code_and_other_schemes_inert() {
+        let block = Block::new(
+            "assistant",
+            "[**notes**](docs/plan%20A.md#top) [web](https://example.org) [skip](javascript:alert) `[code](x.md)`",
+        );
+        let Body::Message(sections) = block.body else {
+            panic!()
+        };
+        let Section::Text(text) = &sections[0] else {
+            panic!()
+        };
+        let links = text.links.as_ref().unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(&text.text[links[0].0.clone()], "notes");
+        assert_eq!(links[0].1, "docs/plan%20A.md#top");
+        assert_eq!(links[1].1, "https://example.org");
     }
 }

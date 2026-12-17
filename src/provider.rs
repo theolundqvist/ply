@@ -98,7 +98,7 @@ fn messages(req: &Value) -> Result<&[Value]> {
 fn previous_request(message: &Value) -> Option<Value> {
     message
         .get("previous_request")
-        .map(|usage| json!({"type":"text","text":format!("[Ply previous request: {usage}]")}))
+        .map(|usage| json!({"type":"text","text":format!("[Ply previous turn: {usage}]")}))
 }
 
 fn count(v: &Value) -> u64 {

@@ -1,5 +1,9 @@
 use super::*;
 
+const ORANGE: u32 = 0xffa64d;
+const RED: u32 = 0xff8078;
+const GREEN: u32 = 0x64dc91;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct Indicator {
     pub state: &'static str,
@@ -14,8 +18,8 @@ impl Indicator {
     pub fn new(runtime: &str, inferred: &str) -> Self {
         let (state, label, color) = match (runtime, inferred) {
             ("interrupted" | "killed" | "killing", _) => ("stopped", "Stopped", 0x9299a4),
-            ("error", _) | (_, "erroring") => ("erroring", "Erroring", 0xff8078),
-            (_, "waiting_user") => ("waiting_user", "Waiting for you", 0xffc15c),
+            ("error", _) | (_, "erroring") => ("erroring", "Errored", RED),
+            (_, "waiting_user") => ("waiting_user", "Waiting on you", ORANGE),
             (_, "waiting_other") => ("waiting_other", "Waiting on something else", 0xc39aff),
             ("running", _) | (_, "working") => ("working", "Working", 0x64b5ff),
             _ => ("done", "Idle", 0x9299a4),
@@ -44,7 +48,7 @@ impl Indicator {
         // Keep the extension key stable; the desktop label follows read state.
         if self.state == "done" {
             self.label = if unread { "Done" } else { "Idle" };
-            self.color = if unread { 0x64dc91 } else { 0x9299a4 };
+            self.color = if unread { GREEN } else { 0x9299a4 };
         }
         self
     }
@@ -56,6 +60,33 @@ impl Indicator {
             "erroring" => "Hit an error",
             _ => "New reply",
         }
+    }
+
+    // Only the zoomed pane map still draws a state dot.
+    pub fn dot(self, key: (&'static str, usize)) -> impl IntoElement + use<> {
+        let tooltip: SharedString = if self.unread {
+            format!("{} · Unread", self.label).into()
+        } else {
+            self.label.into()
+        };
+        div()
+            .id(key)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(unit(10.))
+            .h(unit(18.))
+            .child(
+                div()
+                    .size(unit(8.))
+                    .rounded_full()
+                    .bg(rgb(self.color))
+                    .when(self.unread && self.state != "done", |d| {
+                        d.border_1().border_color(rgb(0xfafafa))
+                    }),
+            )
+            .tooltip(move |_, cx| cx.new(|_| quota::Tip(tooltip.clone())).into())
     }
 
     pub fn hint(self) -> &'static str {
@@ -139,7 +170,7 @@ mod tests {
             5
         );
         assert_eq!(Indicator::new("running", "").hint(), "Working");
-        assert_eq!(Indicator::new("error", "").hint(), "Erroring");
+        assert_eq!(Indicator::new("error", "").hint(), "Errored");
         assert_eq!(Indicator::new("running", "waiting_other").hint(), "Waiting");
         assert_eq!(Indicator::new("interrupted", "").hint(), "Stopped");
     }

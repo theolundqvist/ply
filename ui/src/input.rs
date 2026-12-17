@@ -70,7 +70,68 @@ pub fn bind(cx: &mut App) {
     ]);
 }
 
+type Revision = (SharedString, Range<usize>, bool);
+#[derive(Default)]
+struct Edits {
+    undo: std::collections::VecDeque<Revision>,
+    redo: Vec<Revision>,
+    typing: Option<(usize, std::time::Instant)>,
+}
+
+impl Edits {
+    fn record(&mut self, current: Revision, range: &Range<usize>, text: &str) {
+        let typed = range.is_empty() && text.chars().count() == 1 && text != "\n";
+        let continuation = typed
+            && self
+                .typing
+                .is_some_and(|(at, time)| at == range.start && time.elapsed().as_millis() < 750);
+        if !continuation {
+            self.undo.push_back(current);
+            while self.undo.len() > 1
+                && (self.undo.len() > 100
+                    || self.undo.iter().map(|r| r.0.len()).sum::<usize>() > 8 * 1024 * 1024)
+            {
+                self.undo.pop_front();
+            }
+        }
+        self.typing = typed.then(|| (range.start + text.len(), std::time::Instant::now()));
+        self.redo.clear();
+    }
+
+    fn step(&mut self, current: Revision, redo: bool) -> Option<Revision> {
+        self.typing = None;
+        if redo {
+            let next = self.redo.pop()?;
+            self.undo.push_back(current);
+            Some(next)
+        } else {
+            let next = self.undo.pop_back()?;
+            self.redo.push(current);
+            Some(next)
+        }
+    }
+}
+
+#[test]
+fn editor_undo_groups_typing_and_restores_selection() {
+    let mut edits = Edits::default();
+    let revision = |s: &'static str| (SharedString::from(s), s.len()..s.len(), false);
+    edits.record(revision(""), &(0..0), "a");
+    edits.record(revision("a"), &(1..1), "é");
+    assert_eq!(edits.step(revision("aé"), false), Some(revision("")));
+    assert_eq!(edits.step(revision(""), true), Some(revision("aé")));
+    let selected = (SharedString::from("aé"), 0..3, true);
+    edits.record(selected.clone(), &(0..3), "replacement");
+    assert_eq!(
+        edits.step(revision("replacement"), false),
+        Some(selected.clone())
+    );
+    edits.record(selected, &(0..3), "other");
+    assert!(edits.step(revision("other"), true).is_none());
+}
+
 pub struct TextInput {
+    edits: Option<Box<Edits>>,
     focus_handle: FocusHandle,
     content: SharedString,
     pub files: Vec<Attachment>,
@@ -84,6 +145,7 @@ pub struct TextInput {
     offset: Point<Pixels>,
     reveal_cursor: bool,
     is_selecting: bool,
+    word_anchor: Option<Range<usize>>,
 }
 
 impl TextInput {
@@ -97,6 +159,7 @@ impl TextInput {
             content
         };
         Self {
+            edits: None,
             focus_handle: cx.focus_handle(),
             selected_range: 0..content.len(),
             content,
@@ -110,6 +173,7 @@ impl TextInput {
             offset: Point::default(),
             reveal_cursor: true,
             is_selecting: false,
+            word_anchor: None,
         }
     }
 
@@ -118,6 +182,34 @@ impl TextInput {
             multiline: true,
             ..Self::new(SharedString::default(), cx)
         }
+    }
+
+    pub fn editor(content: SharedString, cx: &mut Context<Self>) -> Self {
+        Self {
+            content,
+            edits: Some(Default::default()),
+            ..Self::composer(cx)
+        }
+    }
+
+    pub fn snapshot(&self) -> SharedString {
+        self.content.clone()
+    }
+
+    pub fn undo_edit(&mut self, redo: bool, w: &Window, cx: &mut Context<Self>) {
+        let Some(history) = &mut self.edits else {
+            return;
+        };
+        let current = (
+            self.content.clone(),
+            self.selected_range.clone(),
+            self.selection_reversed,
+        );
+        let Some(next) = history.step(current, redo) else {
+            return;
+        };
+        (self.content, self.selected_range, self.selection_reversed) = next;
+        self.text_changed(w, cx);
     }
 
     pub fn value(&self) -> &str {
@@ -194,6 +286,7 @@ impl TextInput {
             text.push(' ');
         }
         for (i, file) in files.iter_mut().enumerate() {
+            file.prepare(cx);
             let start = range.start + text.len();
             text.push_str(&file.marker(index + i));
             file.span = start..range.start + text.len();
@@ -242,6 +335,19 @@ impl TextInput {
     fn replace_with_selection(&mut self, range: Range<usize>, text: &str, selection: Range<usize>) {
         let old_count = self.files.len();
         if !range.is_empty() || !text.is_empty() {
+            if let Some(history) = &mut self.edits
+                && self.marked_range.is_none()
+            {
+                history.record(
+                    (
+                        self.content.clone(),
+                        self.selected_range.clone(),
+                        self.selection_reversed,
+                    ),
+                    &range,
+                    text,
+                );
+            }
             self.files.retain_mut(|file| {
                 if file.span.end <= range.start {
                     return true;
@@ -441,13 +547,32 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         self.is_selecting = true;
+        self.word_anchor = None;
         window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
 
         if let Some(layout) = &self.last_layout {
             let (index, upstream) = layout.hit(event.position);
-            self.set_caret(index, upstream, event.modifiers.shift, window, cx);
+            if event.click_count == 2 && !event.modifiers.shift {
+                let word = self.word_at(index);
+                self.word_anchor = Some(word.clone());
+                self.selected_range = word.start..word.start;
+                self.selection_reversed = false;
+                self.select_to(word.end, window, cx);
+            } else {
+                self.set_caret(index, upstream, event.modifiers.shift, window, cx);
+            }
         }
+    }
+
+    fn word_at(&self, index: usize) -> Range<usize> {
+        self.files
+            .iter()
+            .find(|f| f.span.contains(&index))
+            .map_or_else(
+                || super::selection::word_at(&self.content, index),
+                |f| f.span.clone(),
+            )
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
@@ -464,7 +589,22 @@ impl TextInput {
             && let Some(layout) = &self.last_layout
         {
             let (index, upstream) = layout.hit(event.position);
-            self.set_caret(index, upstream, true, window, cx);
+            if let Some(anchor) = &self.word_anchor {
+                let target = self.word_at(index);
+                self.selected_range = anchor.clone();
+                self.selection_reversed = index < anchor.start;
+                self.select_to(
+                    if self.selection_reversed {
+                        target.start
+                    } else {
+                        target.end
+                    },
+                    window,
+                    cx,
+                );
+            } else {
+                self.set_caret(index, upstream, true, window, cx);
+            }
         }
     }
 
@@ -974,6 +1114,10 @@ impl Element for TextElement {
         let cache = Rc::new(RefCell::new(Vec::<WrappedLine>::new()));
         let input = self.input.read(cx);
         let height = window.line_height();
+        if input.edits.is_some() {
+            style.size.height = relative(1.).into();
+            return (window.request_layout(style, [], cx), cache);
+        }
         if !input.multiline {
             style.size.height = height.into();
             return (window.request_layout(style, [], cx), cache);
@@ -1124,7 +1268,7 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = div()
             .flex()
             .key_context(if self.multiline {
@@ -1160,14 +1304,40 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .overflow_hidden()
+            .when(self.edits.is_some(), |d| d.h_full())
+            .when(
+                self.multiline
+                    && self.edits.is_none()
+                    && self.content.is_empty()
+                    && self.focus_handle.is_focused(window),
+                |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(unit(3.))
+                            .text_color(rgb(0x929292))
+                            .child("Reply…"),
+                    )
+                },
+            )
             .child(TextElement { input: cx.entity() });
         let field = div()
             .min_w_0()
             .w_full()
             .when(self.multiline, |d| {
-                d.px(unit(14.)).pt(unit(10.)).pb(unit(2.))
+                d.px(unit(14.))
+                    .pt(unit(10.))
+                    .pb(unit(2.))
+                    .when(self.edits.is_some(), |d| {
+                        d.bg(rgb(0x252525))
+                            .border_t_1()
+                            .border_color(rgb(super::RULE))
+                    })
             })
             .child(field);
+        if self.edits.is_some() {
+            return field.h_full();
+        }
         self.with_previews(field, cx)
     }
 }

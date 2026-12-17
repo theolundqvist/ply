@@ -1,0 +1,154 @@
+import ImageIO
+import QuickLookThumbnailing
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct Attachment: View {
+    enum Placement {
+        case media, human, cell
+
+        var limits: CGSize {
+            switch self {
+            case .media: CGSize(width: CGFloat.infinity, height: 320)
+            case .human: CGSize(width: 256, height: 144)
+            case .cell: CGSize(width: 150, height: 240)
+            }
+        }
+    }
+
+    let file: FileRef
+    let bridge: SSHBridge
+    let placement: Placement
+    let open: (FileRef) -> Void
+    @Environment(\.displayScale) private var scale
+    @State private var visible = false
+    @State private var image: CGImage?
+    @State private var dimensions: CGSize?
+    @State private var failed = false
+
+    var body: some View {
+        Button { open(file) } label: {
+            if !failed && (file.imageExtension != nil || file.html) {
+                preview
+                    .onGeometryChange(for: Bool.self) { proxy in
+                        let frame = CGRect(origin: .zero, size: proxy.size)
+                        return frame.intersects(proxy.bounds(of: .scrollView(axis: .vertical)) ?? frame)
+                    } action: { visible = $0 }
+                    .task(id: visible) {
+                        guard visible else { image = nil; return }
+                        let limits = placement.limits
+                        let edge = Int(min(1600, max(limits.width, limits.height) * scale))
+                        let result = await Thumbnails.shared.load(file, bridge: bridge, edge: edge)
+                        guard !Task.isCancelled else { return }
+                        guard let result else { failed = true; return }
+                        dimensions = CGSize(width: result.width, height: result.height)
+                        image = result
+                    }
+                    .onDisappear { image = nil }
+            } else {
+                Label(file.label, systemImage: "paperclip")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(Color.messageLink)
+                    .frame(minHeight: 40, alignment: .leading).contentShape(Rectangle())
+                    .padding(.horizontal, placement == .cell ? 0 : 12)
+                    .background(Color.white.opacity(placement == .cell ? 0 : 0.06), in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: file.label))
+    }
+
+    private var preview: some View {
+        let limits = placement.limits
+        let size = dimensions ?? CGSize(width: min(limits.width, 320), height: limits.height)
+        let width = min(size.width, limits.width, limits.height * size.width / size.height)
+        return Color.clear.aspectRatio(size, contentMode: .fit)
+            .frame(idealWidth: width, maxWidth: width)
+            .fixedSize(horizontal: false, vertical: true)
+            .overlay {
+                if let image {
+                    Image(decorative: image, scale: 1).resizable().interpolation(.high).scaledToFit()
+                } else {
+                    Color.white.opacity(0.06).overlay { if visible { ProgressView().controlSize(.small) } }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+    }
+}
+
+private actor Thumbnails {
+    static let shared = Thumbnails()
+    private weak var session: SSHBridge?
+    private let cache = NSCache<NSString, CGImage>()
+    private var loading = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    init() {
+        cache.totalCostLimit = 32 * 1024 * 1024
+        cache.countLimit = 64
+    }
+
+    func load(_ file: FileRef, bridge: SSHBridge, edge: Int) async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        let key = "\(edge):\(file.path)" as NSString
+        // The bridge serializes individual chunks, not whole files.
+        if loading {
+            if session === bridge, !file.path.isEmpty, let hit = cache.object(forKey: key) { return hit }
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        loading = true
+        defer {
+            if waiting.isEmpty { loading = false } else { waiting.removeFirst().resume() }
+        }
+        guard !Task.isCancelled else { return nil }
+        if session !== bridge {
+            cache.removeAllObjects()
+            session = bridge
+        }
+        if !file.path.isEmpty, let hit = cache.object(forKey: key) { return hit }
+        let svg = file.imageExtension == "svg"
+        guard let data = try? await bridge.mediaBytes(file, limitMB: svg ? 2 : 32), !Task.isCancelled else { return nil }
+        let image: CGImage?
+        if svg || file.html {
+            image = await quickLook(data, type: svg ? .svg : .html, edge: edge)
+        } else {
+            image = raster(data, edge: edge)
+        }
+        if let image, !file.path.isEmpty {
+            cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+        }
+        return image
+    }
+
+    private func raster(_ data: Data, edge: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let type = CGImageSourceGetType(source), let format = UTType(type as String),
+              [UTType.png, .jpeg, .gif, .webP].contains(format),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 0,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0,
+              width <= 64 * 1024 * 1024 / height else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(edge, max(width, height))
+        ] as CFDictionary)
+    }
+
+    private func quickLook(_ data: Data, type: UTType, edge: Int) async -> CGImage? {
+        let url = URL.temporaryDirectory.appending(component: UUID().uuidString).appendingPathExtension(for: type)
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard (try? data.write(to: url, options: .completeFileProtection)) != nil else { return nil }
+        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: edge, height: edge),
+                                                   scale: 1, representationTypes: .thumbnail)
+        request.contentType = type
+        let result = await withTaskCancellationHandler {
+            try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
+        } onCancel: {
+            QLThumbnailGenerator.shared.cancel(request)
+        }
+        guard let result, result.type == .thumbnail else { return nil }
+        return result.cgImage
+    }
+}

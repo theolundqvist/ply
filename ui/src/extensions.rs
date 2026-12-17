@@ -26,6 +26,7 @@ pub(super) struct Layout {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Field {
+    TabDots,
     State,
     Subagents,
     Model,
@@ -36,8 +37,9 @@ pub(super) enum Field {
 }
 
 impl Field {
-    pub const ALL: [(Self, &'static str); 7] = [
-        (Self::State, "State"),
+    pub const ALL: [(Self, &'static str); 8] = [
+        (Self::TabDots, "Tab number colors"),
+        (Self::State, "Pane dots"),
         (Self::Subagents, "Subagents"),
         (Self::Model, "Model"),
         (Self::Effort, "Effort"),
@@ -76,7 +78,7 @@ impl Layout {
             .get(&field)
             .copied()
             .unwrap_or_else(|| match field {
-                Field::State => self.has_state(),
+                Field::TabDots | Field::State => self.has_state(),
                 Field::Subagents => self.has_subagents(),
                 Field::Context | Field::Spend => settings.metrics,
                 _ => true,
@@ -158,7 +160,7 @@ pub(super) fn color(value: &str) -> Option<u32> {
 }
 
 impl Extensions {
-    fn parse(bytes: &[u8]) -> serde_json::Result<Self> {
+    pub(super) fn parse(bytes: &[u8]) -> serde_json::Result<Self> {
         let mut config: Value = serde_json::from_slice(bytes)?;
         let defaults: Value = serde_json::from_str(DEFAULTS)?;
         for surface in ["status_bar", "session_list"] {
@@ -188,16 +190,7 @@ impl Extensions {
         Ok(result)
     }
 
-    pub fn load() -> Self {
-        let path = Preferences::path().with_file_name("extensions.json");
-        match std::fs::read(&path) {
-            Ok(bytes) => match Self::parse(&bytes) {
-                Ok(config) => return config,
-                Err(e) => eprintln!("{}: {e}; using defaults", path.display()),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => eprintln!("{}: {e}", path.display()),
-        }
+    pub fn default() -> Self {
         serde_json::from_str(DEFAULTS).expect("bundled extension layout")
     }
 
@@ -255,6 +248,7 @@ impl Preview {
         let indicator = self.extensions.styled(indicator);
         // Visibility overrides never rewrite the custom layout or affect Sessions.
         let pane = row.is_none();
+        let scale = if pane { self.bar_scale(cx) } else { 1. };
         let state = !pane || self.shown(Field::State);
         let subagents = !pane || self.shown(Field::Subagents);
         let parent = if pane && subagents {
@@ -306,7 +300,7 @@ impl Preview {
                 div()
                     .font_family(chat::MONO)
                     .whitespace_nowrap()
-                    .text_size(unit(13.))
+                    .text_size(unit(13. * scale))
                     .text_color(rgb(ink))
                     .max_w(relative(0.55))
                     .truncate()
@@ -375,7 +369,7 @@ mod tests {
             |prefs: &Preferences| Field::ALL.map(|(field, _)| layout.visible(prefs, field));
         assert_eq!(
             snapshot(&settings),
-            [true, false, true, true, false, false, true]
+            [true, true, false, true, true, false, false, true]
         );
         for field in [Field::State, Field::Subagents, Field::Spend, Field::Model] {
             layout.toggle(&mut settings, field);
@@ -383,7 +377,7 @@ mod tests {
         let mut loaded = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(
             snapshot(&loaded),
-            [false, true, false, true, false, true, true]
+            [true, false, true, false, true, false, true, true]
         );
         layout.toggle(&mut loaded, Field::State);
         assert!(!loaded.status_bar.contains_key(&Field::State));

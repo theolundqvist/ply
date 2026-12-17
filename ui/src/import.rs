@@ -75,6 +75,7 @@ pub(super) struct Imports {
     pub(super) spend: charts::Spend,
     spend_request: bool,
     spend_refresh: bool,
+    spend_checked: Option<Instant>,
     request: Option<&'static str>,
     checked: Option<Instant>,
     error: Option<String>,
@@ -162,19 +163,6 @@ fn grid(ids: &[usize]) -> Layout {
     Layout::grid(ids, (ids.len() as f32).sqrt().ceil() as usize)
 }
 
-fn replace_with_grid(tree: &mut Layout, target: usize, ids: &[usize]) -> bool {
-    match tree {
-        Layout::Pane(id) if *id == target => {
-            *tree = grid(ids);
-            true
-        }
-        Layout::Pane(_) => false,
-        Layout::Split { first, second, .. } => {
-            replace_with_grid(first, target, ids) || replace_with_grid(second, target, ids)
-        }
-    }
-}
-
 impl Preview {
     fn importing(&self) -> bool {
         self.panel.as_ref().is_some_and(|p| p.page == Page::Import)
@@ -200,28 +188,35 @@ impl Preview {
     }
     pub(super) fn show_import(&mut self, cx: &App) {
         self.imports.opened = true;
-        self.imports.spend_refresh = true;
         self.filter_import(cx);
         self.poll_import();
     }
     pub(super) fn recover_import(&mut self) {
+        self.imports.spend_request = false;
+        self.imports.spend_checked = None;
+        self.imports.spend.revision = 0;
+        self.poll_spend();
         if !self.imports.accepted.is_empty() {
             return;
         }
         self.imports.error = None;
         self.import_request("status");
     }
-    pub(super) fn poll_import(&mut self) {
+    fn poll_spend(&mut self) {
+        let i = &mut self.imports;
         if self.online
-            && self.importing()
-            && !self.imports.live
-            && !self.imports.spend_request
-            && (self.imports.spend_refresh || self.imports.spend.busy)
+            && !i.spend_request
+            && (i.spend_refresh
+                || i.spend.busy
+                || i.spend_checked
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(300)))
         {
-            let i = &mut self.imports;
             let refresh = std::mem::take(&mut i.spend_refresh);
-            i.spend_request=self.tx.send((SPEND,json!({"op":"import","action":"spend","since":i.spend.revision,"refresh":refresh && !i.spend.busy && i.spend.revision>0}))).is_ok();
+            i.spend_request=self.tx.send((SPEND,json!({"op":"import","action":"spend","since":i.spend.revision,"refresh":refresh}))).is_ok();
         }
+    }
+    pub(super) fn poll_import(&mut self) {
+        self.poll_spend();
         let i = &self.imports;
         if self.online
             && self.workspace.loaded
@@ -358,6 +353,7 @@ impl Preview {
     pub(super) fn import_reply(&mut self, id: usize, mut reply: Value, cx: &mut Context<Self>) {
         if id == SPEND {
             self.imports.spend_request = false;
+            self.imports.spend_checked = Some(Instant::now());
             self.imports.spend.receive(reply);
             return;
         }
@@ -440,7 +436,7 @@ impl Preview {
                 "Imported".into()
             };
         }
-        replace_with_grid(&mut tab.tree, target, ids);
+        tab.tree.replace_pane(target, &|| grid(ids));
         tab.focus = ids[0];
         tab.zoom &= ids.len() == 1;
         if previous.blank(cx) {

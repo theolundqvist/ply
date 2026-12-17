@@ -28,6 +28,7 @@ pub(super) struct Tools<'s, 'env> {
     shutdown: &'env AtomicBool,
     pending: Vec<Pending>,
     checked: Option<u64>,
+    pub(super) handoff: Option<i64>,
 }
 impl Drop for Tools<'_, '_> {
     fn drop(&mut self) {
@@ -48,12 +49,16 @@ impl<'s, 'env> Tools<'s, 'env> {
             shutdown,
             pending: Vec::new(),
             checked: None,
+            handoff: None,
         }
     }
 
     fn steering(&mut self, c: &Connection) -> Result<bool> {
         if self.cancel.load(Ordering::Acquire) {
             return Err("interrupted".into());
+        }
+        if self.handoff.is_some() {
+            return Ok(false);
         }
         let version = daemon::work_version();
         if self.checked == Some(version) {
@@ -73,6 +78,7 @@ impl<'s, 'env> Tools<'s, 'env> {
     fn start(&self, id: String, args: Value, group: i64) -> Result<Pending> {
         let agent = self.agent;
         let cancel = self.shutdown;
+        let handoff = self.handoff;
         let (tx, rx) = mpsc::channel();
         let call_id = id.clone();
         thread::Builder::new()
@@ -87,6 +93,7 @@ impl<'s, 'env> Tools<'s, 'env> {
                             agent,
                             cancel,
                             id: &call_id,
+                            handoff,
                         }
                         .run(&args, &mut media)
                     })
@@ -137,8 +144,8 @@ impl<'s, 'env> Tools<'s, 'env> {
                 }
             };
             if i + 1 == count {
-                result["meter"] = history.meter.report(&history.model);
-                if result["meter"]["last"]["input"]
+                result["meter"] = history.meter.brief();
+                if result["meter"]["input"]
                     .as_u64()
                     .is_some_and(|n| n >= history.meter.hard)
                     && let Some(instruction) = result["meter"]
@@ -153,6 +160,9 @@ impl<'s, 'env> Tools<'s, 'env> {
                 {
                     result["instruction"] = instruction;
                 }
+            }
+            if let Some(seq) = self.handoff {
+                data["handoff"] = seq.into();
             }
             data["isError"] = result["isError"].clone();
             emit(c, self.agent, "tool", &result.to_string(), Some(&data))?;

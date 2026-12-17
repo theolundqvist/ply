@@ -44,6 +44,20 @@ CREATE VIEW IF NOT EXISTS chat_events AS
         CASE WHEN u.seq IS NULL THEN e.data ELSE u.data END data,e.time,e.key
  FROM events e LEFT JOIN events u ON u.seq=CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.seq') END AND u.agent=e.agent
  WHERE e.kind!='user' OR NOT EXISTS(SELECT 1 FROM inbox WHERE seq=e.seq);
+CREATE TABLE IF NOT EXISTS revisions(
+ revision INTEGER PRIMARY KEY, agent TEXT NOT NULL, seq INTEGER NOT NULL REFERENCES events(seq),
+ body TEXT, folded INTEGER NOT NULL, time INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS revision_changes ON revisions(agent,revision);
+CREATE INDEX IF NOT EXISTS revision_history ON revisions(seq,revision);
+CREATE INDEX IF NOT EXISTS revision_text ON revisions(seq,revision) WHERE body IS NOT NULL;
+-- Fold-only revisions inherit the last text, or the original if never rewritten.
+CREATE VIEW IF NOT EXISTS desktop_events AS
+ SELECT e.seq,e.agent,e.kind,coalesce(r.body,CASE WHEN r.revision IS NOT NULL THEN
+          (SELECT body FROM revisions WHERE seq=e.seq AND body IS NOT NULL ORDER BY revision DESC LIMIT 1)
+        END,e.body) body,e.data,e.time,e.key,coalesce(r.revision,0) revision,coalesce(r.folded,0) folded
+ FROM chat_events e LEFT JOIN revisions r ON r.revision=CASE WHEN e.kind='assistant' THEN
+   (SELECT max(revision) FROM revisions WHERE seq=e.seq) END;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS automations(
  id TEXT PRIMARY KEY, creator TEXT, owner TEXT, target TEXT, cwd TEXT NOT NULL,
@@ -53,6 +67,7 @@ CREATE TABLE IF NOT EXISTS automations(
 CREATE INDEX IF NOT EXISTS due ON automations(next) WHERE enabled=1;
 CREATE INDEX IF NOT EXISTS schedules_by_creator ON automations(creator);
 CREATE INDEX IF NOT EXISTS schedules_by_owner ON automations(owner);
+CREATE INDEX IF NOT EXISTS scheduled_wakes ON automations(target) WHERE enabled=1 AND next IS NOT NULL;
 CREATE TABLE IF NOT EXISTS subscriptions(
  owner TEXT NOT NULL, target TEXT NOT NULL, after_seq INTEGER NOT NULL,
  PRIMARY KEY(owner,target)
@@ -70,11 +85,51 @@ CREATE TRIGGER IF NOT EXISTS await_archive BEFORE INSERT ON inbox WHEN EXISTS(SE
  SELECT RAISE(ABORT,'Paseo archive pending. Rescan in Import to retry.');
 END;
 CREATE TABLE IF NOT EXISTS agent_panes(agent TEXT PRIMARY KEY, deadline INTEGER);
+CREATE TABLE IF NOT EXISTS background_roots(agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS model_handoffs(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL UNIQUE REFERENCES agents(id) ON DELETE CASCADE,
+ target TEXT NOT NULL, effort TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS handoff_edits(
+ seq INTEGER PRIMARY KEY, handoff INTEGER NOT NULL REFERENCES model_handoffs(seq) ON DELETE CASCADE,
+ data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS context_wakes(
  agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
  after_seq INTEGER NOT NULL, model TEXT NOT NULL, input INTEGER NOT NULL, capacity INTEGER,
  due INTEGER NOT NULL, expires INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS context_due ON context_wakes(due);
+CREATE TABLE IF NOT EXISTS agent_prompts(
+ agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+ since INTEGER NOT NULL, marker TEXT NOT NULL, header TEXT NOT NULL, tail TEXT NOT NULL,
+ files TEXT NOT NULL, original TEXT
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS prompt_updates(
+ agent TEXT NOT NULL REFERENCES agent_prompts(agent) ON DELETE CASCADE,
+ after_seq INTEGER NOT NULL, time INTEGER NOT NULL, body TEXT NOT NULL,
+ PRIMARY KEY(agent,after_seq)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cockpit_pr(key TEXT PRIMARY KEY,registered INTEGER NOT NULL DEFAULT 0,retry_at INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cockpit_listeners(key TEXT NOT NULL REFERENCES cockpit_pr(key),agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,state TEXT,PRIMARY KEY(key,agent)) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS ios_devices(
+ device TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, minutes INTEGER NOT NULL, topic TEXT NOT NULL, automatic INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ios_waits(
+ device TEXT NOT NULL REFERENCES ios_devices(device) ON DELETE CASCADE,
+ agent TEXT NOT NULL, end_seq INTEGER NOT NULL, since INTEGER NOT NULL,
+ retry INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(device,agent)
+);
+
+-- Keep one ping per root, separate from the transcript and read markers.
+CREATE TABLE IF NOT EXISTS agent_pings(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL UNIQUE REFERENCES agents(id) ON DELETE CASCADE,
+ turn INTEGER NOT NULL, head INTEGER NOT NULL, since INTEGER NOT NULL, message TEXT
+);
+CREATE INDEX IF NOT EXISTS recent_pings ON agent_pings(since);
+CREATE VIEW IF NOT EXISTS active_pings AS
+ SELECT p.* FROM agent_pings p JOIN agents a ON a.id=p.agent JOIN inbox i ON i.seq=p.turn
+ WHERE a.parent IS NULL AND a.state IN ('running','idle') AND i.state IN ('running','done')
+ AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=p.agent AND state='pending')
+ AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=p.agent AND state IN ('running','done') AND seq>p.head);

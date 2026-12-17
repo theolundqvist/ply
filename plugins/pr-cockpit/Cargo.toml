@@ -1,0 +1,12 @@
+[package]
+name = "pr-cockpit"
+authors = ["Theodor Lundqvist"]
+description = "Review your PR Cockpit inbox and open pull requests."
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ply-plugin = { path = "../../plugin-sdk" }
+curl = "0.4.51"
+serde_json = "1"

@@ -1,6 +1,6 @@
 # Ply for iPhone and iPad
 
-This SwiftUI client uses the same `ply bridge` over SSH as the Mac. It connects directly to the Linux host, not through the laptop. The existing Rust daemon runs the tools and models and stores sessions. Closing the app leaves agents running. The phone keeps its own drafts and read positions, and doesn't claim desktop commands or change the Mac's panes.
+This SwiftUI client uses the same `ply bridge` over SSH as the Mac. It connects directly to the Linux host, not through the laptop. The existing Rust daemon runs the tools and models and stores sessions. Closing the app leaves agents running. The phone keeps its own drafts and read positions, and doesn't claim desktop commands.
 
 ## Build and pair
 
@@ -15,18 +15,53 @@ open Ply.xcodeproj
 The optional argument is an already trusted SSH alias. The script reads the user, host, port and **public** Ed25519 host key and writes `Ply/Server.json` (ignored by Git). This file goes in the app bundle, so remove it and rerun `python3 configure.py` before sharing a generic build. Without a preset, enter these fields in the app. The phone must reach that host directly; SSH jump hosts and the Mac's SSH config are not used at runtime.
 
 1. Select the Ply scheme, a signing team you control and your device (iOS 18+). Change the bundle identifier if needed. Run in Xcode.
-2. Tap **Copy device public key**. Append that single line to `~/.ssh/authorized_keys` on the host using your trusted connection. For development installs you can also retrieve `Documents/ply.pub` from the app container using Xcode. The private key stays in the device's Keychain. Each phone and simulator needs its own pairing.
-3. Tap **Connect**. The first attempt with a preset will be refused until step 2 is complete. If entering the host key manually, get the full public key from `/etc/ssh/ssh_host_ed25519_key.pub` via your trusted connection.
+2. On the Mac, open `/connect-phone`. Scan the QR code in Ply on the phone and tap **Copy pairing code**. On the Mac, click **Paste pairing code**. If Universal Clipboard is unavailable, use **Share pairing code** and copy the shared text on the Mac.
+3. Compare the fingerprints on both screens before approving. Tap **Connect to server** on the phone. Sign in to Twingate first if your server requires it. The Mac doesn't accept incoming connections.
+
+Each device keeps its own private key in Keychain. For manual setup, use **Advanced** and verify `/etc/ssh/ssh_host_ed25519_key.pub` over an already trusted connection. Append the **Copy device public key** line to `~/.ssh/authorized_keys` on the host.
 
 The key line restricts SSH to `ply bridge`. **This still grants access to sessions, files and arbitrary commands through agents.** Only authorize devices you trust. Remove the corresponding line on the server to revoke future connections.
 
 ## Use
 
-The home screen shows the last workspace saved by the Mac, in desktop order. A single-session tab opens directly; split tabs show their panes first. Select a project to filter tabs and set the default directory for **+**. The desktop publishes its project names, icons and paths in the workspace snapshot. Until the updated Mac app saves once, iOS can only show projects attached to open tabs, using folder names. Viewing the layout never moves desktop focus or overwrites drafts. Sessions created on iOS are available through search, not inserted into the Mac layout.
+The home screen shows the last workspace saved by the Mac, in desktop order. A single-session tab opens directly; split tabs show their panes first. Select a project to filter tabs and set the default directory for **+**. The desktop publishes its project names, icons and paths in the workspace snapshot. Until the updated Mac app saves once, iOS can only show projects attached to open tabs, using folder names. Viewing the layout never moves desktop focus or overwrites drafts. Use **+** on Tabs for a new tab. Inside a tab, **+** starts a new session in an additional pane on your first send. You can also long-press a tab or use a chat’s **⋯ → New pane in this tab**. Tap an empty chat pane to use it instead of splitting. New sessions appear on the phone without waiting for the Mac to reconnect. If the Mac has closed the requested pane or it now contains a draft or session, Ply adds a separate tab instead.
 
-Use the magnifying glass to search all sessions. Tool calls between messages collapse into one line; expand it and tap a command to fetch its output. The model menu uses the server catalog. During a turn tap **Steer** to switch to **Queue**. If the connection drops during submission, **Retry** reuses the saved request and receipt key. Files upload when selected. The native client lists desktop-only terminal, dashboard and plugin panes but doesn't run them.
+Use the magnifying glass to search all sessions. By default, tool calls, agent messages and job wakes between messages collapse into one line; expand it and tap a command to fetch its output. Change the default under **Tabs → Settings → Tool visibility**, or override one chat from its **⋯** menu. The model menu uses the server catalog. During a turn tap **Steer** to switch to **Queue**. You can keep typing while a message sends. If the connection drops, **Retry** resends only the original message with the same receipt key. **Edit** puts that message back above any new text in the composer instead. Files upload when selected. Tap a plugin pane to open it full screen. Plugins run on the host; SwiftUI renders their views and sends taps back. Each visit starts with the saved desktop state and never writes it back. Actions can still change host data. Terminal and dashboard panes remain desktop-only.
+
+Scroll up for earlier messages and tap the down arrow to return to the latest reply. Tap an inline image or table thumbnail to open the original. The copy button beside a queued or paused message copies the full text.
+
+`prcockpit://pr/owner/repo/number` opens the PR title and description in Ply through the host’s PR Cockpit backend. Tap a GitHub image or video preview in the description to open it. Confirm **Approve for safe merge** to record consent in Cockpit, or revoke it from the same view. This does not submit a GitHub review or merge the PR.
 
 Run the Ply scheme's tests with ⌘U. The optional live read test requires a paired SSH test server on `127.0.0.1` in the simulator's preset, with at least one non-empty session. It reads the directory, latest transcript, incremental updates and tool output without sending a prompt.
+
+## Waiting-for-you notifications
+
+Open **Tabs → Settings → Notifications**, turn on **Agent pings** and allow notifications. Choose **Notify after** (1–60 minutes; default 1). The switch and delay apply only to this installation and server. Turn it off before switching servers to stop alerts from the old host.
+
+If the switch is off, tapping it checks the host again before requesting iOS permission. The App ID below the switch must match the APNs certificate topic. After a bundle migration, both apps can be named Ply and point to the same server. Open the one with the new App ID.
+
+By default, only a running top-level agent calling `ply notify` can trigger an alert. The host limits this to one ping per turn, one per chat and three total per five minutes. **Also notify for inferred waits** adds automatic alerts if a final reply appears to need your input. It uses Jev if enabled, otherwise local question/approval heuristics. Neither is perfect. A ping takes precedence over an inferred wait in the same turn. No history or subagent alerts. Turning alerts off clears pending notifications for this device.
+
+The host checks every five seconds. The delay and one minute of Mac inactivity run concurrently. Typing or moving the pointer in another app counts. Keep an updated Ply running on the Mac: a sleeping, disconnected or closed desktop stops reporting and counts as away. No keyboard events leave the Mac, just a recent-activity flag while subscriptions exist. The iPhone app suppresses foreground banners for the chat you’re viewing.
+
+Push works even when Ply isn't running on the phone. Tapping the alert opens the session on the paired server. The title is **Agent name [Tab name]** (agent only if no tab). Apple receives those names, the explicit `ply notify "Short reason"` preview, device token, app ID and opaque installation and session IDs. Use only lock-screen-safe text. Inferred alerts use a generic body, never a transcript excerpt. Host access (e.g. Twingate) is still required to open the chat.
+
+### One-time Apple setup
+
+**Already using the Mac worker?** With Xcode signed into your Apple Developer Program account and the owner's phone connected, run this in Terminal on that Mac after the worker has built the current app:
+
+```sh
+python3 "$HOME/Library/Application Support/Ply/iOS-worker/source/ios/enable-push.py"
+```
+
+To migrate the worker to a new app ID, append `--bundle com.scape.ply`. This installs a separate app on the owner’s phone. After a successful install the new ID applies to **all** enrolled phones on their next update. Pair each new app before removing its predecessor. Use the new ID for the provider certificate and APNs topic.
+
+This interactive shortcut replaces step 1 below. Confirm the team and bundle ID before approving Xcode provisioning changes. It builds in a temporary directory, verifies the development push entitlement, team and bundle ID, installs on the owner’s phone only, then enables push signing on future worker builds. No Apple login or provisioning operation is available to the remote queue. If the team does not allow automatic provisioning, use step 1 manually. You still need the provider certificate in steps 2–3.
+
+1. Use an Apple Developer Program team and enable **Push Notifications** for the app's explicit bundle ID. Refresh its provisioning profile in Xcode. Build with `python3 configure.py --push my-linux-host` and select that team and ID. Ordinary builds omit the entitlement so existing teams without push can still install. For the optional worker below, after preparing the profile on the Mac, create `~/Library/Application Support/Ply/Push.enabled` there and queue a new `ply-mac install`. This applies to subsequent builds on that Mac. Remove the file to go back.
+2. On the trusted Linux host, install the matching **Apple Push Notification service SSL** certificate and private key together as a PEM file at `~/.ply/apns.pem` (readable only by the daemon user, mode `0600`). Use an app-specific certificate, not a team-wide key. Never send the PEM through chat or put it in the app or repository. Like any file owned by the daemon account, it is accessible to its agents. Renew the certificate before expiry. The host needs HTTP/2-enabled libcurl and outbound HTTPS to APNs.
+3. Set `~/.ply/apns.json` to `{"topic":"com.ludvig.ply","production":false}`, substituting the **actual** signed bundle ID. Use `false` for development installs (including the worker) or `true` for distribution profiles using production APNs. Use `$PLY_HOME` instead of `~/.ply` if customized. No daemon restart is required. Reopen Settings to refresh setup status. A listed provider means the files exist and topic matches; it doesn't test delivery.
+4. Ask a new top-level agent to send a single test ping using `ply notify`, background the phone app and stop using the Mac for just over a minute. Check the daemon log for APNs errors if no banner arrives. Repeat while using the Mac: there should be no banner until you step away.
 
 ## Optional Mac build worker
 
@@ -56,3 +91,29 @@ python3 "$HOME/Library/Application Support/Ply/iOS-worker/worker.py" uninstall
 ```
 
 This leaves local logs, settings and build caches in that directory. Remove the directory after uninstall if no longer needed. Re-run setup to update the worker itself.
+
+### Additional development phones
+
+With each owner's consent, pair the phone in Xcode and enable Developer Mode. The signing team must already cover the device. Update the server copy of `ply-mac` first. On the Mac, run the following from the checkout after the initial worker setup:
+
+```sh
+python3 deploy/ply-mac.py enroll owner teammate1 teammate2
+```
+
+The first name labels the existing phone. Pick each additional paired iPhone by number and confirm the list. This replaces the approved list and upgrades the worker. To drop all guests, run `enroll owner`. Device IDs stay in the local configuration. The server sees names, not availability; `ply-mac status` shows them after the next poll. Any process with access to that queue can request an install on those approved devices.
+
+Use `ply-mac install teammate1` for one phone, `ply-mac install all` for everyone, or plain `ply-mac install` for the owner only. Guest builds use separate build products and no server preset. Each guest pairs with their own host. Keep devices connected over USB or reachable through Xcode wireless pairing. Check the per-phone results before retrying only failed devices.
+
+### Watch main for iOS updates
+
+After enrollment, install the current `ply-mac` on the Linux host and opt in specific aliases there (with each owner's permission):
+
+```sh
+mkdir -p ~/.config/systemd/user
+install -m644 deploy/ply-ios-watch.{service,timer} ~/.config/systemd/user/
+printf 'TARGETS=owner teammate1\n' > ~/.config/ply-ios-watch
+systemctl --user daemon-reload
+systemctl --user enable --now ply-ios-watch.timer
+```
+
+The timer checks `main` about once a minute when the Mac worker is online and idle. The first run queues the current version. Later runs compare app sources, assets, project settings, configuration script and package lockfile. Only listed, enrolled aliases qualify. Each phone gets a separate job; manual jobs take precedence over new watch requests. Explicit failures back off up to an hour. Cancelled or already claimed jobs with unknown results are not retried for that version. Check `ply-mac status` and `journalctl --user -u ply-ios-watch.service`. Remove a name from the file to stop future requests, or disable all with `systemctl --user disable --now ply-ios-watch.timer`. Cancel any already queued job separately.

@@ -1,7 +1,7 @@
 import Foundation
 
 // Mirror ui/src/workspace.rs. Decode only navigation metadata, never drafts,
-// attachment buffers, plugin payloads or the desktop's scroll position.
+// attachment buffers or the desktop's scroll position.
 struct Desktop: Decodable {
     struct Project: Decodable {
         let name: String
@@ -12,17 +12,24 @@ struct Desktop: Decodable {
     struct Pane: Decodable {
         let agent, cwd: String
         let project: Bool?
-        let job, dashboard, import_source: String?
-        private let plugin: Presence?
+        let model, effort, pane_cwd, job, dashboard, file, import_source: String?
+        var source: PluginSource? = nil
+        private enum CodingKeys: String, CodingKey {
+            case agent, cwd, project, model, effort, pane_cwd, job, dashboard, file, import_source, plugin, instructions
+        }
+        private let plugin, instructions: Presence?
         private struct Presence: Decodable { init(from decoder: Decoder) {} }
 
         var unavailable: String? {
+            if let file { return (file as NSString).lastPathComponent }
             if dashboard != nil { return "Dashboard" }
             if job != nil { return "Terminal" }
             if import_source != nil { return "Import" }
-            if agent.isEmpty { return plugin == nil ? "Empty pane" : "Plugin" }
+            if instructions != nil { return "Instructions" }
+            if agent.isEmpty && plugin != nil { return "Plugin" }
             return nil
         }
+        var blank: Bool { agent.isEmpty && unavailable == nil }
     }
 
     struct Tab: Decodable, Identifiable {
@@ -60,11 +67,11 @@ struct Desktop: Decodable {
     }
 
     let tabs: [Tab]
-    let panes: [Int: Pane]
+    private(set) var panes: [Int: Pane]
     let current: Int
     private let projects: [String: Project]?
-    private struct Reads: Decodable { let baseline: Int64?; let seen: [String: Int64]? }
-    private let reads: Reads?
+    struct Reads: Decodable { let baseline: Int64?; let seen: [String: Int64]? }
+    let reads: Reads?
     private var sessions: [String: Session] = [:]
     private var indicators: [String: Indicator] = [:]
     private enum CodingKeys: CodingKey { case tabs, panes, current, projects, reads }
@@ -80,10 +87,19 @@ struct Desktop: Decodable {
     }
 
     static func decode(_ text: String) throws -> Desktop {
-        let result = try JSONDecoder().decode(Self.self, from: Data(text.utf8))
+        let data = Data(text.utf8)
+        var result = try JSONDecoder().decode(Self.self, from: data)
         let ids = result.tabs.flatMap(\.ids)
         guard ids.count == result.panes.count, Set(ids) == Set(result.panes.keys), ids.count <= 1024 else {
             throw Problem("Invalid workspace panes.")
+        }
+        // Preserve arbitrary JSON state without converting integers to Double.
+        let plugins = ids.filter { result.panes[$0]?.unavailable == "Plugin" }
+        if !plugins.isEmpty, let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let panes = raw["panes"] as? [String: [String: Any]] {
+            for id in plugins {
+                result.panes[id]?.source = try? PluginSource(panes[String(id)]?["plugin"])
+            }
         }
         return result
     }
@@ -101,49 +117,105 @@ struct Desktop: Decodable {
         return pane.cwd
     }
 
+    // Tabs have no persistent ID. A desktop save also replaces temporary
+    // phone pane IDs, so match those by session when following the open tab.
+    func successor(of tab: Tab, in previous: Desktop) -> Tab? {
+        let old = Set(tab.ids)
+        let pending = Set(tab.ids.filter { $0 < 0 }.compactMap { previous.panes[$0]?.agent })
+        let matches = tabs.map { candidate in
+            let count = candidate.ids.filter { id in
+                old.contains(id) || pending.contains(panes[id]?.agent ?? "")
+            }.count
+            return (candidate, count)
+        }
+        guard let best = matches.max(by: { $0.1 < $1.1 }), best.1 > 0 else { return nil }
+        return best.0
+    }
+
+    func splitTarget(_ tab: Tab) -> PaneSplit {
+        for id in tab.ids {
+            if let agent = panes[id]?.agent, !agent.isEmpty { return PaneSplit(pane: id, agent: agent) }
+        }
+        return PaneSplit(pane: tab.id, agent: nil)
+    }
+
     func session(_ id: Int) -> Session? {
         guard let pane = panes[id], pane.unavailable == nil else { return nil }
         return sessions[pane.agent]
     }
 
-    func unread(_ id: Int, seen: [String: Int64]) -> Bool {
-        guard let item = session(id), let notice = indicators[item.id]?.notice,
-              let desktopCursor = reads?.seen?[item.id] ?? reads?.baseline else { return false }
-        return notice > max(desktopCursor, seen[item.id] ?? 0)
+    struct Signal {
+        enum Kind: Int { case waiting, error, working, done, other, idle, stopped }
+        let kind: Kind
+        let unread: Bool
+
+        var tabPriority: Int { (kind == .stopped ? Kind.idle : kind).rawValue }
+
+        init(_ item: Session?, reads: Reads?, seen: [String: Int64], hint: Indicator? = nil) {
+            guard let item else { kind = .idle; unread = false; return }
+            let cursor = reads?.seen?[item.id] ?? reads?.baseline
+            let notice = max(item.notice ?? 0, hint?.notice ?? 0)
+            unread = notice > max(cursor ?? 0, seen[item.id] ?? cursor ?? .max)
+
+            var inferred = item.inferred
+            if let hint, hint.runtime == item.state, item.running || hint.updated == item.updated {
+                inferred = hint.state
+            }
+            switch (item.state, inferred) {
+            case ("interrupted", _), ("killed", _), ("killing", _): kind = .stopped
+            case ("error", _), (_, "erroring"): kind = .error
+            case (_, "waiting_user"): kind = .waiting
+            case (_, "waiting_other"): kind = .other
+            case ("running", _), (_, "working"): kind = .working
+            default: kind = unread ? .done : .idle
+            }
+        }
     }
 
-    func state(_ id: Int) -> String {
-        guard let item = session(id) else { return "" }
-        guard !["error", "interrupted", "killed", "killing"].contains(item.state),
-              let hint = indicators[item.id], hint.runtime == item.state,
-              item.running || hint.updated == item.updated else { return item.state }
-        return hint.state
+    func signal(_ id: Int, seen: [String: Int64]) -> Signal {
+        let item = session(id)
+        return Signal(item, reads: reads, seen: seen, hint: item.flatMap { indicators[$0.id] })
+    }
+
+    func signal(_ tab: Tab, seen: [String: Int64]) -> Signal {
+        tab.ids.dropFirst().reduce(signal(tab.id, seen: seen)) { best, id in
+            let candidate = signal(id, seen: seen)
+            return candidate.tabPriority < best.tabPriority ? candidate : best
+        }
     }
 
     var opened: [String: Int64] {
         // Metadata only: no transcript reads, placements or desktop commands.
         var opened: [String: Int64] = [:]
-        for pane in panes.values where pane.unavailable == nil { opened[pane.agent] = .max }
+        for pane in panes.values where !pane.agent.isEmpty && pane.unavailable == nil { opened[pane.agent] = .max }
         return opened
     }
 
-    mutating func update(_ status: Status) {
+    mutating func update(_ status: Status, previous: Desktop? = nil) {
         sessions = Dictionary(status.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         indicators = status.indicators ?? [:]
+        // The host can return a partial indicator batch while refreshing its cache.
+        if let previous {
+            for item in status.sessions where indicators[item.id] == nil {
+                if let hint = previous.indicators[item.id], hint.runtime == item.state, hint.updated == item.updated {
+                    indicators[item.id] = hint
+                }
+            }
+        }
     }
 }
 
 extension SSHBridge {
-    func desktop() async throws -> Desktop? {
+    func desktop(previous: Desktop?) async throws -> Desktop? {
         struct Reply: Decodable { let ok, error: String? }
-        let reply = try JSONDecoder().decode(Reply.self, from: await request(Data("{\"op\":\"workspace\"}\n".utf8)))
+        let reply = try JSONDecoder().decode(Reply.self, from: await request(Data("{\"op\":\"workspace\",\"mobile\":true}\n".utf8)))
         if let error = reply.error { throw Problem(error) }
         guard let text = reply.ok else { return nil }
         var layout = try Desktop.decode(text)
         let opened = layout.opened
         if !opened.isEmpty {
             let status: Desktop.Status = try await call(["op": "desktop", "opened": opened, "indicators": [String]()])
-            layout.update(status)
+            layout.update(status, previous: previous)
         }
         return layout
     }

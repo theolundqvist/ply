@@ -16,7 +16,8 @@ use std::{
 
 // A queued input belongs where it was delivered, not where it was enqueued.
 const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind),coalesce(u.body,e.body),
-    CASE WHEN u.seq IS NULL THEN e.data ELSE u.data END,e.time
+    CASE WHEN u.seq IS NULL THEN e.data ELSE u.data END,e.time,
+    CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.model') END
     FROM events e LEFT JOIN events u ON u.seq=CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.seq') END AND u.agent=e.agent
     WHERE e.agent=?1 AND e.seq>?2 AND e.kind IN ('delivery','user','assistant','tool_call','tool_result','tool','session','usage','context','branch_summary','custom_message')
     AND (e.kind!='session' OR e.key IS NULL)
@@ -24,10 +25,10 @@ const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind)
 
 const BOUNDARY: &str = "SELECT seq,seq,kind,body,data,time,
     CASE WHEN key IS NULL THEN json_extract(data,'$.keep_from')
-         WHEN kind='reset_boundary' THEN coalesce(json_extract(data,'$.plyAfter'),json_extract(data,'$.plywakeAfter'))
-         ELSE coalesce(json_extract(data,'$.plyKeep'),json_extract(data,'$.plywakeKeep'),json_extract(data,'$.firstKeptEntryId')) END
+         WHEN kind='reset_boundary' THEN json_extract(data,'$.plyAfter')
+         ELSE coalesce(json_extract(data,'$.plyKeep'),json_extract(data,'$.firstKeptEntryId')) END
     FROM events WHERE agent=? AND kind IN ('compaction','reset_boundary','context')
-    AND kind!='context' AND NOT coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0)
+    AND kind!='context' AND NOT coalesce(json_extract(data,'$.plyInactive'),0)
     ORDER BY seq DESC LIMIT 1";
 
 pub(crate) fn replay_start(
@@ -48,7 +49,7 @@ pub(crate) fn replay_start(
     };
     let lookup = |id: &str| {
         db.prepare_cached(
-            "SELECT seq,coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0) FROM events
+            "SELECT seq,coalesce(json_extract(data,'$.plyInactive'),0) FROM events
              WHERE agent=?1 AND seq=coalesce((SELECT seq FROM events WHERE key=?2),
                                               (SELECT seq FROM events WHERE key=?2||':1'))",
         )?
@@ -66,7 +67,7 @@ pub(crate) fn replay_start(
         && let Some(child) = db
             .prepare_cached(
                 "SELECT json_extract(data,'$.id') FROM events WHERE agent=?1 AND seq<?2
-                 AND json_extract(data,'$.parentId')=?3 AND NOT coalesce(json_extract(data,'$.plyInactive'),json_extract(data,'$.plywakeInactive'),0)
+                 AND json_extract(data,'$.parentId')=?3 AND NOT coalesce(json_extract(data,'$.plyInactive'),0)
                  ORDER BY seq DESC LIMIT 1",
             )?
             .query_row((agent, end, id), |r| r.get::<_, String>(0))
@@ -155,6 +156,14 @@ impl Edits {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Replay {
+    Transcript,
+    Inspect,
+    Prompt,
+    Resume,
+}
+
 struct Entry {
     seq: i64,
     group: i64,
@@ -168,8 +177,10 @@ pub(super) struct History {
     pub messages: Vec<Value>,
     pub session: Option<Session>,
     pub meter: Meter,
+    pub(super) prompt: Option<super::prompt::Prompt>,
     pending_feedback: bool,
     recent_turn: Option<(i64, usize)>,
+    pub(super) handoff: Option<i64>,
     pub(super) cursor: i64,
     edits: Edits,
     entries: Vec<Entry>,
@@ -247,6 +258,70 @@ pub(super) fn changed(db: &Connection, agent: &str, cursor: i64) -> Result<bool>
     Ok(db.prepare_cached("SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('compaction','reset_boundary','context')")?.exists((agent, cursor))?)
 }
 
+pub(super) fn handoff_candidates(db: &Connection, agent: &str) -> Result<(Vec<i64>, u64)> {
+    let mut boundary = db.prepare_cached(BOUNDARY)?;
+    let mut markers = boundary.query([agent])?;
+    let start = match markers.next()? {
+        Some(marker) => replay_start(db, agent, marker)?,
+        None => 0,
+    };
+    let edits = Edits::load(db, agent)?;
+    let mut stmt = db.prepare_cached(
+        "SELECT seq,kind,CASE WHEN kind IN ('tool','tool_result','tool_call')
+             THEN coalesce(json_extract(data,'$.group'),seq) ELSE seq END,length(CAST(body AS BLOB)),
+             CASE WHEN kind IN ('tool','tool_result') THEN json_extract(data,'$.preview') IS 1 ELSE 1 END
+         FROM events e WHERE agent=? AND seq>?
+           AND (kind IN ('assistant','tool','tool_result','tool_call')
+                OR (kind='delivery' AND json_extract(data,'$.model') IS NOT NULL)
+                OR (kind='user' AND NOT EXISTS (SELECT 1 FROM inbox WHERE seq=e.seq)
+                    AND json_extract(data,'$.mode') IS NOT 'steer'))
+           AND (key IS NULL OR NOT coalesce(json_extract(data,'$.plyInactive'),0))
+           AND json_extract(data,'$.handoff') IS NULL
+         ORDER BY seq DESC",
+    )?;
+    let mut rows = stmt.query((agent, start))?;
+    let mut protected = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut recent = true;
+    let mut replies = 0;
+    while let Some(row) = rows.next()? {
+        let kind = row.get_ref(1)?.as_str()?;
+        if matches!(kind, "delivery" | "user") {
+            recent = false;
+            continue;
+        }
+        let seq = row.get(0)?;
+        let group = row.get::<_, i64>(2)?;
+        if edits.hidden.contains(&group) {
+            continue;
+        }
+        // A single user task can span the whole window. Always keep its last exchanges intact.
+        if (recent && replies < 3) || edits.text.contains_key(&seq) {
+            protected.insert(group);
+        } else {
+            let mut size = row.get::<_, u64>(3)?;
+            if !row.get::<_, bool>(4)? && size > 2 * super::bash::PREVIEW as u64 {
+                size = super::bash::PREVIEW as u64;
+            }
+            candidates.push((seq, group, size));
+        }
+        replies += usize::from(kind == "assistant");
+    }
+    let mut bytes = 0;
+    let ids = candidates
+        .into_iter()
+        .rev()
+        .filter_map(|(seq, group, size)| {
+            if protected.contains(&group) {
+                return None;
+            }
+            bytes += size;
+            Some(seq)
+        })
+        .collect();
+    Ok((ids, bytes))
+}
+
 impl History {
     pub fn new(db: &Connection, agent: &str) -> Result<Self> {
         let model: String =
@@ -257,11 +332,13 @@ impl History {
             session: None,
             messages: Vec::new(),
             cursor: 0,
+            prompt: None,
             edits: Edits::default(),
             entries: Vec::new(),
             calls: VecDeque::new(),
             pending_feedback: false,
             recent_turn: None,
+            handoff: None,
         })
     }
 
@@ -270,7 +347,7 @@ impl History {
         db: &Connection,
         agent: &str,
     ) -> Result<(i64, Vec<Value>)> {
-        self.replay(db, agent, false, false, &[])?;
+        self.replay(db, agent, Replay::Transcript, &[])?;
         let Some((keep, cut)) = self.recent_turn.filter(|(_, cut)| *cut > 0) else {
             return Err("No older turns to summarize. The latest turn is kept intact.".into());
         };
@@ -290,8 +367,19 @@ impl History {
     }
 
     pub fn refresh(&mut self, db: &Connection, agent: &str, inspect: bool) -> Result<()> {
-        let resume = !inspect && acp_profile(&self.model).is_some();
-        self.replay(db, agent, inspect, resume, &[])
+        let mode = if inspect {
+            Replay::Inspect
+        } else if acp_profile(&self.model).is_some() {
+            Replay::Resume
+        } else {
+            Replay::Prompt
+        };
+        self.replay(db, agent, mode, &[])
+    }
+
+    pub(super) fn restart(&mut self, db: &Connection, agent: &str) -> Result<()> {
+        *self = Self::new(db, agent)?;
+        self.replay(db, agent, Replay::Prompt, &[])
     }
 
     // Stage a reversible context drop without touching the transcript. Rebuild
@@ -328,19 +416,13 @@ impl History {
                 return Ok(Vec::new());
             }
             *self = retry;
-            self.replay(db, agent, false, false, &ids)?;
+            self.replay(db, agent, Replay::Transcript, &ids)?;
         }
         Ok(ids)
     }
 
-    fn replay(
-        &mut self,
-        db: &Connection,
-        agent: &str,
-        inspect: bool,
-        resume: bool,
-        omit: &[i64],
-    ) -> Result<()> {
+    fn replay(&mut self, db: &Connection, agent: &str, mode: Replay, omit: &[i64]) -> Result<()> {
+        let resume = mode == Replay::Resume;
         let tx = if db.is_autocommit() {
             Some(db.unchecked_transaction()?)
         } else {
@@ -352,6 +434,7 @@ impl History {
         let (mut boundary, mut markers);
         let mut summary = None;
         let mut start = self.cursor;
+        let mut updates = VecDeque::new();
         if self.cursor == 0 {
             self.edits = Edits::load(db, agent)?;
             self.edits.hidden.extend(omit);
@@ -367,6 +450,9 @@ impl History {
             } else if resume {
                 start = resume_start(db, agent)?;
             }
+            if matches!(mode, Replay::Prompt | Replay::Resume) {
+                updates = super::prompt::updates(db, agent, start)?;
+            }
         }
         let mut stmt = db.prepare_cached(EVENTS)?;
         let mut rows = stmt.query((agent, start))?;
@@ -375,7 +461,10 @@ impl History {
         } else {
             rows.next()?
         } {
-            let cursor = row.get(0)?;
+            let cursor: i64 = row.get(0)?;
+            while updates.front().is_some_and(|(after, _)| *after < cursor) {
+                self.messages.push(updates.pop_front().unwrap().1);
+            }
             self.cursor = self.cursor.max(cursor);
             let seq: i64 = row.get(1)?;
             let kind = row.get_ref(2)?.as_str()?;
@@ -383,8 +472,9 @@ impl History {
                 Some(bytes) => serde_json::from_slice::<Value>(bytes)?,
                 None => Value::Null,
             };
-            if (data["compact"] == "soft" && matches!(kind, "user" | "assistant"))
-                || data.get("plyInactive").unwrap_or(&data["plywakeInactive"]) == true
+            if (data["handoff"].is_i64() && self.handoff != data["handoff"].as_i64())
+                || (data["compact"] == "soft" && matches!(kind, "user" | "assistant"))
+                || data["plyInactive"] == true
                 || (kind == "custom_message"
                     && matches!(
                         data["customType"].as_str(),
@@ -438,7 +528,7 @@ impl History {
             }
             let group = data["group"].as_i64().unwrap_or(seq);
             let hidden = self.edits.hidden.contains(&group);
-            if hidden && !inspect {
+            if hidden && mode != Replay::Inspect {
                 continue;
             }
             let edited = self.edits.text.contains_key(&seq);
@@ -447,12 +537,7 @@ impl History {
                 None => row.get(3)?,
             };
             if kind == "compaction" && !edited {
-                let key = if data.get("plyReplacement").is_some() {
-                    "plyReplacement"
-                } else {
-                    "plywakeReplacement"
-                };
-                if let Some(Value::String(replacement)) = data.get_mut(key) {
+                if let Some(Value::String(replacement)) = data.get_mut("plyReplacement") {
                     body = std::mem::take(replacement);
                 }
                 if body.is_empty() && !data["attachments"].is_array() {
@@ -519,9 +604,29 @@ impl History {
                     }
                     // A final answer has no tool result to carry its measurements.
                     if std::mem::take(&mut self.pending_feedback) {
-                        msg["previous_request"] = self.meter.last.clone();
+                        msg["previous_request"] = if self.meter.last.get("turn_usd").is_some() {
+                            self.meter.brief()
+                        } else {
+                            self.meter.last.clone()
+                        };
                     } else if let Some(feedback) = data.get_mut("previous_request") {
                         msg["previous_request"] = feedback.take();
+                    }
+                    if let Some(next) = row.get_ref(6)?.as_str_or_null()?
+                        && let Some(previous) = self.meter.last["model"].as_str()
+                        && route(previous) != route(next)
+                    {
+                        if let Some(feedback) = msg["previous_request"].as_object_mut() {
+                            feedback.remove("context_reminder");
+                        }
+                        body.insert_str(
+                            0,
+                            &format!(
+                                "[Ply model switch: {} → {}]\n",
+                                route(previous),
+                                route(next)
+                            ),
+                        );
                     }
                     if let Some(sender) = data["sender"].as_str() {
                         body.insert_str(0, &format!("[From {sender}]\n"));
@@ -547,6 +652,8 @@ impl History {
             });
             self.messages.push(msg);
         }
+        self.messages
+            .extend(updates.into_iter().map(|(_, msg)| msg));
         drop(rows);
         if let Some(tx) = tx {
             tx.commit()?;
@@ -557,13 +664,13 @@ impl History {
 
 pub(crate) fn full_messages(db: &Connection, agent: &str) -> Result<Vec<Value>> {
     let mut history = History::new(db, agent)?;
-    history.replay(db, agent, false, false, &[])?;
+    history.replay(db, agent, Replay::Prompt, &[])?;
     Ok(history.messages)
 }
 
 pub fn fork(db: &Connection, from: &str, to: &str) -> Result<()> {
     let mut history = History::new(db, from)?;
-    history.replay(db, from, false, false, &[])?;
+    history.replay(db, from, Replay::Transcript, &[])?;
     history.interrupted();
     let mut group = 0;
     for mut msg in history.messages {
@@ -628,7 +735,9 @@ pub fn context(args: &[String]) -> Result<Value> {
     let Some((op, args)) = args.split_first() else {
         return Ok(HELP.into());
     };
-    if matches!(op.as_str(), "help" | "--help" | "-h") {
+    if matches!(op.as_str(), "help" | "--help" | "-h")
+        || matches!(args, [flag] if matches!(flag.as_str(), "--help" | "-h"))
+    {
         return Ok(HELP.into());
     }
     let agent = env::var("PLY_AGENT")?;
@@ -710,7 +819,28 @@ pub fn context(args: &[String]) -> Result<Value> {
             };
             ids.sort_unstable();
             edit["ids"] = json!(ids);
-            emit(&conn, &agent, "context", "", Some(&edit))?;
+            if let Ok(seq) = env::var("PLY_HANDOFF") {
+                let seq = seq.parse::<i64>()?;
+                if !matches!(op.as_str(), "drop" | "replace") {
+                    return Err("Use context drop or replace when switching models".into());
+                }
+                let (allowed, _) = handoff_candidates(&conn, &agent)?;
+                let allowed: HashSet<_> = allowed.into_iter().collect();
+                if ids.iter().any(|id| !allowed.contains(id)) {
+                    return Err(
+                        "Select only older exchanges, preserving user messages and recent work"
+                            .into(),
+                    );
+                }
+                if conn.execute(
+                    "INSERT INTO handoff_edits(handoff,data) SELECT seq,? FROM model_handoffs WHERE seq=? AND agent=?",
+                    (edit.to_string(), seq, &agent),
+                )? == 0 {
+                    return Err("Model switch cancelled".into());
+                }
+            } else {
+                emit(&conn, &agent, "context", "", Some(&edit))?;
+            }
             Ok(
                 json!({"op":op,"ids":ids,"before_next_inference":history.meter.snapshot(),
                 "cache_impact":"The next request may have to reprocess everything from the earliest edit onward."}),

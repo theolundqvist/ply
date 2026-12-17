@@ -10,6 +10,7 @@ mod commands;
 mod dashboard;
 mod drag;
 mod palette;
+mod phone;
 mod terminal;
 mod views;
 use commands::{Action, Page, Preferences};
@@ -17,26 +18,36 @@ mod artifact;
 mod chat;
 mod extensions;
 mod filters;
+mod frames;
 mod history;
 mod import;
 mod indicator;
 mod live;
+#[path = "../../shared/telemetry.rs"]
+mod telemetry;
 use indicator::Indicator;
+mod notifications;
 mod outbox;
+mod preferences;
 mod quota;
 mod rail;
 mod remote;
 mod selection;
 mod shortcuts;
+mod startup;
 mod subagents;
 use selection::Selection;
+mod revisions;
 mod transcript;
 mod viewer;
+mod viewport;
 mod workspace;
 use chat::{Block, UI};
 use serde_json::{Value, json};
 mod input;
+mod instructions;
 mod layout;
+mod pane_map;
 use gpui::{prelude::*, *};
 use input::TextInput;
 use layout::{Handle, Layout, Rect, neighbor};
@@ -50,6 +61,18 @@ const ACCENT: u32 = 0x6b8fd6;
 const ROW: f32 = 21.;
 const SIDEBAR: std::ops::RangeInclusive<f32> = 140.0..=480.;
 const BASE_REM: f32 = 16.;
+
+fn spinner(size: f32, ink: u32) -> impl IntoElement {
+    svg()
+        .data(br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M12 2a10 10 0 1 1-10 10" fill="none" stroke="black" stroke-width="2.5" stroke-linecap="round"/></svg>"#)
+        .size(unit(size))
+        .flex_none()
+        .text_color(rgb(ink))
+        .with_timed_transformation(TimedTransformation::rotation(
+            std::time::Duration::from_millis(950),
+            Transformation::default(),
+        ))
+}
 fn unit(n: f32) -> Rems {
     rems(n / BASE_REM)
 }
@@ -128,12 +151,30 @@ enum ToolView {
     #[default]
     Grouped,
     Quiet,
+    Answers,
 }
 
 impl ToolView {
-    fn grouped(self) -> bool {
-        matches!(self, Self::Grouped | Self::Quiet)
+    fn level(self) -> u8 {
+        match self {
+            Self::Full => 1,
+            Self::Inputs => 2,
+            Self::Calls => 3,
+            Self::Grouped => 4,
+            Self::Quiet => 5,
+            Self::Answers => 6,
+        }
     }
+
+    fn grouped(self) -> bool {
+        matches!(self, Self::Grouped | Self::Quiet | Self::Answers)
+    }
+}
+
+struct Queued {
+    preview: SharedString,
+    seq: Option<i64>,
+    body: Option<SharedString>,
 }
 
 struct Pane {
@@ -143,10 +184,12 @@ struct Pane {
     model: String,
     effort: String,
     resolved_effort: Option<String>,
+    handoff: Option<live::Handoff>,
     state: String,
     indicator: Indicator,
     activity: String,
-    queued: Vec<SharedString>,
+    next_check: Option<i64>,
+    queued: Vec<Queued>,
     smooth: Option<std::time::Instant>,
     following: bool,
     expanded: std::collections::BTreeSet<i64>,
@@ -176,6 +219,10 @@ impl Pane {
     fn is_chat(&self) -> bool {
         self.term.is_none() && !self.is_view()
     }
+    // Chat panes have no title bar; their top edge is still the swap target.
+    fn title_height(&self) -> f32 {
+        ROW
+    }
     fn is_view(&self) -> bool {
         self.view.is_some() || self.import_source.is_some()
     }
@@ -186,26 +233,35 @@ impl Pane {
         &self,
         id: usize,
         r: Rect,
+        window: &mut Window,
         view: &Preview,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
-        let active = view.tabs[view.current].focus == id;
-        let ink = if active {
-            Theme::current(cx).accent()
-        } else {
+        let tab = &view.tabs[view.current];
+        let active = tab.focus == id;
+        let ink = if !active {
             DIM
+        } else if self.is_chat() {
+            FG
+        } else {
+            Theme::current(cx).accent()
+        };
+        let scale = view.bar_scale(cx);
+        let gutter = if r.size()[0] < 480. * view.settings.scale() {
+            12.
+        } else {
+            20.
         };
         let title = div()
             .flex()
             .items_center()
-            .gap(unit(12.))
-            .h(unit(ROW))
+            .gap(unit(12. * scale))
+            .h(unit(self.title_height() * scale))
             .flex_none()
-            .px(unit(9.))
-            .text_size(unit(14.))
-            .line_height(unit(ROW))
-            .border_b_1()
-            .border_color(rgb(RULE))
+            .px(unit(if self.is_chat() { gutter } else { 9. * scale }))
+            .text_size(unit(14. * scale))
+            .line_height(unit(ROW * scale))
+            .when(!self.is_chat(), |d| d.border_b_1().border_color(rgb(RULE)))
             .text_color(rgb(ink))
             .whitespace_nowrap()
             .overflow_hidden()
@@ -214,13 +270,14 @@ impl Pane {
                 MouseButton::Left,
                 cx.listener(move |v, e: &MouseDownEvent, _, _| v.begin_drag(id, e.position)),
             );
+        let indicator = view.pane_indicator(self);
         let session = extensions::Session {
             agent: &self.agent,
             index: id,
-            indicator: view.pane_indicator(self),
+            indicator,
             row: None,
         };
-        let details = view.details(id, r.size()[0] / view.settings.scale(), cx);
+        let details = view.details(id, r.size()[0] / (view.settings.scale() * scale), cx);
         let pane = at(r)
             .id(("pane", id))
             .flex()
@@ -229,12 +286,29 @@ impl Pane {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, w, cx| {
-                    this.apply_name(cx);
-                    this.panel = None;
-                    this.tabs[this.current].focus = id;
-                    this.refocus(w, cx);
+                    this.focus_pane(id, w, cx);
                 }),
-            );
+            )
+            .when(self.is_chat(), |pane| {
+                pane.drag_over::<gpui::ExternalPaths>(|d, _, _, _| d.bg(rgb(RULE)))
+                    .on_drop(
+                        cx.listener(move |this, paths: &gpui::ExternalPaths, w, cx| {
+                            match attachments::dropped(paths) {
+                                Ok(files) if !files.is_empty() => {
+                                    this.focus_pane(id, w, cx);
+                                    this.panes[&id]
+                                        .input
+                                        .update(cx, |field, cx| field.attach(files, w, cx));
+                                }
+                                Ok(_) => (),
+                                Err(e) => {
+                                    this.error = Some(e.into());
+                                    cx.notify();
+                                }
+                            }
+                        }),
+                    )
+            });
         if self.import_source.is_some() {
             return pane.child(view.import_progress(id, cx));
         }
@@ -254,17 +328,18 @@ impl Pane {
                 .child(details);
             return pane.child(title).child(content.draw(id, view.online, cx));
         }
+        // Chat panes carry their status line inside the composer card.
         let footer = view
             .with_extensions(
                 div()
                     .flex()
                     .items_center()
-                    .gap(unit(12.))
-                    .h(unit(ROW + 4.))
+                    .gap(unit(12. * scale))
+                    .h(unit((ROW + 4.) * scale))
                     .flex_none()
                     .px(unit(12.))
                     .pb(unit(4.))
-                    .text_size(unit(13.))
+                    .text_size(unit(13. * scale))
                     .text_color(rgb(DIM))
                     .whitespace_nowrap()
                     .overflow_hidden(),
@@ -285,22 +360,29 @@ impl Pane {
                     ),
             )
             .child(details);
+        let inset = view
+            .settings
+            .chat_inset(tab.zoom, r.size()[0])
+            .max(gutter * view.settings.scale());
+        let column = r.size()[0] - 2. * inset;
+        let family = &view.settings.font_family;
         let output = div()
             .id(("output", id))
+            .when(!family.is_empty(), |d| d.font_family(family.clone()))
             .flex_1()
             .min_h_0()
-            .px(unit(14.))
             .py(unit(6.))
             .overflow_hidden()
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
                 v.scroll_chat(id, event, w, cx);
             }));
-        let output = self.transcript(output, id, cx);
+        self.prefill(id, window, cx);
+        let output = self.transcript(output, id, view.extensions.styled(indicator), px(inset), cx);
         let input = div()
             .flex()
             .flex_col()
             .flex_none()
-            .mx(unit(12.))
+            .mx(px(inset))
             .mt(unit(4.))
             .mb(unit(12.))
             .rounded(unit(14.))
@@ -311,6 +393,7 @@ impl Pane {
             .child(
                 div()
                     .flex()
+                    .when(!family.is_empty(), |d| d.font_family(family.clone()))
                     .text_size(unit(16.))
                     .line_height(unit(22.))
                     .w_full()
@@ -338,35 +421,62 @@ impl Pane {
                     .inset_0(),
                 )
             })
-            .when(!self.queued.is_empty(), |d| {
-                d.child(
-                    div()
-                        .id(("queued", id))
-                        .flex_none()
-                        .max_h(unit(116.))
-                        .overflow_y_scroll()
-                        .px(unit(14.))
-                        .py(unit(4.))
-                        .text_size(unit(14.))
-                        .text_color(rgb(FG))
-                        .opacity(0.65)
-                        .children(self.queued.iter().map(|message| {
-                            div().flex().justify_end().child(
-                                div()
-                                    .max_w(relative(0.85))
-                                    .truncate()
-                                    .rounded(unit(8.))
-                                    .bg(rgb(0x343434))
-                                    .px(unit(10.))
-                                    .py(unit(3.))
-                                    .mb(unit(3.))
-                                    .child(message.clone()),
-                            )
-                        })),
-                )
+            .children(self.outbox.status(id, cx).map(|d| d.mx(px(inset))))
+            .when_some(self.handoff.as_ref(), |p, handoff| {
+                p.child(handoff.bar(id, view, column, cx).mx(px(inset)))
             })
-            .children(self.outbox.status(id, cx))
             .child(input)
+    }
+}
+
+impl Queued {
+    fn draw(&self, id: usize, i: usize, cx: &mut Context<Preview>) -> Div {
+        let (label, preview) = self
+            .preview
+            .split_once(" · ")
+            .unwrap_or(("", &self.preview));
+        let text = self
+            .body
+            .clone()
+            .unwrap_or_else(|| SharedString::from(preview.to_owned()));
+        let key = [id, usize::MAX, 1, self.seq.map_or(i, |n| n as usize), 0];
+        let mut run = TextRun {
+            len: text.len(),
+            font: font(UI),
+            color: rgb(FG).into(),
+            ..Default::default()
+        };
+        Theme::current(cx).paint(std::slice::from_mut(&mut run));
+        let body = selection::styled(key, text.clone(), vec![run], cx);
+        div()
+            .w_full()
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(unit(5.))
+                    .max_w(relative(0.85))
+                    .rounded(unit(8.))
+                    .bg(rgb(0x343434))
+                    .px(unit(10.))
+                    .py(unit(3.))
+                    .mb(unit(3.))
+                    .when(!label.is_empty(), |d| {
+                        d.child(div().flex_none().child(format!("{label} ·")))
+                    })
+                    .child(selection::selectable(
+                        key,
+                        text,
+                        body.layout().clone(),
+                        body,
+                    )),
+            )
+            .text_size(unit(14.))
+            .line_height(unit(21.))
+            .text_color(rgb(FG))
+            .opacity(0.65)
     }
 }
 fn at(r: Rect) -> Div {
@@ -383,6 +493,8 @@ struct Tab {
     project: bool,
     cwd: String,
     title: SharedString,
+    // Follow the original session across focus changes and delayed auto-naming.
+    title_pane: Option<usize>,
     tree: Layout,
     focus: usize,
     zoom: bool,
@@ -390,6 +502,15 @@ struct Tab {
 impl Tab {
     fn directory(&self) -> &std::path::Path {
         std::path::Path::new(&self.cwd)
+    }
+    fn rename(&mut self, title: SharedString) {
+        self.title_pane = None;
+        self.title = title;
+    }
+    fn session_title(&mut self, id: usize, title: &SharedString) {
+        if self.title_pane == Some(id) && !title.is_empty() && self.tree.contains(id) {
+            self.title = title.clone();
+        }
     }
     fn sibling(&self, title: &'static str, focus: usize) -> Self {
         Self {
@@ -405,6 +526,8 @@ impl Tab {
             project: false,
             cwd,
             title: title.into(),
+            title_pane: matches!(title, "New session" | "New tab" | "Workspace" | "Fork")
+                .then_some(focus),
             tree: Layout::Pane(focus),
             focus,
             zoom: false,
@@ -422,9 +545,10 @@ struct Preview {
     session_results: Value,
     recent_sessions: Value,
     background_search: Option<palette::Palette>,
+    command_history: Vec<String>,
     extensions: extensions::Extensions,
     indicators: Value,
-    alerts: alerts::Alerts,
+    unread_alerts: alerts::Alerts,
     children: subagents::Children,
     visible_sessions: Vec<usize>,
     next: usize,
@@ -438,20 +562,28 @@ struct Preview {
     drag: Option<Handle>,
     sidebar: ScrollHandle,
     history_at: Option<std::time::Instant>,
+    scoped_directory: bool,
     tx: std::sync::mpsc::Sender<remote::Request>,
     online: bool,
     preferred_context: u16,
     hard_context: u16,
     jev_status: bool,
-    polling: bool,
+    report_activity: bool,
+    alerts: notifications::Alerts,
+    authorization: notifications::Authorization,
+    polling: Option<live::Poll>,
     initial: bool,
+    startup: Option<startup::Startup>,
     confirming: bool,
     refocus_needed: bool,
     panel: Option<palette::Palette>,
+    #[cfg(feature = "plugins")]
+    plugin_catalog: palette::PluginCatalog,
     viewer: Option<viewer::Viewer>,
     table_drag: Option<chat::TableDrag>,
     sidebar_drag: bool,
     settings: Preferences,
+    preferences: preferences::Sync,
     jobs: Value,
     pr_states: Value,
     pr_refresh: Option<std::time::Instant>,
@@ -465,7 +597,8 @@ struct Preview {
     usage: Value,
 }
 impl Preview {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, start: std::time::Instant) -> Self {
+        let startup = Some(startup::Startup::new(start, cx));
         let (tx, rx) = remote::start();
         Self::listen(rx, window, cx);
         Self::track_quit(window, cx);
@@ -473,10 +606,10 @@ impl Preview {
         if running_revision.is_some() {
             Self::watch_updates(cx);
         }
-        let settings = Preferences::load().expect("Read Ply settings");
+        let settings = Preferences::default();
         let primary = Pane::new(&settings, cx);
         cx.observe_window_activation(window, |this, window, _| {
-            this.alerts.active = window.is_window_active();
+            this.unread_alerts.active = window.is_window_active();
         })
         .detach();
         let mut view = Self {
@@ -485,8 +618,12 @@ impl Preview {
             preferred_context: 300,
             hard_context: 600,
             jev_status: false,
-            polling: false,
+            report_activity: false,
+            alerts: Default::default(),
+            authorization: Default::default(),
+            polling: None,
             initial: true,
+            startup,
             workspace: Default::default(),
             closed: Vec::new(),
             update_status: None,
@@ -496,14 +633,17 @@ impl Preview {
             session_results: Value::Null,
             recent_sessions: Value::Null,
             background_search: None,
-            extensions: extensions::Extensions::load(),
+            command_history: Vec::new(),
+            extensions: extensions::Extensions::default(),
             indicators: Value::Null,
-            alerts: Default::default(),
+            unread_alerts: Default::default(),
             children: Default::default(),
             visible_sessions: Vec::new(),
             confirming: false,
             refocus_needed: false,
             panel: None,
+            #[cfg(feature = "plugins")]
+            plugin_catalog: Default::default(),
             viewer: None,
             table_drag: None,
             sidebar_drag: false,
@@ -522,6 +662,7 @@ impl Preview {
             next: 1,
             filter: None,
             tabs: vec![Tab::new("Workspace", 0, settings.folder.clone())],
+            preferences: preferences::Sync::new(&settings),
             settings,
             current: 0,
             leader: None,
@@ -531,9 +672,17 @@ impl Preview {
             drag: None,
             sidebar: ScrollHandle::new(),
             history_at: None,
+            scoped_directory: false,
         };
         let weak = cx.weak_entity();
         let handle = window.window_handle();
+        notifications::listen(handle, cx);
+        cx.observe_window_activation(window, |v, w, cx| {
+            if w.is_window_active() && v.panel.as_ref().is_some_and(|m| m.page == Page::Settings) {
+                v.authorization.check(false, cx);
+            }
+        })
+        .detach();
         cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle() != handle {
                 return;
@@ -549,21 +698,26 @@ impl Preview {
             }
         })
         .detach();
-        view.alerts.active = window.is_window_active();
-        view.alerts.started = rail::now();
-        if view.settings.notify {
-            view.enable_notifications(false, window, cx);
-        }
+        view.unread_alerts.active = window.is_window_active();
+        view.unread_alerts.started = rail::now();
         view.refocus(window, cx);
         view
     }
+    fn focus_pane(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_name(cx);
+        self.panel = None;
+        self.tabs[self.current].focus = id;
+        self.refocus(window, cx);
+    }
     fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = &self.panes[&self.tabs[self.current].focus];
         let input = self
             .panel
             .as_ref()
             .map(|m| &m.input)
             .or(self.rename.as_ref())
-            .unwrap_or(&self.panes[&self.tabs[self.current].focus].input);
+            .or_else(|| pane.instruction_input())
+            .unwrap_or(&pane.input);
         window.focus(&input.focus_handle(cx), cx);
         cx.notify();
     }
@@ -597,7 +751,7 @@ impl Preview {
                     json!({"op":"title","args":["--agent",p.agent,"--",name]}),
                 ));
             } else {
-                self.tabs[self.current].title = name.into();
+                self.tabs[self.current].rename(name.into());
             }
         }
     }
@@ -682,6 +836,16 @@ impl Preview {
         {
             return self.palette_key(key, cmd, w, cx);
         }
+        if self.panes[&id].handoff.is_some()
+            && self.panel.is_none()
+            && self.rename.is_none()
+            && self.viewer.is_none()
+            && (key == "escape" && !m.modified() || key == "enter" && m == Modifiers::alt())
+            && !self.panes[&id].input.read(cx).composing()
+        {
+            self.finish_handoff(id, key == "enter");
+            return true;
+        }
         if let Some(action @ (ZoomIn | ZoomOut | ResetZoom | Quit)) = binding {
             self.run_action(action, w, cx);
             return true;
@@ -746,19 +910,20 @@ impl Preview {
         {
             return true;
         }
+        let editor = self.panes[&id].instruction_input();
         if (m.alt || m.platform)
             && matches!(
                 key,
                 "left" | "right" | "up" | "down" | "backspace" | "delete"
             )
-            && (self.panes[&id].is_chat() || self.panel.is_some() || self.rename.is_some())
-        {
-            let input = self
+            && let Some(input) = self
                 .panel
                 .as_ref()
                 .map(|m| &m.input)
                 .or(self.rename.as_ref())
-                .unwrap_or(&self.panes[&id].input);
+                .or(editor)
+                .or_else(|| self.panes[&id].is_chat().then_some(&self.panes[&id].input))
+        {
             return input.update(cx, |field, cx| field.modified_key(stroke, w, cx));
         }
         if self.panel.is_some() {
@@ -771,6 +936,23 @@ impl Preview {
                 _ => return false,
             }
             return true;
+        }
+        if cmd && key == "s" && self.panes[&id].instructions().is_some() {
+            self.retry_instruction(id, cx);
+            return true;
+        }
+        if let Some(input) = editor {
+            if input.read(cx).composing() {
+                return false;
+            }
+            if cmd && key == "z" {
+                input.update(cx, |field, cx| field.undo_edit(m.shift, w, cx));
+                return true;
+            }
+            if key == "enter" {
+                input.update(cx, |field, cx| field.insert("\n", w, cx));
+                return true;
+            }
         }
         let action = if let Some(number) = shortcuts::tab_number(stroke) {
             let entries = self.sidebar_entries();
@@ -796,7 +978,7 @@ impl Preview {
         }) {
             action
         } else if is_view {
-            return true;
+            return editor.is_none();
         } else if terminal {
             self.terminal_key(id, stroke);
             return true;
@@ -1114,6 +1296,18 @@ impl Preview {
             )
     }
 }
+struct AnalyticsBackdrop(WeakEntity<Preview>);
+
+impl Render for AnalyticsBackdrop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0
+            .update(cx, |view, cx| {
+                view.workspace_surface(div().size_full(), window, cx)
+            })
+            .unwrap()
+    }
+}
+
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(BASE_REM * self.settings.scale()));
@@ -1132,11 +1326,14 @@ impl Render for Preview {
             tab.tree.arrange(area, &mut self.rects, &mut self.handles);
         }
         let (font_size, line_height) = self.chat_type(cx);
+        if cx.global::<chat::Typeface>().0 != self.settings.font_family {
+            cx.set_global(chat::Typeface(self.settings.font_family.clone()));
+        }
         let colours = self.preview_colours(cx);
         if Theme::current(cx) != colours {
             cx.set_global(colours);
         }
-        let mut root = div()
+        let root = div()
             .relative()
             .size_full()
             .overflow_hidden()
@@ -1193,18 +1390,65 @@ impl Render for Preview {
                     this.drag = None;
                     this.table_drag = None;
                     if std::mem::take(&mut this.sidebar_drag)
-                        && let Err(e) = this.settings.save()
+                        && let Err(e) = this.preferences.save(&this.settings, &this.tx)
                     {
                         this.error = Some(e.to_string().into());
                     }
                     this.finish_drag(cx);
                 }),
             );
-        self.alerts.active = window.is_window_active();
-        let watching = self.watching(self.alerts.active).is_some();
+        let root = if let Some(backdrop) = self.panel.as_ref().and_then(|m| m.backdrop.as_ref()) {
+            root.child(
+                backdrop
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+        } else {
+            self.workspace_surface(root, window, cx)
+        };
+        let tab = &self.tabs[self.current];
+        let root = root.when(
+            tab.zoom
+                && matches!(tab.tree, Layout::Split { .. })
+                && self.panel.is_none()
+                && self.viewer.is_none()
+                && self.rename.is_none()
+                && !self.confirming,
+            |d| {
+                d.on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+                    .when(
+                        window.is_window_active()
+                            && [Modifiers::control(), Modifiers::command_shift()]
+                                .contains(&window.modifiers()),
+                        |d| d.child(self.pane_map(window)),
+                    )
+            },
+        );
+        root.when_some(self.panel.as_ref(), |d, menu| {
+            d.child(self.palette(menu, window, cx))
+        })
+        .when_some(self.viewer.as_ref(), |d, viewer| d.child(viewer.draw(cx)))
+    }
+}
+
+impl Preview {
+    fn workspace_surface(
+        &mut self,
+        mut root: Div,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.unread_alerts.active = window.is_window_active();
+        let watching = self.watching(self.unread_alerts.active).is_some();
         let mut read = false;
+        let tab = &self.tabs[self.current];
+        let bar_scale = self.bar_scale(cx);
         for &(id, r) in &self.rects {
-            let pane = &self.panes[&id];
+            let pane = self.panes.get_mut(&id).unwrap();
+            #[cfg(feature = "plugins")]
+            if let Some(views::View::Plugin(plugin)) = &mut pane.view {
+                plugin.show(id, self.online, cx);
+            }
             if tab.focus == id
                 && watching
                 && pane.history.loading.is_none()
@@ -1217,10 +1461,17 @@ impl Render for Preview {
                     .reads
                     .mark(&pane.agent, pane.history.result_seq);
             }
-            if let Some(term) = self.panes.get_mut(&id).unwrap().term.as_mut() {
-                root = root.child(term.render(id, r, id == tab.focus, &self.tx, window, cx));
+            if let Some(term) = pane.term.as_mut() {
+                root = root.child(term.render(
+                    id,
+                    r,
+                    (id == tab.focus, bar_scale),
+                    &self.tx,
+                    window,
+                    cx,
+                ));
             } else {
-                root = root.child(self.panes[&id].draw(id, r, self, cx));
+                root = root.child(self.panes[&id].draw(id, r, window, self, cx));
             }
         }
         if read {
@@ -1246,6 +1497,7 @@ impl Render for Preview {
                     ),
             );
         }
+        self.startup_frame(window, cx);
         root.child(self.sidebar(window, cx))
             .when_some(self.drop_preview(), |d, r| {
                 d.child(
@@ -1256,17 +1508,43 @@ impl Render for Preview {
                         .rounded(unit(7.)),
                 )
             })
-            .when_some(self.panel.as_ref(), |d, menu| {
-                d.child(self.palette(menu, window, cx))
-            })
-            .when_some(self.viewer.as_ref(), |d, viewer| d.child(viewer.draw(cx)))
     }
 }
+
+// Older installed updaters package only the executable, without an icon resource.
+#[cfg(target_os = "macos")]
+fn install_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let artwork = NSData::with_bytes(include_bytes!("../Ply.icns"));
+    if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &artwork) {
+        // SAFETY: AppKit requires a non-null icon and a main-thread call.
+        unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&icon)) };
+    }
+}
+
 pub fn run() {
+    let start = std::time::Instant::now();
     let Some(_lock) = workspace::instance().expect("Open workspace lock") else {
         return;
     };
+    let mut guard = telemetry::init("desktop", workspace::installed_revision());
     gpui_platform::application().run(move |cx| {
+        if guard.is_some() {
+            frames::start(cx);
+            cx.on_app_quit(move |_| {
+                drop(guard.take());
+                std::future::ready(())
+            })
+            .detach();
+        }
+        #[cfg(target_os = "macos")]
+        install_dock_icon();
         cx.text_system()
             .add_fonts(vec![Cow::Borrowed(
                 include_bytes!("../fonts/JetBrainsMono.ttf").as_slice(),
@@ -1274,6 +1552,7 @@ pub fn run() {
             .expect("JetBrains Mono");
         input::bind(cx);
         cx.set_global(Selection::default());
+        cx.set_global(chat::Typeface(SharedString::default()));
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()
@@ -1294,7 +1573,7 @@ pub fn run() {
         };
         let opening = cx.open_window(options, move |w, cx| {
             w.set_window_title("Ply");
-            cx.new(|cx| Preview::new(w, cx))
+            cx.new(|cx| Preview::new(w, cx, start))
         });
         cx.spawn(async move |cx| {
             if let Err(e) = opening.await {

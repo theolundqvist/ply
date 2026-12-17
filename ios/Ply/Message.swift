@@ -2,28 +2,43 @@ import SwiftUI
 
 struct Message: View {
     let event: Event
+    let view: ToolView
     let agent: String
     let bridge: SSHBridge
     let open: (FileRef) -> Void
-    @State private var expanded = false
+    @State private var expanded: Bool
     @State private var output: String?
+    @State private var showVersions = false
+    @State private var versions: [Version] = []
+    @State private var versionError: String?
+    private struct Version: Decodable {
+        let body: String
+        let folded: Bool
+    }
+    private struct Versions: Decodable { let versions: [Version] }
+
+    init(event: Event, view: ToolView, agent: String, bridge: SSHBridge, open: @escaping (FileRef) -> Void) {
+        self.event = event; self.view = view; self.agent = agent; self.bridge = bridge; self.open = open
+        _expanded = State(initialValue: view == .full)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if event.tool {
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(event.body).foregroundStyle(Color(rgb: 0x00ff88))
+                        if view != .inputs { Text(event.body).foregroundStyle(Color(rgb: 0x00ff88)) }
                         Text(output ?? "Loading output…")
                     }.font(.caption.monospaced()).textSelection(.enabled)
                 } label: {
                     HStack {
                         Image(systemName: "terminal")
-                        Text(event.body.prefix(120)).lineLimit(1)
+                        if view == .inputs { Text(event.body) } else { Text(event.body.prefix(120)).lineLimit(1) }
                         Spacer()
                         if let ms = event.tool_ms { Text("\(ms)ms") }
                     }.font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
+                .onChange(of: view) { _, level in expanded = level == .full }
                 .task(id: "\(expanded)-\(event.tool_ms ?? -1)") {
                     guard expanded else { return }
                     do {
@@ -32,35 +47,96 @@ struct Message: View {
                         output = body.isEmpty ? "No output" : body
                     } catch { output = error.localizedDescription }
                 }
+            } else if let sender = event.sender {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("IPC · \(sender)", systemImage: "arrow.triangle.branch")
+                        .font(.caption.weight(.semibold)).foregroundStyle(Color.dim)
+                    contents
+                }
+                .padding(11).background(Color.surface, in: RoundedRectangle(cornerRadius: 10))
             } else if event.kind == "user" {
-                if let sender = event.sender { Text(sender).font(.caption).foregroundStyle(.secondary) }
-                Text(event.body).textSelection(.enabled).foregroundStyle(Color.ink)
-                    .padding(.horizontal, 11).padding(.vertical, 6)
-                    .background(Color(rgb: 0x303030), in: RoundedRectangle(cornerRadius: 9))
+                contents
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Color(rgb: 0x303030), in: RoundedRectangle(cornerRadius: 12))
                     .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in width * 0.84 }
                     .frame(maxWidth: .infinity, alignment: .trailing)
-            } else if !event.body.isEmpty {
-                Text((try? AttributedString(markdown: event.body, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(event.body))
-                    .foregroundStyle(event.kind == "error" ? Color(rgb: 0xff9285) : Color.ink)
-                    .textSelection(.enabled).lineSpacing(3)
+            } else if event.folded == true {
+                DisclosureGroup("Earlier update") {
+                    VStack(alignment: .leading, spacing: 6) { revisedContents }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.tint(Color.dim)
+            } else {
+                revisedContents
             }
-            if let rows = event.data?.rows, !rows.isEmpty {
-                ScrollView(.horizontal) {
-                    Grid(alignment: .leading) {
-                        ForEach(rows.indices, id: \.self) { i in
-                            GridRow {
-                                ForEach(rows[i].indices, id: \.self) { j in
-                                    switch rows[i][j] {
-                                    case .text(let s): Text(s).bold(i == 0)
-                                    case .file(let f): Button(f.label, systemImage: "paperclip") { open(f) }
-                                    }
-                                }
+        }.frame(maxWidth: .infinity, alignment: .leading).contextMenu {
+            if !event.body.isEmpty {
+                Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = event.body }
+            }
+        }
+    }
+
+    @ViewBuilder private var revisedContents: some View {
+        contents
+        if let revision = event.revision, revision > 0 {
+            Button(showVersions ? "Hide history" : "Show edit history") { showVersions.toggle() }
+                .font(.caption).foregroundStyle(Color.dim)
+            if showVersions {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let versionError { Text(versionError) }
+                    else if versions.isEmpty { ProgressView() }
+                    ForEach(versions.indices, id: \.self) { index in
+                        let version = versions[index]
+                        Text((index == 0 ? "Original" : "Version \(index + 1)") + (version.folded ? " · folded" : ""))
+                            .font(.caption.bold()).foregroundStyle(Color.dim)
+                        Text(verbatim: version.body).font(.subheadline).textSelection(.enabled)
+                    }
+                }
+                .padding(10).background(Color.surface, in: RoundedRectangle(cornerRadius: 8))
+                .task(id: revision) {
+                    versionError = nil
+                    do {
+                        let result: Versions = try await bridge.call(["op":"revision-history", "agent":agent, "seq":event.seq])
+                        if !Task.isCancelled { versions = result.versions }
+                    } catch { if !Task.isCancelled { versionError = error.localizedDescription } }
+                }
+                .onDisappear { versions = [] }
+            }
+        }
+    }
+
+    private var contents: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if event.kind == "error" {
+                Text(verbatim: event.body).font(.subheadline.monospaced())
+                    .foregroundStyle(Color(rgb: 0xff9285)).textSelection(.enabled)
+            } else if showsBody {
+                RichText(source: event.body).equatable()
+            }
+            switch event.data {
+            case .files(let files):
+                ForEach(files.indices, id: \.self) { index in
+                    Attachment(file: files[index], bridge: bridge,
+                               placement: event.kind == "user" && event.sender == nil ? .human : .media, open: open)
+                }
+            case .table(let rows):
+                if let columns = rows.lazy.map(\.count).max(), columns > 0 {
+                    MessageTable(rows: rows.count, columns: columns) { row, column in
+                        if rows[row].indices.contains(column) {
+                            switch rows[row][column] {
+                            case .text(let text): Text(verbatim: text).textSelection(.enabled)
+                            case .file(let file): Attachment(file: file, bridge: bridge, placement: .cell, open: open)
                             }
                         }
-                    }.font(.subheadline)
+                    }
                 }
+            case nil: EmptyView()
             }
-        }.contextMenu { Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = event.body } }
+        }
+    }
+
+    private var showsBody: Bool {
+        if event.kind == "media", case .files(let files) = event.data, files.first?.path == event.body { return false }
+        return !event.body.isEmpty
     }
 }
 
@@ -102,30 +178,31 @@ struct ModelPicker: View {
 
 struct TranscriptRow: View {
     let row: Transcript.Row
+    let view: ToolView
     let agent: String
     let bridge: SSHBridge
     let open: (FileRef) -> Void
     @State private var expanded = false
 
     var body: some View {
-        if row.tools.isEmpty {
-            Message(event: row.event, agent: agent, bridge: bridge, open: open)
+        if row.work.isEmpty {
+            Message(event: row.event, view: view, agent: agent, bridge: bridge, open: open)
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 Button { expanded.toggle() } label: {
                     HStack(spacing: 8) {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2)
-                        Text(row.tools.count == 1 ? "1 tool call" : "\(row.tools.count) tool calls")
+                        Text(row.summary)
                         Spacer()
                     }.font(.subheadline.monospaced()).foregroundStyle(Color.dim)
                         .frame(minHeight: 32).contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 if expanded {
-                    ForEach(row.tools) { tool in
-                        Message(event: tool, agent: agent, bridge: bridge, open: open)
+                    ForEach(row.work) { event in
+                        Message(event: event, view: .calls, agent: agent, bridge: bridge, open: open)
                     }.padding(.leading, 14)
                 }
-            }
+            }.onChange(of: view) { expanded = false }
         }
     }
 }

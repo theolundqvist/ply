@@ -287,7 +287,7 @@ impl Imported {
             } else {
                 let (profile, native): (Option<String>, bool) = if v.before.is_some() {
                     db.prepare_cached(
-                        "SELECT json_extract(data,'$.profile'),body<>'' FROM events WHERE agent=?1
+                        "SELECT json_extract(data,'$.profile'),body<>'' FROM events INDEXED BY native_sessions WHERE agent=?1
                          AND kind='session' AND key IS NULL AND body IN (?2,'')
                          AND json_extract(data,'$.imported')=1 ORDER BY seq LIMIT 1",
                     )?
@@ -428,6 +428,8 @@ impl Usage {
             if let Some(imported) = &mut ledger.imported
                 && ledger.last <= imported.version.through()
             {
+                // For key IS NULL SQLite can otherwise walk every unkeyed event
+                // in the database on every poll. Seek this agent's sessions instead.
                 let version = db.prepare_cached(
                     "SELECT coalesce((SELECT seq FROM events WHERE agent=?1 AND kind='assistant'
                          AND key IS NOT NULL ORDER BY seq DESC LIMIT 1),0),
@@ -437,7 +439,7 @@ impl Usage {
                                 AND key IS NOT NULL AND json_type(data,'$.usage')='object'),0)),
                         CASE WHEN ?2='agy' THEN (SELECT time FROM events WHERE key='i:'||?1||':agy:usage'
                          AND agent=?1 AND kind='import_usage') END,
-                        CASE WHEN ?2='agy' THEN (SELECT time FROM events WHERE agent=?1 AND kind='session'
+                        CASE WHEN ?2='agy' THEN (SELECT time FROM events INDEXED BY native_sessions WHERE agent=?1 AND kind='session'
                          AND key IS NULL AND body IN (?3,'') AND json_extract(data,'$.imported')=1 ORDER BY seq LIMIT 1) END,
                         (SELECT json_extract(data,'$.usd') FROM events WHERE key='i:'||?1||':paseo:cost'
                          AND agent=?1 AND kind='import_cost')",
@@ -476,7 +478,11 @@ impl Usage {
                     THEN substr(json_extract(u.data,'$.sender'),10) END
                  FROM events d JOIN events u ON u.seq=json_extract(d.data,'$.seq')
                  WHERE d.agent=e.agent AND d.kind='delivery' AND d.seq<e.seq ORDER BY d.seq DESC LIMIT 1)
-             FROM events e WHERE e.agent=? AND e.kind='assistant' AND e.seq>? ORDER BY e.seq",
+             FROM events e WHERE e.agent=?1 AND e.kind='assistant' AND e.seq>?2
+             UNION ALL
+             SELECT seq,json_extract(data,'$.usage.model'),json_extract(data,'$.usage'),NULL
+             FROM events WHERE agent=?1 AND seq>?2 AND kind IN ('compaction','reset_boundary','context')
+                 AND kind='context' AND json_extract(data,'$.reason')='model_switch' ORDER BY 1",
         )?;
         let mut result = Vec::with_capacity(sessions.len());
         for session in sessions {

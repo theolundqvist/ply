@@ -2,8 +2,61 @@ use super::*;
 use extensions::Field;
 use remote::Update;
 use std::time::Duration;
+
+// Only a recent-input bit leaves the Mac. Unlike window focus this includes
+// typing or moving the pointer in other applications. No event tap needed.
+#[cfg(target_os = "macos")]
+fn recent_input() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
+    }
+    // kCGEventSourceStateHIDSystemState, kCGAnyInputEventType
+    unsafe { CGEventSourceSecondsSinceLastEventType(1, u32::MAX) < 5.0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn recent_input() -> bool {
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Poll {
+    Visible,
+    Restore,
+    Live,
+}
+
+impl Tab {
+    // The restored tab hasn't rendered yet, so rects still describes the
+    // placeholder. Use the layout, including zoom, to choose the first batch.
+    fn visible(&self, id: usize) -> bool {
+        if self.zoom {
+            self.focus == id
+        } else {
+            self.tree.contains(id)
+        }
+    }
+
+    fn restore_poll(&self, chats: impl Iterator<Item = usize>) -> Poll {
+        let mut visible = false;
+        let mut hidden = false;
+        for id in chats {
+            if self.visible(id) {
+                visible = true;
+            } else {
+                hidden = true;
+            }
+            if visible && hidden {
+                return Poll::Visible;
+            }
+        }
+        Poll::Restore
+    }
+}
+
 pub const COMMAND_RESULT: usize = usize::MAX - 13;
-const SNAPSHOT: usize = usize::MAX;
+pub(super) const SNAPSHOT: usize = usize::MAX;
 pub const FORK: usize = usize::MAX - 1;
 pub const JOBS: usize = usize::MAX - 2;
 pub const SESSIONS: usize = usize::MAX - 7;
@@ -127,6 +180,102 @@ pub fn usage(data: &Value, id: &str, cron: bool) -> String {
     }
 }
 
+pub(super) struct Handoff {
+    seq: i64,
+    pub(super) target: String,
+    effort: String,
+}
+
+impl Handoff {
+    fn read(row: &Value) -> Option<Self> {
+        Some(Self {
+            seq: row["handoff_seq"].as_i64()?,
+            target: row["handoff"].as_str()?.into(),
+            effort: row["handoff_effort"].as_str()?.into(),
+        })
+    }
+
+    pub(super) fn bar(
+        &self,
+        id: usize,
+        view: &Preview,
+        width: f32,
+        cx: &mut Context<Preview>,
+    ) -> Div {
+        let wide = width / view.settings.scale() > 560.;
+        let target = view.models.name(&self.target);
+        let label = if wide {
+            format!("Switching to {target} · New messages will wait")
+        } else {
+            format!("→ {target}")
+        };
+        let mut bar = div()
+            .flex_none()
+            .flex()
+            .gap(unit(10.))
+            .items_center()
+            .text_size(unit(14.))
+            .line_height(unit(24.))
+            .bg(rgb(0x242424))
+            .border_t_1()
+            .border_color(rgb(RULE))
+            .px(unit(12.))
+            .py(unit(6.))
+            .child(div().flex_1().min_w_0().truncate().child(label));
+        for (now, action, shortcut) in [
+            (
+                true,
+                "Switch now",
+                if cfg!(target_os = "macos") {
+                    "⌥↵"
+                } else {
+                    "Alt+Enter"
+                },
+            ),
+            (false, "Cancel", "Esc"),
+        ] {
+            bar = bar.child(
+                div()
+                    .id((action, id))
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(rgb(if now { ACCENT } else { DIM }))
+                    .hover(|d| d.text_color(rgb(FG)))
+                    .child(action)
+                    .when(wide, |d| {
+                        d.child(
+                            div()
+                                .ml(unit(5.))
+                                .text_size(unit(12.))
+                                .text_color(rgb(DIM))
+                                .child(shortcut),
+                        )
+                        .flex()
+                        .items_center()
+                    })
+                    .on_click(cx.listener(move |v, _, _, _| v.finish_handoff(id, now))),
+            );
+        }
+        bar
+    }
+}
+
+impl Preview {
+    pub(super) fn finish_handoff(&mut self, id: usize, now: bool) {
+        let Some(p) = self.panes.get(&id) else { return };
+        let Some(h) = &p.handoff else { return };
+        let (model, effort) = if now {
+            (&h.target, &h.effort)
+        } else {
+            (&p.model, &p.effort)
+        };
+        let q = json!({"op":"model","args":[p.agent,"-m",model,"-e",effort],"instant":true,"handoff_seq":h.seq});
+        if self.tx.send((id, q)).is_err() {
+            self.error = Some("Bridge stopped".into());
+        }
+    }
+}
+
 fn usage_parts(data: &Value, id: &str, cron: bool) -> (String, String) {
     let mut cost = Price::default();
     let mut last = 0;
@@ -181,9 +330,10 @@ impl Pane {
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             resolved_effort: None,
+            handoff: None,
             cursor: 0,
             history: Default::default(),
-            tool_view: Default::default(),
+            tool_view: settings.tool_view(),
             blocks: vec![],
             stream: Default::default(),
             import_source: None,
@@ -194,6 +344,7 @@ impl Pane {
             state: "idle".into(),
             indicator: Indicator::new("idle", ""),
             activity: String::new(),
+            next_check: None,
             queued: Vec::new(),
             smooth: None,
             following: true,
@@ -211,20 +362,20 @@ impl Preview {
     ) {
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(mut update) = rx.recv().await {
-                if let Update::Reply(COMMAND_RESULT,_) = &update { continue; }
-                if let Update::Reply(SNAPSHOT,reply) = &mut update && reply["ok"]["command"].is_object() {
+                if let Update::Reply(COMMAND_RESULT,_,_) = &update { continue; }
+                if let Update::Reply(SNAPSHOT,reply,_) = &mut update {
                     let command = reply["ok"]["command"].take();
                     if view.update_in(cx, |v,w,cx| {
-                        v.update_live(update,cx);
-                        v.remote_action(command,w,cx);
+                        v.update_live(update,w.is_window_active() && w.is_visible(),cx);
+                        if command.is_object() { v.remote_action(command,w,cx); }
                         cx.notify();
                     }).is_err() { break; }
                     continue;
                 }
                 if view
                     .update(cx, |v, cx| {
-                        let empty_read=matches!(&update,Update::Reply(_,r) if r["ok"]["base64"]=="" && r["ok"]["eof"]==false);
-                        v.update_live(update, cx);
+                        let empty_read=matches!(&update,Update::Reply(_,r,_) if r["ok"]["base64"]=="" && r["ok"]["eof"]==false);
+                        v.update_live(update, false, cx);
                         if !empty_read{cx.notify();}
                     })
                     .is_err()
@@ -244,22 +395,15 @@ impl Preview {
                         tick = std::time::Instant::now();
                         v.save_workspace(cx);
                         v.poll_import();
-                        for (&id, p) in &mut v.panes {
-                            if let Some(view) = &mut p.view {
-                                if !v.rects.iter().any(|&(visible, _)| visible == id) {
-                                    view.unload();
-                                } else if v.online {
-                                    view.refresh(id, &v.tx, cx);
-                                }
-                            }
-                        }
+                        v.refresh_views(cx);
                         if v.online
                             && v.panel.as_ref().is_some_and(|p| {
                                 matches!(p.page, Page::Usage | Page::Accounts | Page::AddAccount)
                             })
                             && quota_check.elapsed()
                                 >= Duration::from_secs(
-                                    if v.quota.data["sampled"].as_i64().unwrap_or_default() == 0
+                                    if v.quota.awaiting_sample.is_some()
+                                        || v.quota.data["sampled"].as_i64().unwrap_or_default() == 0
                                         || v.panel
                                             .as_ref()
                                             .is_some_and(|p| p.page == Page::Accounts)
@@ -321,15 +465,42 @@ impl Preview {
         })
         .detach();
     }
+    pub(super) fn poll_workspace(&mut self) {
+        // A fresh workspace still needs a directory to choose a recent session.
+        if self.initial {
+            self.poll();
+            return;
+        }
+        let chats = self
+            .panes
+            .iter()
+            .filter_map(|(&id, p)| (!p.agent.is_empty()).then_some(id));
+        let poll = self.tabs[self.current].restore_poll(chats);
+        self.poll_snapshot(poll);
+    }
+
     pub fn poll(&mut self) {
+        self.poll_snapshot(Poll::Live);
+    }
+
+    fn poll_snapshot(&mut self, poll: Poll) {
+        // Lifetime tracking always includes hidden agents, even on a partial read.
         self.sync_agents();
-        if !self.online || self.polling || !self.workspace.loaded {
+        if !self.online || self.polling.is_some() || !self.workspace.loaded {
             return;
         }
         let mut opened = json!({});
-        for p in self.panes.values_mut().filter(|p| !p.agent.is_empty()) {
+        let mut edit_after = json!({});
+        for (&id, p) in &mut self.panes {
+            if p.agent.is_empty() || (poll == Poll::Visible && !self.tabs[self.current].visible(id))
+            {
+                continue;
+            }
             p.history.polled = p.cursor;
             opened[&p.agent] = json!(p.cursor);
+            if let Some(head) = p.history.edits.head {
+                edit_after[&p.agent] = head.into();
+            }
         }
         let picker = self.panel.as_ref().filter(|p| p.page == Page::Sessions);
         let session_rows = rows(&self.session_results["rows"]);
@@ -367,38 +538,61 @@ impl Preview {
             children.extend(visible.iter().map(|r| s(&r["id"])));
         }
         let directory = self.initial
-            || (!children.is_empty() && self.children.refresh_due())
+            // Current hosts include child counts without a full directory.
+            // Legacy hosts can fall back on the next live poll.
+            || (poll == Poll::Live && !children.is_empty() && self.children.refresh_due())
             || self.panel.as_ref().is_some_and(|p| p.page.directory())
-            || self
-                .history_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
+            // The sidebar lists every chat, so keep the directory fresh.
+            || (poll == Poll::Live
+                && self
+                    .history_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(5)));
+        let (children_only, parent) = match self.panel.as_ref().map(|m| m.page) {
+            Some(Page::SessionUsage) => (
+                true,
+                Some(self.panes[&self.tabs[self.current].focus].agent.as_str()),
+            ),
+            Some(Page::Subagents) => (
+                true,
+                self.panel
+                    .as_ref()
+                    .and_then(|m| m.session_parent.as_deref()),
+            ),
+            _ => (false, None),
+        };
+        let scoped = directory && children_only;
+        if let Some(launch) = &mut self.startup {
+            launch.mark("snapshot_queued");
+        }
         self.polling = self
             .tx
             .send((
                 SNAPSHOT,
-                views::capabilities(json!({"op":"desktop","commands":true,"children":children,"read_baseline":self.workspace.reads.baseline.is_none(),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"directory":directory})),
+                views::capabilities(json!({"op":"desktop","commands":true,"recent_input":self.report_activity && recent_input(),"children":children,"read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(&self.settings),"pings":notifications::enabled(&self.settings),"indicators":indicators,"placement_after":self.workspace.placement,"windowed":true,"opened":opened,"edit_after":edit_after,"directory":directory,
+                    "directory_children":children_only,"directory_parent":parent,
+                    "defer_usage":poll != Poll::Live || self.initial})),
             ))
-            .is_ok();
-        if directory {
+            .ok().map(|_| poll);
+        self.scoped_directory = scoped;
+        if directory && !scoped {
             self.history_at = Some(std::time::Instant::now());
         }
     }
-    fn update_live(&mut self, u: Update, cx: &mut Context<Self>) {
+    fn update_live(&mut self, u: Update, active: bool, cx: &mut Context<Self>) {
         match u {
             Update::Connected(mut info) => {
-                self.online = true;
-                if self.settings.folder.is_empty()
-                    && let Some(cwd) = info["cwd"].as_str()
-                {
-                    self.settings.folder = cwd.to_owned();
-                    for tab in &mut self.tabs {
-                        if tab.cwd.is_empty() {
-                            tab.cwd = cwd.to_owned();
-                        }
-                    }
+                if let Some(launch) = &mut self.startup {
+                    launch.mark("connected");
                 }
+                self.online = true;
+                self.report_activity = false;
                 self.workspace.agents = None;
                 self.error = None;
+                if let Err(e) = self.load_preferences(&mut info) {
+                    self.error = Some(format!("Could not load preferences: {e}").into());
+                }
+                self.restore_notifications(cx);
+                self.apply_tool_view();
                 self.jev_status = info["jev_status"] == true;
                 if let Some(n) = info["hard_context"].as_u64() {
                     self.hard_context = n as u16;
@@ -408,15 +602,27 @@ impl Preview {
                 }
                 self.models.extend(info["models"].take());
                 self.filter_models(cx);
+                #[cfg(feature = "plugins")]
+                {
+                    self.plugin_catalog = Default::default();
+                    self.load_plugins(cx);
+                }
                 if self.workspace.loaded {
                     self.poll();
                     self.recover_import();
                 } else {
+                    if let Some(launch) = &mut self.startup {
+                        launch.mark("workspace_queued");
+                    }
                     let _ = self.tx.send((workspace::LOAD, json!({"op":"workspace"})));
                 }
             }
             Update::Offline(e) => {
+                if let Some(launch) = &mut self.startup {
+                    launch.disconnects += 1;
+                }
                 self.online = false;
+                self.preferences.offline();
                 for dashboard in self.panes.values_mut().filter_map(Pane::dashboard_mut) {
                     dashboard.offline();
                 }
@@ -433,7 +639,37 @@ impl Preview {
                     self.poll();
                 }
             }
-            Update::Reply(id, mut reply) => {
+            Update::Reply(id, reply, _)
+                if self
+                    .panes
+                    .get(&id)
+                    .and_then(Pane::instruction_input)
+                    .is_some() =>
+            {
+                self.instruction_reply(id, reply, cx)
+            }
+            Update::Reply(id, mut reply, timing) => {
+                if let Some(launch) = &mut self.startup {
+                    if reply["error"].is_string() {
+                        launch.errors += 1;
+                    } else if id == workspace::LOAD {
+                        launch.mark("workspace_received");
+                    } else if let Some(timing) = timing {
+                        if launch.snapshot.is_none() {
+                            launch.mark("snapshot_received");
+                            launch.snapshot = Some(timing);
+                        } else {
+                            launch.mark("background_received");
+                            launch.background = Some(timing);
+                        }
+                        launch.events += reply["ok"]["events"]
+                            .as_object()
+                            .into_iter()
+                            .flat_map(|map| map.values())
+                            .map(|batch| rows(batch).len())
+                            .sum::<usize>();
+                    }
+                }
                 if let Some(p) = self.panes.get_mut(&id)
                     && let Some(dashboard) = p.dashboard_mut()
                 {
@@ -447,6 +683,15 @@ impl Preview {
                 if id == CATALOG {
                     self.models.receive(reply);
                     self.filter_models(cx);
+                    return;
+                }
+                if id == preferences::SAVE {
+                    if let Err(e) = self.preferences_reply(reply) {
+                        self.error = Some(format!("Could not save preferences: {e}").into());
+                    } else {
+                        self.apply_tool_view();
+                        self.save_workspace(cx);
+                    }
                     return;
                 }
                 if id == workspace::AGENTS {
@@ -468,9 +713,7 @@ impl Preview {
                     }
                     return;
                 }
-                if id == SNAPSHOT {
-                    self.polling = false;
-                }
+                let visible_batch = id == SNAPSHOT && self.polling.take() == Some(Poll::Visible);
                 if let Some(err) = reply["error"].as_str() {
                     self.error = Some(if err == "unknown operation: compact" {
                         "Compaction needs a newer server. Use Update daemon in the command palette."
@@ -512,6 +755,9 @@ impl Preview {
                                 > rows(&self.quota.data["accounts"]).len()
                         {
                             self.models.request(&self.tx);
+                        }
+                        if data["sampled"] != self.quota.data["sampled"] {
+                            self.quota.awaiting_sample = None;
                         }
                         self.quota.data = data.take();
                     }
@@ -556,6 +802,7 @@ impl Preview {
                         }
                         if let Some(m) = data["model"].as_str() {
                             p.model = registry::model_id(m).into_owned();
+                            p.handoff = Handoff::read(data);
                         }
                         if let Some(e) = data["effort"].as_str() {
                             p.effort = e.to_owned();
@@ -567,6 +814,7 @@ impl Preview {
                 if self.workspace.reads.baseline.is_none() {
                     self.workspace.reads.baseline = data["read_baseline"].as_i64();
                 }
+                self.report_activity = data["report_activity"] == true;
                 self.indicators = data["indicators"].take();
                 // Keep the last observation when a session moves out of view
                 // (including into a collapsed group) instead of bouncing back.
@@ -620,16 +868,41 @@ impl Preview {
                         p.updated = row["updated"].as_i64().unwrap_or(p.updated);
                         p.sent = rail::sent(row).max(p.sent_here);
                         p.activity = s(&row["activity"]).into();
+                        p.next_check = row["next_check"].as_i64();
+                        p.handoff = Handoff::read(row);
+                        if p.handoff.is_some() {
+                            p.indicator = Indicator::new("running", "working");
+                        }
                         let waiting = rows(&data["queued"][&p.agent]);
-                        if !p
-                            .queued
+                        let ids = rows(&data["queue_seqs"][&p.agent]);
+                        let messages = waiting
                             .iter()
-                            .map(SharedString::as_str)
-                            .eq(waiting.iter().map(s))
-                        {
-                            p.queued = waiting
+                            .enumerate()
+                            .map(|(i, line)| (s(line), ids.get(i).and_then(Value::as_i64)));
+                        if p.queued.len() != waiting.len()
+                            || p.queued
                                 .iter()
-                                .map(|v| SharedString::from(s(v).to_owned()))
+                                .zip(messages.clone())
+                                .any(|(m, (text, seq))| m.seq != seq || m.preview.as_str() != text)
+                        {
+                            let mut previous = std::mem::take(&mut p.queued);
+                            p.queued = messages
+                                .map(|(text, seq)| {
+                                    let body = seq.and_then(|seq| {
+                                        if let Some(old) =
+                                            previous.iter_mut().find(|m| m.seq == Some(seq))
+                                        {
+                                            return old.body.take();
+                                        }
+                                        Self::load_queued(id, &p.agent, seq, cx);
+                                        None
+                                    });
+                                    Queued {
+                                        preview: text.to_owned().into(),
+                                        seq,
+                                        body,
+                                    }
+                                })
                                 .collect();
                         }
                         p.parent = row["parent"].as_str().map(|parent| {
@@ -649,15 +922,35 @@ impl Preview {
                             p.agent_cwd = row["cwd"].as_str().map(str::to_owned);
                         }
                     }
+                    if !p.history.received {
+                        p.tool_view = self.settings.visibility_for(&p.agent);
+                    }
                     p.snapshot(id, data, cx);
+                    p.apply_revisions(data, cx);
                 }
-                if data["events"].as_object().is_some_and(|events| {
-                    events.values().any(|batch| {
-                        rows(batch)
-                            .iter()
-                            .any(|e| e["kind"] == "assistant" || e["kind"] == "user")
+                if !visible_batch {
+                    self.notify_waits(data, active, cx);
+                }
+                for tab in &mut self.tabs {
+                    if let Some(id) = tab.title_pane
+                        && let Some(p) = self.panes.get(&id)
+                        && !p.agent.is_empty()
+                        && p.title != "New agent"
+                    {
+                        tab.session_title(id, &p.title);
+                    }
+                }
+                if data["edits"]
+                    .as_object()
+                    .is_some_and(|changes| !changes.is_empty())
+                    || data["events"].as_object().is_some_and(|events| {
+                        events.values().any(|batch| {
+                            rows(batch)
+                                .iter()
+                                .any(|e| e["kind"] == "assistant" || e["kind"] == "user")
+                        })
                     })
-                }) {
+                {
                     self.refresh_prs(cx);
                 }
                 if data["usage"].is_array() {
@@ -665,10 +958,34 @@ impl Preview {
                 }
                 if data["crons"].is_array() {
                     self.crons = data["crons"].take();
-                    self.sessions = data["sessions"].take();
+                    let mut sessions = data["sessions"].take();
+                    // A menu-scoped directory lists only children. Keep the
+                    // sidebar's other chats until the next full directory.
+                    if self.scoped_directory
+                        && let Some(listed) = sessions.as_array_mut()
+                    {
+                        let kept: Vec<Value> = rows(&self.sessions)
+                            .iter()
+                            .filter(|old| {
+                                old["parent"].is_null()
+                                    && !listed.iter().any(|new| new["id"] == old["id"])
+                            })
+                            .cloned()
+                            .collect();
+                        listed.extend(kept);
+                    }
+                    self.sessions = sessions;
                 }
                 self.sync_alerts(cx);
-                if self.apply_placements(rows(&data["placements"]), cx)
+                if let Some(launch) = &mut self.startup {
+                    launch.mark("snapshot_applied");
+                }
+                let placed = self.apply_placements(rows(&data["placements"]), cx);
+                if visible_batch {
+                    // Use the newly applied cursors for visible chats and zero
+                    // for the rest. No idle polling delay or duplicate history.
+                    self.poll_snapshot(Poll::Restore);
+                } else if placed
                     || first
                     || data["events"]
                         .as_object()
@@ -688,6 +1005,16 @@ impl Preview {
         let draft = p.input.read(cx);
         let message = draft.value();
         if message.trim().is_empty() {
+            return;
+        }
+        if let Some(file) = draft.files.iter().find(|f| f.missing()) {
+            self.error = Some(
+                format!(
+                    "{} isn’t on this device. Remove it or attach it again before sending.",
+                    file.name
+                )
+                .into(),
+            );
             return;
         }
         let key = match remote::key() {
@@ -713,8 +1040,34 @@ impl Preview {
         }
         cx.notify();
     }
+    fn load_queued(id: usize, agent: &str, seq: i64, cx: &mut Context<Self>) {
+        let request = json!({"op":"transcript","agent":agent,"message":seq});
+        cx.spawn(async move |view, cx| {
+            let result = remote::metadata(request).await;
+            let _ = view.update(cx, |v, cx| {
+                let Some(message) = v
+                    .panes
+                    .get_mut(&id)
+                    .and_then(|p| p.queued.iter_mut().find(|m| m.seq == Some(seq)))
+                else {
+                    return;
+                };
+                match result {
+                    Ok(Value::String(text)) => message.body = Some(text.into()),
+                    _ => v.error = Some("Could not load the full queued message.".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let id = self.tabs[self.current].focus;
+        if let Some(input) = self.panes[&id].instruction_input() {
+            input.update(cx, |field, cx| field.paste_text(w, cx));
+            return;
+        }
         if self.panes[&id].term.is_some() {
             if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                 self.term_input(id, text, true);
@@ -729,29 +1082,30 @@ impl Preview {
             Ok(files) if files.is_empty() => {
                 p.input.update(cx, |field, cx| field.paste_text(w, cx))
             }
-            Ok(mut files) => p.input.update(cx, |field, cx| {
-                for file in &mut files {
-                    file.prepare(cx);
-                }
-                field.attach(files, w, cx);
-            }),
+            Ok(files) => p.input.update(cx, |field, cx| field.attach(files, w, cx)),
             Err(e) => self.error = Some(e.into()),
         }
     }
     pub(super) fn details(&self, id: usize, width: f32, cx: &mut Context<Self>) -> Div {
         let p = &self.panes[&id];
         if let Some(view) = &p.view {
-            return view.details();
+            return view.details(cx);
         }
         let running = p.state == "running";
+        let scale = self.bar_scale(cx);
         let compact = width < 320.;
-        let reserve = if running { 45. } else { 0. };
+        let override_level = self.settings.chat_visibility.get(&p.agent);
+        let model = self.shown(Field::Model);
+        let reserve = if override_level.is_some() { 80. } else { 0. };
         let remaining = width - reserve;
         let mut details = div()
             .flex()
-            .min_w(unit(reserve))
+            .flex_1()
+            .justify_end()
+            .text_size(unit(13. * scale))
+            .min_w(unit(reserve * scale))
             .overflow_hidden()
-            .gap(unit(if compact { 6. } else { 10. }))
+            .gap(unit(if compact { 6. } else { 10. } * scale))
             .items_center()
             .text_color(rgb(DIM));
         if p.history.loading.is_some() {
@@ -769,19 +1123,20 @@ impl Preview {
                     })),
             );
         }
-        if running {
+        if let Some(level) = override_level {
             details = details.child(
                 div()
-                    .id(("cancel", id))
+                    .id(("chat-visibility", id))
                     .flex_none()
                     .cursor_pointer()
-                    .text_color(rgb(FG))
-                    .hover(|d| d.text_color(rgb(0xff9285)))
-                    .child("Stop")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |v, _, _, _| {
-                        let _ =
-                            v.tx.send((id, json!({"op":"stop","args":[v.panes[&id].agent]})));
+                    .text_color(rgb(ACCENT))
+                    .hover(|d| d.text_color(rgb(FG)))
+                    .child(format!("Collapse {}", level.level()))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.tabs[v.current].focus = id;
+                        v.show(Page::ChatCollapse, cx);
+                        v.refocus_needed = true;
+                        cx.notify();
                     })),
             );
         }
@@ -794,16 +1149,16 @@ impl Preview {
             ("auto", Some(level)) => format!("{level} (auto)"),
             _ => p.effort.clone(),
         };
-        let model = self.shown(Field::Model);
         let show_effort =
             self.shown(Field::Effort) && (!model || remaining >= 400. || p.effort == "auto");
-        let metrics = (self.shown(Field::Context) && remaining >= 350.)
+        let metrics = (self.usage.is_array() && self.shown(Field::Context) && remaining >= 350.)
             .then(|| usage_parts(&self.usage, &p.agent, false).0);
         details
             .when_some(pair(label, &effort, model, show_effort), |d, text| {
                 d.child(
                     div()
                         .id(("model", id))
+                        .ml(unit(4. * scale))
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()
@@ -824,12 +1179,28 @@ impl Preview {
                         })),
                 )
             })
+            .when(self.shown(Field::Pulls) && remaining >= 520., |d| {
+                d.child(
+                    div()
+                        .id(("prs", id))
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(rgb(FG)))
+                        .child("PRs")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.tabs[v.current].focus = id;
+                            v.show(Page::Pulls, cx);
+                            v.refocus(w, cx);
+                        })),
+                )
+            })
             .when_some(metrics, |d, text| {
                 d.child(
                     div()
                         .id(("usage", id))
                         .cursor_pointer()
-                        .hover(|d| d.text_color(rgb(ACCENT)))
+                        .flex_none()
+                        .px(unit(4. * scale))
+                        .hover(|d| d.text_color(rgb(FG)))
                         .child(text)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.tabs[v.current].focus = id;
@@ -838,25 +1209,6 @@ impl Preview {
                         })),
                 )
             })
-            .when(
-                self.shown(Field::Pulls)
-                    && remaining >= 520.
-                    && p.blocks.iter().any(|b| !b.pr_links().is_empty()),
-                |d| {
-                    d.child(
-                        div()
-                            .id(("prs", id))
-                            .cursor_pointer()
-                            .text_color(rgb(ACCENT))
-                            .child("PRs")
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.tabs[v.current].focus = id;
-                                v.show(Page::Pulls, cx);
-                                v.refocus(w, cx);
-                            })),
-                    )
-                },
-            )
     }
     pub fn focus_existing(&mut self, id: usize) {
         for (i, t) in self.tabs.iter_mut().enumerate() {
@@ -888,14 +1240,30 @@ impl Preview {
             p.agent = agent.into();
             p.sent = sent.unwrap_or(p.sent);
             let t = &mut self.tabs[self.current];
-            if matches!(t.tree, Layout::Pane(_))
-                && t.title == "New session"
-                && let Some(title) = title
-            {
-                t.title = title.into();
+            if let Some(title) = title {
+                t.session_title(id, &title.into());
             }
             self.poll();
         }
         self.refocus(w, cx);
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::{Layout, Poll, Tab};
+
+    #[test]
+    fn visible_first_only_when_both_batches_have_chats() {
+        let mut tab = Tab::new("Workspace", 2, String::new());
+        tab.tree = Layout::pair(Layout::Pane(1), Layout::Pane(2), true, 0.5);
+        assert_eq!(tab.restore_poll([1, 2, 3].into_iter()), Poll::Visible);
+        assert_eq!(tab.restore_poll([1, 2].into_iter()), Poll::Restore);
+        assert_eq!(tab.restore_poll([3, 4].into_iter()), Poll::Restore);
+        assert_eq!(tab.restore_poll([].into_iter()), Poll::Restore);
+        tab.zoom = true;
+        assert_eq!(tab.restore_poll([1, 2].into_iter()), Poll::Visible);
+        assert!(tab.visible(2));
+        assert!(!tab.visible(1));
     }
 }

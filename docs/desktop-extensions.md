@@ -2,7 +2,9 @@
 
 Open **⌘K → Status bar** (also under Settings) to toggle State, Subagents, Model, Effort, Context, Spend and Pull requests. Click a row or press Enter. Changes apply immediately to all chat panes and persist across restarts without changing the Sessions list. Toggling back to the configured default removes the override. Hiding State does not disable read tracking or inference.
 
-For custom layouts, create `~/Library/Application Support/Ply/extensions.json` on macOS or `~/.config/ply/extensions.json` on Linux, next to the desktop settings. Restart the desktop app to load changes. No daemon update is needed to change the layout.
+Context and Spend control the **…** tooltip in each chat header. Hover to see the selected figures, or click to open session usage. Turning both off hides the shortcut.
+
+For custom layouts, create `~/.ply/extensions.json` on the daemon host (`$PLY_HOME/extensions.json` for a custom home). Reconnect or restart the desktop to load changes. This file overrides any layout imported from your old desktop. Use `{}` to restore the bundled layout.
 
 Each surface has two ordered lists around the title. Omitted lists keep their [defaults](../ui/src/extensions.json); `[]` clears a list. For example, show a colored state label in the pane and a star for unread sessions:
 

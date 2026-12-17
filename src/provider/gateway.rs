@@ -13,12 +13,8 @@ use std::{
 // The gateway owns provider auth and wire translation. curl expands only the gateway
 // bearer from its file: neither the request JSON nor the process arguments contain it.
 fn gateway(path: &str, accept: &str) -> Result<Command> {
-    let url = env::var("PLY_GATEWAY_URL")
-        .or_else(|_| env::var("PLYWAKE_GATEWAY_URL"))
-        .unwrap_or_else(|_| "http://127.0.0.1:4000".into());
-    let token = if let Some(path) =
-        env::var_os("PLY_GATEWAY_TOKEN_FILE").or_else(|| env::var_os("PLYWAKE_GATEWAY_TOKEN_FILE"))
-    {
+    let url = env::var("PLY_GATEWAY_URL").unwrap_or_else(|_| "http://127.0.0.1:4000".into());
+    let token = if let Some(path) = env::var_os("PLY_GATEWAY_TOKEN_FILE") {
         (!path.is_empty()).then(|| PathBuf::from(path))
     } else {
         let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
@@ -275,10 +271,21 @@ impl std::fmt::Display for ContextOverflow {
 
 impl std::error::Error for ContextOverflow {}
 
+#[derive(Debug)]
+struct StalledArguments;
+
+impl std::fmt::Display for StalledArguments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Codex stopped producing tool arguments (repeated whitespace)")
+    }
+}
+
+impl std::error::Error for StalledArguments {}
+
 const MAX_RETRIES: u32 = 10;
 
 fn capacity_delay(detail: &str, retries: u32) -> Option<Duration> {
-    if retries >= MAX_RETRIES || !detail.contains("(code=turn_rate_limit_exceeded)") {
+    if !detail.contains("(code=turn_rate_limit_exceeded)") {
         return None;
     }
     let ms = detail
@@ -296,21 +303,52 @@ pub(super) fn turn(
     cancel: &AtomicBool,
     emit: &mut Emit<'_>,
 ) -> Result<Value> {
+    if req["handoff"] == true {
+        return attempt(model, req, cancel, emit);
+    }
     let mut retries = 0;
+    let mut stalls = 0;
+    let mut replacing = false;
     loop {
         let mut started = false;
         let result = attempt(model, req, cancel, &mut |kind, body, data| {
             started |= kind != "usage";
+            // Clients replace the unfinished stream at the next assistant event.
+            if replacing && kind == "delta" {
+                return Ok(());
+            }
             emit(kind, body, data)
         });
         let Err(error) = &result else { return result };
         if !started && error.to_string().contains("(code=context_length_exceeded)") {
             return Err(ContextOverflow(error.to_string()).into());
         }
-        if started || !model.starts_with("openai-codex/") {
+        if retries >= MAX_RETRIES {
             return result;
         }
-        let Some(delay) = capacity_delay(&error.to_string(), retries) else {
+        let (reason, delay) = if error.is::<StalledArguments>() && stalls < 2 {
+            // A stalled argument stream has not returned any calls to the executor.
+            replacing |= started;
+            stalls += 1;
+            (
+                "Retrying stalled Codex tool call",
+                Duration::from_millis(250 * stalls),
+            )
+        } else if started {
+            return result;
+        } else if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            (
+                "Gateway unavailable",
+                Duration::from_secs(1 << retries.min(3)),
+            )
+        } else if model.starts_with("openai-codex/")
+            && let Some(delay) = capacity_delay(&error.to_string(), retries)
+        {
+            ("Codex busy", delay)
+        } else {
             return result;
         };
         retries += 1;
@@ -321,7 +359,7 @@ pub(super) fn turn(
             crate::now().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
         emit(
             "activity",
-            "Codex busy",
+            reason,
             Some(&json!({"retryAt":retry_at,"retry":retries,"delayMs":delay.as_millis()})),
         )?;
         while let Some(left) = until.checked_duration_since(Instant::now()) {
@@ -335,10 +373,19 @@ pub(super) fn turn(
 fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
     let body = request(model, req, cancel)?;
     let mut cmd = gateway("/v1/pi/stream", "Accept: text/event-stream")?;
-    cmd.args(["--write-out", "\nply-http:%{http_code}:%{errormsg}\n"]);
+    if let Some(seconds) = req["handoff_timeout"].as_f64() {
+        cmd.arg("--max-time")
+            .arg(format!("{:.3}", seconds.max(0.001)));
+    }
+    cmd.args([
+        "--write-out",
+        "\nply-http:%{http_code}:%{exitcode}:%{errormsg}\n",
+    ]);
     let mut pipe = Pipe::spawn(&mut cmd, cancel)?;
     pipe.post(body);
     let mut streamed = 0;
+    let mut whitespace = 0;
+    let mut argument_index = None;
     let mut message = None;
     let mut error = None;
     while let Some(line) = pipe.line()? {
@@ -348,8 +395,16 @@ fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -
         }
         if let Some(info) = line.strip_prefix(b"ply-http:") {
             let info = std::str::from_utf8(info)?;
-            let (code, detail) = info.split_once(':').ok_or("invalid gateway HTTP status")?;
-            if code != "200" || !detail.is_empty() {
+            let (code, rest) = info.split_once(':').ok_or("invalid gateway HTTP status")?;
+            let (exit, detail) = rest.split_once(':').ok_or("invalid gateway exit status")?;
+            if code == "000" && exit == "7" && message.is_none() && error.is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    format!("OMP auth-gateway HTTP 000: {detail}"),
+                )
+                .into());
+            }
+            if code != "200" || exit != "0" || !detail.is_empty() {
                 return Err(format!(
                     "OMP auth-gateway HTTP {code}: {}",
                     error.as_deref().unwrap_or(detail)
@@ -370,6 +425,23 @@ fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -
         }
         let mut event: Value = serde_json::from_slice(data)?;
         match field(&event, "type")? {
+            "toolcall_delta" if model.starts_with("openai-codex/") => {
+                let index = event["contentIndex"].as_u64();
+                let delta = field(&event, "delta")?;
+                if index != argument_index {
+                    whitespace = 0;
+                    argument_index = index;
+                }
+                if !delta.trim_ascii().is_empty() {
+                    whitespace = 0;
+                } else if !delta.is_empty() {
+                    whitespace += 1;
+                    if whitespace >= 32 {
+                        return Err(StalledArguments.into());
+                    }
+                }
+            }
+            "toolcall_start" | "toolcall_end" => whitespace = 0,
             "text_delta" => {
                 let delta = event["delta"].as_str().ok_or("invalid gateway delta")?;
                 emit("delta", delta, None)?;

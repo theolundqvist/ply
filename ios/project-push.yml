@@ -1,0 +1,6 @@
+include: [project.yml]
+targets:
+  Ply:
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: Ply.entitlements

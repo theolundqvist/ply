@@ -836,33 +836,7 @@ impl Preview {
                         })),
                 );
         }
-        let spinner = div().size(unit(24.)).flex_none().with_animation(
-            ("import-spinner", id),
-            Animation::new(Duration::from_millis(950)).repeat(),
-            |d, phase| {
-                d.child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, w, _| {
-                            let r = f32::from(bounds.size.width) / 2.;
-                            let center = bounds.origin + point(px(r), px(r));
-                            let mut arc = PathBuilder::stroke(px(r * 0.18));
-                            let at = |j| {
-                                let a = std::f32::consts::TAU * (phase + j as f32 / 32.);
-                                center + point(px(r * 0.88 * a.cos()), px(r * 0.88 * a.sin()))
-                            };
-                            arc.move_to(at(0));
-                            for j in 1..=24 {
-                                arc.line_to(at(j));
-                            }
-                            w.paint_path(arc.build().unwrap(), rgb(ACCENT));
-                        },
-                    )
-                    .size_full(),
-                )
-            },
-        );
-        body.child(spinner)
+        body.child(crate::spinner(24., ACCENT))
             .child(div().w_full().max_w(unit(540.)).child(if self.online {
                 i.progress().to_owned()
             } else {
@@ -952,7 +926,7 @@ impl Preview {
                         .child(error.clone()),
                 )
             })
-            .child(p.transcript(output, PREVIEW, cx))
+            .child(p.transcript(output, PREVIEW, p.indicator, px(0.), cx))
     }
     pub(crate) fn import_panel(
         &self,

@@ -547,7 +547,11 @@ fn run(
     }
     usage(&mut answer, tokens, emit)?;
     match reason {
-        "end_turn" | "refusal" => Ok(answer),
+        "end_turn" => Ok(answer),
+        "refusal" => {
+            answer["refused"] = true.into();
+            Ok(answer)
+        }
         "cancelled" if client.steered => Ok(answer),
         reason => Err(format!("{profile} turn stopped: {reason}").into()),
     }

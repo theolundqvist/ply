@@ -30,6 +30,7 @@ pub enum Page {
     Effort,
     Settings,
     StatusBar,
+    StatusBarScale,
     DefaultModel,
     DefaultEffort,
     Folder,
@@ -38,6 +39,7 @@ pub enum Page {
     ProjectName,
     ProjectRename,
     ProjectIcon,
+    FontFamily,
     Font,
     LineSpacing,
     PreferredContext,
@@ -56,13 +58,18 @@ pub enum Page {
     Import,
     SessionUsage,
     Analytics,
+    ConnectPhone,
     Accounts,
     AddAccount,
     EditAccount,
     Tools,
     Collapse,
+    ChatCollapse,
     Terminals,
     Pulls,
+    Prompts,
+    #[cfg(feature = "plugins")]
+    Plugins,
     Files,
     Grid,
     Mcp,
@@ -89,6 +96,7 @@ pub enum Action {
     Close,
     Clear,
     UndoClose,
+    Instructions,
     DetachTerminal,
     CheckUpdates,
     UpdateDaemon,
@@ -121,8 +129,8 @@ pub struct Command {
     pub keys: &'static str,
 }
 macro_rules! commands {
-    ($(($action:expr,$label:literal,$slash:literal,$keys:literal)),*$(,)?) => {
-        pub const COMMANDS: &[Command] = &[$(Command {
+    ($($(#[$attr:meta])* ($action:expr,$label:literal,$slash:literal,$keys:literal)),*$(,)?) => {
+        pub const COMMANDS: &[Command] = &[$($(#[$attr])* Command {
             id: stringify!($action), action: $action, label: $label, slash: $slash, keys: $keys,
         }),*];
     };
@@ -135,9 +143,18 @@ commands![
     (DetachTerminal, "Detach terminal", "detach-terminal", ""),
     (Show(Terminals), "Reattach terminal", "terminals", ""),
     (Show(Pulls), "Open PR Cockpit link", "prs", ""),
+    #[cfg(feature = "plugins")]
+    (Show(Plugins), "Browse plugins", "plugins", ""),
     (Show(Tools), "Inspect tool output", "tools", ""),
     (Show(Collapse), "Choose tool visibility", "collapse", ""),
+    (
+        Show(ChatCollapse),
+        "Override tool visibility for this chat",
+        "collapse-chat",
+        ""
+    ),
     (Paste, "Paste from clipboard", "paste", "⌘V"),
+    (Show(Prompts), "Prompts", "prompts", ""),
     (Show(Files), "Remove attachment", "files", ""),
     (Show(Model), "Change model", "model", ""),
     (Show(Effort), "Change reasoning effort", "effort", ""),
@@ -148,6 +165,7 @@ commands![
     (Show(Usage), "Account usage", "usage", ""),
     (Show(Import), "Import", "import", ""),
     (Show(Analytics), "Session analytics", "analytics", ""),
+    (Show(ConnectPhone), "Connect phone", "connect-phone", ""),
     (
         Show(SessionUsage),
         "Session context and cost",
@@ -207,11 +225,12 @@ commands![
     (Close, "Close pane or tab", "close", "⌘W"),
     (Clear, "Close session and start fresh here", "clear", ""),
     (UndoClose, "Reopen closed pane", "reopen", "⌘Z"),
-    (CheckUpdates, "Check for updates", "", "Update now"),
+    (Instructions, "System prompt and AGENTS.md", "agents.md", ""),
+    (CheckUpdates, "Update Ply", "update", "Check for updates"),
     (
         UpdateDaemon,
         "Update daemon",
-        "",
+        "update-daemon",
         "Restart and resume agents"
     ),
     (Restart, "Restart Ply", "", ""),
@@ -228,9 +247,16 @@ commands![
     ),
     (Show(HardContext), "Hard context limit", "", "Settings"),
     (Show(Folder), "Working directory", "", "Settings"),
+    (Show(FontFamily), "Font", "font", "Settings"),
     (Show(Font), "Font size", "", "Settings"),
     (Show(LineSpacing), "Line spacing", "", "Settings"),
     (Show(StatusBar), "Status bar", "", "Settings"),
+    (
+        Show(StatusBarScale),
+        "Pane status bar scale",
+        "",
+        "Settings"
+    ),
     (Show(Colours), "Colours", "", "Settings"),
     (ToggleReopen, "Reopen workspace", "", "Settings"),
     (ToggleJevStatus, "Waiting for you (Jev)", "", "Settings"),
@@ -268,26 +294,28 @@ impl Command {
     // New actions require approval until classified. Never let a host silently
     // operate on a local draft, clipboard, account, running session or app lifecycle.
     pub fn confirm_remote(&self) -> bool {
-        !matches!(
-            self.action,
-            Show(_)
-                | CurrentSubagents
-                | New
-                | Split(_)
-                | Balance
-                | Columns
-                | Stack
-                | Swap(_)
-                | Direction(_, _)
-                | Zoom
-                | ZoomIn
-                | ZoomOut
-                | ResetZoom
-                | Switch(_)
-                | Jump(_)
-                | Bottom
-                | Rename
-        )
+        self.action == Show(ConnectPhone)
+            || !matches!(
+                self.action,
+                Show(_)
+                    | CurrentSubagents
+                    | New
+                    | Split(_)
+                    | Balance
+                    | Columns
+                    | Stack
+                    | Swap(_)
+                    | Direction(_, _)
+                    | Zoom
+                    | ZoomIn
+                    | ZoomOut
+                    | ResetZoom
+                    | Switch(_)
+                    | Jump(_)
+                    | Bottom
+                    | Close
+                    | Rename
+            )
     }
 }
 
@@ -302,51 +330,57 @@ macro_rules! host {
 }
 // Executed by the same CLI binary whether launched from a terminal or the palette.
 host! {
-    "agent help" => "[layout]  Desktop tabs, panes and tmux-style splits",
-    "agent commands" => "[QUERY]  Search host commands",
-    "agent analytics" => "[ID]  Session timeline, token usage and compactions",
-    "agent usage" => "[ID]  Read session token counts and API-equivalent costs without opening a panel",
-    "agent spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--detach] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]",
+    "ply help" => "[TOPIC]  Show command help (try layout for tabs and panes)",
+    "ply commands" => "[QUERY]  Search host commands",
+    "ply ui" => "commands [QUERY] | [--agent ID] NAME  List or run desktop actions on the user’s screen. See ply ui --help",
+    "ply view" => "Print visible and nearby messages and links from your desktop pane",
+    "ply revise" => "SEQ [OLD NEW]  Show previous versions, or replace one exact match in your own displayed reply",
+    "ply fold" => "SEQ...  Collapse your earlier replies into expandable rows",
+    "ply unfold" => "SEQ...  Expand previously folded replies",
+    "ply analytics" => "[ID]  Session timeline, token usage and compactions",
+    "ply usage" => "[ID]  Read session token counts and API-equivalent costs without opening a panel",
+    "ply spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify] [--pane | --right | --down] [--from ID] [PROMPT]  Stays hidden unless a pane is requested. From an agent: background subagent by default; --root creates an independent root. Visibility is separate from parentage. See ply spawn --help",
     #[cfg(feature = "plugins")]
-    "agent plugin" => "NAME [--right|--down] [--from ID]",
-    "agent dashboard" => "/absolute/path.json",
-    "agent new-window" => "[-n NAME] [ID]",
+    "ply plugin" => "NAME [--right|--down] [--from ID]",
+    "ply dashboard" => "/absolute/path.json",
+    "ply new-window" => "[-n NAME] [ID]",
     #[cfg(not(feature = "plugins"))]
-    "agent split-window" => "[-h|-v] [-b] [-t ID] [ID]",
+    "ply split-window" => "[-h|-v] [-b] [-t ID] [ID]",
     #[cfg(feature = "plugins")]
-    "agent split-window" => "[-h|-v] [-b] [-t ID] [ID|--plugin NAME]",
-    "agent join-pane" => "[-h|-v] [-b] [-s ID] [-t ID]",
-    "agent break-pane" => "[-n NAME] [-s ID]",
-    "agent tab" => "[--title TITLE] [ID...]",
-    "agent pane" => "ID...",
-    "agent split" => "right|down [ID...] [--from ID]",
-    "agent filter" => "list | save | rename | delete | use | apply | clear  See agent help filter (connected desktop)",
-    "agent project" => "list | current | create | rename | icon | select | clear | forget  See agent help project (connected desktop)",
-    "agent cwd" => "[DIR]",
-    "agent list" => "[--all|--by ID] [--limit N] [--offset N]",
-    "agent tree" => "[ID]",
-    "agent show" => "ID",
-    "agent states" => "[ID] [--limit N] [--local]",
-    "agent search" => "QUERY [--by ID] [--kind user|assistant|tool_call|title] [--limit N] [--offset N]",
-    "agent logs" => "ID [--after SEQ|--before SEQ] [--limit N]",
-    "agent wait" => "ID",
-    "agent watch" => "ID",
-    "agent send" => "ID TEXT [--steer|--interrupt|--queue] [--key KEY] [--image FILE]",
-    "agent stop" => "ID",
-    "agent kill" => "ID",
-    "agent resume" => "ID",
-    "agent promote" => "ID  Make a subagent an independent root with its own pane lifetime",
-    "agent detach" => "ID  Alias for agent promote",
-    "agent fork" => "ID [--title TITLE]",
-    "agent compact" => "ID [manual|soft]",
-    "agent title" => "[--agent ID] TITLE",
-    "agent status" => "[--agent ID] TEXT [--attention]",
-    "agent model" => "ID -m MODEL -e EFFORT",
-    "agent schedule" => "(--cron 'M H D M W'|--every 15m|--at EPOCH_MS) (--agent ID|-m MODEL -e EFFORT) PROMPT",
-    "agent automations" => "[--all|--by ID]",
-    "agent pause" => "ID",
-    "agent enable" => "ID",
-    "agent unschedule" => "ID",
+    "ply split-window" => "[-h|-v] [-b] [-t ID] [ID|--plugin NAME]",
+    "ply join-pane" => "[-h|-v] [-b] [-s ID] [-t ID]",
+    "ply break-pane" => "[-n NAME] [-s ID]",
+    "ply tab" => "[--title TITLE] [ID...]  Always creates a new visible tab. --title names it, never selects an existing tab",
+    "ply pane" => "ID...  Show agents in the current tab. Only change the desktop for the user",
+    "ply split" => "right|down [ID...] [--from ID]",
+    "ply filter" => "list | save | rename | delete | use | apply | clear  See ply help filter (connected desktop)",
+    "ply project" => "list | current | create | rename | icon | select | clear | forget  See ply help project (connected desktop)",
+    "ply cwd" => "[DIR]",
+    "ply list" => "[--all|--by ID] [--limit N] [--offset N]",
+    "ply tree" => "[ID]",
+    "ply show" => "ID",
+    "ply states" => "[ID] [--limit N] [--local]",
+    "ply search" => "QUERY [--by ID] [--kind user|assistant|tool_call|title] [--limit N] [--offset N]",
+    "ply logs" => "ID [--after SEQ|--before SEQ] [--limit N]",
+    "ply wait" => "ID",
+    "ply watch" => "ID",
+    "ply send" => "ID TEXT [--steer|--interrupt|--queue] [--key KEY] [--image FILE]  Peer messages cannot wake dormant sessions; use ply logs to read history",
+    "ply stop" => "ID",
+    "ply kill" => "ID",
+    "ply resume" => "ID",
+    "ply promote" => "ID  Make a subagent an independent root with its own pane lifetime",
+    "ply detach" => "ID  Alias for ply promote",
+    "ply fork" => "ID [--title TITLE]",
+    "ply compact" => "ID [manual|soft]",
+    "ply title" => "[--agent ID] TITLE",
+    "ply notify" => "[\"Short reason\"]  Requested or urgent ping only; 100 characters max, visible on lock screens (agent only)",
+    "ply status" => "[--agent ID] TEXT [--attention]",
+    "ply model" => "ID -m MODEL -e EFFORT",
+    "ply schedule" => "(--cron 'M H D M W'|--every 15m|--at EPOCH_MS) (--agent ID|-m MODEL -e EFFORT) PROMPT",
+    "ply automations" => "[--all|--by ID]",
+    "ply pause" => "ID",
+    "ply enable" => "ID",
+    "ply unschedule" => "ID",
     "job run" => "COMMAND",
     "job pty" => "[COMMAND]",
     "job list" => "[--all|--by ID]",
@@ -367,12 +401,13 @@ host! {
     "context meter" => "",
     "inspect" => "IMAGE...  Read pixels into model context only",
     "display" => "FILE... | --table FILE... | --table JSON|-  Show files to the user only",
-    "mcp" => "[SERVICE [TOOL [JSON|--help]]]",
+    "mcp" => "[--all | search QUERY | SERVICE [TOOL [JSON|--help]]]",
     "login" => "agy|claude|codex  Add an account",
     "ply import" => "[all|omp|claude|codex|agy|paseo] [PATH] | paseo --agent ID",
     "ply models" => "[--enable astra,opus,... --default astra]",
     "ply catalog" => "List available provider/model IDs",
     "ply costs" => "Auxiliary inference costs (24h, 7d, all recorded)",
+    "ply quota reset" => "\"ACCOUNT\" [--confirm]  Preview a saved Codex reset by account label; --confirm spends one",
     "ply quota" => "Read quota history",
     "ply refresh-usage" => "Request a fresh account sample",
     "ply init" => "Initialize the host",
@@ -402,7 +437,7 @@ mod tests {
             for key in [action.name().as_str(), action.id, action.label] {
                 assert_eq!(Command::find(key).unwrap().id, action.id, "{key}");
             }
-            let invocation = format!("ui {}", action.name());
+            let invocation = format!("ply ui {}", action.name());
             assert!(names.insert(invocation.clone()), "{invocation}");
         }
         for name in [

@@ -1,5 +1,5 @@
 use super::*;
-use std::{fs, io, path::PathBuf};
+use std::path::PathBuf;
 
 pub use crate::registry::{Action, COMMANDS, Command, Page};
 use Action::*;
@@ -9,9 +9,13 @@ impl Page {
         use Page::*;
         match self {
             Tools => "Tool output",
-            Collapse => "Tool visibility",
+            Collapse => "Tool visibility · Default",
+            ChatCollapse => "Tool visibility · This chat",
             Terminals => "Running terminals",
             Pulls => "Pull requests",
+            Prompts => "Prompts",
+            #[cfg(feature = "plugins")]
+            Plugins => "Plugins",
             Files => "Remove attachment",
             Grid => "Pane grid",
             Mcp => "MCP servers",
@@ -25,6 +29,7 @@ impl Page {
             Model => "Session model",
             Effort => "Reasoning effort",
             StatusBar => "Status bar",
+            StatusBarScale => "Pane status bar scale",
             Settings => "Settings",
             DefaultModel => "Default model",
             DefaultEffort => "Default effort",
@@ -34,6 +39,7 @@ impl Page {
             ProjectName => "Project name",
             ProjectRename => "Rename project",
             ProjectIcon => "Project icon (optional)",
+            FontFamily => "Font",
             Font => "Font size",
             LineSpacing => "Line spacing",
             PreferredContext => "Preferred max context",
@@ -52,6 +58,7 @@ impl Page {
             Import => "Import",
             SessionUsage => "Session usage",
             Analytics => "Session analytics",
+            ConnectPhone => "Connect phone",
             Accounts => "Accounts",
             AddAccount => "Add account",
             EditAccount => "Account name",
@@ -79,6 +86,8 @@ impl Page {
 pub struct Preferences {
     #[serde(default)]
     pub shortcuts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub extensions: Value,
     #[serde(deserialize_with = "read_model")]
     pub model: String,
     #[serde(default = "default_favorites", deserialize_with = "read_favorites")]
@@ -89,16 +98,36 @@ pub struct Preferences {
     pub projects: BTreeMap<PathBuf, palette::projects::Project>,
     #[serde(default)]
     pub filters: BTreeMap<String, String>,
+    #[serde(default)]
+    pub font_family: SharedString,
     pub font: u16,
     #[serde(default = "default_spacing")]
     pub spacing: u16,
     #[serde(default = "default_sidebar")]
     pub sidebar: u16,
+    #[serde(default = "default_bar_scale")]
+    pub status_bar_scale: u16,
+    #[serde(default)]
+    tool_view: ToolView,
+    #[serde(default)]
+    collapse_updates: bool,
+    #[serde(default)]
+    pub(super) chat_visibility: BTreeMap<String, ToolView>,
+    #[serde(default)]
+    pub emphasize_final_answers: bool,
+    #[serde(default)]
+    pub center_zoomed_chat: bool,
+    #[serde(default)]
+    pub pr_all_sessions: bool,
     #[serde(default)]
     pub colours: colours::Colours,
     #[serde(default)]
     zoom_steps: i8,
     pub reopen: bool,
+    #[serde(default)]
+    pub notification_minutes: u8,
+    #[serde(default)]
+    pub automatic_notifications: bool,
     pub metrics: bool,
     #[serde(default)]
     pub notify: bool,
@@ -129,6 +158,9 @@ fn read_favorites<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SharedSt
     }
     Ok(favorites)
 }
+fn default_bar_scale() -> u16 {
+    100
+}
 fn default_spacing() -> u16 {
     165
 }
@@ -142,51 +174,84 @@ fn default_favorites() -> Vec<SharedString> {
         .collect()
 }
 impl Preferences {
+    // Keep the stored level readable by older desktops and daemons.
+    pub(super) fn tool_view(&self) -> ToolView {
+        if self.tool_view == ToolView::Quiet && self.collapse_updates {
+            ToolView::Answers
+        } else {
+            self.tool_view
+        }
+    }
+
+    pub(super) fn visibility_for(&self, agent: &str) -> ToolView {
+        self.chat_visibility
+            .get(agent)
+            .copied()
+            .unwrap_or_else(|| self.tool_view())
+    }
+
+    pub(super) fn choose_tool_view(&mut self, level: ToolView) {
+        self.collapse_updates = level == ToolView::Answers;
+        self.tool_view = if self.collapse_updates {
+            ToolView::Quiet
+        } else {
+            level
+        };
+    }
+
+    pub fn chat_inset(&self, zoomed: bool, width: f32) -> f32 {
+        if zoomed && self.center_zoomed_chat {
+            ((width - 760. * self.scale()) / 2.).max(0.)
+        } else {
+            0.
+        }
+    }
+
     pub fn scale(&self) -> f32 {
         1. + f32::from(self.zoom_steps.clamp(-4, 10)) / 10.
     }
     pub(super) fn path() -> PathBuf {
         PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-            .join(if crate::workspace::legacy_bundle() {
-                "Library/Application Support/Plywake"
-            } else if cfg!(target_os = "macos") {
+            .join(if cfg!(target_os = "macos") {
                 "Library/Application Support/Ply"
             } else {
                 ".config/ply"
             })
             .join("settings.json")
     }
-    pub fn load() -> io::Result<Self> {
-        match fs::read(Self::path()) {
-            Ok(data) => Ok(serde_json::from_slice(&data)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
-                shortcuts: Default::default(),
-                model: "astra".into(),
-                favorites: default_favorites(),
-                effort: "high".into(),
-                folder: String::new(),
-                projects: BTreeMap::new(),
-                filters: Default::default(),
-                font: 18,
-                spacing: default_spacing(),
-                sidebar: default_sidebar(),
-                colours: Default::default(),
-                zoom_steps: 0,
-                reopen: true,
-                metrics: true,
-                notify: false,
-                status_bar: BTreeMap::new(),
-                session_groups: Default::default(),
-            }),
-            Err(e) => Err(e),
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            extensions: Value::Null,
+            shortcuts: Default::default(),
+            model: "astra".into(),
+            favorites: default_favorites(),
+            effort: "high".into(),
+            folder: String::new(),
+            projects: BTreeMap::new(),
+            filters: Default::default(),
+            font_family: SharedString::default(),
+            font: 18,
+            spacing: default_spacing(),
+            sidebar: default_sidebar(),
+            status_bar_scale: default_bar_scale(),
+            tool_view: ToolView::Quiet,
+            collapse_updates: true,
+            chat_visibility: BTreeMap::new(),
+            emphasize_final_answers: false,
+            center_zoomed_chat: false,
+            pr_all_sessions: false,
+            colours: Default::default(),
+            zoom_steps: 0,
+            reopen: true,
+            notification_minutes: 0,
+            automatic_notifications: false,
+            metrics: true,
+            notify: false,
+            status_bar: BTreeMap::new(),
+            session_groups: Default::default(),
         }
-    }
-    pub fn save(&self) -> io::Result<()> {
-        let path = Self::path();
-        fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(tmp, path)
     }
 }
 impl Preview {
@@ -195,12 +260,17 @@ impl Preview {
         let p = &self.panes[&t.focus];
         let split = matches!(t.tree, Layout::Split { .. });
         match a {
+            Instructions => self.workspace.loaded && self.online && p.is_chat(),
+            #[cfg(feature = "plugins")]
+            Show(Plugins) => self.workspace.loaded && self.online,
             Show(Files) => !p.input.read(cx).files.is_empty(),
             Show(Tools) => {
                 p.history.older || p.history.newer || p.blocks.iter().any(Block::is_tool)
             }
             Show(Collapse) => p.is_chat(),
-            Paste if p.is_view() => false,
+            Show(Prompts) => self.online && p.is_chat(),
+            Show(ChatCollapse) => p.is_chat() && !p.agent.is_empty(),
+            Paste if p.is_view() => p.instruction_input().is_some(),
             Show(Model | Effort | SessionUsage) if !p.is_chat() => false,
             Show(Title | Analytics) | Fork | CurrentSubagents => !p.agent.is_empty(),
             Compact(_) => !p.agent.is_empty() && !p.pending() && p.state != "killed",
@@ -232,6 +302,7 @@ impl Preview {
     pub fn run_action(&mut self, a: Action, w: &mut Window, cx: &mut Context<Self>) {
         let focus = self.tabs[self.current].focus;
         match a {
+            Instructions => self.open_instructions(cx),
             Show(page) => self.show(page, cx),
             CurrentSubagents => {
                 self.show_scoped(Sessions, Some(self.panes[&focus].agent.clone()), cx)
@@ -247,14 +318,14 @@ impl Preview {
                 if a == ToggleReopen {
                     self.settings.reopen = !self.settings.reopen;
                 } else if a == ToggleNotify {
-                    self.toggle_notify(w, cx);
+                    self.toggle_notify(cx);
                 } else {
                     use extensions::Field::{Context, Spend};
                     self.settings.metrics = !(self.shown(Context) && self.shown(Spend));
                     self.settings.status_bar.remove(&Context);
                     self.settings.status_bar.remove(&Spend);
                 }
-                if let Err(e) = self.settings.save() {
+                if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
                     self.error = Some(e.to_string().into());
                 }
             }
@@ -305,7 +376,7 @@ impl Preview {
                 .clamp(-4, 10);
                 if steps != self.settings.zoom_steps {
                     self.settings.zoom_steps = steps;
-                    if let Err(e) = self.settings.save() {
+                    if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
                         self.error = Some(e.to_string().into());
                     }
                     for p in self.panes.values() {
@@ -402,6 +473,17 @@ impl Preview {
     pub(super) fn remote_action(&mut self, request: Value, w: &mut Window, cx: &mut Context<Self>) {
         let project = request["project"].is_string();
         let filter = request.get("filter");
+        if request["view"] == true {
+            let tx = self.tx.clone();
+            let id = request["id"].clone();
+            viewport::request(self, live::s(&request["target"]), w, cx, move |result| {
+                let _ = tx.send((
+                    live::COMMAND_RESULT,
+                    json!({"op":"command-result","id":id,"result":result}),
+                ));
+            });
+            return;
+        }
         let result = if let Some(value) = filter {
             serde_json::from_value(value.clone())
                 .map_err(|e| e.to_string())
@@ -462,7 +544,7 @@ impl Preview {
             self.panes
                 .iter()
                 .find_map(|(&id, p)| (p.agent == agent).then_some(id))
-                .ok_or("agent has no open pane; open it with agent tab ID first")?
+                .ok_or("agent has no open pane; open it with ply tab ID first")?
         } else {
             previous
         };

@@ -21,6 +21,15 @@ impl Stream {
         self.parsed.take();
     }
 
+    fn visible(&self, automated: bool) -> bool {
+        let text = self.text.trim();
+        !text.is_empty()
+            && !(automated
+                && history::SILENT_REPLIES
+                    .iter()
+                    .any(|token| token.starts_with(text)))
+    }
+
     fn block(&self) -> Option<&Block> {
         (!self.text.is_empty()).then(|| {
             self.parsed
@@ -30,15 +39,133 @@ impl Stream {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct RowStyle {
+    emphasize: bool,
+    relaxed: bool,
+}
+
+impl Preview {
+    pub(super) fn row_style(&self, id: usize) -> RowStyle {
+        let tab = &self.tabs[self.current];
+        RowStyle {
+            emphasize: self.settings.emphasize_final_answers,
+            relaxed: self.settings.center_zoomed_chat && tab.zoom && tab.focus == id,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Row {
     Block(usize),
     Work {
         start: usize,
         end: usize,
-        notices: bool,
-        active: bool,
         open: bool,
     },
+}
+
+// A notice or displayed artifact doesn't separate work from its answer.
+fn after_work(before: &[Block]) -> bool {
+    before
+        .iter()
+        .rev()
+        .find(|b| !b.background && !b.is_media())
+        .is_some_and(|b| b.work || b.reply == chat::Reply::Progress)
+}
+
+// Measure delivery to final reply, not the last tool's runtime. A partial page,
+// an interrupted turn or an older host may not have both boundaries.
+fn work_duration(blocks: &[Block], start: usize, end: usize) -> Option<String> {
+    let answer = blocks.get(end)?;
+    if answer.reply != chat::Reply::Final {
+        return None;
+    }
+    let prompt = blocks[..start]
+        .iter()
+        .rev()
+        .find(|b| !b.is_media())
+        .filter(|b| b.user)
+        .or_else(|| blocks.get(start).filter(|b| b.background))?;
+    let ms = answer.time?.checked_sub(prompt.time?)?;
+    let seconds = ms / 1000;
+    Some(match seconds {
+        0 => "Worked for <1s".into(),
+        1..60 => format!("Worked for {seconds}s"),
+        60..3600 => format!("Worked for {}m {}s", seconds / 60, seconds % 60),
+        _ => format!(
+            "Worked for {}h {}m {}s",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        ),
+    })
+}
+
+impl ToolView {
+    pub(super) fn folds(self, block: &Block) -> bool {
+        block.work
+            || block.background
+                && (self == Self::Quiet || self == Self::Answers && !block.is_output())
+            || self == Self::Answers && block.reply == chat::Reply::Progress
+    }
+}
+
+// Only look through tools and outputs, never past a prompt, answer or error.
+fn latest_update(blocks: &[Block]) -> Option<usize> {
+    blocks
+        .iter()
+        .rposition(|b| !b.work && !b.background && !b.is_output())
+        .filter(|&i| blocks[i].reply == chat::Reply::Progress)
+}
+
+fn transcript_rows<'a>(
+    blocks: &'a [Block],
+    view: ToolView,
+    expanded: &'a std::collections::BTreeSet<i64>,
+    live_update: Option<usize>,
+) -> impl Iterator<Item = Row> + 'a {
+    let mut end = 0;
+    let mut hidden = false;
+    blocks.iter().enumerate().flat_map(move |(i, block)| {
+        let mut header = None;
+        let folded = |b: &Block| view.folds(b);
+        let output = |b: &Block| match view {
+            ToolView::Grouped => b.is_media(),
+            ToolView::Answers => b.is_output(),
+            _ => false,
+        };
+        // Keep output rows in order even when their surrounding work is hidden.
+        if view.grouped()
+            && i >= end
+            && (folded(block) || view == ToolView::Answers && output(block))
+        {
+            end = i;
+            let mut work = false;
+            while let Some(b) = blocks.get(end) {
+                if folded(b) {
+                    work = true;
+                } else if !output(b) {
+                    break;
+                }
+                end += 1;
+            }
+            hidden = work
+                && expanded
+                    .range(block.seq..=blocks[end - 1].seq)
+                    .next()
+                    .is_none();
+            if work {
+                header = Some(Row::Work {
+                    start: i,
+                    end,
+                    open: !hidden,
+                });
+            }
+        }
+        header
+            .into_iter()
+            .chain((!hidden || !folded(block) || live_update == Some(i)).then_some(Row::Block(i)))
+    })
 }
 
 impl Pane {
@@ -46,43 +173,29 @@ impl Pane {
         self.following && self.page.is_none() && !self.history.newer
     }
 
+    fn streaming_text(&self) -> bool {
+        !self.history.newer && self.stream.visible(self.history.automated)
+    }
+
+    pub(super) fn live_update(&self) -> Option<usize> {
+        if self.tool_view == ToolView::Answers
+            && self.state == "running"
+            && !self.history.newer
+            && !self.streaming_text()
+        {
+            latest_update(&self.blocks)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn visible_rows(&self) -> impl Iterator<Item = Row> + '_ {
-        let mut end = 0;
-        let mut hidden = false;
-        self.blocks.iter().enumerate().flat_map(move |(i, block)| {
-            let mut header = None;
-            let notices = self.tool_view == ToolView::Quiet && block.background;
-            if self.tool_view.grouped() && (notices || block.work) && i >= end {
-                end = i;
-                let mut running = false;
-                while let Some(b) = self.blocks.get(end).filter(|b| {
-                    if notices {
-                        b.background || b.work
-                    } else {
-                        (b.work || b.is_media())
-                            && !(self.tool_view == ToolView::Quiet && b.background)
-                    }
-                }) {
-                    running |= b.running_start(self.started).is_some();
-                    end += 1;
-                }
-                let active = !self.history.newer
-                    && self.state == "running"
-                    && (running || end == self.blocks.len() && self.stream.working);
-                let group = block.seq..=self.blocks[end - 1].seq;
-                hidden = self.expanded.range(group).next().is_none();
-                header = Some(Row::Work {
-                    start: i,
-                    end,
-                    notices,
-                    active,
-                    open: !hidden,
-                });
-            }
-            header
-                .into_iter()
-                .chain((!hidden || !(notices || block.work)).then_some(Row::Block(i)))
-        })
+        transcript_rows(
+            &self.blocks,
+            self.tool_view,
+            &self.expanded,
+            self.live_update(),
+        )
     }
 
     pub(super) fn top_block(&self) -> usize {
@@ -97,10 +210,11 @@ impl Pane {
 
     pub(super) fn reset_tools(&mut self) {
         self.expanded.clear();
-        if self
-            .page
-            .is_some_and(|seq| self.blocks.iter().any(|b| b.seq == seq && b.work))
-        {
+        if self.page.is_some_and(|seq| {
+            self.blocks
+                .iter()
+                .any(|b| b.seq == seq && self.tool_view.folds(b))
+        }) {
             self.page = None;
         }
         for b in self.blocks.iter_mut().chain(&mut self.history.latest) {
@@ -114,9 +228,7 @@ impl Pane {
     }
 
     pub(super) fn reveal(&mut self, index: usize) -> usize {
-        if self.blocks[index].work
-            || self.tool_view == ToolView::Quiet && self.blocks[index].background
-        {
+        if self.tool_view.folds(&self.blocks[index]) {
             self.inspect(index);
         }
         self.visible_rows()
@@ -124,44 +236,89 @@ impl Pane {
             .unwrap()
     }
 
-    fn progress(&self) -> Option<String> {
-        if self.state != "running" {
+    fn progress(&self, status: Indicator) -> Option<(String, bool)> {
+        if self.handoff.is_none() && self.state != "running" {
             return if self.pending() {
-                Some("Sending…".into())
+                Some(("Sending…".into(), false))
+            } else if self.activity == "Queued" {
+                Some(("Queued".into(), false))
+            } else if self.state == "idle"
+                && status.state == "done"
+                && !self.blocks.is_empty()
+                && let Some(next) = self.next_check
+            {
+                let text = if next == 0 {
+                    "Idle · no scheduled follow-up".into()
+                } else {
+                    let now = jiff::Timestamp::now().as_millisecond();
+                    let format = if quota::stamp(next, "%F") == quota::stamp(now, "%F") {
+                        "%H:%M"
+                    } else {
+                        "%-d %b %H:%M"
+                    };
+                    format!("Idle · next check {}", quota::stamp(next, format))
+                };
+                Some((text, false))
             } else {
-                (self.activity == "Queued").then(|| "Queued".into())
+                (!self.agent.is_empty() && !self.blocks.is_empty())
+                    .then(|| (status.label.into(), false))
             };
         }
-        let label = match self.activity.as_str() {
-            "Running tool" | "Background tool" => "Working",
-            "" | "Queued" | "Thinking" => "Thinking",
-            other => other,
+        let label = match (status.state, self.activity.as_str()) {
+            _ if self.handoff.is_some() => "Working",
+            ("waiting_user" | "waiting_other", _) => status.label,
+            (_, "Running tool" | "Background tool") => "Working",
+            (_, "" | "Queued" | "Thinking")
+                if self.stream.working
+                    || self.blocks.last().is_some_and(|b| b.work || b.background) =>
+            {
+                "Working"
+            }
+            (_, "" | "Queued" | "Thinking") => "Thinking",
+            (_, other) => other,
         };
+        let animate = status.state == "working";
         let Some(start) = self.started else {
-            return Some(format!("{label}…"));
+            return Some((format!("{label}…"), animate));
         };
         let now = std::time::UNIX_EPOCH
             .elapsed()
             .unwrap_or_default()
             .as_millis() as u64;
         let seconds = now.saturating_sub(start) / 1000;
-        Some(format!("{label}…  {}:{:02}", seconds / 60, seconds % 60))
+        Some((
+            format!("{label}…  {}:{:02} total", seconds / 60, seconds % 60),
+            animate,
+        ))
+    }
+
+    // GPUI reports the full scroll hitbox, but offscreen text must wrap at the row width.
+    pub(super) fn transcript_bounds(&self, inset: Pixels) -> Bounds<Pixels> {
+        let mut bounds = self.scroll.viewport_bounds();
+        bounds.origin.x += inset;
+        bounds.size.width = (bounds.size.width - inset * 2.).max(px(0.));
+        bounds
     }
 
     pub(super) fn transcript(
         &self,
         output: Stateful<Div>,
         id: usize,
+        status: Indicator,
+        inset: Pixels,
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         let rows: Vec<_> = self.visible_rows().collect();
-        let progress = (!self.history.newer).then(|| self.progress()).flatten();
-        let quiet = self.history.automated
-            && history::SILENT_REPLIES
-                .iter()
-                .any(|token| token.starts_with(self.stream.text.trim()));
-        let stream = !self.history.newer && !quiet && self.stream.block().is_some();
-        let count = rows.len() + usize::from(stream) + usize::from(progress.is_some());
+        let latest = !self.history.newer && id != import::PREVIEW;
+        let status = if self.handoff.is_some() {
+            Indicator::new("running", "working")
+        } else {
+            status
+        };
+        let progress = latest.then(|| self.progress(status)).flatten();
+        let stream = self.streaming_text();
+        let queue_start = rows.len() + usize::from(stream) + usize::from(progress.is_some());
+        let count = queue_start + if latest { self.queued.len() } else { 0 };
         let old = self.scroll.item_count();
         if let Some((row, offset)) = self.history.anchor.take() {
             self.scroll.reset(count);
@@ -178,13 +335,21 @@ impl Pane {
                 self.scroll.scroll_to_end();
             }
         }
-        output.child(
+        let output = output.when_some(self.history.edits.reflow.take(), |output, old| {
+            let adjust = cx.processor(move |view, _: (), w, cx| {
+                view.transcript_pane(id)
+                    .anchor_replacement(id, &old, inset, w, cx);
+            });
+            output.child(canvas(move |_, w, cx| adjust((), w, cx), |_, _, _, _| {}).absolute())
+        });
+        let output = output.child(
             list(
                 self.scroll.clone(),
                 cx.processor(move |view, position: usize, _, cx| {
+                    let style = view.row_style(id);
                     let pane = view.transcript_pane(id);
                     if let Some(&row) = rows.get(position) {
-                        return pane.draw_row(row, id, cx).into_any_element();
+                        return pane.draw_row(row, id, style, cx).into_any_element();
                     }
                     if stream && position == rows.len() {
                         return pane
@@ -194,77 +359,87 @@ impl Pane {
                             .draw(pane.blocks.len(), id, None, cx)
                             .into_any_element();
                     }
+                    if position >= queue_start {
+                        let i = position - queue_start;
+                        return pane.queued[i].draw(id, i, cx).into_any_element();
+                    }
+                    let (label, animate) = progress.clone().unwrap();
                     div()
-                        .h(unit(26.))
-                        .truncate()
-                        .px(unit(6.))
-                        .py(unit(2.))
+                        .flex()
+                        .items_center()
+                        .gap(unit(7.))
+                        .h(unit(30.))
                         .text_size(unit(14.))
                         .line_height(unit(22.))
-                        .text_color(rgb(DIM))
-                        .child(progress.clone().unwrap())
+                        .text_color(rgb(status.color))
+                        .when(animate, |d| d.child(spinner(14., status.color)))
+                        .child(div().truncate().child(label))
                         .into_any_element()
                 }),
             )
-            .size_full(),
-        )
+            // The list itself handles wheel and trackpad input, including in its padding.
+            .size_full()
+            .px(inset),
+        );
+        viewport::observe(id, output, inset, cx)
     }
 
-    fn draw_row(&self, row: Row, id: usize, cx: &mut Context<Preview>) -> Div {
+    pub(super) fn draw_row(
+        &self,
+        row: Row,
+        id: usize,
+        style: RowStyle,
+        cx: &mut Context<Preview>,
+    ) -> Div {
         match row {
-            Row::Block(i) => self.blocks[i]
-                .draw(i, id, self.started, cx)
-                .when(self.page == Some(self.blocks[i].seq), |d| {
-                    d.bg(rgb(0x303030))
-                }),
-            Row::Work {
-                start,
-                end,
-                notices,
-                active,
-                open,
-            } => {
+            Row::Block(i) => {
+                let block = &self.blocks[i];
+                let row = self
+                    .revision_row(i, id, cx)
+                    .when(self.page == Some(block.seq), |d| d.bg(rgb(0x303030)));
+                if block.user && i > 0 {
+                    return div()
+                        .pt(unit(if style.relaxed { 32. } else { 14. }))
+                        .child(row);
+                }
+                if !style.emphasize || self.is_folded(block.seq) {
+                    return row;
+                }
+                match block.reply {
+                    chat::Reply::Progress => row.opacity(0.75),
+                    chat::Reply::Final if after_work(&self.blocks[..i]) => {
+                        div().pt(unit(8.)).child(row)
+                    }
+                    _ => row,
+                }
+            }
+            Row::Work { start, end, open } => {
                 let first = self.blocks[start].seq;
                 let last = self.blocks[end - 1].seq;
                 let group = &self.blocks[start..end];
-                let label = if notices {
-                    Block::notice_counts(group)
+                let turn = self
+                    .started
+                    .filter(|_| self.state == "running" && !self.history.newer);
+                let label = if open {
+                    Block::activity_label(group, turn)
                 } else {
-                    match group.iter().filter(|b| b.is_tool()).count() {
-                        0 => "Work".into(),
-                        1 => "1 tool call".into(),
-                        n => format!("{n} tool calls"),
-                    }
+                    work_duration(&self.blocks, start, end).unwrap_or_else(|| "Activity".into())
                 };
-                div().child(
+                div().pt(unit(if style.relaxed { 16. } else { 6. })).child(
                     div()
                         .id(("work", start))
                         .flex()
                         .items_center()
                         .gap(unit(8.))
-                        .px(unit(6.))
-                        .py(unit(2.))
+                        .py(unit(3.))
                         .rounded(unit(5.))
                         .text_size(unit(14.))
                         .line_height(unit(22.))
                         .text_color(rgb(DIM))
                         .cursor_pointer()
                         .hover(|d| d.text_color(rgb(FG)))
-                        .child(if open { "▾" } else { "▸" })
-                        .child(label)
-                        .when(active && !open, |d| {
-                            let running = self.blocks[start..end]
-                                .iter()
-                                .filter(|b| b.running_start(self.started).is_some())
-                                .count();
-                            d.when(running > 0, |d| {
-                                d.child(
-                                    div()
-                                        .text_color(rgb(ACCENT))
-                                        .child(format!("· {running} still running")),
-                                )
-                            })
-                        })
+                        .child(div().min_w_0().truncate().child(label))
+                        .child(if open { "⌄" } else { "›" })
                         .on_click(cx.listener(move |v, _, _, cx| {
                             let p = v.transcript_pane(id);
                             p.smooth = None;
@@ -324,5 +499,158 @@ impl Preview {
                 cx.notify();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Block, Row, ToolView, after_work, chat::Reply, transcript_rows};
+    use serde_json::json;
+
+    #[test]
+    fn duration_uses_delivered_prompt_and_final_answer_not_last_tool() {
+        use super::work_duration;
+        let mut blocks = [
+            Block::new("user", "Check this"),
+            Block::media(&json!({"name":"input.png"}), true),
+            Block::tool(&json!({"kind":"shell", "tool_ms":250}), "check"),
+            Block::new("assistant", "Done"),
+        ];
+        blocks[0].time = Some(2_000);
+        blocks[3].time = Some(714_000);
+        assert_eq!(work_duration(&blocks, 2, 3), None);
+        blocks[3].reply = Reply::Final;
+        assert_eq!(
+            work_duration(&blocks, 2, 3).as_deref(),
+            Some("Worked for 11m 52s")
+        );
+        assert_eq!(work_duration(&blocks[2..], 0, 1), None);
+        blocks[3].time = Some(1_000);
+        assert_eq!(work_duration(&blocks, 2, 3), None);
+        blocks[3].time = None;
+        assert_eq!(work_duration(&blocks, 2, 3), None);
+    }
+
+    #[test]
+    fn duration_of_an_automated_turn_excludes_idle_time() {
+        let mut blocks = [
+            Block::new("assistant", "Waiting"),
+            Block::tool(&json!({"sender":"Job"}), "done"),
+            Block::new("assistant", "Finished"),
+        ];
+        blocks[0].time = Some(0);
+        blocks[1].background = true;
+        blocks[1].time = Some(10_000_000);
+        blocks[2].time = Some(10_008_000);
+        blocks[2].reply = Reply::Final;
+        assert_eq!(
+            super::work_duration(&blocks, 1, 2).as_deref(),
+            Some("Worked for 8s")
+        );
+    }
+
+    #[test]
+    fn answers_group_updates_across_outputs_but_keep_attachments_and_replies() {
+        let mut blocks = vec![
+            Block::new("user", "Check this"),
+            Block::media(&json!({"name":"input.png"}), true),
+            Block::tool(&json!({"kind":"tool_call"}), "check"),
+            Block::media(&json!({"name":"chart.png"}), false),
+            Block::new("assistant", "Checking"),
+            Block::tool(&json!({"sender":"Job"}), "done"),
+            Block::media(&json!({"table":[["result"]]}), false),
+            Block::tool(&json!({"kind":"shell"}), "report"),
+            Block::new("assistant", "Done"),
+            Block::new("user", "Next"),
+            Block::new("error", "Failed"),
+        ];
+        for (i, b) in blocks.iter_mut().enumerate() {
+            b.seq = i as i64 + 1;
+        }
+        blocks[4].reply = Reply::Progress;
+        blocks[5].background = true;
+        blocks[8].reply = Reply::Final;
+        let rows =
+            |view, expanded| transcript_rows(&blocks, view, &expanded, None).collect::<Vec<_>>();
+        let closed = rows(ToolView::Answers, Default::default());
+        assert!(matches!(
+            closed.as_slice(),
+            [
+                Row::Block(0),
+                Row::Block(1),
+                Row::Work {
+                    start: 2,
+                    end: 8,
+                    open: false
+                },
+                Row::Block(3),
+                Row::Block(6),
+                Row::Block(8),
+                Row::Block(9),
+                Row::Block(10)
+            ]
+        ));
+        let open = rows(ToolView::Answers, [blocks[4].seq].into());
+        assert_eq!(open.len(), blocks.len() + 1);
+        assert!(matches!(open[2], Row::Work { open: true, .. }));
+        assert!(
+            rows(ToolView::Quiet, Default::default())
+                .iter()
+                .any(|r| matches!(r, Row::Block(4)))
+        );
+    }
+
+    #[test]
+    fn latest_update_survives_tools_and_wakes_until_visible_text_starts() {
+        let mut blocks = vec![
+            Block::new("assistant", "First"),
+            Block::new("assistant", "Second"),
+            Block::tool(&json!({"kind":"tool_call"}), "check"),
+            Block::tool(&json!({"sender":"Job"}), "done"),
+            Block::media(&json!({"name":"chart.png"}), false),
+        ];
+        blocks[0].reply = Reply::Progress;
+        blocks[1].reply = Reply::Progress;
+        blocks[3].background = true;
+        let latest = super::latest_update(&blocks);
+        assert_eq!(latest, Some(1));
+        let rows = |live| {
+            transcript_rows(&blocks, ToolView::Answers, &Default::default(), live)
+                .collect::<Vec<_>>()
+        };
+        assert!(matches!(
+            rows(latest).as_slice(),
+            [Row::Work { .. }, Row::Block(1), Row::Block(4)]
+        ));
+        let mut stream = super::Stream::default();
+        stream.push_str(" ");
+        assert!(!stream.visible(false));
+        stream.push_str("NO_RE");
+        assert!(!stream.visible(true));
+        stream.clear();
+        stream.push_str("Done");
+        assert!(stream.visible(true));
+        assert!(matches!(
+            rows(None).as_slice(),
+            [Row::Work { .. }, Row::Block(4)]
+        ));
+        blocks.push(Block::new("user", "Next"));
+        assert_eq!(super::latest_update(&blocks), None);
+    }
+
+    #[test]
+    fn emphasis_skips_notices_but_never_crosses_a_prompt_or_answer() {
+        let mut blocks = vec![Block::new("user", "Please check")];
+        assert!(!after_work(&blocks));
+        blocks.push(Block::tool(&json!({"kind":"tool_call"}), "check"));
+        let mut notice = Block::tool(&json!({"sender":"Job"}), "done");
+        notice.background = true;
+        blocks.push(notice);
+        assert!(after_work(&blocks));
+        blocks.push(Block::new("assistant", "All good"));
+        assert!(!after_work(&blocks));
+        blocks.push(Block::tool(&json!({"kind":"shell"}), "check"));
+        blocks.push(Block::new("user", "Something else"));
+        assert!(!after_work(&blocks));
     }
 }

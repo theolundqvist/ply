@@ -10,7 +10,7 @@ fn monitor(command: &str) -> bool {
         let name = words.next().unwrap_or_default().rsplit('/').next().unwrap();
         match (name, words.next()) {
             ("sleep" | "wait" | "watch", _)
-            | ("agent" | "job", Some("wait"))
+            | ("ply" | "job", Some("wait"))
             | ("pr-cockpit", Some("listen"))
             | ("tail", Some("-f" | "-F")) => true,
             ("gh", Some("run")) => words.next() == Some("watch"),
@@ -82,34 +82,9 @@ fn judge(reply: &str) -> Option<String> {
         .then(|| label.into())
 }
 
-fn fallback(reply: &str) -> &'static str {
-    let text = reply.to_lowercase();
-    if [
-        "awaiting your",
-        "need your approval",
-        "waiting for your",
-        "do you authorize",
-        "ready for your approval",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-    {
-        "waiting_user"
-    } else if [
-        "waiting for ",
-        "waiting on ",
-        "awaiting ",
-        "monitoring the remaining",
-        "ci is still running",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-    {
-        "waiting_other"
-    } else {
-        "done"
-    }
-}
+#[path = "../shared/waiting.rs"]
+mod waiting;
+use waiting::{fallback, phrases};
 
 struct Snapshot {
     rows: Vec<Value>,
@@ -120,6 +95,36 @@ pub(crate) fn enabled(c: &Connection) -> bool {
     c.prepare_cached("SELECT 1 FROM settings WHERE key='jev_status' AND value='1'")
         .and_then(|mut q| q.exists([]))
         .unwrap_or(false)
+}
+
+fn final_reply(c: &Connection, id: &str) -> Result<Option<(i64, String)>> {
+    // Only classify a successful Ply turn, not an imported transcript,
+    // partial tool response, or a stale answer before a failed turn.
+    let reply: Option<(i64, String)> = c
+        .query_row(
+            "SELECT r.seq,CASE WHEN length(r.body)>4096
+                            THEN substr(r.body,1,2048)||'…'||substr(r.body,-2048) ELSE r.body END
+                     FROM events e JOIN events r ON r.seq=(SELECT max(seq) FROM events
+                         WHERE agent=?1 AND kind='assistant' AND seq<e.seq)
+                     WHERE e.seq=(SELECT max(seq) FROM events WHERE agent=?1
+                         AND kind IN ('assistant','error','end'))
+                       AND e.kind='end' AND json_extract(e.data,'$.state')='idle'
+                       AND r.seq>json_extract(e.data,'$.seq')",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(reply.filter(|(_, t)| !matches!(t.trim(), "" | "NO_REPLY")))
+}
+
+// Phone alerts also work without Jev, using only the local fallback in that
+// case. Never send replies to the gateway on the strength of push opt-in.
+pub(crate) fn waiting_for_user(c: &Connection, id: &str) -> Result<bool> {
+    if !enabled(c) {
+        return Ok(final_reply(c, id)?.is_some_and(|(_, text)| fallback(&text) == "waiting_user"));
+    }
+    let rows = observe(c, cache_db().as_ref(), Some(id), 1, judge)?;
+    Ok(rows[0]["state"] == "waiting_user")
 }
 
 fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<Snapshot> {
@@ -135,7 +140,8 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
     };
     let mut stmt = tx.prepare(&format!(
         "SELECT a.id,a.title,a.state,a.updated,
-            EXISTS(SELECT 1 FROM inbox WHERE agent=a.id AND state='pending')
+            EXISTS(SELECT 1 FROM inbox WHERE agent=a.id AND state='pending'),
+            CASE WHEN a.state='idle' THEN (SELECT min(next) FROM automations WHERE target=a.id AND enabled=1 AND next IS NOT NULL) END
          FROM agents a WHERE {filter} ORDER BY updated DESC LIMIT ?2"
     ))?;
     let mut rows = stmt.query((id, limit))?;
@@ -151,29 +157,11 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
             "interrupted" | "killing" | "killed" => ("done", "stopped"),
             _ if !classify => ("done", "idle"),
             _ => {
-                // Only classify a successful Ply turn, not an imported transcript,
-                // partial tool response, or a stale answer before a failed turn.
-                let reply: Option<(i64, String)> = tx
-                    .query_row(
-                        "SELECT r.seq,CASE WHEN length(r.body)>4096
-                            THEN substr(r.body,1,2048)||'…'||substr(r.body,-2048) ELSE r.body END
-                     FROM events e JOIN events r ON r.seq=(SELECT max(seq) FROM events
-                         WHERE agent=?1 AND kind='assistant' AND seq<e.seq)
-                     WHERE e.seq=(SELECT max(seq) FROM events WHERE agent=?1
-                         AND kind IN ('assistant','error','end'))
-                       AND e.kind='end' AND json_extract(e.data,'$.state')='idle'
-                       AND r.seq>json_extract(e.data,'$.seq')",
-                        [&id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                if let Some((seq, text)) =
-                    reply.filter(|(_, t)| !matches!(t.trim(), "" | "NO_REPLY"))
-                {
+                if let Some((seq, text)) = final_reply(&tx, &id)? {
                     entry["reply_seq"] = seq.into();
                     let key = format!("{:x}", Sha256::digest(text.as_bytes()));
                     entry["key"] = key.clone().into();
-                    let label = fallback(&text);
+                    let label = phrases(&text);
                     out.replies.insert(key, text);
                     (label, "fallback")
                 } else {
@@ -183,9 +171,23 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
         };
         entry["state"] = label.into();
         entry["reason"] = reason.into();
+        if let Some(next) = row.get::<_, Option<i64>>(5)? {
+            entry["next_check"] = next.into();
+        }
         out.rows.push(entry);
     }
     Ok(out)
+}
+
+fn resolve_label(row: &mut Value, prediction: Option<&str>) {
+    if let Some(label) = prediction {
+        row["state"] = label.into();
+        row["reason"] = "jev".into();
+    }
+    if row["next_check"].is_number() && row["state"] == "waiting_other" {
+        row["state"] = "done".into();
+        row["reason"] = "idle".into();
+    }
 }
 
 fn cached_label(cache: Option<&Connection>, key: &str) -> Option<String> {
@@ -232,12 +234,12 @@ fn observe(
         view = snapshot(c, id, limit, now())?;
     }
     for row in &mut view.rows {
-        if let Some(key) = row.as_object_mut().unwrap().remove("key")
-            && let Some(label) = predictions.get(key.as_str().unwrap())
-        {
-            row["state"] = label.as_str().into();
-            row["reason"] = "jev".into();
-        }
+        let key = row.as_object_mut().unwrap().remove("key");
+        let label = key
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(|k| predictions.get(k));
+        resolve_label(row, label.map(String::as_str));
     }
     Ok(view.rows.into())
 }
@@ -272,11 +274,11 @@ pub(crate) fn session_labels(db: &Connection, items: &mut [Value]) {
             && row["updated"] == item["updated"]
             && row["runtime"] == item["state"]
         {
-            item["inferred"] = row["key"]
+            let label = row["key"]
                 .as_str()
-                .and_then(|key| cached_label(cache.as_ref(), key))
-                .map(Value::String)
-                .unwrap_or_else(|| row["state"].take());
+                .and_then(|key| cached_label(cache.as_ref(), key));
+            resolve_label(&mut row, label.as_deref());
+            item["inferred"] = row["state"].take();
         }
     }
 }
@@ -360,6 +362,45 @@ mod tests {
         assert!(monitor("job wait id; tail -10 file"));
         assert!(monitor("sleep 300"));
         assert!(!monitor("job run 'sleep 300'"));
+    }
+
+    #[test]
+    fn scheduled_checks_are_idle_and_belong_only_to_the_target() {
+        let c = fixture();
+        c.execute_batch(
+            "UPDATE agents SET state='idle';
+            INSERT INTO automations(id,creator,owner,target,cwd,model,effort,prompt,next)
+            VALUES('timer','a','a',NULL,'','','','',500);",
+        )
+        .unwrap();
+        let state = |verdict: &str| {
+            observe(&c, None, None, 1, |_| Some(verdict.to_owned())).unwrap()[0].clone()
+        };
+        assert!(state("done")["next_check"].is_null());
+        c.execute_batch("UPDATE automations SET target='a',owner=NULL,creator=NULL")
+            .unwrap();
+        assert_eq!(state("done")["next_check"], 500);
+        c.execute_batch("INSERT INTO automations VALUES('earlier',NULL,NULL,'a','','','','',NULL,NULL,300,1,NULL,NULL)").unwrap();
+        assert_eq!(state("done")["next_check"], 300);
+        c.execute_batch("INSERT INTO settings VALUES('jev_status','1')")
+            .unwrap();
+        event(&c, "user", "Review", Value::Null);
+        event(&c, "assistant", "Ready", Value::Null);
+        event(&c, "end", "", json!({"state":"idle","seq":1}));
+        assert_eq!(state("done")["state"], "done");
+        assert_eq!(state("waiting_other")["state"], "done");
+        for verdict in ["waiting_user", "erroring"] {
+            assert_eq!(state(verdict)["state"], verdict);
+        }
+        c.execute_batch("UPDATE agents SET state='running'")
+            .unwrap();
+        assert_eq!(state("done")["state"], "working");
+        c.execute_batch("UPDATE agents SET state='idle'; UPDATE automations SET enabled=0")
+            .unwrap();
+        assert!(state("done")["next_check"].is_null());
+        c.execute_batch("UPDATE automations SET enabled=1,next=NULL")
+            .unwrap();
+        assert!(state("done")["next_check"].is_null());
     }
 
     #[test]

@@ -10,6 +10,7 @@ fn parts(url: &str) -> Option<(&str, &str, &str, &str)> {
         .or_else(|| url.strip_prefix("pr://"));
     let path = native
         .or_else(|| url.strip_prefix("https://github.com/"))
+        .or_else(|| url.strip_prefix("prcockpit://github.com/"))
         .or_else(|| url.strip_prefix("http://github.com/"))?;
     let (owner, rest) = path.split_once('/')?;
     let (repo, rest) = rest.split_once('/')?;
@@ -40,6 +41,10 @@ fn parts(url: &str) -> Option<(&str, &str, &str, &str)> {
 }
 pub fn normalize(url: &str) -> Option<String> {
     let (o, r, n, tail) = parts(url)?;
+    // Cockpit parses GitHub subpages and fragments only on its GitHub URL route.
+    if !tail.is_empty() && !tail.starts_with("?comment=") {
+        return Some(format!("prcockpit://github.com/{o}/{r}/pull/{n}{tail}"));
+    }
     Some(format!("prcockpit://pr/{o}/{r}/{n}{tail}"))
 }
 fn load(keys: Vec<String>) -> Value {
@@ -145,31 +150,103 @@ impl Badge {
         }
     }
 }
+pub(super) struct Pull {
+    pub key: String,
+    pub url: String,
+    pub session: String,
+    pub current: bool,
+}
+
+#[derive(Default)]
+struct List {
+    seen: std::collections::HashMap<String, usize>,
+    pulls: Vec<Pull>,
+}
+impl List {
+    fn add(&mut self, url: &str, session: &str, current: bool) {
+        let Some((o, r, n, _)) = parts(url) else {
+            return;
+        };
+        let key = format!("{o}/{r}#{n}");
+        let index = *self
+            .seen
+            .entry(key.to_ascii_lowercase())
+            .or_insert(self.pulls.len());
+        if let Some(pull) = self.pulls.get_mut(index) {
+            // Another pane can have a visible link to a PR whose mention in
+            // this session only appears in the daemon's saved history.
+            if current && !pull.current {
+                pull.current = true;
+                session.clone_into(&mut pull.session);
+            }
+        } else {
+            self.pulls.push(Pull {
+                key,
+                url: format!("prcockpit://pr/{o}/{r}/{n}"),
+                session: session.to_owned(),
+                current,
+            });
+        }
+    }
+    fn saved(&mut self, rows: &Value, focused: &str) {
+        for row in live::rows(rows) {
+            let Some((repo, number)) = live::s(&row["key"]).split_once('#') else {
+                continue;
+            };
+            if number.bytes().all(|b| b.is_ascii_digit()) && repo.matches('/').count() == 1 {
+                self.add(
+                    &format!("pr://{repo}/{number}"),
+                    live::s(&row["title"]),
+                    row["agent"] == focused,
+                );
+            }
+        }
+    }
+    fn finish(mut self) -> Vec<Pull> {
+        self.pulls.sort_by_key(|p| !p.current);
+        self.pulls
+    }
+}
 impl Preview {
-    pub fn pr_links(&self) -> BTreeMap<String, String> {
-        let mut links = BTreeMap::new();
-        for b in &self.panes[&self.tabs[self.current].focus].blocks {
-            for url in b.pr_links() {
-                if let Some((o, r, n, _)) = parts(url) {
-                    links.insert(format!("{o}/{r}#{n}"), url.clone());
+    pub(super) fn pr_links(&self, saved: &Value) -> Vec<Pull> {
+        let focus = self.tabs[self.current].focus;
+        let mut list = List::default();
+        for (&id, pane) in std::iter::once((&focus, &self.panes[&focus]))
+            .chain(self.panes.iter().filter(|(id, _)| **id != focus))
+        {
+            for block in &pane.blocks {
+                if id != focus && block.is_tool() {
+                    continue;
+                }
+                for url in block.pr_links() {
+                    list.add(url, &pane.title, id == focus);
                 }
             }
         }
-        links
+        list.saved(saved, &self.panes[&focus].agent);
+        list.finish()
     }
     pub fn refresh_prs(&mut self, cx: &mut Context<Self>) {
-        self.pr_refresh = Some(std::time::Instant::now());
+        let started = std::time::Instant::now();
+        self.pr_refresh = Some(started);
         let keys = self
             .panes
-            .values()
-            .flat_map(|p| &p.blocks)
-            .filter(|b| !b.is_tool())
+            .iter()
+            .flat_map(|(id, p)| {
+                let focused = *id == self.tabs[self.current].focus;
+                p.blocks.iter().filter(move |b| focused || !b.is_tool())
+            })
             .flat_map(|b| b.pr_links())
             .filter_map(|url| {
                 let (o, r, n, _) = parts(url)?;
                 Some(format!("{o}/{r}#{n}"))
             })
-            .chain(self.pr_links().into_keys())
+            .chain(
+                self.panel
+                    .iter()
+                    .flat_map(|m| &m.pulls)
+                    .map(|p| p.key.clone()),
+            )
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -180,7 +257,7 @@ impl Preview {
         cx.spawn(async move |view, cx| {
             let data = work.await;
             let _ = view.update(cx, |v, cx| {
-                if v.pr_states != data {
+                if v.pr_refresh == Some(started) && v.pr_states != data {
                     cx.set_global(States(data.clone()));
                     v.pr_states = data;
                     cx.notify();
@@ -189,4 +266,34 @@ impl Preview {
         })
         .detach();
     }
+}
+
+#[::core::prelude::v1::test]
+fn session_prs_prioritize_current_and_collapse_comment_links() {
+    let mut list = List::default();
+    list.add("https://github.com/org/app/pull/1#discussion", "Here", true);
+    list.add("pr://org/app/2", "Other", false);
+    list.add("pr://org/app/3", "Other", false);
+    list.saved(
+        &json!([
+            {"key":"Org/App#1","agent":"other","title":"Other"},
+            {"key":"org/app#3","agent":"current","title":"Here"},
+            {"key":"org/app#4","agent":"closed","title":"Closed tab"},
+            {"key":"org/app#0"}
+        ]),
+        "current",
+    );
+    let pulls = list.finish();
+    assert_eq!(
+        pulls.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(),
+        ["org/app#1", "org/app#3", "org/app#2", "org/app#4"]
+    );
+    assert_eq!(pulls[0].url, "prcockpit://pr/org/app/1");
+    assert_eq!(pulls[0].session, "Here");
+    let current: Vec<_> = pulls
+        .iter()
+        .filter(|p| p.current)
+        .map(|p| (p.key.as_str(), p.session.as_str()))
+        .collect();
+    assert_eq!(current, [("org/app#1", "Here"), ("org/app#3", "Here")]);
 }

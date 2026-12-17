@@ -1,3 +1,5 @@
+pub(crate) mod media;
+
 use crate::{Connection, Result, daemon, enqueue, id, now};
 use curl::easy::{Easy, List};
 use rusqlite::TransactionBehavior;
@@ -223,7 +225,13 @@ fn request(http: &mut Easy, port: u16, path: &str, post: Option<&[u8]>) -> Resul
     http.reset();
     http.proxy("")?;
     http.url(&format!("http://127.0.0.1:{port}{path}"))?;
-    http.timeout(Duration::from_secs(3))?;
+    let detail = path.starts_with("/api/pr/") && post.is_none();
+    let limit = if detail || path == "/api/inbox" {
+        16 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
+    http.timeout(Duration::from_secs(if detail { 10 } else { 3 }))?;
     if let Some(body) = post {
         let mut headers = List::new();
         headers.append("Content-Type: application/json")?;
@@ -234,7 +242,7 @@ fn request(http: &mut Easy, port: u16, path: &str, post: Option<&[u8]>) -> Resul
     {
         let mut transfer = http.transfer();
         transfer.write_function(|chunk| {
-            if bytes.len() + chunk.len() > 1024 * 1024 {
+            if bytes.len() + chunk.len() > limit {
                 return Ok(0);
             }
             bytes.extend_from_slice(chunk);
@@ -246,6 +254,209 @@ fn request(http: &mut Easy, port: u16, path: &str, post: Option<&[u8]>) -> Resul
         return Err("Cockpit unavailable".into());
     }
     Ok(bytes)
+}
+
+fn port() -> Result<u16> {
+    Ok(env::var("COCKPIT_PORT").map_or(Ok(4820), |s| s.parse::<u16>())?)
+}
+
+// Use the existing mention/listen index, including sessions without a live pane.
+// Prefer the focused session when a PR is shared, even if a different session
+// was active more recently. Older clients omit the focus and get recency order.
+pub(crate) fn session_prs(c: &Connection, focused: Option<&str>) -> Result<Value> {
+    let mut stmt = c.prepare_cached(
+        "WITH mentions AS (
+            SELECT l.key, a.id, substr(a.title,1,120) title, a.updated,
+                   row_number() OVER (PARTITION BY l.key COLLATE NOCASE
+                                      ORDER BY a.id=?1 DESC,a.updated DESC,a.id) rank
+            FROM cockpit_listeners l JOIN agents a ON a.id=l.agent
+            WHERE a.state NOT IN ('killing','killed')
+              AND NOT EXISTS(SELECT 1 FROM import_archives WHERE agent=a.id)
+        ) SELECT key,id,title FROM mentions WHERE rank=1 ORDER BY id=?1 DESC,updated DESC,key LIMIT 500",
+    )?;
+    let entries = stmt.query_map([focused], |r| {
+        Ok(json!({"key": r.get::<_, String>(0)?, "agent": r.get::<_, String>(1)?, "title": r.get::<_, String>(2)?}))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Value::Array(entries))
+}
+
+pub(crate) fn inbox() -> Result<Value> {
+    let bytes = request(&mut Easy::new(), port()?, "/api/inbox", None)?;
+    let mut inbox: Value = serde_json::from_slice(&bytes)?;
+    let viewer = inbox["viewerLogin"].take();
+    let mut prs = inbox["prs"].take();
+    for row in prs.as_array_mut().ok_or("Missing Cockpit inbox")? {
+        let fields = row.as_object_mut().ok_or("Invalid Cockpit row")?;
+        fields.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "repo"
+                    | "number"
+                    | "title"
+                    | "baseRef"
+                    | "headRef"
+                    | "updatedAt"
+                    | "author"
+                    | "state"
+                    | "isDraft"
+                    | "mergeable"
+                    | "mergeStateStatus"
+                    | "reviewDecision"
+                    | "viewerReviewRequested"
+                    | "viewerIsAuthor"
+                    | "ciStatus"
+                    | "unresolvedCount"
+                    | "reviewScore"
+                    | "reviewScoreStale"
+                    | "approvedForSafeMerge"
+                    | "autoMergeEnabled"
+                    | "fixerAgentState"
+                    | "fixerAgentExitReason"
+                    | "markedMerging"
+                    | "readyForReview"
+            )
+        });
+        if viewer.is_string() && row["author"] == viewer {
+            row["viewerIsAuthor"] = true.into();
+        }
+    }
+    Ok(prs)
+}
+
+pub(crate) fn pull_request(q: &Value) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+    let (repo, number) = q["key"]
+        .as_str()
+        .and_then(reference)
+        .ok_or("Invalid PR link")?;
+    let path = format!("/api/pr/{repo}/{number}");
+    let port = port()?;
+    let mut http = Easy::new();
+    let change = q
+        .get("approved")
+        .map(|v| v.as_bool().ok_or("Expected approval state"))
+        .transpose()?;
+    let query = if change == Some(true) {
+        "?view=0&fresh=1"
+    } else {
+        "?view=0"
+    };
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Detail {
+        number: u64,
+        title: String,
+        body: Option<String>,
+        state: String,
+        head_ref_oid: Option<String>,
+        approved_for_safe_merge: bool,
+        author: Option<Author>,
+        base_ref_name: Option<String>,
+        head_ref_name: Option<String>,
+        updated_at: Option<String>,
+        additions: Option<u64>,
+        deletions: Option<u64>,
+        changed_files: Option<u64>,
+        commit_count: Option<Count>,
+        is_draft: Option<bool>,
+        #[serde(default)]
+        reviewer_scores: HashMap<String, Score>,
+        last_commit: Option<LastCommit>,
+    }
+    #[derive(Deserialize)]
+    struct Author {
+        login: String,
+    }
+    #[derive(Deserialize)]
+    struct Count {
+        #[serde(rename = "totalCount")]
+        total: u64,
+    }
+    #[derive(Deserialize)]
+    struct Score {
+        score: Option<f64>,
+        stale: bool,
+    }
+    #[derive(Deserialize)]
+    struct LastCommit {
+        nodes: Vec<CommitNode>,
+    }
+    #[derive(Deserialize)]
+    struct CommitNode {
+        commit: Commit,
+    }
+    #[derive(Deserialize)]
+    struct Commit {
+        #[serde(rename = "statusCheckRollup")]
+        checks: Option<Checks>,
+    }
+    #[derive(Deserialize)]
+    struct Checks {
+        state: Option<String>,
+    }
+    let data = request(&mut http, port, &format!("{path}{query}"), None)?;
+    let detail: Detail = serde_json::from_slice(&data)?;
+    if detail.number != number {
+        return Err("Cockpit returned a different PR".into());
+    }
+    let enabled = serde_json::from_slice::<Value>(&request(
+        &mut http,
+        port,
+        "/api/settings",
+        None,
+    )?)?["safe_merge_approval_enabled"]
+        == true;
+    let body = detail.body.unwrap_or_default();
+    let revision = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            repo,
+            number,
+            &detail.head_ref_oid,
+            &detail.title,
+            &body
+        ))?)
+    );
+    let can_approve = enabled && detail.state == "OPEN" && detail.head_ref_oid.is_some();
+    let mut approved = detail.approved_for_safe_merge;
+    if let Some(next) = change {
+        if next && (!can_approve || q["revision"] != revision) {
+            return Err(
+                "The PR changed or approval is unavailable. Refresh before approving.".into(),
+            );
+        }
+        let payload = serde_json::to_vec(&json!({"approved":next}))?;
+        let result = request(
+            &mut http,
+            port,
+            &format!("{path}/merge-approval"),
+            Some(&payload),
+        )?;
+        if serde_json::from_slice::<Value>(&result)?["approvedForSafeMerge"] != next {
+            return Err("Approval not confirmed. Refresh to check the current state.".into());
+        }
+        approved = next;
+    }
+    let ci = detail
+        .last_commit
+        .and_then(|c| c.nodes.into_iter().next()?.commit.checks?.state);
+    let score = detail
+        .reviewer_scores
+        .values()
+        .filter_map(|s| s.score)
+        .reduce(f64::min);
+    let stale = detail
+        .reviewer_scores
+        .values()
+        .any(|s| s.stale && s.score == score);
+    Ok(
+        json!({"title":detail.title,"body":body,"state":detail.state,"revision":revision,
+        "author":detail.author.map(|a|a.login),"baseRef":detail.base_ref_name,"headRef":detail.head_ref_name,
+        "updatedAt":detail.updated_at,"additions":detail.additions,"deletions":detail.deletions,
+        "changedFiles":detail.changed_files,"commits":detail.commit_count.map(|c|c.total),
+        "ciStatus":ci,"isDraft":detail.is_draft,"reviewScore":score,"reviewScoreStale":stale,
+        "canApprove":can_approve,"approved":approved}),
+    )
 }
 
 fn observe(c: &mut Connection, key: &str, record: &Value) -> Result<()> {
@@ -305,7 +516,7 @@ fn subscriptions(c: &Connection) -> Result<Vec<(String, bool)>> {
 }
 
 fn watch(mut keys: Vec<(String, bool)>) -> Result<()> {
-    let port = env::var("COCKPIT_PORT").map_or(Ok(4820), |s| s.parse::<u16>())?;
+    let port = port()?;
     let mut http = Easy::new();
     let mut c = crate::db()?;
     while !keys.is_empty() {
@@ -382,4 +593,26 @@ pub fn tick(c: &Connection) {
         RUNNING.store(false, Ordering::Release);
         eprintln!("Starting Cockpit worker: {e}");
     }
+}
+
+#[test]
+fn session_prs_include_unopened_sessions_once_and_skip_killed_agents() {
+    let c = Connection::open_in_memory().unwrap();
+    crate::init_schema(&c).unwrap();
+    for (id, updated) in [("old", 1), ("new", 2), ("gone", 3)] {
+        c.execute("INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES(?1,?1,'/','','',0,?2)",(id,updated)).unwrap();
+    }
+    mention(&c, "old", "https://github.com/demo/app/pull/42").unwrap();
+    listen(&c, "new", "pr-cockpit listen Demo/app#42").unwrap();
+    mention(&c, "gone", "pr://demo/app/99").unwrap();
+    c.execute("UPDATE agents SET state='killed' WHERE id='gone'", [])
+        .unwrap();
+    assert_eq!(
+        session_prs(&c, None).unwrap(),
+        json!([{"key":"Demo/app#42","title":"new","agent":"new"}])
+    );
+    assert_eq!(
+        session_prs(&c, Some("old")).unwrap(),
+        json!([{"key":"demo/app#42","title":"old","agent":"old"}])
+    );
 }

@@ -12,7 +12,8 @@ pub(super) struct Alerts {
     // Latest reply observed per chat. Only a newer one notifies.
     notices: BTreeMap<String, i64>,
     posted: BTreeSet<String>,
-    listening: bool,
+    // Whether this launch has already asked macOS for permission.
+    authorized: bool,
 }
 
 impl Alerts {
@@ -63,7 +64,7 @@ impl Preview {
         .then_some(pane.agent.as_str())
     }
 
-    fn chat(&self, id: &str) -> Option<(SharedString, Indicator)> {
+    pub(super) fn chat(&self, id: &str) -> Option<(SharedString, Indicator)> {
         if let Some(pane) = self.panes.values().find(|p| p.agent == id) {
             return Some((pane.title.clone(), self.pane_indicator(pane)));
         }
@@ -73,7 +74,7 @@ impl Preview {
     }
 
     pub(super) fn sync_alerts(&mut self, cx: &mut Context<Self>) {
-        let mut alerts = std::mem::take(&mut self.alerts);
+        let mut alerts = std::mem::take(&mut self.unread_alerts);
         // Same chats as the sidebar, regardless of the active filter.
         let open = self.panes.values().map(|p| p.agent.as_str());
         let rest = live::rows(&self.sessions)
@@ -118,31 +119,14 @@ impl Preview {
                 });
             }
         }
-        self.alerts = alerts;
+        self.unread_alerts = alerts;
     }
 
     // Touches the notification center, so only once opted in. `confirm` is
     // set when the user has just turned notifications on.
-    pub(super) fn enable_notifications(
-        &mut self,
-        confirm: bool,
-        w: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !std::mem::replace(&mut self.alerts.listening, true) {
-            let view = cx.weak_entity();
-            let window = w.window_handle();
-            cx.on_system_notification_response(move |response, cx| {
-                cx.activate(true);
-                let _ = window.update(cx, |_, w, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        if this.chat(&response.tag).is_some() {
-                            this.open(&response.tag, w, cx);
-                        }
-                    });
-                });
-            });
-        }
+    // Clicks are routed by `notifications::listen`, shared with agent pings.
+    pub(super) fn enable_notifications(&mut self, confirm: bool, cx: &mut Context<Self>) {
+        self.unread_alerts.authorized = true;
         let granted = authorize();
         cx.spawn(async move |view, cx| {
             // macOS drops notifications posted before the user answers.
@@ -169,12 +153,19 @@ impl Preview {
         .detach();
     }
 
-    pub(super) fn toggle_notify(&mut self, w: &Window, cx: &mut Context<Self>) {
+    // Preferences arrive from the daemon after launch, so opt in on connect.
+    pub(super) fn restore_notifications(&mut self, cx: &mut Context<Self>) {
+        if self.settings.notify && !self.unread_alerts.authorized {
+            self.enable_notifications(false, cx);
+        }
+    }
+
+    pub(super) fn toggle_notify(&mut self, cx: &mut Context<Self>) {
         self.settings.notify = !self.settings.notify;
         if self.settings.notify {
-            self.enable_notifications(true, w, cx);
+            self.enable_notifications(true, cx);
         } else {
-            for id in std::mem::take(&mut self.alerts.posted) {
+            for id in std::mem::take(&mut self.unread_alerts.posted) {
                 cx.dismiss_system_notification(&id).detach();
             }
             cx.dismiss_system_notification("notifications").detach();

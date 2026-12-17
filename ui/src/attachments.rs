@@ -25,6 +25,8 @@ pub struct Attachment {
 
 #[derive(Clone)]
 enum Source {
+    // The draft came from another desktop. Never upload local files until Send.
+    Missing,
     File(PathBuf),
     Bytes(Arc<Vec<u8>>),
     Raster(Arc<Vec<u8>>),
@@ -94,9 +96,7 @@ impl Attachment {
         } else if local.is_file() {
             Source::File(local)
         } else {
-            return Err(io::Error::other(format!(
-                "Missing draft attachment: {name}"
-            )));
+            Source::Missing
         };
         Ok(Self {
             name,
@@ -106,7 +106,13 @@ impl Attachment {
             preview: Arc::default(),
         })
     }
+    pub(super) fn missing(&self) -> bool {
+        matches!(self.source, Source::Missing)
+    }
     pub fn persist(&self) -> io::Result<()> {
+        if self.missing() {
+            return Ok(());
+        }
         use std::{fs, os::unix::fs::DirBuilderExt};
         let dir = Self::cache_dir();
         fs::DirBuilder::new()
@@ -178,6 +184,9 @@ impl Attachment {
             .flex()
             .items_center()
             .justify_center();
+        if self.missing() {
+            return frame.child(div().text_size(unit(9.)).child("Missing"));
+        }
         if let Some(image) = self.preview.get() {
             return frame.child(img(image.clone()).size_full().rounded(unit(3.)));
         }
@@ -207,6 +216,7 @@ impl Attachment {
         send: impl FnOnce(&mut dyn Read, u64) -> io::Result<T>,
     ) -> io::Result<T> {
         match &self.source {
+            Source::Missing => Err(io::Error::other("Reattach the missing draft file")),
             Source::File(path) => {
                 let metadata = path.metadata()?;
                 if !metadata.is_file() {
@@ -231,6 +241,7 @@ impl Attachment {
 impl Source {
     fn preview(&self, svg: Option<SvgRenderer>) -> Option<Arc<RenderImage>> {
         match self {
+            Self::Missing => None,
             Self::File(path) => {
                 let metadata = path.metadata().ok()?;
                 if !metadata.is_file() {
@@ -291,18 +302,30 @@ pub(super) fn quick_look(path: &Path, edge: u32) -> Option<Arc<RenderImage>> {
     use std::process::{Command, Stdio};
 
     let output = tempfile::tempdir().ok()?;
-    let status = Command::new("/usr/bin/qlmanage")
+    let mut child = Command::new("/usr/bin/qlmanage")
         .args(["-t", "-s"])
         .arg(edge.to_string())
         .arg("-o")
         .arg(output.path())
         .arg(std::path::absolute(path).ok()?)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .ok()?;
-    if !status.success() {
-        return None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
     output.path().read_dir().ok()?.find_map(|entry| {
         let file = File::open(entry.ok()?.path()).ok()?;
@@ -344,6 +367,22 @@ pub(super) fn pasteboard(board: &objc2_app_kit::NSPasteboard) -> Result<Vec<Atta
     Ok(files)
 }
 
+pub(super) fn dropped(paths: &gpui::ExternalPaths) -> Result<Vec<Attachment>, String> {
+    paths
+        .0
+        .iter()
+        .map(|path| {
+            if !path.is_file() {
+                return Err(format!(
+                    "Cannot attach {}: expected a readable file",
+                    path.display()
+                ));
+            }
+            Attachment::file(path.clone())
+        })
+        .collect()
+}
+
 pub fn paste(cx: &mut App) -> Result<Vec<Attachment>, String> {
     #[cfg(target_os = "macos")]
     {
@@ -369,4 +408,26 @@ pub fn paste(cx: &mut App) -> Result<Vec<Attachment>, String> {
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_preserves_media_order_and_rejects_mixed_directory_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("Screen Recording.mov");
+        let image = dir.path().join("photo.png");
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(&image, b"image").unwrap();
+        let mut paths = gpui::ExternalPaths([video, image].into_iter().collect());
+        let files = dropped(&paths).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].name, "Screen Recording.mov");
+        assert_eq!(files[1].name, "photo.png");
+        assert_ne!(files[0].token, files[1].token);
+        paths.0.push(dir.path().to_owned());
+        assert!(dropped(&paths).is_err());
+    }
 }

@@ -84,6 +84,10 @@ pub(super) struct Dashboard {
 }
 
 impl Dashboard {
+    pub fn waiting_for_content(&self) -> bool {
+        self.document.is_none() && self.error.is_none()
+    }
+
     pub fn new(path: String) -> Self {
         Self {
             path,

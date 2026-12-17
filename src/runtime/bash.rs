@@ -34,9 +34,10 @@ pub(super) struct Batch<'a> {
     pub agent: &'a str,
     pub cancel: &'a AtomicBool,
     pub id: &'a str,
+    pub handoff: Option<i64>,
 }
 
-const PREVIEW: usize = 16 * 1024;
+pub(super) const PREVIEW: usize = 16 * 1024;
 
 fn notice(count: usize, path: &Path) -> String {
     format!("\n[… {count} more chars in {}]\n", path.display())
@@ -269,7 +270,27 @@ impl Running {
     ) -> Result<Self> {
         let display = DisplayFile::new()?;
         let start = Instant::now();
-        let mut cmd = Command::new("bash");
+        let mut cmd = if let Some(seq) = batch.handoff {
+            // An automatic switch authorizes context edits, not arbitrary shell effects.
+            let words = shlex::split(command).ok_or("Expected a context command")?;
+            let args = if words.first().is_some_and(|s| s == "ply") {
+                &words[1..]
+            } else {
+                &words
+            };
+            if args.first().is_none_or(|s| s != "context") {
+                return Err(
+                    "Only direct context commands are available during a model switch".into(),
+                );
+            }
+            let mut cmd = Command::new(std::env::current_exe()?);
+            cmd.args(args).env("PLY_HANDOFF", seq.to_string());
+            cmd
+        } else {
+            let mut cmd = Command::new("bash");
+            cmd.args(["-eo", "pipefail", "-c", command]);
+            cmd
+        };
         let path = std::env::var_os("PATH").unwrap_or_default();
         let bin = home().join("bin");
         if std::env::split_paths(&path).next().as_ref() != Some(&bin) {
@@ -278,15 +299,14 @@ impl Running {
                 std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?,
             );
         }
-        // An earlier command, even in this same batch, may have run `agent cwd`.
+        // An earlier command, even in this same batch, may have run `ply cwd`.
         let cwd: String =
             batch
                 .db
                 .query_row("SELECT cwd FROM agents WHERE id=?", [batch.agent], |r| {
                     r.get(0)
                 })?;
-        cmd.args(["-eo", "pipefail", "-c", command])
-            .current_dir(cwd)
+        cmd.current_dir(cwd)
             .process_group(0)
             .env("PLY_AGENT", batch.agent)
             .env("PLY_HOME", home())

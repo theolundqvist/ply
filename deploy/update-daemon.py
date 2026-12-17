@@ -5,20 +5,21 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import traceback
 
 
 home = Path.home()
-name = 'ply'
 unit = 'ply.service'
 service = ['systemctl'] + (['--user'] if os.getuid() else [])
-repo = 'https://github.com/theolundqvist/plywake.git'
+repo = 'https://github.com/theolundqvist/ply.git'
 
 
 def run(*args, timeout=30):
@@ -33,7 +34,7 @@ def service_binary(pid):
     # Atomic replacement leaves the old process running with a " (deleted)" exe link.
     link = os.readlink(f'/proc/{pid}/exe')
     binary = Path(link.removesuffix(' (deleted)'))
-    if binary not in (home / '.local/bin' / name, Path('/usr/local/bin') / name):
+    if binary not in (home / '.local/bin/ply', Path('/usr/local/bin/ply')):
         raise SystemExit('Unsupported daemon install path: ' + str(binary))
     if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
         raise SystemExit('Missing or invalid daemon binary: ' + str(binary))
@@ -112,7 +113,7 @@ def mark_upgrade(db):
 def install(binary, built, pid, original):
     admin = []
     if not os.access(binary.parent, os.W_OK):
-        if binary != Path('/usr/local/bin') / name:
+        if binary != Path('/usr/local/bin/ply'):
             raise SystemExit('Ply install directory is not writable')
         admin = ['sudo', '-n']
     stage = Path(run(*admin, 'mktemp', '-d', binary.parent / '.ply.XXXXXXXX'))
@@ -161,15 +162,41 @@ def install(binary, built, pid, original):
         run(*admin, 'rmdir', stage)
 
 
+def sync_plugins(checkout):
+    def ignore(path, names):
+        return [name for name in names if name in ('.git', 'target') or (Path(path) / name).is_symlink()]
+
+    source = cache / 'source'
+    if source.is_symlink() or (source.exists() and (
+            not (source / '.ply-snapshot').is_file() or any(source.rglob('.git')))):
+        raise SystemExit(f'Refusing to replace unmanaged plugin sources at {source}')
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        staged = Path(tmp) / 'source'
+        previous = Path(tmp) / 'previous'
+        for name in ('plugins', 'plugin-sdk'):
+            if (checkout / name).is_symlink():
+                raise SystemExit(f'Expected a source directory, not a symlink: {name}')
+            shutil.copytree(checkout / name, staged / name, ignore=ignore)
+        (staged / '.ply-snapshot').touch()
+        if source.exists():
+            source.rename(previous)
+        try:
+            staged.rename(source)
+        except OSError:
+            if previous.exists():
+                previous.rename(source)
+            raise
+
+
 def build_daemon(source):
-    # Never infer the build artifact from the installed executable's name:
-    # a shared target directory can still contain an obsolete release/plywake.
     run('nice', '-n', '12', 'cargo', 'build', '--locked', '--release', '--bin', 'ply', '-j', '3',
         '--manifest-path', Path(source) / 'Cargo.toml', '--target-dir', cache / 'target', timeout=1200)
     return cache / 'target/release/ply'
 
 
 def update():
+    if property_of_service('LoadState') != 'loaded':
+        raise SystemExit(f'Install {unit} before updating')
     pid = int(property_of_service('MainPID'))
     if property_of_service('KillMode') != 'process':
         raise SystemExit(f'Requires {unit} with KillMode=process')
@@ -184,26 +211,19 @@ def update():
     original = binary.stat()
     if not connected(pid):
         raise SystemExit('Ply service does not match the connected daemon')
-    if name == 'plywake':
-        # As in install-linux.sh, keep absolute session paths intact.
-        default = home / '.ply'
-        if state != home / '.plywake':
-            raise SystemExit('Migrate the custom service to PLY_HOME before updating')
-        if not default.exists():
-            default.symlink_to(state, target_is_directory=True)
-        if not default.samefile(state):
-            raise SystemExit('Ply and Plywake have different state directories')
     os.environ.update(GIT_TERMINAL_PROMPT='0', PATH=str(home / '.cargo/bin') + ':' + os.environ['PATH'])
     print('Fetching daemon from main…')
     with tempfile.TemporaryDirectory(dir=cache) as source:
         run('git', 'clone', '--quiet', '--depth=1', '--branch=main', repo, source, timeout=90)
         rev = run('git', '-C', source, 'rev-parse', 'HEAD')
+        sync_plugins(Path(source))
         receipt = cache / 'installed'
         if (receipt.exists() and os.path.samefile(f'/proc/{pid}/exe', binary)
                 and receipt.read_text() == rev + ':' + hashlib.sha256(binary.read_bytes()).hexdigest()):
             print('Daemon up to date · ' + rev[:7])
             return
         print('Building daemon · ' + rev[:7])
+        os.environ['PLY_REVISION'] = rev
         built = build_daemon(source)
         if (os.path.samefile(f'/proc/{pid}/exe', binary)
                 and hashlib.sha256(built.read_bytes()).digest() == hashlib.sha256(binary.read_bytes()).digest()):
@@ -217,14 +237,14 @@ def update():
 
 if __name__ == '__main__':
     os.umask(0o077)
-    # Keep the existing service and lock on pre-rename hosts. Only the
-    # install destination is legacy; Cargo always produces release/ply.
-    if run(*service, 'show', 'ply.service', '-p', 'LoadState', '--value') == 'not-found':
-        name, unit = 'plywake', 'plywake.service'
-    cache = home / '.cache' / name / 'daemon'
-    state = Path(os.environ.get('PLY_HOME', home / ('.' + name)))
+    cache = home / '.cache/ply/daemon'
+    state = Path(os.environ.get('PLY_HOME', home / '.ply'))
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / 'lock').open('a') as guard:
+        if sys.argv[1:] == ['--sync-plugins']:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            sync_plugins(Path.cwd())
+            raise SystemExit(0)
         try:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

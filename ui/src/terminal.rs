@@ -148,6 +148,9 @@ impl Terminal {
         self.closing = false;
         self.reading = false;
     }
+    pub fn replaying(&self) -> bool {
+        self.replay && !self.done
+    }
     pub fn active(&self) -> bool {
         !self.done
     }
@@ -202,11 +205,19 @@ impl Terminal {
             text.into()
         })
     }
+    pub(super) fn miniature(&self, lines: usize) -> impl Iterator<Item = String> + '_ {
+        let screen = self.parser.screen();
+        let (height, width) = screen.size();
+        screen
+            .rows(0, width.min(88))
+            .skip(usize::from(height).saturating_sub(lines))
+    }
+
     pub fn render(
         &mut self,
         id: usize,
         r: Rect,
-        active: bool,
+        (active, bar_scale): (bool, f32),
         tx: &std::sync::mpsc::Sender<remote::Request>,
         w: &Window,
         cx: &mut Context<Preview>,
@@ -222,7 +233,7 @@ impl Terminal {
         );
         let [x, y] = r.size();
         let cols = ((x - f32::from(unit(16.).to_pixels(w.rem_size()))) / width).max(1.) as u16;
-        let rows = ((y - row_height) / row_height).max(1.) as u16;
+        let rows = ((y - row_height * bar_scale) / row_height).max(1.) as u16;
         if !self.job.is_empty() && !self.done && (rows, cols) != self.parser.screen().size() {
             self.parser.screen_mut().set_size(rows, cols);
             let _ = tx.send((
@@ -254,9 +265,9 @@ impl Terminal {
             }))
             .child(
                 div()
-                    .px(unit(8.))
-                    .text_size(unit(14.))
-                    .line_height(unit(ROW))
+                    .px(unit(8. * bar_scale))
+                    .text_size(unit(14. * bar_scale))
+                    .line_height(unit(ROW * bar_scale))
                     .cursor(CursorStyle::OpenHand)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -267,7 +278,7 @@ impl Terminal {
                     .border_b_1()
                     .border_color(rgb(RULE))
                     .text_color(rgb(if active { ACCENT } else { DIM }))
-                    .h(unit(ROW))
+                    .h(unit(ROW * bar_scale))
                     .child(if self.done {
                         "Terminal · exited"
                     } else if self.job.is_empty() {

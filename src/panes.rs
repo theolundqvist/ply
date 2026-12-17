@@ -2,26 +2,30 @@
 use crate::{Connection, OptionalExtension, Result, Value, agents};
 
 const HELP: &str = r#"Desktop (tmux-style, use agent IDs as pane targets; self = caller):
-agent break-pane [-n NAME] [-s ID]  Move one agent into a new tab
-agent join-pane [-h|-v] [-b] [-s ID] [-t ID]  Move source beside target (-h right, -v below, -b before)
-agent new-window [-n NAME] [ID] | agent split-window [-h|-v] [-b] [-t ID] [ID]  Omit ID for blank
-agent tab [--title TITLE] [ID...] | agent pane ID...  Tile selected agents in a new or current tab
-agent spawn -m MODEL -e EFFORT [--pane | --right | --down] [--from ID] PROMPT
+ply break-pane [-n NAME] [-s ID]  Move one agent into a new tab
+ply join-pane [-h|-v] [-b] [-s ID] [-t ID]  Move source beside target (-h right, -v below, -b before)
+ply new-window [-n NAME] [ID] | ply split-window [-h|-v] [-b] [-t ID] [ID]  Omit ID for blank
+ply tab [--title TITLE] [ID...]  Always creates a new visible tab. --title names it, never selects an existing tab.
+ply pane ID...  Show agents in the current tab.
 
-Find IDs with agent tree, agent list --all or agent search QUERY. Unique ID prefixes work.
+Keep background work hidden. Only change the desktop for the user. For an existing tab, target a pane by ID.
+ply spawn -m MODEL -e EFFORT [--pane | --right | --down] [--from ID] PROMPT
+
+Spawn placement never changes parentage. See ply spawn --help.
+Find IDs with ply tree, ply list --all or ply search QUERY. Unique ID prefixes work.
 -s source and -t target default to the caller. -h puts the source to the right, -v below (default).
 -b reverses the order: -bh left, -bv above. Commands queue in order and preserve existing chats.
 
 Examples (replace A, B and C with agent IDs):
-  agent break-pane -s A -n DB      Move A to a new tab named DB
-  agent join-pane -bh -s B -t A    Move B to the left of A
-  agent join-pane -v -s C -t B     Move C below B
-  agent tab self A B               Tile your chat with A and B in a new tab"#;
+  ply break-pane -s A -n DB      Move A to a new tab named DB
+  ply join-pane -bh -s B -t A    Move B to the left of A
+  ply join-pane -v -s C -t B     Move C below B
+  ply tab self A B               Tile your chat with A and B in a new tab"#;
 
 pub fn help() -> String {
     #[cfg(feature = "plugins")]
     return format!(
-        "{HELP}\nagent plugin NAME [--right|--down] [--from ID] | agent split-window [-h|-v] [-b] [-t ID] --plugin NAME"
+        "{HELP}\nply plugin NAME [--right|--down] [--from ID] | ply split-window [-h|-v] [-b] [-t ID] --plugin NAME"
     );
     #[cfg(not(feature = "plugins"))]
     HELP.into()
@@ -97,6 +101,112 @@ pub fn normalize(args: &mut Vec<String>) -> Result<()> {
     }
     *args = out;
     Ok(())
+}
+
+// Project a pending split into the phone-only snapshot. An agent anchor also
+// works while its own pane still has a temporary (negative) placement ID.
+fn split_mobile(state: &mut Value, target: &Value, id: i64) -> bool {
+    fn insert(tree: &mut Value, anchor: i64, id: i64) -> bool {
+        if tree["Pane"] == anchor {
+            *tree = serde_json::json!({"Split":{"horizontal":true,"ratio":0.5,
+                "first":{"Pane":anchor},"second":{"Pane":id}}});
+            return true;
+        }
+        let Some(split) = tree.get_mut("Split") else {
+            return false;
+        };
+        ["first", "second"].iter().any(|key| {
+            split
+                .get_mut(*key)
+                .is_some_and(|child| insert(child, anchor, id))
+        })
+    }
+    let anchor = target.as_i64().or_else(|| {
+        let agent = target.as_str()?;
+        state["panes"]
+            .as_object()?
+            .iter()
+            .find(|(_, pane)| pane["agent"] == agent)?
+            .0
+            .parse()
+            .ok()
+    });
+    let (Some(anchor), Some(tabs)) = (anchor, state["tabs"].as_array_mut()) else {
+        return false;
+    };
+    for tab in tabs {
+        if tab.get_mut(1).is_some_and(|tree| insert(tree, anchor, id)) {
+            tab[3] = false.into();
+            return true;
+        }
+    }
+    false
+}
+
+pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
+    let tx = c.transaction()?;
+    let saved: Option<String> = tx
+        .query_row("SELECT state FROM workspace WHERE id=1", [], |r| r.get(0))
+        .optional()?;
+    if !mobile {
+        return Ok(saved.into());
+    }
+    let mut stmt = tx.prepare_cached("SELECT p.seq, p.data, a.title FROM placements p JOIN agents a
+        ON a.id=json_extract(p.data,'$.agents[0]') WHERE json_type(p.data,'$.mobile_tab') IS NOT NULL ORDER BY p.seq")?;
+    let mut pending = stmt.query([])?;
+    let mut layout = None;
+    // The Mac saves the real pane IDs and acknowledges placements in one transaction.
+    while let Some(row) = pending.next()? {
+        if layout.is_none() {
+            layout = Some(match &saved {
+                Some(text) => serde_json::from_str(text)?,
+                None => serde_json::json!({"tabs":[],"panes":{},"current":0}),
+            });
+        }
+        let state = layout.as_mut().unwrap();
+        let data: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        let agent = &data["agents"][0];
+        if let Some(id) = data["mobile_tab"].as_u64()
+            && let Some(pane) = state["panes"].get_mut(id.to_string())
+            && pane["agent"] == ""
+            && pane["pane_cwd"]
+                .as_str()
+                .unwrap_or_else(|| pane["cwd"].as_str().unwrap_or_default())
+                == data["cwd"]
+            && pane["draft"].as_str().is_none_or(str::is_empty)
+            && pane["files"].as_array().is_none_or(Vec::is_empty)
+            && [
+                "job",
+                "dashboard",
+                "file",
+                "instructions",
+                "plugin",
+                "import_source",
+            ]
+            .iter()
+            .all(|key| pane[*key].is_null())
+        {
+            pane["agent"] = agent.clone();
+            continue;
+        }
+        let id = -row.get::<_, i64>(0)?;
+        let title: String = row.get(2)?;
+        state["panes"][id.to_string()] =
+            serde_json::json!({"agent":agent,"cwd":data["cwd"],"project":data["project"]});
+        if let Some(split) = data["mobile_tab"].get("split")
+            && split_mobile(state, split, id)
+        {
+            continue;
+        }
+        state["tabs"]
+            .as_array_mut()
+            .ok_or("invalid workspace tabs")?
+            .push(serde_json::json!([title,{"Pane":id},id,false]));
+    }
+    Ok(match layout {
+        Some(state) => state.to_string().into(),
+        None => saved.into(),
+    })
 }
 
 // A v1 desktop advertises its capabilities on polls. Newer clients also

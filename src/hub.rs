@@ -6,7 +6,7 @@ mod stdio;
 use crate::Result;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt::Write,
     io::Read,
     sync::{Arc, Mutex},
@@ -18,6 +18,7 @@ static HUB: Mutex<Option<Arc<Hub>>> = Mutex::new(None);
 struct Hub {
     source: registry::Source,
     servers: BTreeMap<String, Service>,
+    defaults: BTreeSet<String>,
 }
 
 struct Service {
@@ -124,7 +125,11 @@ fn shared() -> Result<Arc<Hub>> {
             )
         })
         .collect();
-    let hub = Arc::new(Hub { source, servers });
+    let hub = Arc::new(Hub {
+        source,
+        servers,
+        defaults: catalog.defaults.into_values().collect(),
+    });
     let previous = slot.replace(hub.clone());
     drop(slot);
     drop(previous);
@@ -210,7 +215,8 @@ fn summary(tool: &Value) -> String {
     }
 }
 
-const USAGE: &str = "mcp                              list live services
+const USAGE: &str = "mcp                              list one connection per service
+mcp --all                        show sources and alternate connections
 mcp SERVICE                      list tool summaries
 mcp SERVICE TOOL --help          show arguments
 mcp SERVICE TOOL [JSON|-]        run with an object (or stdin); default {}
@@ -243,9 +249,9 @@ pub fn services(args: &[String]) -> Result<Value> {
     let hub = shared()?;
     match args {
         [] => Ok(hub
-            .servers
+            .defaults
             .iter()
-            .map(|(name, s)| json!({"name":name,"source":s.origin}))
+            .map(|name| json!({"name":name,"source":hub.servers[name].origin}))
             .collect()),
         [name] => Ok(hub
             .tools(name)?
@@ -319,6 +325,19 @@ fn argument_type(schema: &Value) -> String {
 pub fn handle(args: &[String]) -> Result<Value> {
     let args = match args {
         [flag] if flag == "--help" || flag == "-h" => return Ok(USAGE.into()),
+        [flag] if flag == "--all" => {
+            let hub = shared()?;
+            let mut out = String::from("# All MCP connections\n");
+            for (name, server) in &hub.servers {
+                let kind = if hub.defaults.contains(name) {
+                    "default"
+                } else {
+                    "alternate"
+                };
+                write!(out, "\n- {name} — {} ({kind})", server.origin)?;
+            }
+            return Ok(out.into());
+        }
         [cmd, words @ ..] if cmd == "search" => {
             let query = words.join(" ").to_lowercase();
             if query.trim().is_empty() {
@@ -336,10 +355,13 @@ pub fn handle(args: &[String]) -> Result<Value> {
     match args {
         [] => {
             let mut out = String::from("# Local MCP services\n");
-            for name in hub.servers.keys() {
+            for name in &hub.defaults {
                 write!(out, "\n- {name}")?;
             }
             out.push_str("\n\nmcp SERVICE | mcp search QUERY");
+            if hub.defaults.len() < hub.servers.len() {
+                out.push_str(" | mcp --all for alternate connections");
+            }
             Ok(out.into())
         }
         [service] | [service, _] if args.len() == 1 || args[1] == "--help" => {
@@ -429,7 +451,7 @@ pub fn adapter(mut input: Value) -> Result<Value> {
 
 fn search(query: &str) -> Result<Value> {
     let hub = shared()?;
-    let names: Vec<_> = hub.servers.keys().collect();
+    let names: Vec<_> = hub.defaults.iter().collect();
     let words: Vec<_> = query.split_whitespace().collect();
     let mut hits = String::new();
     let mut errors = String::new();
