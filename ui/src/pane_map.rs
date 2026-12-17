@@ -1,117 +1,102 @@
 use super::*;
 
+// Only the detached prepaint pass uses miniature geometry; the live lists, editors and PTYs keep their own state.
+struct Scale(f32);
+impl Global for Scale {}
+
+pub(super) fn scale(cx: &App) -> Option<f32> {
+    cx.try_global::<Scale>().map(|s| s.0)
+}
+
 impl Preview {
-    pub(super) fn pane_map(&self, window: &Window) -> Div {
-        let tab = &self.tabs[self.current];
+    pub(super) fn pane_map(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let area = self.area(window);
         let [width, height] = area.size();
-        let scale = 0.52_f32.min(760. / width);
-        let size = [width * scale, height * scale];
+        let factor = 0.52_f32.min(920. / width);
+        let rem = window.rem_size() * factor;
         let mut panes = Vec::new();
-        tab.tree.arrange(
-            Rect {
-                min: [0.; 2],
-                max: size,
-            },
-            &mut panes,
-            &mut Vec::new(),
-        );
-        let mut map = div()
+        let tab = &self.tabs[self.current];
+        tab.tree.arrange(area, &mut panes, &mut Vec::new());
+        let scaled = |p: [f32; 2]| [p[0] * factor, (p[1] - area.min[1]) * factor];
+        for (_, r) in &mut panes {
+            r.min = scaled(r.min).map(f32::round);
+            r.max = scaled(r.max).map(f32::round);
+            for axis in 0..2 {
+                if r.min[axis] > 0. {
+                    r.min[axis] = (r.min[axis] + 1.).min(r.max[axis]);
+                }
+            }
+        }
+        let focus = tab.focus;
+        let outline = panes.iter().find(|p| p.0 == focus).unwrap().1;
+        let draw = cx.processor(move |view, _: (), w, cx| {
+            let (font_size, line_height) = view.chat_type(cx);
+            let mut workspace = div()
+                .id("unzoomed")
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .bg(rgb(0x606060))
+                .text_size(unit(font_size))
+                .line_height(unit(line_height));
+            let bar = view.bar_scale(cx);
+            for &(id, r) in &panes {
+                let content = if let Some(term) = &mut view.panes.get_mut(&id).unwrap().term {
+                    term.render(id, r, (focus == id, bar), None, w, cx)
+                        .into_any_element()
+                } else {
+                    view.panes[&id].draw(id, r, w, view, cx).into_any_element()
+                };
+                workspace = workspace.child(content);
+            }
+            workspace.into_any_element()
+        });
+        let size = scaled(area.max);
+        div()
             .absolute()
             .left(px((width - size[0]) / 2. - 8.))
             .top(px(area.min[1] + (height - size[1]) / 2. - 8.))
-            .w(px(size[0] + 16.))
-            .h(px(size[1] + 16.))
+            .p(px(7.))
             .bg(rgb(0x151515))
             .border_1()
             .border_color(rgb(0x555555))
-            .rounded(px(13.))
-            .shadow_xl();
-        for (id, r) in panes {
-            let pane = &self.panes[&id];
-            let active = id == tab.focus;
-            let cell = at(Rect {
-                min: r.min.map(|v| v + 10.),
-                max: r.max.map(|v| v + 5.),
-            })
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .rounded(px(6.))
-            .bg(rgb(if active { 0x213628 } else { 0x262626 }))
-            .border_1()
-            .border_color(rgb(0x444444))
-            .when(active, |c| c.border_2().border_color(rgb(ACCENT)))
+            .rounded(px(11.))
+            .shadow_xl()
             .child(
                 div()
-                    .flex_none()
-                    .truncate()
-                    .px(px(6.))
-                    .text_size(px(12.))
-                    .line_height(px(23.))
-                    .border_b_1()
-                    .border_color(rgb(RULE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if active { ACCENT } else { FG }))
-                    .child(pane.title.clone()),
-            );
-            let [w, h] = r.size();
-            map = map.child(cell.when(w > 48. && h > 44., |d| {
-                d.child(pane.miniature(((h - 28.) / 12.) as usize))
-            }));
-        }
-        map
-    }
-}
-
-impl Pane {
-    fn miniature(&self, lines: usize) -> Div {
-        // Drawing a second interactive pane would move its scroll anchor or resize its PTY.
-        let body = div()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .justify_end()
-            .px(px(6.))
-            .py(px(4.))
-            .gap(px(4.))
-            .text_size(px(8.5))
-            .line_height(px(12.))
-            .text_color(rgb(0xbcbcbc));
-        if let Some(term) = &self.term {
-            return body.font_family(chat::MONO).children(
-                term.miniature(lines)
-                    .map(|line| div().truncate().child(line)),
-            );
-        }
-        let mut rows = Vec::new();
-        for block in self
-            .blocks
-            .iter()
-            .rev()
-            .take(80)
-            .filter(|b| !b.background && !b.work && !self.is_folded(b.seq))
-            .take(lines.min(16))
-        {
-            if let Some(text) = block.miniature() {
-                rows.push(
-                    div()
-                        .flex_none()
-                        .line_clamp(3)
-                        .overflow_hidden()
-                        .when(block.user, |d| {
-                            d.self_end()
-                                .bg(rgb(0x3b3b3b))
-                                .px(px(4.))
-                                .rounded(px(3.))
-                                .max_w(relative(0.86))
-                        })
-                        .child(text),
-                );
-            }
-        }
-        body.children(rows.into_iter().rev())
+                    .relative()
+                    .w(px(size[0]))
+                    .h(px(size[1]))
+                    .child(
+                        canvas(
+                            move |bounds, w, cx| {
+                                cx.set_global(Scale(factor));
+                                let child = w.with_rem_size(Some(rem), |w| {
+                                    let mut child = draw((), w, cx);
+                                    child.prepaint_as_root(
+                                        bounds.origin,
+                                        bounds.size.map(AvailableSpace::Definite),
+                                        w,
+                                        cx,
+                                    );
+                                    child
+                                });
+                                cx.remove_global::<Scale>();
+                                child
+                            },
+                            move |_, mut child, w, cx| {
+                                w.with_rem_size(Some(rem), |w| child.paint(w, cx));
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .child(
+                        at(outline)
+                            .border_2()
+                            .border_color(rgb(ACCENT))
+                            .bg(rgba(0x65ef8410)),
+                    )
+                    .child(div().absolute().inset_0().occlude()),
+            )
     }
 }

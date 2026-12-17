@@ -202,7 +202,9 @@ impl Editor {
             Content::Prompt(prompt, scroll) => body.child(
                 div()
                     .id(("system-prompt", id))
-                    .track_scroll(scroll)
+                    .when(super::pane_map::scale(cx).is_none(), |d| {
+                        d.track_scroll(scroll)
+                    })
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -210,6 +212,17 @@ impl Editor {
                     .py(unit(6.))
                     .child(prompt.draw(0, id, None, cx)),
             ),
+            Content::File(doc) if super::pane_map::scale(cx).is_some() => {
+                let text = doc.input.read(cx).value();
+                body.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .font_family(chat::MONO)
+                        .child(text[..text.floor_char_boundary(4096)].to_owned()),
+                )
+            }
             Content::File(doc) => body.child(
                 div()
                     .flex_1()

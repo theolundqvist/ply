@@ -205,20 +205,12 @@ impl Terminal {
             text.into()
         })
     }
-    pub(super) fn miniature(&self, lines: usize) -> impl Iterator<Item = String> + '_ {
-        let screen = self.parser.screen();
-        let (height, width) = screen.size();
-        screen
-            .rows(0, width.min(88))
-            .skip(usize::from(height).saturating_sub(lines))
-    }
-
     pub fn render(
         &mut self,
         id: usize,
         r: Rect,
         (active, bar_scale): (bool, f32),
-        tx: &std::sync::mpsc::Sender<remote::Request>,
+        tx: Option<&std::sync::mpsc::Sender<remote::Request>>,
         w: &Window,
         cx: &mut Context<Preview>,
     ) -> Div {
@@ -234,7 +226,11 @@ impl Terminal {
         let [x, y] = r.size();
         let cols = ((x - f32::from(unit(16.).to_pixels(w.rem_size()))) / width).max(1.) as u16;
         let rows = ((y - row_height * bar_scale) / row_height).max(1.) as u16;
-        if !self.job.is_empty() && !self.done && (rows, cols) != self.parser.screen().size() {
+        if let Some(tx) = tx
+            && !self.job.is_empty()
+            && !self.done
+            && (rows, cols) != self.parser.screen().size()
+        {
             self.parser.screen_mut().set_size(rows, cols);
             let _ = tx.send((
                 id,

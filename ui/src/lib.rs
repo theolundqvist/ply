@@ -232,6 +232,7 @@ impl Pane {
         } else {
             DIM
         };
+        let miniature = pane_map::scale(cx);
         let scale = view.bar_scale(cx);
         let title = div()
             .flex()
@@ -272,9 +273,14 @@ impl Pane {
                 },
                 cx,
             )
-            .child(view.details(id, r.size()[0] / (view.settings.scale() * scale), cx));
+            .child(view.details(
+                id,
+                r.size()[0] / (view.settings.scale() * scale * miniature.unwrap_or(1.)),
+                cx,
+            ));
         let pane = at(r)
             .id(("pane", id))
+            .when(miniature.is_some(), |p| p.bg(rgb(Theme::current(cx).0[0])))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -323,8 +329,27 @@ impl Pane {
             .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
                 v.scroll_chat(id, event, w, cx);
             }));
-        self.prefill(id, window, cx);
+        if miniature.is_none() {
+            self.prefill(id, window, cx);
+        }
         let output = self.transcript(output, id, view.extensions.styled(indicator), cx);
+        if miniature.is_some() {
+            let draft = self.input.read(cx).value();
+            return pane.child(output).child(
+                div()
+                    .flex_none()
+                    .min_h(unit(38.))
+                    .px(unit(10.))
+                    .py(unit(8.))
+                    .text_size(unit(16.))
+                    .line_height(unit(22.))
+                    .line_clamp(3)
+                    .overflow_hidden()
+                    .bg(rgb(0x252525))
+                    .when(active, |d| d.border_1().border_color(rgb(ACCENT)))
+                    .child(draft[..draft.floor_char_boundary(600)].to_owned()),
+            );
+        }
         let input = div()
             .flex()
             .flex_none()
@@ -1299,7 +1324,7 @@ impl Render for Preview {
                 d.on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
                     .when(
                         window.modifiers() == Modifiers::control() && window.is_window_active(),
-                        |d| d.child(self.pane_map(window)),
+                        |d| d.child(self.pane_map(window, cx)),
                     )
             },
         );
@@ -1345,7 +1370,7 @@ impl Preview {
                     id,
                     r,
                     (id == tab.focus, bar_scale),
-                    &self.tx,
+                    Some(&self.tx),
                     window,
                     cx,
                 ));

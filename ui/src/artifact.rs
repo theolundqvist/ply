@@ -293,8 +293,9 @@ impl Artifact {
             return card;
         };
         let thumbnail = sent && matches!(kind, Kind::Image(_));
+        let scale = super::pane_map::scale(cx).unwrap_or(1.);
         if thumbnail {
-            card = card.max_w(gpui::px(258.));
+            card = card.max_w(gpui::px(258. * scale));
         }
         match &*self.state.borrow() {
             state @ (State::Idle | State::Loading) => {
@@ -381,7 +382,7 @@ impl Artifact {
                             width.min(256.).min(144. * ratio)
                         } else {
                             width.min(PREVIEW_HEIGHT * ratio)
-                        };
+                        } * scale;
                         if thumbnail {
                             return card
                                 .w(gpui::px(preview_width + 2.))
@@ -394,22 +395,23 @@ impl Artifact {
                                         .object_fit(gpui::ObjectFit::Contain),
                                 );
                         }
-                        card.max_w(gpui::px(preview_width.max(160.) + 2.)).child(
-                            div()
-                                .relative()
-                                .flex_none()
-                                .self_center()
-                                .w_full()
-                                .max_w(gpui::px(preview_width))
-                                .aspect_ratio(ratio)
-                                .child(
-                                    img(image.clone())
-                                        .id(("media", id))
-                                        .absolute()
-                                        .inset_0()
-                                        .size_full(),
-                                ),
-                        )
+                        card.max_w(gpui::px(preview_width.max(160. * scale) + 2.))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .self_center()
+                                    .w_full()
+                                    .max_w(gpui::px(preview_width))
+                                    .aspect_ratio(ratio)
+                                    .child(
+                                        img(image.clone())
+                                            .id(("media", id))
+                                            .absolute()
+                                            .inset_0()
+                                            .size_full(),
+                                    ),
+                            )
                     }
                     Content::Csv(text) => card.child(
                         div()
