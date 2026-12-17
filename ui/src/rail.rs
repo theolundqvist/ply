@@ -214,7 +214,7 @@ fn dot(size: f32, color: Hsla) -> Div {
     div().size(unit(size)).rounded_full().bg(color)
 }
 
-fn arc(path: &mut PathBuilder, c: Point<Pixels>, r: f32, from: f32, sweep: f32) {
+pub(super) fn arc(path: &mut PathBuilder, c: Point<Pixels>, r: f32, from: f32, sweep: f32) {
     let steps = (sweep / TAU * 48.).ceil().max(2.) as usize;
     for step in 0..=steps {
         let a = from + sweep * step as f32 / steps as f32;

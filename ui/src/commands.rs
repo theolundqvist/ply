@@ -114,6 +114,8 @@ pub struct Preferences {
     #[serde(default = "default_bar_scale")]
     pub status_bar_scale: u16,
     #[serde(default)]
+    pub context_ring: bool,
+    #[serde(default)]
     tool_view: ToolView,
     #[serde(default)]
     collapse_updates: bool,
@@ -271,6 +273,7 @@ impl Default for Preferences {
             sidebar_mode: false,
             sidebar: default_sidebar(),
             status_bar_scale: default_bar_scale(),
+            context_ring: false,
             tool_view: ToolView::Quiet,
             collapse_updates: true,
             chat_visibility: BTreeMap::new(),

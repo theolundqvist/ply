@@ -135,6 +135,7 @@ enum Pick {
     Filter(crate::filters::FilterAction),
     CompleteFilter(std::ops::Range<usize>, String, Option<Indicator>),
     ToggleField(extensions::Field),
+    ToggleContextRing,
     Notifications,
     AutomaticNotifications,
     SystemNotifications,
@@ -791,6 +792,13 @@ impl Preview {
                         if self.shown(field) { "On" } else { "Off" },
                         Pick::ToggleField(field),
                     ));
+                    if field == extensions::Field::Context && self.shown(field) {
+                        out.push(Entry::new(
+                            "Context ring",
+                            if pref.context_ring { "On" } else { "Off" },
+                            Pick::ToggleContextRing,
+                        ));
+                    }
                 }
             }
             Mcp | McpTools | McpTool => {
@@ -1357,6 +1365,11 @@ impl Preview {
             }
             Pick::ToggleFinalAnswers => {
                 self.settings.emphasize_final_answers = !self.settings.emphasize_final_answers;
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::ToggleContextRing => {
+                self.settings.context_ring = !self.settings.context_ring;
                 self.panel = Some(menu);
                 save = true;
             }

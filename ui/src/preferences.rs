@@ -220,6 +220,21 @@ mod tests {
     use super::{Preferences, Sync, fs, json, legacy};
 
     #[test]
+    fn context_ring_is_opt_in_and_does_not_change_status_fields() {
+        let mut before = json!(Preferences::default());
+        before.as_object_mut().unwrap().remove("context_ring");
+        let mut prefs: Preferences = serde_json::from_value(before).unwrap();
+        assert!(!prefs.context_ring);
+        let base = json!(prefs);
+        prefs.context_ring = true;
+        let mut saved = json!(prefs);
+        assert_eq!(super::changes(&base, &saved), json!({"context_ring":true}));
+        super::wire::validate(&saved).unwrap();
+        saved["context_ring"] = json!("yes");
+        assert!(super::wire::validate(&saved).is_err());
+    }
+
+    #[test]
     fn transcript_indicators_inherit_layout_until_individually_set() {
         let mut prefs = Preferences::default();
         assert!(prefs.show_idle_status() && prefs.show_unread_divider());

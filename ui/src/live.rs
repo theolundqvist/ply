@@ -178,7 +178,7 @@ pub fn breakdown(data: &Value, id: &str) -> Vec<(&'static str, String)> {
 }
 
 pub fn usage(data: &Value, id: &str, cron: bool) -> String {
-    let (context, spend) = usage_parts(data, id, cron);
+    let UsageParts { context, spend, .. } = usage_parts(data, id, cron);
     if cron {
         spend
     } else {
@@ -283,7 +283,54 @@ impl Preview {
     }
 }
 
-fn usage_parts(data: &Value, id: &str, cron: bool) -> (String, String) {
+struct UsageParts {
+    context: String,
+    spend: String,
+    counts: Option<(u64, u64)>,
+}
+
+impl UsageParts {
+    fn fraction(&self) -> Option<f32> {
+        let (used, limit) = self.counts?;
+        Some((used as f32 / limit as f32).min(1.))
+    }
+
+    fn context_tip(&self) -> String {
+        match self.counts {
+            Some((used, limit)) => format!(
+                "{:.1}% context · {used}/{limit} tokens",
+                used as f64 * 100. / limit as f64
+            ),
+            None => format!("Context: {}", self.context),
+        }
+    }
+}
+
+fn context_ring(scale: f32, fraction: Option<f32>, accent: u32) -> impl IntoElement {
+    use std::f32::consts::TAU;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let size = f32::from(bounds.size.width);
+            let mut stroke = |sweep: f32, color: Rgba| {
+                if sweep <= 0. {
+                    return;
+                }
+                let mut path = PathBuilder::stroke(px(size / 8.));
+                rail::arc(&mut path, bounds.center(), size * 0.42, -TAU / 4., sweep);
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            stroke(TAU, rgba(DIM << 8 | 0x66));
+            stroke(TAU * fraction.unwrap_or_default(), rgb(accent));
+        },
+    )
+    .size(unit(16. * scale))
+    .flex_none()
+}
+
+fn usage_parts(data: &Value, id: &str, cron: bool) -> UsageParts {
     let mut cost = Price::default();
     let mut last = 0;
     let mut tokens = None;
@@ -311,12 +358,39 @@ fn usage_parts(data: &Value, id: &str, cron: bool) -> (String, String) {
         .map(tokens_short)
         .unwrap_or_else(|| if last == 0 { "0" } else { "—" }.into());
     let limit = capacity.map(tokens_short).unwrap_or_else(|| "—".into());
-    (format!("{used}/{limit}"), price)
+    UsageParts {
+        context: format!("{used}/{limit}"),
+        spend: price,
+        counts: tokens.zip(capacity.filter(|n| *n > 0)),
+    }
 }
 
 #[cfg(test)]
 mod pricing_tests {
     use super::{breakdown, json, usage_parts};
+
+    #[test]
+    fn ring_uses_latest_exact_counts_and_tolerates_unknown_or_exceeded_limits() {
+        let parts = |tokens: u64, capacity: u64| {
+            usage_parts(
+                &json!([
+                    {"agent":"a","last":2,"tokens":tokens,"capacity":capacity},
+                    {"agent":"a","last":1,"tokens":50,"capacity":100}
+                ]),
+                "a",
+                false,
+            )
+        };
+        assert_eq!(parts(59233, 922000).fraction(), Some(59233. / 922000.));
+        assert_eq!(
+            parts(59233, 922000).context_tip(),
+            "6.4% context · 59233/922000 tokens"
+        );
+        assert_eq!(parts(0, 100).fraction(), Some(0.));
+        assert_eq!(parts(110, 100).fraction(), Some(1.));
+        assert_eq!(parts(10, 0).fraction(), None);
+        assert_eq!(usage_parts(&json!([]), "a", false).fraction(), None);
+    }
 
     #[test]
     fn pane_price_counts_subagents_once_without_changing_context_or_cron_cost() {
@@ -326,13 +400,13 @@ mod pricing_tests {
             {"agent":"a","cron":"timer","usd":2.0,"last":2,"tokens":12},
             {"agent":"b","usd":4.0,"last":4,"tokens":50}
         ]);
-        assert_eq!(
-            usage_parts(&usage, "a", false),
-            ("72/8K".into(), "$7.0 API".into())
-        );
-        assert_eq!(usage_parts(&usage, "timer", true).1, "$2.0 API");
+        let parts = usage_parts(&usage, "a", false);
+        assert_eq!(parts.context, "72/8K");
+        assert_eq!(parts.spend, "$7.0 API");
+        assert_eq!(parts.fraction(), Some(72. / 8000.));
+        assert_eq!(usage_parts(&usage, "timer", true).spend, "$2.0 API");
         usage[0]["subagents"]["unpriced_calls"] = 1.into();
-        assert_eq!(usage_parts(&usage, "a", false).1, "≥$7.00 API");
+        assert_eq!(usage_parts(&usage, "a", false).spend, "≥$7.00 API");
         assert!(breakdown(&usage, "a").contains(&("Subagents", "≥$4.00".into())));
     }
 }
@@ -1202,29 +1276,43 @@ impl Preview {
         let remaining = width - reserve;
         let context = self.shown(Field::Context);
         let spend = self.shown(Field::Spend);
+        let ring = self.settings.context_ring && context;
         let metrics = if self.usage.is_array() && (context || spend) {
-            let (used, price) = usage_parts(&self.usage, &p.agent, false);
-            let short = remaining < 470.;
-            let label = if short {
+            let parts = usage_parts(&self.usage, &p.agent, false);
+            let used = &parts.context;
+            let price = &parts.spend;
+            let (tokens, cost) = if remaining < 470. {
                 let tokens = used.split_once('/').map_or(used.as_str(), |(n, _)| n);
                 let cost = match price.as_str() {
                     "Cost unavailable" => "$—",
                     _ => price.trim_end_matches(" API"),
                 };
-                pair(tokens, cost, context, spend)
+                (tokens, cost)
             } else {
-                None
+                (used.as_str(), price.as_str())
             };
-            pair(&used, &price, context, spend).map(|tip| {
-                let tip = SharedString::from(tip);
-                (label.map_or_else(|| tip.clone(), SharedString::from), tip)
-            })
+            let label = pair(tokens, cost, context && !ring, spend);
+            let fraction = parts.fraction();
+            let full = if ring {
+                parts.context_tip()
+            } else {
+                parts.context
+            };
+            pair(&full, price, context, spend).map(|tip| (label, SharedString::from(tip), fraction))
         } else {
             None
         };
-        let minimum = metrics.as_ref().map_or(0., |(label, _)| {
+        let minimum = metrics.as_ref().map_or(0., |(label, _, _)| {
             let model_width = if model && remaining >= 200. { 48. } else { 0. };
-            model_width + 12. + 7. * label.chars().count() as f32
+            let ring_width = if ring {
+                if spend { 22. } else { 16. }
+            } else {
+                0.
+            };
+            model_width
+                + 12.
+                + ring_width
+                + 7. * label.as_ref().map_or(0, |s| s.chars().count()) as f32
         });
         let mut details = div()
             .flex()
@@ -1279,8 +1367,13 @@ impl Preview {
         };
         let show_effort =
             self.shown(Field::Effort) && (!model || remaining >= 400. || p.effort == "auto");
+        let model_label = if self.settings.context_ring && model && show_effort {
+            Some(format!("{label} • {effort}"))
+        } else {
+            pair(label, &effort, model, show_effort)
+        };
         details
-            .when_some(pair(label, &effort, model, show_effort), |d, text| {
+            .when_some(model_label, |d, text| {
                 d.child(
                     div()
                         .id(("model", id))
@@ -1312,7 +1405,7 @@ impl Preview {
                         })),
                 )
             })
-            .when_some(metrics, |d, (label, text)| {
+            .when_some(metrics, |d, (label, text, fraction)| {
                 d.child(
                     div()
                         .id(("usage", id))
@@ -1321,7 +1414,13 @@ impl Preview {
                         .px(unit(4. * scale))
                         .hover(|d| d.text_color(rgb(FG)))
                         .tooltip(move |_, cx| cx.new(|_| quota::Tip(text.clone())).into())
-                        .child(label)
+                        .when(ring, |d| {
+                            d.flex()
+                                .items_center()
+                                .gap(unit(6. * scale))
+                                .child(context_ring(scale, fraction, accent))
+                        })
+                        .children(label)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.tabs[v.current].focus = id;
                             v.show(Page::SessionUsage, cx);

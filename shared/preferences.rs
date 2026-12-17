@@ -77,6 +77,7 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
             "show_live_activity",
             "show_idle_status",
             "show_unread_divider",
+            "context_ring",
         ]
         .iter()
         .any(|key| data.get(*key).is_some_and(|v| !v.is_boolean()))
