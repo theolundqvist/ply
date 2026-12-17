@@ -3161,26 +3161,52 @@ set -eu
 cd "$PLY_HOME"
 cat > request
 if grep -q 'Private model handoff' request; then
-    mv request preparing
-    for attempt in $(seq 1 800); do test -f proceed && break; sleep .01; done
-    test -f proceed
-    text='North Ridge verified. Remaining work: compare the lake trail.'
+    if ! test -f preparing; then
+        mv request preparing
+        for attempt in $(seq 1 800); do test -f proceed && break; sleep .01; done
+        test -f proceed
+        command='context list'
+        id=inspect
+    else
+        grep -q 'obsolete track data' request
+        grep -q '"role":"toolResult"' request
+        command="context drop $(cat stale)"
+        id=reduce
+    fi
+    printf 'data: {"type":"done","message":{"content":[{"type":"toolCall","id":"%s","name":"shell","arguments":{"commands":[{"command":"%s","timeout":5,"limit":null}],"parallel":false}}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}\n' "$id" "$command"
+    exit 0
 elif ! test -f first; then
     touch first
     text=$(awk 'BEGIN { for (i=0;i<35000;i++) printf "obsolete track data " }')
+elif ! test -f kept; then
+    touch kept
+    text='Keep this exact build reference: 71f3ad.'
 elif ! test -f latest; then
     cp request latest
-    text='Keep this exact build reference: 71f3ad.'
+    text='Route checked.'
 else
     text='Finished.'
 fi
 printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"%s [STOP]"}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}\n' "$text"
 "#).unwrap();
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
-    for message in ["Preserve all trail names.", "Check the latest build."] {
+    for message in [
+        "Preserve all trail names.",
+        "Check the route.",
+        "Check the latest build.",
+    ] {
         host.call(&["send", &agent, message], None);
         assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
     }
+    let stale: i64 = host
+        .db()
+        .query_row(
+            "SELECT seq FROM events WHERE kind='assistant' AND body LIKE 'obsolete track data%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    fs::write(host.dir.join("stale"), stale.to_string()).unwrap();
     let switch = host.call(&["model", &agent, "-m", "opus", "-e", "high"], None);
     assert_eq!(switch["handoff"], "opus", "{switch}");
     host.wait_for_file("preparing");
@@ -3214,7 +3240,6 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"%s [ST
     let replay = next["context"]["messages"].to_string();
     for expected in [
         "Preserve all trail names.",
-        "North Ridge verified.",
         "71f3ad",
         "Compare the lake trail.",
     ] {
@@ -3225,9 +3250,17 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"%s [ST
     let page = host.request(&json!({"op":"transcript","agent":agent}));
     let visible = page["ok"]["events"].to_string();
     assert!(visible.contains("obsolete track data"));
-    assert!(
-        !visible.contains("North Ridge verified.") && !visible.contains("Private model handoff")
-    );
+    assert!(visible.contains("context list") && visible.contains(&format!("context drop {stale}")));
+    assert!(!visible.contains("Private model handoff"));
+    let edits: Vec<String> = host
+        .db()
+        .prepare("SELECT kind FROM events WHERE kind IN ('compaction','context','custom_message')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(edits, ["context"]);
 }
 
 #[test]

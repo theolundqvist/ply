@@ -191,7 +191,12 @@ fn infer(
         req,
         history.session.as_ref(),
         cancel,
-        &mut |kind, body, data| stream.push(kind, body, data),
+        &mut |kind, body, data| {
+            if history.handoff.is_some() && kind != "usage" {
+                return Ok(());
+            }
+            stream.push(kind, body, data)
+        },
     );
     history.messages = std::mem::take(req["messages"].as_array_mut().unwrap());
     if checking {
@@ -614,6 +619,7 @@ pub fn shell(args: &[String]) -> Result<Value> {
         agent: &agent,
         cancel: &CLI_CANCEL,
         id: &id,
+        handoff: None,
     };
     let started = Instant::now();
     let mut result = batch.run(&args, &mut media)?;

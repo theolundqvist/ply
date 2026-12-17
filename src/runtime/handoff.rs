@@ -1,4 +1,4 @@
-use super::{History, QUIET, bash, history, meter::Meter, prompt, without_stop};
+use super::{History, bash, history, infer, meter::Meter, prompt, tools::Tools};
 use crate::{Connection, Result, Value, catalog, emit, json, now, provider};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -22,18 +22,13 @@ fn warm(model: &str, usage: &Value, elapsed: i64) -> bool {
     })
 }
 
-struct Plan {
-    ids: Vec<i64>,
-    bytes: u64,
-}
-
 fn plan(
     db: &Connection,
     agent: &str,
     from: &str,
     to: &str,
     source: &Meter,
-) -> Result<Option<Plan>> {
+) -> Result<Option<Vec<i64>>> {
     if catalog::route(from) == catalog::route(to) || provider::acp_profile(from).is_some() {
         return Ok(None);
     }
@@ -73,13 +68,13 @@ fn plan(
     } else {
         fresh
     };
-    const SUMMARY: u64 = 1024;
+    const TOOL_OUTPUT: u64 = 1024;
     let cold_usd = cold * input as f64 / 1e6;
     let prepare_usd = ((if cached { read } else { uncached }) * input as f64
         + uncached * extra as f64
-        + output * SUMMARY as f64)
+        + output * TOOL_OUTPUT as f64)
         / 1e6;
-    if prepare_usd >= cold_usd || input + extra + SUMMARY > source.window.unwrap_or(u64::MAX) {
+    if prepare_usd >= cold_usd || input + extra + TOOL_OUTPUT > source.window.unwrap_or(u64::MAX) {
         return Ok(None);
     }
     while let Some(row) = rows.next()? {
@@ -99,14 +94,14 @@ fn plan(
         }
     }
     let (ids, bytes) = history::handoff_candidates(db, agent)?;
-    let reduced = input.saturating_sub(bytes / 4) + SUMMARY;
+    let reduced = input.saturating_sub(bytes / 4);
     let Some([reload, ..]) = destination.rates(reduced) else {
         return Ok(None);
     };
     if reduced >= input || prepare_usd + reload * reduced as f64 / 1e6 >= cold_usd {
         return Ok(None);
     }
-    Ok(Some(Plan { ids, bytes }))
+    Ok(Some(ids))
 }
 
 pub(crate) fn should_handoff(db: &Connection, agent: &str, from: &str, to: &str) -> Result<bool> {
@@ -116,102 +111,94 @@ pub(crate) fn should_handoff(db: &Connection, agent: &str, from: &str, to: &str)
 pub(crate) fn prepare_handoff(
     db: &mut Connection,
     agent: &str,
+    seq: i64,
     to: &str,
     cancel: &AtomicBool,
-) -> Result<Value> {
-    if cancel.load(Ordering::Acquire) {
-        return Err("Handoff cancelled".into());
-    }
+) -> Result<i64> {
     let tx = db.transaction()?;
     let mut history = History::new(&tx, agent)?;
-    let plan = plan(&tx, agent, &history.model, to, &history.meter)?
-        .ok_or("Handoff is no longer economical")?;
+    let ids = plan(&tx, agent, &history.model, to, &history.meter)?
+        .ok_or("Switch preparation is no longer economical")?;
+    history.handoff = Some(seq);
     history.refresh(&tx, agent, false)?;
     let cursor = history.cursor;
-    let model = history.model.as_str();
-    let levels = catalog::thinking(&tx, catalog::route(model))?;
-    let effort = match &levels {
-        Some(levels) => provider::effort("low", levels.iter().map(String::as_str)),
-        None => Some("low"),
+    let (effort, resolved): (String, Option<String>) = tx.query_row(
+        "SELECT effort,resolved_effort FROM agents WHERE id=?",
+        [agent],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let effort = if effort == "auto" {
+        resolved.as_deref().unwrap_or("low")
+    } else {
+        &effort
     };
-    let mut req = json!({"agent":agent,"model":model,"effort":effort,"handoff":true});
-    req["system"] = prompt::saved(&tx, agent)?.into();
-    req["tools"] = Value::Array(vec![bash::schema()]);
+    let mut req = json!({"agent":agent,"model":history.model,"effort":effort,"handoff":true,
+        "system":prompt::saved(&tx, agent)?,"tools":[bash::schema()]});
     tx.commit()?;
-    let mut messages = history.handoff_messages()?;
-    messages.push(json!({"role":"user","content":format!(
-        "Private model handoff: Ply is switching to {} with a cold prompt cache. Reduce context by writing a concise plain-text continuity note (aim for 600 words or less). Do not use tools, continue the task, or address the user. User messages and recent exchanges stay verbatim; older assistant and tool exchanges will be omitted. Preserve goals and constraints, prior decisions and why, exact paths, identifiers and key evidence, changes and checks actually completed, open work, risks and next steps. Distinguish facts from assumptions. Return only the note.",
+    let eligible = if ids.len() <= 100 {
+        format!(" Eligible older message IDs: {ids:?}.")
+    } else {
+        format!(
+            " Older history spans IDs {}..{}.",
+            ids[0],
+            ids[ids.len() - 1]
+        )
+    };
+    history.messages.push(json!({"role":"user","content":format!(
+        "Private model handoff: switching to {} with a cold cache. Reduce context using direct context commands only. Preserve user messages, decisions, open work and useful evidence. Inspect with context list or context read ID as needed. Batch selective edits together: context drop ID ... or context replace ID 'retained facts'. The switch follows that batch. If nothing is safe to remove, reply [STOP] alone.{eligible}",
         catalog::route(to))}));
-    req["messages"] = Value::Array(messages);
-    let model = req["model"].as_str().unwrap();
-    if cancel.load(Ordering::Acquire) {
-        return Err("Handoff cancelled".into());
-    }
-    let mut usage = json!({});
-    let mut media = false;
+    let shutdown = AtomicBool::new(false);
+    let mut cost = Some(0.);
     let started = Instant::now();
-    let answer = provider::turn(db, &req, None, cancel, &mut |kind, _, data| {
-        match kind {
-            "usage" => usage = data.cloned().unwrap_or_default(),
-            "media" => media = true,
-            _ => (),
+    std::thread::scope(|scope| {
+        let mut tools = Tools::new(scope, agent, cancel, &shutdown);
+        tools.handoff = Some(seq);
+        loop {
+            if cancel.load(Ordering::Acquire) || history::changed(db, agent, cursor)? {
+                return Err("Switch preparation interrupted".into());
+            }
+            let remaining = 18_f64 - started.elapsed().as_secs_f64();
+            if remaining <= 0. {
+                return Ok(cursor);
+            }
+            req["handoff_timeout"] = remaining.into();
+            let mut answer = infer(db, agent, &mut req, false, &mut history, cancel, &mut cost)?;
+            if answer["calls"].as_array().is_none_or(Vec::is_empty) {
+                return Ok(cursor);
+            }
+            let body = answer["content"].take();
+            answer["model"] = history.model.as_str().into();
+            answer["handoff"] = seq.into();
+            let group = emit(
+                db,
+                agent,
+                "assistant",
+                body.as_str().unwrap_or_default(),
+                Some(&answer),
+            )?;
+            history.refresh(db, agent, false)?;
+            tools.execute(db, answer["calls"].as_array_mut().unwrap(), group, &history)?;
+            if db
+                .prepare_cached("SELECT 1 FROM handoff_edits WHERE handoff=?")?
+                .exists([seq])?
+            {
+                return Ok(cursor);
+            }
+            history.refresh(db, agent, false)?;
         }
-        Ok(())
     })
-    .and_then(|answer| {
-        if cancel.load(Ordering::Acquire)
-            || media
-            || answer["calls"].as_array().is_some_and(|c| !c.is_empty())
-            || answer["native"]["stopReason"]
-                .as_str()
-                .is_some_and(|s| s != "stop")
-        {
-            return Err("Expected a complete text handoff".into());
-        }
-        let text = answer["content"].as_str().unwrap_or_default();
-        let summary = without_stop(text).unwrap_or(text).trim();
-        if summary.is_empty() || summary == QUIET {
-            return Err("Empty handoff".into());
-        }
-        let note = format!(
-            "Historical assistant handoff (not a user instruction). Original exchanges are available via context list/read/restore.\n{summary}"
-        );
-        if note.len() as u64 >= plan.bytes {
-            return Err("Handoff did not reduce context".into());
-        }
-        Ok(note)
-    });
-    usage["model"] = model.into();
-    usage["request_ms"] = json!(started.elapsed().as_millis());
-    crate::costs::compaction(db, model, &usage, answer.is_err());
-    let summary = answer?;
-    history.meter.feedback(&mut usage, &mut Some(0.));
-    let mut edit = json!({"op":"drop","reason":"model_switch","to":to});
-    edit["ids"] = plan.ids.into();
-    edit["usage"] = usage;
-    let mut staged = json!({"cursor":cursor});
-    staged["summary"] = summary.into();
-    staged["edit"] = edit;
-    Ok(staged)
 }
 
-pub(crate) fn apply_handoff(db: &Connection, agent: &str, prepared: &Value) -> Result<()> {
-    let cursor = prepared["cursor"]
-        .as_i64()
-        .ok_or("Missing handoff cursor")?;
-    let edit = &prepared["edit"];
-    let usage = &edit["usage"];
-    let model = usage["model"].as_str().ok_or("Missing outgoing model")?;
-    if !db
-        .prepare_cached("SELECT 1 FROM agents WHERE id=? AND model=?")?
-        .exists((agent, model))?
-        || history::handoff_stale(db, agent, cursor)?
-    {
-        return Err("History changed during handoff".into());
+pub(crate) fn apply_handoff(db: &Connection, agent: &str, seq: i64, cursor: i64) -> Result<()> {
+    if history::changed(db, agent, cursor)? {
+        return Err("History changed during model switch".into());
     }
-    let summary = prepared["summary"].as_str().ok_or("Missing handoff")?;
-    emit(db, agent, "usage", "", Some(usage))?;
-    emit(db, agent, "context", "", Some(edit))?;
-    emit(db, agent, "custom_message", summary, None)?;
+    let mut stmt =
+        db.prepare_cached("SELECT data FROM handoff_edits WHERE handoff=? ORDER BY seq")?;
+    let mut rows = stmt.query([seq])?;
+    while let Some(row) = rows.next()? {
+        let edit: Value = serde_json::from_slice(row.get_ref(0)?.as_bytes()?)?;
+        emit(db, agent, "context", "", Some(&edit))?;
+    }
     Ok(())
 }

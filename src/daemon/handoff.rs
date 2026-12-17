@@ -1,10 +1,10 @@
 use super::*;
 
-fn finish(db: &mut Connection, agent: &str, seq: i64, prepared: Option<&Value>) -> Result<()> {
+fn finish(db: &mut Connection, agent: &str, seq: i64, prepared: Option<i64>) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let switch = tx
         .query_row(
-            "DELETE FROM model_handoffs WHERE seq=? RETURNING target,effort",
+            "SELECT target,effort FROM model_handoffs WHERE seq=?",
             [seq],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
@@ -13,8 +13,9 @@ fn finish(db: &mut Connection, agent: &str, seq: i64, prepared: Option<&Value>) 
         return Ok(());
     };
     if let Some(prepared) = prepared {
-        runtime::apply_handoff(&tx, agent, prepared)?;
+        runtime::apply_handoff(&tx, agent, seq, prepared)?;
     }
+    tx.execute("DELETE FROM model_handoffs WHERE seq=?", [seq])?;
     tx.execute(
         "UPDATE agents SET model=?,effort=?,resolved_effort=NULL WHERE id=?",
         (&target, &effort, agent),
@@ -29,8 +30,8 @@ fn run(agent: String, seq: i64, target: String, cancel: Arc<AtomicBool>) {
             return Ok(());
         }
         let mut db = worker_db()?;
-        let prepared = runtime::prepare_handoff(&mut db, &agent, &target, &cancel)?;
-        finish(&mut db, &agent, seq, Some(&prepared))
+        let cursor = runtime::prepare_handoff(&mut db, &agent, seq, &target, &cancel)?;
+        finish(&mut db, &agent, seq, Some(cursor))
     })
     .unwrap_or_else(|_| Err("handoff panicked".into()));
     if let Err(e) = result

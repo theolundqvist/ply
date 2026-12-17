@@ -84,7 +84,6 @@ pub(super) fn request(
 
 pub(super) fn drawing(pane: usize, block: &Block, cx: &App) {
     if let Some(capture) = cx.try_global::<Capture>()
-        && pane_map::scale(cx).is_none()
         && capture.pane == pane
     {
         capture
@@ -105,10 +104,7 @@ pub(super) fn watch(
         return None;
     }
     let capture = cx.try_global::<Capture>()?;
-    if pane_map::scale(cx).is_some()
-        || capture.pane != key[0]
-        || capture.drawing.get() != Some(key[1])
-    {
+    if capture.pane != key[0] || capture.drawing.get() != Some(key[1]) {
         return None;
     }
     let text = text.clone();

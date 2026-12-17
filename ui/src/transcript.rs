@@ -203,12 +203,8 @@ impl Pane {
                     .then(|| (status.label.into(), false))
             };
         }
-        let handoff;
         let label = match (status.state, self.activity.as_str()) {
-            _ if self.handoff.is_some() => {
-                handoff = format!("{} · Compacting context", self.model);
-                &handoff
-            }
+            _ if self.handoff.is_some() => "Working",
             ("waiting_user" | "waiting_other", _) => status.label,
             (_, "Running tool" | "Background tool") => "Working",
             (_, "" | "Queued" | "Thinking")
@@ -253,19 +249,8 @@ impl Pane {
         let stream = self.streaming_text();
         let queue_start = rows.len() + usize::from(stream) + usize::from(progress.is_some());
         let count = queue_start + if latest { self.queued.len() } else { 0 };
-        let miniature = pane_map::scale(cx);
-        let mut scroll = self.scroll.clone();
-        let old = scroll.item_count();
-        if let Some(scale) = miniature {
-            scroll = ListState::new(count, ListAlignment::Top, px(0.));
-            if self.at_bottom() {
-                scroll.scroll_to_end();
-            } else {
-                let mut top = self.scroll.logical_scroll_top();
-                top.offset_in_item *= scale;
-                scroll.scroll_to(top);
-            }
-        } else if let Some((row, offset)) = self.history.anchor.take() {
+        let old = self.scroll.item_count();
+        if let Some((row, offset)) = self.history.anchor.take() {
             self.scroll.reset(count);
             self.scroll.scroll_to(ListOffset {
                 item_ix: row,
@@ -280,12 +265,7 @@ impl Pane {
                 self.scroll.scroll_to_end();
             }
         }
-        let reflow = if miniature.is_none() {
-            self.history.edits.reflow.take()
-        } else {
-            None
-        };
-        let output = output.when_some(reflow, |output, old| {
+        let output = output.when_some(self.history.edits.reflow.take(), |output, old| {
             let adjust = cx.processor(move |view, _: (), w, cx| {
                 view.transcript_pane(id).anchor_replacement(id, &old, w, cx);
             });
@@ -293,7 +273,7 @@ impl Pane {
         });
         let output = output.child(
             list(
-                scroll,
+                self.scroll.clone(),
                 cx.processor(move |view, position: usize, _, cx| {
                     let emphasize = view.settings.emphasize_final_answers;
                     let pane = view.transcript_pane(id);
@@ -330,11 +310,7 @@ impl Pane {
             )
             .size_full(),
         );
-        if miniature.is_some() {
-            output
-        } else {
-            viewport::observe(id, output, cx)
-        }
+        viewport::observe(id, output, cx)
     }
 
     pub(super) fn draw_row(

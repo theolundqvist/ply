@@ -208,15 +208,12 @@ struct Chat: View {
                 if !transcript.stream.isEmpty {
                     readingRow(0) { RichText(source: transcript.stream).equatable() }
                 }
-                if let session = current, session.handoff != nil {
+                if running || current?.handoff != nil {
                     HStack {
                         ProgressView().controlSize(.small)
-                        Text("\(session.model?.capitalized ?? "Agent") is compacting context…")
-                        Text(session.date, style: .timer)
+                        Text(current?.activity ?? "Working")
+                        if let session = current, session.handoff != nil { Text(session.date, style: .timer) }
                     }.font(.footnote).foregroundStyle(.secondary)
-                } else if running {
-                    HStack { ProgressView().controlSize(.small); Text(current?.activity ?? "Working") }
-                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 queuedMessages
                 Color.clear.frame(height: 1)

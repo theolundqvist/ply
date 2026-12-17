@@ -180,6 +180,7 @@ pub(super) struct History {
     pub(super) prompt: Option<super::prompt::Prompt>,
     pending_feedback: bool,
     recent_turn: Option<(i64, usize)>,
+    pub(super) handoff: Option<i64>,
     pub(super) cursor: i64,
     edits: Edits,
     entries: Vec<Entry>,
@@ -257,10 +258,6 @@ pub(super) fn changed(db: &Connection, agent: &str, cursor: i64) -> Result<bool>
     Ok(db.prepare_cached("SELECT 1 FROM events WHERE agent=? AND seq>? AND kind IN ('compaction','reset_boundary','context')")?.exists((agent, cursor))?)
 }
 
-pub(super) fn handoff_stale(db: &Connection, agent: &str, cursor: i64) -> Result<bool> {
-    Ok(changed(db, agent, cursor)? || db.prepare_cached(EVENTS)?.exists((agent, cursor))?)
-}
-
 pub(super) fn handoff_candidates(db: &Connection, agent: &str) -> Result<(Vec<i64>, u64)> {
     let mut boundary = db.prepare_cached(BOUNDARY)?;
     let mut markers = boundary.query([agent])?;
@@ -279,6 +276,7 @@ pub(super) fn handoff_candidates(db: &Connection, agent: &str) -> Result<(Vec<i6
                 OR (kind='user' AND NOT EXISTS (SELECT 1 FROM inbox WHERE seq=e.seq)
                     AND json_extract(data,'$.mode') IS NOT 'steer'))
            AND (key IS NULL OR NOT coalesce(json_extract(data,'$.plyInactive'),0))
+           AND json_extract(data,'$.handoff') IS NULL
          ORDER BY seq DESC",
     )?;
     let mut rows = stmt.query((agent, start))?;
@@ -340,14 +338,8 @@ impl History {
             calls: VecDeque::new(),
             pending_feedback: false,
             recent_turn: None,
+            handoff: None,
         })
-    }
-
-    pub(super) fn handoff_messages(&mut self) -> Result<Vec<Value>> {
-        if !self.calls.is_empty() {
-            return Err("Incomplete tool exchange".into());
-        }
-        Ok(std::mem::take(&mut self.messages))
     }
 
     pub(super) fn older_turns(
@@ -480,7 +472,8 @@ impl History {
                 Some(bytes) => serde_json::from_slice::<Value>(bytes)?,
                 None => Value::Null,
             };
-            if (data["compact"] == "soft" && matches!(kind, "user" | "assistant"))
+            if (data["handoff"].is_i64() && self.handoff != data["handoff"].as_i64())
+                || (data["compact"] == "soft" && matches!(kind, "user" | "assistant"))
                 || data["plyInactive"] == true
                 || (kind == "custom_message"
                     && matches!(
@@ -742,7 +735,9 @@ pub fn context(args: &[String]) -> Result<Value> {
     let Some((op, args)) = args.split_first() else {
         return Ok(HELP.into());
     };
-    if matches!(op.as_str(), "help" | "--help" | "-h") {
+    if matches!(op.as_str(), "help" | "--help" | "-h")
+        || matches!(args, [flag] if matches!(flag.as_str(), "--help" | "-h"))
+    {
         return Ok(HELP.into());
     }
     let agent = env::var("PLY_AGENT")?;
@@ -824,7 +819,28 @@ pub fn context(args: &[String]) -> Result<Value> {
             };
             ids.sort_unstable();
             edit["ids"] = json!(ids);
-            emit(&conn, &agent, "context", "", Some(&edit))?;
+            if let Ok(seq) = env::var("PLY_HANDOFF") {
+                let seq = seq.parse::<i64>()?;
+                if !matches!(op.as_str(), "drop" | "replace") {
+                    return Err("Use context drop or replace when switching models".into());
+                }
+                let (allowed, _) = handoff_candidates(&conn, &agent)?;
+                let allowed: HashSet<_> = allowed.into_iter().collect();
+                if ids.iter().any(|id| !allowed.contains(id)) {
+                    return Err(
+                        "Select only older exchanges, preserving user messages and recent work"
+                            .into(),
+                    );
+                }
+                if conn.execute(
+                    "INSERT INTO handoff_edits(handoff,data) SELECT seq,? FROM model_handoffs WHERE seq=? AND agent=?",
+                    (edit.to_string(), seq, &agent),
+                )? == 0 {
+                    return Err("Model switch cancelled".into());
+                }
+            } else {
+                emit(&conn, &agent, "context", "", Some(&edit))?;
+            }
             Ok(
                 json!({"op":op,"ids":ids,"before_next_inference":history.meter.snapshot(),
                 "cache_impact":"The next request may have to reprocess everything from the earliest edit onward."}),
