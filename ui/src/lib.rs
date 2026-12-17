@@ -1308,7 +1308,9 @@ impl Render for Preview {
             |d| {
                 d.on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
                     .when(
-                        window.modifiers() == Modifiers::control() && window.is_window_active(),
+                        window.is_window_active()
+                            && [Modifiers::control(), Modifiers::command_shift()]
+                                .contains(&window.modifiers()),
                         |d| d.child(self.pane_map(window)),
                     )
             },
