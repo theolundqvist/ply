@@ -1543,6 +1543,11 @@ pub fn run() {
             })
             .detach();
         }
+        cx.on_app_quit(|_| {
+            remote::disconnect();
+            std::future::ready(())
+        })
+        .detach();
         #[cfg(target_os = "macos")]
         install_dock_icon();
         cx.text_system()

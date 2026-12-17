@@ -42,6 +42,7 @@ fn relaunch(cx: &mut App) -> io::Result<()> {
         fs::metadata(installed_exe()?)?;
         cx.set_restart_path(app);
         cx.set_restart_arguments(vec!["--relaunch".into()]);
+        remote::keep_transport();
         cx.restart();
     }
     #[cfg(not(target_os = "macos"))]

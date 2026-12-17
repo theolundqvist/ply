@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     process::{Child, ChildStdout, Command, Stdio},
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
     time::{Duration, Instant},
 };
 pub type Request = (usize, Value);
@@ -64,20 +67,69 @@ pub fn host() -> io::Result<Option<String>> {
     Ok(Some(host.to_owned()))
 }
 
+static RESTARTING: AtomicBool = AtomicBool::new(false);
+static CLOSED: AtomicBool = AtomicBool::new(false);
+
+fn control_socket() -> io::Result<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
+    Ok(std::path::PathBuf::from(home).join(".cache/ply/ssh/%C"))
+}
+
+// A restart reconnects at once, so the next launch reuses the connection.
+pub fn keep_transport() {
+    RESTARTING.store(true, Ordering::Relaxed);
+}
+
+// The shared SSH connection outlives its last channel by 30 seconds. Close it
+// on quit: macOS keeps Ply in the Dock as running in the background for as
+// long as a process it started is alive.
+pub fn disconnect() {
+    if RESTARTING.load(Ordering::Relaxed) || CLOSED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (Ok(Some(host)), Ok(socket)) = (host(), control_socket()) else {
+        return;
+    };
+    let Ok(mut child) = Command::new("/usr/bin/ssh")
+        .arg("-S")
+        .arg(socket)
+        .args(["-O", "exit", &host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    // Local socket request. Never hold up quitting on a stuck connection.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn host_command(program: &str) -> io::Result<Command> {
+    // A late reconnect would start another persistent connection.
+    if CLOSED.load(Ordering::Relaxed) {
+        return Err(io::Error::other("Ply is quitting"));
+    }
     if let Some(host) = host()? {
         use std::os::unix::fs::DirBuilderExt;
-        let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
-        let sockets = std::path::PathBuf::from(home).join(".cache/ply/ssh");
+        let socket = control_socket()?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&sockets)?;
+            .create(socket.parent().unwrap())?;
         let mut cmd = Command::new("/usr/bin/ssh");
         cmd.arg("-oControlMaster=auto")
             .arg("-oControlPersist=30s")
             .arg("-S")
-            .arg(sockets.join("%C"));
+            .arg(socket);
         cmd.args([
             "-T",
             "-oBatchMode=yes",
