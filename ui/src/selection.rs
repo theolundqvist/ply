@@ -51,6 +51,13 @@ impl Selection {
                 .retain(|key, _| (a.min(b)..=a.max(b)).contains(key));
         }
     }
+    pub fn retain_messages(&self, pane: usize, mut keep: impl FnMut(i64) -> bool) {
+        if self.anchor.is_some_and(|(key, _)| key[0] == pane) {
+            self.parts
+                .borrow_mut()
+                .retain(|key, _| key[1] == usize::MAX || keep(key[1] as i64));
+        }
+    }
     fn range(&self, key: Key, text: &SharedString) -> Option<Range<usize>> {
         let (a, b) = (self.anchor?, self.end?);
         let ((first, start), (last, end)) = (a.min(b), a.max(b));
@@ -59,11 +66,10 @@ impl Selection {
         }
         let start = if key == first { start } else { 0 };
         let end = if key == last { end } else { text.len() };
-        if start >= end {
+        if start >= end || text.get(start..end).is_none() {
             self.parts.borrow_mut().remove(&key);
             return None;
         }
-        text.get(start..end)?;
         self.parts
             .borrow_mut()
             .insert(key, (text.clone(), start..end));

@@ -77,9 +77,11 @@ If the gateway refuses a connection or Codex is temporarily at capacity, Ply sho
 
 **Choose tool visibility** sets the default for all chats. Select **Override for this chat** to pin a different level. Click **Collapse 5** (or the chosen level) in the status bar to change it or select **Use default**.
 
-**Choose tool visibility → 6** (the default for new desktop setups) shows answers, images, files and tables without completed activity summaries. The latest progress update stays visible until the next reply starts. To see the tools again, choose **4** for expandable groups or **1** for full inputs and outputs. Hover over **…** in the pane header for context and cost, or click it for session usage.
+**Choose tool visibility → 6** (the default for new desktop setups) keeps replies, images, files and tables visible while the agent continues working. The latest progress appears dimmed while the agent works. Choose **5** to see earlier progress, **4** for expandable tool groups or **1** for full inputs and outputs. The pane header shows context used by this agent and estimated API cost including subagents. Narrow panes omit the context limit. Click the numbers for session usage.
 
-Running subagents and background tools appear above the composer with tasks and elapsed times. In **Settings**, expand or collapse either group across all current and future panes. Click a heading or arrow to change only that pane. Click a subagent to open its chat. **Waiting for** names a subagent only during an explicit wait. Finished tasks disappear.
+Agents put `<reply>` and `</reply>` on their own lines around each answer, result or question. Ordinary text is progress. A separate `<stop/>` line ends work without changing which replies stay visible. To show a tag literally, use inline code or a fenced code block. Existing and imported messages keep their original visibility rules.
+
+Subagents appear above the composer immediately. Background tools appear after five seconds, with elapsed time counted from launch. Each group shows up to three tasks. Click **+N more** to page through the rest. In **Settings**, expand or collapse either group across all current and future panes. Click a heading or arrow to change only that pane. Click a subagent to open its chat. **Waiting for** names a subagent only during an explicit wait. Finished tasks disappear.
 
 On desktop, **Settings → Center chat when zoomed** centers the transcript and compact composer in a column up to 760 px wide at default scale and adds extra space between turns. It is off by default and leaves unzoomed panes unchanged.
 
@@ -203,7 +205,7 @@ Searching starts on **All** with the groups expanded. Clear the query to restore
 
 By default, the Sessions picker and each pane’s status bar use the same dot: blue for working, gray for done or stopped, amber for waiting for you, purple for other waits, and red for errors. A green dot means done with an unread reply. A white ring marks unread replies in other states. Hover for the label. The picker loads local and cached labels for each page. A background observer refreshes open panes, visible results and running agents in the picker, filling the same cache as the CLI. The desktop never waits for Jev. Older daemons show only runtime state.
 
-The desktop marks replies and errors read when the focused pane is at the latest message in the active window. The Sessions picker, background panes, and scrolling through older messages don’t mark anything read. Read positions are saved with the workspace, including for closed sessions. Existing history starts read when you first use this feature.
+The desktop marks replies and errors read at the end of the focused chat. Scrolling another chat vertically marks it read through the loaded page without moving keyboard focus. Merely showing a background pane or opening the Sessions picker does not mark it read. Read positions are saved with the workspace, including for closed sessions. Existing history starts read when you first use this feature.
 
 Run `ply states` on the host for a JSON snapshot of the 50 most recently updated Ply sessions, or `ply states ID` for one. `--limit N` changes the count. History-only imports are excluded from the list. The [observer](src/states.rs) reads the session database on demand, outside the daemon. It never schedules, stops or wakes an agent.
 

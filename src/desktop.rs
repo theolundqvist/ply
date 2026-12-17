@@ -27,12 +27,13 @@ pub(crate) fn notice(db: &Connection, agent: &str) -> Result<i64> {
             "SELECT coalesce((SELECT CASE WHEN e.kind='error' THEN e.seq ELSE r.seq END
          FROM events e INDEXED BY completed_streams
          LEFT JOIN events r ON e.kind='end' AND r.seq=(SELECT max(seq) FROM events
-             WHERE agent=?1 AND kind='assistant' AND seq<e.seq)
+             WHERE agent=?1 AND kind='assistant' AND seq<e.seq AND seq>json_extract(e.data,'$.seq')
+               AND json_extract(data,'$.reply_phase') IS NOT 'progress')
          WHERE e.agent=?1 AND e.seq>(SELECT min(seq) FROM events WHERE agent=?1 AND kind='delivery')
            AND e.kind IN ('assistant','error','end') AND e.kind!='assistant'
            AND (e.kind='error' OR (json_extract(e.data,'$.state')='idle'
              AND r.seq>json_extract(e.data,'$.seq')
-             AND trim(r.body, char(9,10,13,32)) NOT IN ('','NO_REPLY')))
+             AND (json_extract(r.data,'$.reply_phase')='reply' OR trim(r.body, char(9,10,13,32)) NOT IN ('','NO_REPLY'))))
          ORDER BY e.seq DESC LIMIT 1),0)",
         )?
         .query_row([agent], |r| r.get(0))?)
@@ -193,9 +194,9 @@ fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> 
     rows(
         db,
         &format!(
-            "{EVENT_FIELDS},revision,folded,
+            "{EVENT_FIELDS},revision,folded,json_extract(data,'$.reply_phase') reply_phase,
              CASE WHEN (kind='assistant' AND key IS NULL) OR ({SUCCESSFUL_END}) THEN (
-                 SELECT CASE WHEN b.kind='assistant' AND b.key IS NULL THEN b.seq END FROM events b
+                 SELECT CASE WHEN b.kind='assistant' AND b.key IS NULL AND json_extract(b.data,'$.reply_phase') IS NULL THEN b.seq END FROM events b
                  WHERE b.agent=events.agent AND b.seq<events.seq AND b.kind IN ('assistant','error','end')
                  ORDER BY b.seq DESC LIMIT 1
              ) END previous_reply
@@ -481,6 +482,39 @@ mod tests {
         );
         let before = super::transcript(&db, &json!({"agent":"a","before":5})).unwrap();
         assert_eq!(before["events"][3]["reply_phase"], "final");
+    }
+
+    #[test]
+    fn mixed_stream_and_reply_phases_survive_reopening() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','','',1,1);
+        INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','user','Start',1,NULL),('a','delivery','',1,'{"seq":1}'),
+         ('a','delta','Checking',1,'{"reply_phase":"progress"}'),
+         ('a','delta','On',1,'{"reply_phase":"reply"}'),
+         ('a','delta','line',1,'{"reply_phase":"reply"}'),
+         ('a','delta','Testing',1,'{"reply_phase":"progress"}');
+        INSERT INTO inbox VALUES(1,'a','queue','running');"#).unwrap();
+        let page = || super::transcript(&db, &json!({"agent":"a"})).unwrap()["events"].take();
+        let stream = page();
+        assert_eq!(stream[1]["body"], "Checking");
+        assert_eq!(stream[2]["body"], "Online");
+        assert_eq!(stream[2]["reply_phase"], "reply");
+        assert_eq!(stream[3]["body"], "Testing");
+        db.execute_batch(
+            r#"INSERT INTO events(agent,kind,body,time,data) VALUES
+         ('a','assistant','Online',1,'{"reply_phase":"reply","calls":[{}]}'),
+         ('a','assistant','Testing',1,'{"reply_phase":"progress"}'),
+         ('a','end','',1,'{"state":"idle","seq":1}');"#,
+        )
+        .unwrap();
+        let live = super::events(&db, "a", 6, false).unwrap();
+        assert_eq!(live[0]["reply_phase"], "reply");
+        assert!(live[1]["previous_reply"].is_null());
+        assert_eq!(page()[1]["reply_phase"], "reply");
+        assert_eq!(page()[2]["reply_phase"], "progress");
+        assert_eq!(notice(&db, "a").unwrap(), 7);
     }
 
     #[test]

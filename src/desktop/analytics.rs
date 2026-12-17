@@ -6,11 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // Keep the replay marker columns in the same positions as runtime::history. Discard
 // inline media and signed provider messages before deserializing each row.
-const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind),coalesce(u.body,e.body),
+const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind),
+    coalesce(u.body,CASE WHEN e.kind='assistant' THEN json_extract(e.data,'$.source_text') END,e.body),
     CASE WHEN e.kind IN ('shell','end','error','import_cost') THEN NULL
          WHEN e.kind='delivery' THEN json_remove(u.data,'$.attachments','$.message.content')
          WHEN e.kind IN ('user','tool','tool_result','assistant') THEN
-            json_remove(e.data,'$.attachments','$.media','$.content','$.rawOutput','$.native.content','$.calls')
+            json_remove(e.data,'$.attachments','$.media','$.content','$.rawOutput','$.native.content','$.calls','$.source_text')
          ELSE e.data END,e.time,
     CASE WHEN e.kind IN ('compaction','reset_boundary') THEN
         CASE WHEN e.key IS NULL THEN json_extract(e.data,'$.keep_from')
@@ -22,6 +23,7 @@ const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind)
     FROM events e LEFT JOIN events u ON u.seq=CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.seq') END AND u.agent=e.agent
     WHERE e.agent=?1 AND e.kind IN ('delivery','user','assistant','usage','import_usage','import_cost','context',
         'shell','tool','tool_call','tool_result','message','branch_summary','custom_message','compaction','reset_boundary','end','error')
+    AND (e.kind!='assistant' OR json_extract(e.data,'$.fragment') IS NOT 1)
     AND (e.kind!='user' OR NOT EXISTS (SELECT 1 FROM inbox WHERE seq=e.seq)) ORDER BY e.seq";
 
 const SYSTEM: usize = 0;

@@ -271,9 +271,6 @@ impl Pane {
             .with_extensions(
                 title,
                 div()
-                    .when(self.state != "running" && !self.pending(), |label| {
-                        label.flex_none()
-                    })
                     .min_w_0()
                     .max_w(relative(0.52))
                     .truncate()

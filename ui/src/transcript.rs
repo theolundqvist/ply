@@ -2,38 +2,97 @@ use super::*;
 use std::{cell::OnceCell, time::Instant};
 
 #[derive(Default)]
-pub(super) struct Stream {
+struct Fragment {
+    seq: i64,
+    reply: chat::Reply,
     text: String,
     parsed: OnceCell<Block>,
-    pub working: bool,
 }
 
-impl Stream {
-    pub fn push_str(&mut self, text: &str) {
-        self.working = false;
-        self.text.push_str(text);
-        self.parsed.take();
-    }
-
-    pub fn clear(&mut self) {
-        self.working = false;
-        self.text.clear();
-        self.parsed.take();
-    }
-
+impl Fragment {
     fn visible(&self, automated: bool) -> bool {
         let text = self.text.trim();
         !text.is_empty()
             && !(automated
+                && self.reply != chat::Reply::Explicit
                 && history::SILENT_REPLIES
                     .iter()
                     .any(|token| token.starts_with(text)))
     }
 
-    fn block(&self) -> Option<&Block> {
-        (!self.text.is_empty()).then(|| {
-            self.parsed
-                .get_or_init(|| Block::new("assistant", &self.text))
+    fn block(&self) -> &Block {
+        self.parsed.get_or_init(|| {
+            // The first delta gives selection a stable key, but isn't a published message.
+            let mut block = Block::new("delta", &self.text);
+            block.seq = self.seq;
+            block.reply = self.reply;
+            block
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Stream {
+    earlier: Vec<Fragment>,
+    current: Fragment,
+    pub working: bool,
+}
+
+impl Stream {
+    pub fn push(&mut self, seq: i64, reply: chat::Reply, text: &str) {
+        if self.current.reply != reply && !self.current.text.is_empty() {
+            self.earlier.push(std::mem::take(&mut self.current));
+        }
+        if self.current.text.is_empty() {
+            self.current.seq = seq;
+            self.current.reply = reply;
+        }
+        self.push_str(text);
+    }
+
+    fn push_str(&mut self, text: &str) {
+        self.working = false;
+        self.current.text.push_str(text);
+        self.current.parsed.take();
+    }
+
+    pub fn clear(&mut self) {
+        self.working = false;
+        self.earlier.clear();
+        self.current.seq = 0;
+        self.current.reply = chat::Reply::Plain;
+        self.current.text.clear();
+        self.current.parsed.take();
+    }
+
+    fn part(&self, i: usize) -> &Fragment {
+        self.earlier.get(i).unwrap_or(&self.current)
+    }
+
+    fn fragments(&self, automated: bool) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        (0..=self.earlier.len()).filter(move |&i| self.part(i).visible(automated))
+    }
+
+    fn visible(&self, automated: bool) -> bool {
+        self.fragments(automated).next_back().is_some()
+    }
+
+    fn rows(
+        &self,
+        automated: bool,
+        view: ToolView,
+        running: bool,
+    ) -> impl Iterator<Item = Row> + '_ {
+        let latest = if view == ToolView::Answers && running {
+            self.fragments(automated).next_back()
+        } else {
+            None
+        };
+        self.fragments(automated).filter_map(move |i| {
+            (view != ToolView::Answers
+                || self.part(i).reply != chat::Reply::Progress
+                || Some(i) == latest)
+                .then_some(Row::Stream(i))
         })
     }
 }
@@ -42,6 +101,21 @@ impl Stream {
 pub(super) struct RowStyle {
     emphasize: bool,
     relaxed: bool,
+}
+
+impl RowStyle {
+    fn message(self, row: Div, reply: chat::Reply, after_work: impl FnOnce() -> bool) -> Div {
+        if reply == chat::Reply::Progress {
+            row.opacity(0.75)
+        } else if self.emphasize
+            && matches!(reply, chat::Reply::Final | chat::Reply::Explicit)
+            && after_work()
+        {
+            div().pt(unit(8.)).child(row)
+        } else {
+            row
+        }
+    }
 }
 
 impl Preview {
@@ -57,6 +131,7 @@ impl Preview {
 #[derive(Clone, Copy)]
 pub(super) enum Row {
     Block(usize),
+    Stream(usize),
     Work {
         start: usize,
         end: usize,
@@ -173,7 +248,12 @@ fn transcript_rows<'a>(
 
 impl Block {
     pub(super) fn is_update(&self) -> bool {
-        !self.user && !self.work && !self.background && !self.is_media() && !self.is_output()
+        self.reply != chat::Reply::Progress
+            && !self.user
+            && !self.work
+            && !self.background
+            && !self.is_media()
+            && !self.is_output()
     }
 }
 
@@ -209,7 +289,11 @@ impl Pane {
             && !self.history.newer
             && !self.streaming_text()
         {
-            latest_update(&self.blocks)
+            latest_update(&self.blocks).filter(|&i| {
+                self.started
+                    .zip(self.blocks[i].time)
+                    .is_none_or(|(start, time)| time >= start)
+            })
         } else {
             None
         }
@@ -223,6 +307,18 @@ impl Pane {
             self.live_update(),
             self.started
                 .filter(|_| self.state == "running" && !self.history.newer),
+        )
+        .chain(
+            (!self.history.newer)
+                .then(|| {
+                    self.stream.rows(
+                        self.history.automated,
+                        self.tool_view,
+                        self.state == "running",
+                    )
+                })
+                .into_iter()
+                .flatten(),
         )
     }
 
@@ -239,7 +335,7 @@ impl Pane {
             .nth(self.scroll.logical_scroll_top().item_ix)
         {
             Some(Row::Block(i) | Row::Work { start: i, .. }) => i,
-            None => self.blocks.len(),
+            Some(Row::Stream(_)) | None => self.blocks.len(),
         }
     }
 
@@ -349,6 +445,27 @@ impl Pane {
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         let rows: Vec<_> = self.visible_rows().collect();
+        let mut messages = rows
+            .iter()
+            .filter_map(|&row| match row {
+                Row::Block(i) => {
+                    let seq = self.blocks[i].seq;
+                    (!self.is_folded(seq)).then_some(seq)
+                }
+                Row::Stream(i) => Some(self.stream.part(i).seq),
+                Row::Work { .. } => None,
+            })
+            .peekable();
+        cx.global::<Selection>().retain_messages(id, |seq| {
+            // Keep selections on other pages, but not hidden progress or superseded deltas.
+            if self.history.older && self.blocks.first().is_some_and(|b| seq < b.seq)
+                || self.history.newer && self.blocks.last().is_some_and(|b| seq > b.seq)
+            {
+                return true;
+            }
+            while messages.next_if(|&n| n < seq).is_some() {}
+            messages.peek() == Some(&seq)
+        });
         let unread = self.unread_row(rows.iter().copied());
         let gap = unread.or_else(|| {
             let seq = self.history.unread.acknowledged?;
@@ -361,8 +478,7 @@ impl Pane {
             status
         };
         let progress = latest.then(|| self.progress(status)).flatten();
-        let stream = self.streaming_text();
-        let queue_start = rows.len() + usize::from(stream) + usize::from(progress.is_some());
+        let queue_start = rows.len() + usize::from(progress.is_some());
         let count = queue_start + if latest { self.queued.len() } else { 0 };
         let old = self.scroll.item_count();
         if let Some((row, offset)) = self.history.anchor.take() {
@@ -413,14 +529,6 @@ impl Pane {
                         }
                         return item.into_any_element();
                     }
-                    if stream && position == rows.len() {
-                        return pane
-                            .stream
-                            .block()
-                            .unwrap()
-                            .draw(pane.blocks.len(), id, None, cx)
-                            .into_any_element();
-                    }
                     if position >= queue_start {
                         let i = position - queue_start;
                         return pane.queued[i].draw(id, i, cx).into_any_element();
@@ -464,16 +572,20 @@ impl Pane {
                         .pt(unit(if style.relaxed { 32. } else { 14. }))
                         .child(row);
                 }
-                if !style.emphasize || self.is_folded(block.seq) {
-                    return row;
-                }
-                match block.reply {
-                    chat::Reply::Progress => row.opacity(0.75),
-                    chat::Reply::Final if after_work(&self.blocks[..i]) => {
-                        div().pt(unit(8.)).child(row)
+                style.message(row, block.reply, || {
+                    !self.is_folded(block.seq) && after_work(&self.blocks[..i])
+                })
+            }
+            Row::Stream(i) => {
+                let block = self.stream.part(i).block();
+                let row = block.draw(self.blocks.len() + i, id, None, cx);
+                style.message(row, block.reply, || {
+                    if i == 0 {
+                        after_work(&self.blocks)
+                    } else {
+                        self.stream.part(i - 1).reply == chat::Reply::Progress
                     }
-                    _ => row,
-                }
+                })
             }
             Row::Work {
                 start,

@@ -3,6 +3,7 @@ mod handoff;
 mod history;
 mod meter;
 pub(crate) mod prompt;
+mod reply;
 mod tools;
 
 use crate::{Result, db, emit, home, id, provider};
@@ -90,40 +91,32 @@ impl Drop for DisplayFile {
     }
 }
 
-const QUIET: &str = "NO_REPLY";
-const STOP: &str = "[STOP]";
-const STOP_CHECK: &str = "Check the user's outstanding requests against actual results. Continue unfinished work you can advance now. For a required external result, verify what will wake you or wait for it directly. If complete, blocked on the user, or already reliably waiting, reply [STOP] alone.";
+const STOP_CHECK: &str = "Check the user's outstanding requests against actual results. Continue unfinished work you can advance now. For a required external result, verify what will wake you or wait for it directly. If complete, blocked on the user, or already reliably waiting, send <stop/> on its own line.";
 const SILENT_CHECK: &str = "Silence only controls what the user sees. ";
 const JOB_CHECK: &str = "You launched background work with completion notifications disabled. Those jobs will not wake you. ";
-
-fn without_stop(text: &str) -> Option<&str> {
-    text.trim_end().strip_suffix(STOP).map(str::trim_end)
-}
 
 struct Stream<'a> {
     db: &'a Connection,
     agent: &'a str,
     buffer: String,
-    quiet: bool,
+    parser: reply::Parser,
     flushed: Instant,
     usage: Option<Value>,
 }
 
 impl Stream<'_> {
     fn flush(&mut self, finished: bool) -> Result<()> {
-        // Hold only a possible split marker until the next chunk settles it.
-        let text = self.buffer.trim_end();
-        let end = if finished {
-            self.buffer.len()
-        } else if let Some((head, tail)) = text.rsplit_once('[')
-            && STOP[1..].starts_with(tail)
-        {
-            head.trim_end().len()
-        } else {
-            text.len()
-        };
+        let end = self.parser.feed(&self.buffer, finished, |phase, text| {
+            emit(
+                self.db,
+                self.agent,
+                "delta",
+                text,
+                Some(&json!({"reply_phase":phase})),
+            )?;
+            Ok(())
+        })?;
         if end > 0 {
-            emit(self.db, self.agent, "delta", &self.buffer[..end], None)?;
             self.buffer.drain(..end);
             self.flushed = Instant::now();
         }
@@ -133,17 +126,6 @@ impl Stream<'_> {
     fn push(&mut self, kind: &str, body: &str, data: Option<&Value>) -> Result<()> {
         if kind == "delta" {
             self.buffer.push_str(body);
-            if self.quiet {
-                let text = self.buffer.trim();
-                if QUIET.starts_with(text)
-                    || text
-                        .strip_prefix(QUIET)
-                        .is_some_and(|tail| STOP.starts_with(tail.trim()))
-                {
-                    return Ok(());
-                }
-                self.quiet = false;
-            }
             if self.buffer.len() >= 8192 || self.flushed.elapsed() >= Duration::from_millis(50) {
                 self.flush(false)?;
             }
@@ -155,7 +137,8 @@ impl Stream<'_> {
         }
         if kind == "activity" && data.is_some_and(|d| d["retryAt"].is_number()) {
             self.buffer.clear();
-        } else if !self.quiet {
+            self.parser = reply::Parser::default();
+        } else {
             self.flush(false)?;
         }
         emit(self.db, self.agent, kind, body, data)?;
@@ -176,7 +159,7 @@ fn infer(
         db,
         agent,
         buffer: String::new(),
-        quiet: req["notification"] == true,
+        parser: reply::Parser::default(),
         flushed: Instant::now(),
         usage: None,
     };
@@ -205,26 +188,7 @@ fn infer(
         history.messages.pop();
     }
     let elapsed = json!(started.elapsed().as_millis());
-    if let Ok(answer) = &mut response {
-        if let Some(text) = answer["content"].as_str().and_then(without_stop) {
-            answer["content"] = text.into();
-            answer["explicit_stop"] = true.into();
-            if let Some(prefix) = without_stop(&stream.buffer) {
-                stream.buffer.truncate(prefix.len());
-            }
-        }
-        if req["notification"] == true
-            && answer["content"]
-                .as_str()
-                .is_some_and(|s| s.trim() == QUIET)
-            && answer["calls"].as_array().is_none_or(Vec::is_empty)
-        {
-            stream.buffer.clear();
-            answer["content"] = "".into();
-            answer["quiet"] = true.into();
-        }
-    }
-    stream.flush(true)?;
+    stream.flush(response.is_ok())?;
     let mut usage = stream.usage.unwrap_or_else(|| json!({}));
     usage["model"] = req["model"].clone();
     history.meter.hard = hard_limit(db, history.meter.window)?;
@@ -409,7 +373,6 @@ fn run_loop(
             [agent],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
-        req["notification"] = notification.into();
         if req["cwd"] != cwd {
             req["cwd"] = cwd.into();
             history.prompt = None;
@@ -479,7 +442,6 @@ fn run_loop(
         }
         let mut assistant = response?;
         let answered = assistant["calls"].as_array().is_none_or(Vec::is_empty);
-        let stopped = assistant["explicit_stop"] == true;
         let observed = assistant["observed_tool_ms"].is_object();
         worked |= !answered || observed;
         let body = assistant["content"].take();
@@ -489,23 +451,20 @@ fn run_loop(
         data.remove("role");
         data.remove("content");
         data.insert("model".into(), history.model.as_str().into());
-        if !(answered && stopped && body == "") {
-            let group = emit(
+        if let Some(group) = reply::publish(
+            &db,
+            agent,
+            body.as_str().unwrap_or_default(),
+            &mut assistant,
+        )? && !answered
+        {
+            history.refresh(&db, agent, false)?;
+            tools.execute(
                 &db,
-                agent,
-                "assistant",
-                body.as_str().unwrap_or_default(),
-                Some(&assistant),
+                assistant["calls"].as_array_mut().unwrap(),
+                group,
+                &history,
             )?;
-            if !answered {
-                history.refresh(&db, agent, false)?;
-                tools.execute(
-                    &db,
-                    assistant["calls"].as_array_mut().unwrap(),
-                    group,
-                    &history,
-                )?;
-            }
         }
         let completed = tools.collect(&db, answered)?;
         // Deliver queued updates only between tool batches, never by cancelling a running command.
@@ -536,7 +495,7 @@ fn run_loop(
                 JOB_CHECK
             } else if assistant["quiet"] == true && worked && !checked_silence {
                 SILENT_CHECK
-            } else if stopped {
+            } else if assistant["explicit_stop"] == true {
                 return Ok(());
             } else {
                 ""

@@ -55,6 +55,26 @@ final class ToolViewTests: XCTestCase {
         XCTAssertEqual(shape(t.rows(.answers, running: true)), [[1], [2, 3, 5, 6, 7, 8], [4]])
     }
 
+    func testReplySurvivesContinuedWorkAndMixedStreaming() throws {
+        var t = Transcript()
+        try apply([
+            #"{"seq":1,"kind":"delta","body":"Looking","reply_phase":"progress"}"#,
+            #"{"seq":2,"kind":"delta","body":"It is ","reply_phase":"reply"}"#,
+            #"{"seq":3,"kind":"delta","body":"online.","reply_phase":"reply"}"#,
+            #"{"seq":4,"kind":"delta","body":"Testing","reply_phase":"progress"}"#
+        ], to: &t)
+        XCTAssertEqual(t.visibleStream(.answers, running: true).map(\.body), ["It is online.", "Testing"])
+        XCTAssertEqual(t.visibleStream(.quiet, running: true).map(\.body), ["Looking", "It is online.", "Testing"])
+        try apply([
+            #"{"seq":5,"kind":"assistant","body":"It is online.","calls":1,"reply_phase":"reply"}"#,
+            #"{"seq":6,"kind":"shell","body":"test"}"#,
+            #"{"seq":7,"kind":"assistant","body":"Testing","reply_phase":"progress","previous_reply":5}"#,
+            #"{"seq":8,"kind":"end","body":"","previous_reply":7}"#
+        ], to: &t)
+        XCTAssertTrue(t.stream.isEmpty)
+        XCTAssertEqual(t.rows(.answers, running: false).filter { $0.work.isEmpty }.map(\.event.body), ["It is online."])
+    }
+
     func testLevelsPersistAsDefaultAndPerChatOverride() throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))

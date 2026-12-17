@@ -90,6 +90,9 @@ fn push(activity: &mut Value, agent: &str, group: &str, item: Value) {
 }
 
 fn tool(activity: &mut Value, agent: &str, name: &str, task: &str, started: i64) {
+    if now() - started <= 5_000 {
+        return;
+    }
     push(
         activity,
         agent,

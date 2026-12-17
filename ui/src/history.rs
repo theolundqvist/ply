@@ -9,9 +9,19 @@ use transcript::Row;
 
 pub(super) const SILENT_REPLIES: [&str; 2] = ["NO_REPLY", "NO REPLY"];
 
-fn visible_reply(body: &str) -> bool {
+fn phase(e: &Value) -> chat::Reply {
+    match e["reply_phase"].as_str() {
+        Some("reply") => chat::Reply::Explicit,
+        Some("progress") => chat::Reply::Progress,
+        _ if e["calls"].as_u64().is_some_and(|n| n > 0) => chat::Reply::Progress,
+        Some("final") => chat::Reply::Final,
+        _ => chat::Reply::Plain,
+    }
+}
+
+fn visible_reply(body: &str, reply: chat::Reply) -> bool {
     let body = body.trim();
-    !body.is_empty() && !SILENT_REPLIES.contains(&body)
+    !body.is_empty() && (reply == chat::Reply::Explicit || !SILENT_REPLIES.contains(&body))
 }
 
 const WINDOW: usize = 240;
@@ -111,6 +121,7 @@ impl Pane {
         let (i, header) = match first {
             Row::Block(i) => (i, false),
             Row::Work { start, .. } => (start, true),
+            Row::Stream(_) => return None,
         };
         let seq = self.blocks[i].seq;
         let mut through = seq;
@@ -119,6 +130,7 @@ impl Pane {
             through = self.blocks[match item {
                 Row::Block(i) => i,
                 Row::Work { end, .. } => end - 1,
+                Row::Stream(_) => break,
             }]
             .seq
             .max(through);
@@ -145,6 +157,7 @@ impl Pane {
         };
         let row = self.visible_rows().position(|row| match row {
             Row::Block(j) => i == j,
+            Row::Stream(_) => false,
             Row::Work {
                 start, end, open, ..
             } => {
@@ -336,8 +349,7 @@ impl Pane {
             let start = self.blocks.len();
             let body = s(&e["body"]);
             let kind = s(&e["kind"]);
-            // The next live reply or clean end settles the preceding reply,
-            // even across polls. History already has the phase on each row.
+            // Only an unclassified legacy message can be settled by a later event.
             if let Some(seq) = e["previous_reply"].as_i64()
                 && let Some(i) = self.index(seq)
                 && self.blocks[i].reply == chat::Reply::Plain
@@ -353,7 +365,7 @@ impl Pane {
                     if self.stream.working && self.tool_view.grouped() {
                         self.reset_tools();
                     }
-                    self.stream.push_str(body);
+                    self.stream.push(e["seq"].as_i64().unwrap(), phase(e), body);
                 }
                 "end" if tail => self.stream.clear(),
                 "media" => self.blocks.push(Block::media(&e["data"], false)),
@@ -378,8 +390,9 @@ impl Pane {
                         .extend(rows(&e["data"]).iter().map(|file| Block::media(file, sent)));
                 }
                 "assistant" | "error" => {
+                    let reply = phase(e);
                     let visible = if kind == "assistant" {
-                        visible_reply(body)
+                        visible_reply(body, reply)
                     } else {
                         !body.trim().is_empty()
                     };
@@ -393,15 +406,13 @@ impl Pane {
                     }
                     if visible {
                         let seq = e["seq"].as_i64().unwrap();
-                        self.history.result_seq = self.history.result_seq.max(seq);
-                        self.history.unread.observe(seq);
-                        self.history.edits.observe(e);
                         let mut block = Block::new(kind, body);
-                        if work || e["reply_phase"] == "progress" {
-                            block.reply = chat::Reply::Progress;
-                        } else if e["reply_phase"] == "final" {
-                            block.reply = chat::Reply::Final;
+                        block.reply = reply;
+                        if block.is_update() {
+                            self.history.result_seq = self.history.result_seq.max(seq);
+                            self.history.unread.observe(seq);
                         }
+                        self.history.edits.observe(e);
                         self.blocks.push(block);
                     }
                 }
@@ -419,9 +430,11 @@ impl Pane {
 
     fn remember_reply(&mut self, events: &[Value]) {
         if let Some(e) = events.iter().rev().find(|e| {
-            e["kind"] == "assistant"
-                && e["calls"].as_u64().unwrap_or(0) == 0
-                && visible_reply(s(&e["body"]))
+            if e["kind"] != "assistant" {
+                return false;
+            }
+            let reply = phase(e);
+            reply != chat::Reply::Progress && visible_reply(s(&e["body"]), reply)
         }) {
             self.last_reply = Some(s(&e["body"]).to_owned());
             self.history.edits.last_reply = e["seq"].as_i64();
@@ -609,7 +622,7 @@ impl Pane {
                 }
                 let Some(p) = v.chat_pane(id) else { return };
                 p.history.loading = None;
-                if matches!(fetch, UnreadFrom(_)) && !p.at_bottom() {
+                if matches!(fetch, UnreadFrom(after) if !p.at_bottom() || p.history.unread.after.is_some_and(|seq| seq > after)) {
                     return;
                 }
                 match page {
@@ -938,6 +951,23 @@ impl Preview {
         let dy = event.delta.pixel_delta(w.line_height()).y;
         if dy == px(0.) {
             return;
+        }
+        if id != import::PREVIEW && id != self.tabs[self.current].focus {
+            let pane = self.panes.get_mut(&id).unwrap();
+            let history = &mut pane.history;
+            let through = if history.newer {
+                history.result_seq.min(history.last)
+            } else {
+                history.result_seq
+            };
+            if self.workspace.reads.unread(&pane.agent, through) {
+                self.workspace.reads.mark(&pane.agent, through);
+                if history.unread.first.is_none_or(|seq| seq <= through) {
+                    history.unread.acknowledge();
+                    history.unread.after = Some(through);
+                }
+                cx.notify();
+            }
         }
         let p = self.transcript_pane(id);
         p.interrupt_scroll = false;

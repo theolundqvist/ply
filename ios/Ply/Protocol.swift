@@ -123,6 +123,10 @@ struct Event: Decodable, Identifiable {
     let data: Media?
     var id: Int64 { seq }
     var tool: Bool { kind == "shell" || kind == "tool_call" }
+    var hasText: Bool { !body.allSatisfy(\.isWhitespace) }
+    var silent: Bool {
+        (kind == "assistant" || kind == "error") && (!hasText || (reply_phase != "reply" && body == "NO_REPLY"))
+    }
 }
 
 struct ReplyChange: Decodable {
@@ -158,7 +162,7 @@ struct Transcript {
     private(set) var editHead: Int64?
     private(set) var before: Int64?
     private(set) var events: [Event] = []
-    private(set) var stream = ""
+    private(set) var stream: [Event] = []
     private(set) var windowStart: Int64 = 0
     var older: Bool { before != nil }
 
@@ -175,11 +179,17 @@ struct Transcript {
                 events[i].reply_phase = event.kind == "end" ? "final" : "progress"
             }
             switch event.kind {
-            case "delta": stream += event.body
-            case "end": stream = ""
+            case "delta":
+                guard !event.body.isEmpty else { continue }
+                if let last = stream.indices.last, stream[last].reply_phase == event.reply_phase {
+                    stream[last].body += event.body
+                } else {
+                    stream.append(event)
+                }
+            case "end": stream = []
             case "assistant", "error":
-                stream = ""
-                if !event.body.isEmpty && event.body != "NO_REPLY" { events.append(event) }
+                stream = []
+                if !event.silent { events.append(event) }
             case "shell_end", "tool_result":
                 if let i = events.lastIndex(where: { $0.tool && $0.tool_id == event.tool_id && $0.tool_index == event.tool_index }) {
                     events[i].tool_ms = event.tool_ms
@@ -207,7 +217,7 @@ struct Transcript {
         guard let first = page.events.first?.seq, first < boundary else { before = nil; return }
         before = page.older == true ? first : nil
         events.insert(contentsOf: page.events.lazy.filter {
-            $0.seq < boundary && $0.kind != "delta" && $0.body != "NO_REPLY"
+            $0.seq < boundary && $0.kind != "delta" && !$0.silent
         }, at: 0)
     }
 }

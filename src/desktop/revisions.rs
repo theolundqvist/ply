@@ -12,7 +12,7 @@ fn current<T>(
     read: impl FnOnce(&str, bool, i64) -> T,
 ) -> Result<T> {
     let mut statement = c.prepare_cached(
-        "SELECT body,folded,revision FROM desktop_events
+        "SELECT body,folded,revision,json_extract(data,'$.reply_phase') IS 'reply' FROM desktop_events
          WHERE agent=?1 AND seq=?2 AND kind='assistant' AND key IS NULL
            AND EXISTS(SELECT 1 FROM events WHERE agent=?1 AND kind='delivery' AND seq<?2)
            AND json_extract(data,'$.compact') IS NOT 'soft'
@@ -23,7 +23,7 @@ fn current<T>(
     let mut found = statement.query((agent, seq))?;
     if let Some(row) = found.next()? {
         let body = row.get_ref(0)?.as_str()?;
-        if visible(body) {
+        if visible(body) || row.get::<_, bool>(3)? {
             return Ok(read(body, row.get(1)?, row.get(2)?));
         }
     }

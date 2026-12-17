@@ -890,7 +890,7 @@ impl Preview {
                         p.indicator = Indicator::session(&p.state, &row["updated"], info);
                         p.started = row["started"].as_u64();
                         p.activity = s(&row["activity"]).into();
-                        p.live = activity::Live::read(&data["live_activity"][&p.agent]);
+                        p.live.update(&data["live_activity"][&p.agent]);
                         if p.live.waiting.is_some() {
                             p.indicator = Indicator::new("running", "waiting_other");
                         }
@@ -1106,12 +1106,38 @@ impl Preview {
         let model = self.shown(Field::Model);
         let reserve = if override_level.is_some() { 80. } else { 0. };
         let remaining = width - reserve;
+        let context = self.shown(Field::Context);
+        let spend = self.shown(Field::Spend);
+        let metrics = if self.usage.is_array() && (context || spend) {
+            let (used, price) = usage_parts(&self.usage, &p.agent, false);
+            let short = remaining < 470.;
+            let label = if short {
+                let tokens = used.split_once('/').map_or(used.as_str(), |(n, _)| n);
+                let cost = match price.as_str() {
+                    "Cost unavailable" => "$—",
+                    _ => price.trim_end_matches(" API"),
+                };
+                pair(tokens, cost, context, spend)
+            } else {
+                None
+            };
+            pair(&used, &price, context, spend).map(|tip| {
+                let tip = SharedString::from(tip);
+                (label.map_or_else(|| tip.clone(), SharedString::from), tip)
+            })
+        } else {
+            None
+        };
+        let minimum = metrics.as_ref().map_or(0., |(label, _)| {
+            let model_width = if model && remaining >= 200. { 48. } else { 0. };
+            model_width + 12. + 7. * label.chars().count() as f32
+        });
         let mut details = div()
             .flex()
             .flex_1()
             .justify_end()
             .text_size(unit(13. * scale))
-            .min_w(unit(reserve * scale))
+            .min_w(unit((reserve + minimum) * scale))
             .overflow_hidden()
             .gap(unit(if compact { 6. } else { 10. } * scale))
             .items_center()
@@ -1159,14 +1185,6 @@ impl Preview {
         };
         let show_effort =
             self.shown(Field::Effort) && (!model || remaining >= 400. || p.effort == "auto");
-        let context = self.shown(Field::Context);
-        let spend = self.shown(Field::Spend);
-        let metrics = if self.usage.is_array() && (context || spend) && remaining >= 300. {
-            let (used, price) = usage_parts(&self.usage, &p.agent, false);
-            pair(&used, &price, context, spend)
-        } else {
-            None
-        };
         details
             .when_some(pair(label, &effort, model, show_effort), |d, text| {
                 d.child(
@@ -1207,7 +1225,7 @@ impl Preview {
                         })),
                 )
             })
-            .when_some(metrics, |d, text| {
+            .when_some(metrics, |d, (label, text)| {
                 d.child(
                     div()
                         .id(("usage", id))
@@ -1215,8 +1233,8 @@ impl Preview {
                         .flex_none()
                         .px(unit(4. * scale))
                         .hover(|d| d.text_color(rgb(FG)))
-                        .tooltip(move |_, cx| cx.new(|_| quota::Tip(text.clone().into())).into())
-                        .child("…")
+                        .tooltip(move |_, cx| cx.new(|_| quota::Tip(text.clone())).into())
+                        .child(label)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.tabs[v.current].focus = id;
                             v.show(Page::SessionUsage, cx);

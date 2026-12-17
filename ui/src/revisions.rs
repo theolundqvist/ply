@@ -71,9 +71,6 @@ impl Pane {
         for update in updates {
             let seq = update["seq"].as_i64().unwrap();
             let body = s(&update["body"]);
-            if self.history.edits.last_reply == Some(seq) {
-                self.last_reply = Some(body.to_owned());
-            }
             if self
                 .history
                 .edits
@@ -82,6 +79,9 @@ impl Pane {
                 .is_some_and(|e| e.revision >= update["revision"].as_i64().unwrap())
             {
                 continue;
+            }
+            if self.history.edits.last_reply == Some(seq) {
+                self.last_reply = Some(body.to_owned());
             }
             let visible = self.index(seq);
             let previous = if let Some(i) = visible {

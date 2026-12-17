@@ -1,5 +1,11 @@
 import SwiftUI
 
+extension Event {
+    @MainActor var richText: some View {
+        RichText(source: body).equatable().opacity(progress ? 0.7 : 1)
+    }
+}
+
 struct Message: View {
     let event: Event
     let view: ToolView
@@ -110,7 +116,7 @@ struct Message: View {
                 Text(verbatim: event.body).font(.subheadline.monospaced())
                     .foregroundStyle(Color(rgb: 0xff9285)).textSelection(.enabled)
             } else if showsBody {
-                RichText(source: event.body).equatable()
+                event.richText
             }
             switch event.data {
             case .files(let files):

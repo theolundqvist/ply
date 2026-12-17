@@ -145,10 +145,10 @@ final class ProtocolTests: XCTestCase {
         for json in [initial, tail, tail] {
             transcript.apply(try JSONDecoder().decode(Snapshot.self, from: Data(json.utf8)), for: "a")
         }
-        XCTAssertEqual(transcript.stream, "One two")
+        XCTAssertEqual(transcript.stream.map(\.body), ["One two"])
         XCTAssertEqual(transcript.events.last?.tool_ms, 45)
         transcript.apply(try JSONDecoder().decode(Snapshot.self, from: Data(final.utf8)), for: "a")
-        XCTAssertEqual(transcript.stream, "")
+        XCTAssertTrue(transcript.stream.isEmpty)
         XCTAssertEqual(transcript.events.map(\.seq), [8, 9, 20])
         XCTAssertTrue(transcript.older)
         XCTAssertEqual(transcript.cursor, 21)

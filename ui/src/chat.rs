@@ -1050,10 +1050,12 @@ enum Body {
     Tool(Tool),
     Media(super::artifact::Artifact, bool),
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default)]
 pub(super) enum Reply {
+    #[default]
     Plain,
     Progress,
+    Explicit,
     Final,
 }
 

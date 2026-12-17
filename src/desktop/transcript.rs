@@ -53,19 +53,19 @@ fn slice(
     // to check the next boundary even when it's outside the requested page.
     let mut stmt = db.prepare_cached(&format!(
         "{EVENT_FIELDS},revision,folded,
-         CASE WHEN kind='assistant' AND key IS NULL AND body<>'' THEN (
+         coalesce(json_extract(data,'$.reply_phase'),CASE WHEN kind='assistant' AND key IS NULL AND body<>'' THEN (
              SELECT CASE WHEN {SUCCESSFUL_END} THEN 'final' WHEN b.kind='assistant' THEN 'progress' END FROM events b
              WHERE b.agent=events.agent AND b.seq>events.seq AND b.kind IN ('assistant','error','end')
              ORDER BY b.seq LIMIT 1
-         ) END reply_phase
+         ) END) reply_phase
          FROM desktop_events AS events WHERE agent=?1 AND {VISIBLE} AND seq{ordering} LIMIT ?4"
     ))?;
     let mut rows = stmt.query((id, cursor, delta, limit + 1))?;
-    let mut out = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
     let mut more = false;
     let mut bytes = 0;
     while let Some(row) = rows.next()? {
-        if out.len() == limit {
+        if out.len() >= limit {
             more = true;
             break;
         }
@@ -77,15 +77,30 @@ fn slice(
         }
         let mut event = row_value(row)?;
         if event["kind"] == "delta" {
-            event["body"] = db
-                .query_row(
-                    "SELECT group_concat(body,'' ORDER BY seq) FROM events
-                WHERE agent=?1 AND kind='delta' AND seq>coalesce((SELECT max(seq) FROM events
-                WHERE agent=?1 AND kind IN ('assistant','error','end')),0)",
-                    [id],
-                    |r| r.get::<_, String>(0),
-                )?
-                .into();
+            let first = out.len();
+            let mut deltas = db.prepare_cached(
+                "SELECT seq,body,json_extract(data,'$.reply_phase') FROM events
+                 WHERE agent=?1 AND kind='delta' AND seq>coalesce((SELECT max(seq) FROM events
+                 WHERE agent=?1 AND kind IN ('assistant','error','end')),0) ORDER BY seq",
+            )?;
+            let mut chunks = deltas.query([id])?;
+            while let Some(chunk) = chunks.next()? {
+                let seq = chunk.get::<_, i64>(0)?;
+                let phase = chunk.get_ref(2)?.as_str_or_null()?;
+                if let Some(last) = out[first..].last_mut()
+                    && last["reply_phase"].as_str() == phase
+                    && let Value::String(body) = &mut last["body"]
+                {
+                    body.push_str(chunk.get_ref(1)?.as_str()?);
+                    last["seq"] = seq.into();
+                } else {
+                    out.push(json!({"seq":seq,"kind":"delta","body":chunk.get_ref(1)?.as_str()?,"reply_phase":phase,"time":event["time"]}));
+                }
+            }
+            if back {
+                out[first..].reverse();
+            }
+            continue;
         }
         if matches!(event["kind"].as_str(), Some("shell" | "tool_call")) {
             event["lazy"] = true.into();

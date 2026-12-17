@@ -217,8 +217,8 @@ struct Chat: View {
                         }
                     }
                 }
-                if !transcript.stream.isEmpty {
-                    readingRow(0) { RichText(source: transcript.stream).equatable() }
+                ForEach(transcript.visibleStream(level, running: running)) { part in
+                    readingRow(part.id) { part.richText }
                 }
                 if running || current?.handoff != nil {
                     HStack {

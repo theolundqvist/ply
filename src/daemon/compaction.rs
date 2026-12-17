@@ -56,7 +56,7 @@ pub(super) fn take(db: &Connection, agent: &str) -> Result<Option<i64>> {
         return Ok(None);
     };
     let prompt = format!(
-        "{reason} Use context list, replace and drop. Preserve user requests, decisions and open work. Only manage context, then reply NO_REPLY."
+        "{reason} Use context list, replace and drop. Preserve user requests, decisions and open work. Only manage context, then send <stop/> alone."
     );
     Ok(Some(deliver(
         db,

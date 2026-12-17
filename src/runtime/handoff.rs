@@ -145,7 +145,7 @@ pub(crate) fn prepare_handoff(
         )
     };
     history.messages.push(json!({"role":"user","content":format!(
-        "Private model handoff: switching to {} with a cold cache. Reduce context using direct context commands only. Preserve user messages, decisions, open work and useful evidence. Inspect with context list or context read ID as needed. Batch selective edits together: context drop ID ... or context replace ID 'retained facts'. The switch follows that batch. If nothing is safe to remove, reply [STOP] alone.{eligible}",
+        "Private model handoff: switching to {} with a cold cache. Reduce context using direct context commands only. Preserve user messages, decisions, open work and useful evidence. Inspect with context list or context read ID as needed. Batch selective edits together: context drop ID ... or context replace ID 'retained facts'. The switch follows that batch. If nothing is safe to remove, send <stop/> alone.{eligible}",
         catalog::route(to))}));
     let shutdown = AtomicBool::new(false);
     let mut cost = Some(0.);

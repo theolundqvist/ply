@@ -11,7 +11,7 @@ enum ToolView: Int, CaseIterable, Identifiable {
         case .calls: "One row per tool call"
         case .grouped: "Group tool calls into one row"
         case .quiet: "Group calls, agent messages and job wakes together"
-        case .answers: "Collapse all work before the final answer"
+        case .answers: "Show replies and the latest live update"
         }
         return "\(rawValue). \(text)"
     }
@@ -64,7 +64,10 @@ extension Event {
         if background, case .files(let files) = data { return !files.isEmpty }
         return false
     }
-    var progress: Bool { kind == "assistant" && ((calls ?? 0) > 0 || reply_phase == "progress") }
+    var progress: Bool {
+        guard kind == "assistant" || kind == "delta" else { return false }
+        return reply_phase == "progress" || (reply_phase != "reply" && (calls ?? 0) > 0)
+    }
     var wake: Bool { sender == "Job" || sender == "Schedule" }
 }
 
@@ -91,13 +94,21 @@ extension Transcript {
 
     // Only look through tools, wakes and outputs, never past a prompt, answer or error.
     private var latestUpdate: Int64? {
-        guard let event = events.last(where: { !$0.tool && !$0.background && !$0.output }), event.progress else { return nil }
-        return event.seq
+        let latest = stream.last(where: \.hasText) ?? events.last(where: { !$0.tool && !$0.background && !$0.output })
+        return latest?.progress == true ? latest?.seq : nil
+    }
+
+    func visibleStream(_ view: ToolView, running: Bool) -> [Event] {
+        guard !stream.isEmpty else { return [] }
+        let live = view == .answers && running ? latestUpdate : nil
+        func visible(_ event: Event) -> Bool {
+            event.hasText && (!view.folds(event) || event.seq == live)
+        }
+        return stream.allSatisfy(visible) ? stream : stream.filter(visible)
     }
 
     func rows(_ view: ToolView, running: Bool) -> [Row] {
-        let live = view == .answers && running && stream.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? latestUpdate : nil
+        let live = view == .answers && running ? latestUpdate : nil
         var result: [Row] = []
         var group: Int?
         for event in events {
@@ -114,6 +125,9 @@ extension Transcript {
                 group = result.count
                 result.append(Row(id: event.seq, event: event, work: [event]))
             }
+        }
+        if view == .answers {
+            result.removeAll { !$0.work.isEmpty && $0.work.allSatisfy(\.progress) }
         }
         return result
     }

@@ -159,6 +159,7 @@ impl Edits {
 #[derive(Clone, Copy, PartialEq)]
 enum Replay {
     Transcript,
+    Fork,
     Inspect,
     Prompt,
     Resume,
@@ -277,6 +278,7 @@ pub(super) fn handoff_candidates(db: &Connection, agent: &str) -> Result<(Vec<i6
                     AND json_extract(data,'$.mode') IS NOT 'steer'))
            AND (key IS NULL OR NOT coalesce(json_extract(data,'$.plyInactive'),0))
            AND json_extract(data,'$.handoff') IS NULL
+           AND json_extract(data,'$.fragment') IS NOT 1
          ORDER BY seq DESC",
     )?;
     let mut rows = stmt.query((agent, start))?;
@@ -521,7 +523,12 @@ impl History {
                     continue;
                 }
                 "tool" => self.pending_feedback = false,
-                "assistant" if data["quiet"] == true => continue,
+                "assistant"
+                    if data["quiet"] == true
+                        || (data["fragment"] == true && mode != Replay::Fork) =>
+                {
+                    continue;
+                }
                 "delivery" => return Err("missing delivered input".into()),
                 "user" if cursor != seq && data["mode"] != "steer" => self.meter.start(row.get(5)?),
                 _ => (),
@@ -568,6 +575,17 @@ impl History {
             match kind {
                 "assistant" => {
                     msg["role"] = "assistant".into();
+                    if mode == Replay::Fork {
+                        for key in ["reply_phase", "fragment", "source_text"] {
+                            if let Some(value) = data.get_mut(key) {
+                                msg[key] = value.take();
+                            }
+                        }
+                    } else if !edited
+                        && let Some(Value::String(source)) = data.get_mut("source_text")
+                    {
+                        body = std::mem::take(source);
+                    }
                     if let Some(calls) = data.get_mut("calls").filter(|c| c.is_array()) {
                         for call in calls.as_array().unwrap() {
                             self.calls.push_back((
@@ -670,7 +688,7 @@ pub(crate) fn full_messages(db: &Connection, agent: &str) -> Result<Vec<Value>> 
 
 pub fn fork(db: &Connection, from: &str, to: &str) -> Result<()> {
     let mut history = History::new(db, from)?;
-    history.replay(db, from, Replay::Transcript, &[])?;
+    history.replay(db, from, Replay::Fork, &[])?;
     history.interrupted();
     let mut group = 0;
     for mut msg in history.messages {

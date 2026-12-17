@@ -41,6 +41,7 @@ impl Group {
 pub(super) struct Live {
     subagents: Vec<Task>,
     tools: Vec<Task>,
+    offsets: [usize; 2],
     pub waiting: Option<String>,
 }
 
@@ -52,7 +53,7 @@ struct Task {
 }
 
 impl Live {
-    pub fn read(data: &Value) -> Self {
+    pub fn update(&mut self, data: &Value) {
         let tasks = |group: &str| {
             live::rows(&data[group])
                 .iter()
@@ -73,10 +74,17 @@ impl Live {
             [a, b] if a != b => Some(format!("Waiting for {} and {}", live::s(a), live::s(b))),
             names => Some(format!("Waiting for {} subagents", names.len())),
         };
-        Self {
-            subagents: tasks("subagents"),
-            tools: tasks("tools"),
-            waiting,
+        self.subagents = tasks("subagents");
+        self.tools = tasks("tools");
+        self.waiting = waiting;
+        for (offset, len) in self
+            .offsets
+            .iter_mut()
+            .zip([self.subagents.len(), self.tools.len()])
+        {
+            if *offset >= len {
+                *offset = 0;
+            }
         }
     }
 }
@@ -184,8 +192,9 @@ impl Pane {
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
                     cx.stop_propagation();
-                    let state = &mut view.panes.get_mut(&id).unwrap().collapsed_activity;
-                    group.set(state, !folded);
+                    let pane = view.panes.get_mut(&id).unwrap();
+                    group.set(&mut pane.collapsed_activity, !folded);
+                    pane.live.offsets[group as usize] = 0;
                     view.save_workspace(cx);
                     cx.notify();
                 }));
@@ -200,14 +209,43 @@ impl Pane {
             }
             panel = panel.child(toggle);
             if !folded && !single {
-                let limit = (height * 0.24 / open as f32 / HEIGHT).floor().clamp(1., 6.);
+                let limit = (height * 0.24 / open as f32 / HEIGHT).floor().clamp(1., 3.) as usize;
+                let start = if rows.len() > limit {
+                    tasks.offsets[group as usize]
+                } else {
+                    0
+                };
+                let end = (start + limit).min(rows.len());
                 let body = div()
                     .id(("pinned-rows", group as usize))
-                    .max_h(unit(HEIGHT * limit))
+                    .h(unit(HEIGHT * rows.len().min(limit) as f32))
                     .pl(unit(14.))
-                    .overflow_y_scroll()
-                    .children(rows.iter().enumerate().map(|(i, row)| row.row(i, now, cx)));
+                    .children((start..end).map(|i| rows[i].row(i, now, cx)));
                 panel = panel.child(body);
+                if rows.len() > limit {
+                    let remaining = rows.len() - end;
+                    let label = if remaining == 0 {
+                        "Back to first".into()
+                    } else {
+                        format!("+{remaining} more")
+                    };
+                    panel = panel.child(
+                        div()
+                            .id(("more-tasks", group as usize))
+                            .h(unit(HEIGHT))
+                            .pl(unit(14.))
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(rgb(FG)))
+                            .child(label)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                cx.stop_propagation();
+                                view.panes.get_mut(&id).unwrap().live.offsets[group as usize] =
+                                    if remaining == 0 { 0 } else { end };
+                                cx.notify();
+                            })),
+                    );
+                }
             }
         }
         Some(panel)
