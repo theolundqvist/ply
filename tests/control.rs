@@ -868,10 +868,49 @@ echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"
         h.request(&json!({"op":"agent-panes","opened":[other]}))["ok"],
         true
     );
-    let rejected = h.request(
-        &json!({"op":"send","args":[owner,"unrelated"],"caller":worker,"key":"unrelated"}),
+    let dormant = |key| {
+        let rejected =
+            h.request(&json!({"op":"send","args":[owner,"unrelated"],"caller":worker,"key":key}));
+        assert!(
+            rejected["error"].as_str().unwrap().contains("dormant"),
+            "{rejected}"
+        );
+    };
+    let report = |text| {
+        h.call(&["agent", "send", &owner, text], Some(&worker));
+        assert_eq!(h.call(&["agent", "wait", &owner], None)["state"], "idle");
+        assert!(
+            fs::read_to_string(h.dir.join("request"))
+                .unwrap()
+                .contains(text)
+        );
+    };
+    dormant("unrelated");
+    let timer = h.call(
+        &[
+            "schedule", "add", "--every", "1h", "--agent", &owner, "check",
+        ],
+        None,
     );
-    assert!(rejected["error"].as_str().unwrap().contains("dormant"));
+    report("targeted timer");
+    h.call(&["schedule", "pause", timer["id"].as_str().unwrap()], None);
+    dormant("paused");
+    let owned = h.call(
+        &[
+            "schedule", "add", "--every", "1h", "-m", "astra", "-e", "high", "check",
+        ],
+        Some(&owner),
+    );
+    report("owned timer");
+    h.call(
+        &["schedule", "remove", owned["id"].as_str().unwrap()],
+        Some(&owner),
+    );
+    dormant("removed");
+    let job = h.call(&["job", "run", "--no-wake", "sleep 60"], Some(&owner));
+    report("live job");
+    h.call(&["job", "stop", job["id"].as_str().unwrap()], Some(&owner));
+    dormant("finished");
     h.call(
         &["agent", "send", &worker, "Report back to me"],
         Some(&owner),

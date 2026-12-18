@@ -27,7 +27,7 @@ Unless you supply `--title`, Ply names a session in the background. It sends up 
 
 `ply agent spawn` runs in the background. Add `--pane`, `--right` or `--down` to show the session. From an agent it starts a subagent that stops with its parent; `--notify` reports completion. A terminal launch or `--root` creates an independent session. It stays hidden until you open it. See `ply agent spawn --help`.
 
-`ply agent send` wakes an idle background parent with the full report. To take over a worker, send it instructions or use `ply agent watch ID` so it can report back while you’re idle.
+`ply agent send` wakes an idle background parent with the full report. Peers can also reach an idle background session while it owns a live job or owns or receives an enabled schedule. To take over a worker, send it instructions or use `ply agent watch ID` so it can report back while you’re idle.
 
 `ply agent watch ID` asks for a completion notice. `ply agent wait ID` blocks until the agent finishes. `ply job run COMMAND` starts a persistent process and wakes its owner on completion. `--no-wake` suppresses that notice without changing ownership. Use `ply schedule add`, `list`, `pause`, `resume` or `remove` for timed prompts.
 

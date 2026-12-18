@@ -102,6 +102,10 @@ pub fn dormant_root(c: &Connection, agent: &str, sender: &str) -> Result<bool> {
                  agents.creator=?2 OR (agents.state='idle' AND (
                      EXISTS (SELECT 1 FROM agents child WHERE child.id=?2 AND child.parent=?1)
                      OR EXISTS (SELECT 1 FROM subscriptions WHERE owner=?1 AND target=?2)
+                     OR EXISTS (SELECT 1 FROM automations WHERE enabled=1 AND next IS NOT NULL
+                         AND (owner=?1 OR target=?1))
+                     OR EXISTS (SELECT 1 FROM jobs WHERE owner=?1 AND state IN ('starting','running')
+                         AND ended IS NULL AND stop_requested=0)
                      OR EXISTS (SELECT 1 FROM inbox i JOIN events e ON e.seq=i.seq
                          WHERE i.agent=?2 AND i.state IN ('running','done')
                          AND json_extract(e.data,'$.sender')=?1)
