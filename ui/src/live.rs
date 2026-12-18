@@ -1368,7 +1368,7 @@ impl Preview {
         let show_effort =
             self.shown(Field::Effort) && (!model || remaining >= 400. || p.effort == "auto");
         let model_label = if self.settings.context_ring && model && show_effort {
-            Some(format!("{label} {effort}"))
+            Some(format!("{label}, {effort}"))
         } else {
             pair(label, &effort, model, show_effort)
         };
