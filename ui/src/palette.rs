@@ -874,7 +874,7 @@ impl Preview {
                     ),
                     (
                         ToolView::Answers,
-                        "6   Show answers and the latest live update",
+                        "6   Show answers without progress updates",
                     ),
                 ] {
                     out.push(Entry::new(

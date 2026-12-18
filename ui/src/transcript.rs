@@ -69,29 +69,11 @@ impl Stream {
         self.earlier.get(i).unwrap_or(&self.current)
     }
 
-    fn fragments(&self, automated: bool) -> impl DoubleEndedIterator<Item = usize> + '_ {
-        (0..=self.earlier.len()).filter(move |&i| self.part(i).visible(automated))
-    }
-
-    fn visible(&self, automated: bool) -> bool {
-        self.fragments(automated).next_back().is_some()
-    }
-
-    fn rows(
-        &self,
-        automated: bool,
-        view: ToolView,
-        running: bool,
-    ) -> impl Iterator<Item = Row> + '_ {
-        let latest = if view == ToolView::Answers && running {
-            self.fragments(automated).next_back()
-        } else {
-            None
-        };
-        self.fragments(automated).filter_map(move |i| {
-            (view != ToolView::Answers
-                || self.part(i).reply != chat::Reply::Progress
-                || Some(i) == latest)
+    fn rows(&self, automated: bool, view: ToolView) -> impl Iterator<Item = Row> + '_ {
+        (0..=self.earlier.len()).filter_map(move |i| {
+            let part = self.part(i);
+            (part.visible(automated)
+                && (view != ToolView::Answers || part.reply != chat::Reply::Progress))
                 .then_some(Row::Stream(i))
         })
     }
@@ -189,19 +171,10 @@ impl ToolView {
     }
 }
 
-// Only look through tools and outputs, never past a prompt, answer or error.
-fn latest_update(blocks: &[Block]) -> Option<usize> {
-    blocks
-        .iter()
-        .rposition(|b| !b.work && !b.background && !b.is_output())
-        .filter(|&i| blocks[i].reply == chat::Reply::Progress)
-}
-
 fn transcript_rows<'a>(
     blocks: &'a [Block],
     view: ToolView,
     expanded: &'a std::collections::BTreeSet<i64>,
-    live_update: Option<usize>,
     started: Option<u64>,
 ) -> impl Iterator<Item = Row> + 'a {
     let mut end = 0;
@@ -251,7 +224,7 @@ fn transcript_rows<'a>(
         }
         header
             .into_iter()
-            .chain((!hidden || !folded(block) || live_update == Some(i)).then_some(Row::Block(i)))
+            .chain((!hidden || !folded(block)).then_some(Row::Block(i)))
     })
 }
 
@@ -288,44 +261,17 @@ impl Pane {
         self.following && self.page.is_none() && !self.history.newer
     }
 
-    fn streaming_text(&self) -> bool {
-        !self.history.newer && self.stream.visible(self.history.automated)
-    }
-
-    pub(super) fn live_update(&self) -> Option<usize> {
-        if self.tool_view == ToolView::Answers
-            && self.state == "running"
-            && !self.history.newer
-            && !self.streaming_text()
-        {
-            latest_update(&self.blocks).filter(|&i| {
-                self.started
-                    .zip(self.blocks[i].time)
-                    .is_none_or(|(start, time)| time >= start)
-            })
-        } else {
-            None
-        }
-    }
-
     pub(super) fn visible_rows(&self) -> impl Iterator<Item = Row> + '_ {
         transcript_rows(
             &self.blocks,
             self.tool_view,
             &self.expanded,
-            self.live_update(),
             self.started
                 .filter(|_| self.state == "running" && !self.history.newer),
         )
         .chain(
             (!self.history.newer)
-                .then(|| {
-                    self.stream.rows(
-                        self.history.automated,
-                        self.tool_view,
-                        self.state == "running",
-                    )
-                })
+                .then(|| self.stream.rows(self.history.automated, self.tool_view))
                 .into_iter()
                 .flatten(),
         )
@@ -802,9 +748,8 @@ mod tests {
         blocks[4].reply = Reply::Progress;
         blocks[5].background = true;
         blocks[8].reply = Reply::Final;
-        let rows = |view, expanded| {
-            transcript_rows(&blocks, view, &expanded, None, None).collect::<Vec<_>>()
-        };
+        let rows =
+            |view, expanded| transcript_rows(&blocks, view, &expanded, None).collect::<Vec<_>>();
         let closed = rows(ToolView::Answers, Default::default());
         assert!(matches!(
             closed.as_slice(),
@@ -829,38 +774,23 @@ mod tests {
     }
 
     #[test]
-    fn latest_update_survives_tools_and_wakes_until_visible_text_starts() {
-        let mut blocks = vec![
-            Block::new("assistant", "First"),
-            Block::new("assistant", "Second"),
-            Block::tool(&json!({"kind":"tool_call"}), "check"),
-            Block::tool(&json!({"sender":"Job"}), "done"),
-            Block::media(&json!({"name":"chart.png"}), false),
-        ];
-        blocks[0].reply = Reply::Progress;
-        blocks[1].reply = Reply::Progress;
-        blocks[3].background = true;
-        let latest = super::latest_update(&blocks);
-        assert_eq!(latest, Some(1));
-        let rows = |live| {
-            transcript_rows(&blocks, ToolView::Answers, &Default::default(), live, None)
-                .collect::<Vec<_>>()
-        };
-        assert!(matches!(
-            rows(latest).as_slice(),
-            [Row::Block(1), Row::Block(4)]
-        ));
+    fn answers_hide_even_the_latest_progress_while_streaming() {
         let mut stream = super::Stream::default();
-        stream.push_str(" ");
-        assert!(!stream.visible(false));
-        stream.push_str("NO_RE");
-        assert!(!stream.visible(true));
+        stream.push(1, Reply::Progress, "Checking");
+        assert_eq!(stream.rows(false, ToolView::Answers).count(), 0);
+        stream.push(2, Reply::Explicit, "Online.");
+        stream.push(3, Reply::Progress, "Testing");
+        assert!(matches!(
+            stream
+                .rows(false, ToolView::Answers)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [Row::Stream(1)]
+        ));
+        assert_eq!(stream.rows(false, ToolView::Quiet).count(), 3);
         stream.clear();
-        stream.push_str("Done");
-        assert!(stream.visible(true));
-        assert!(matches!(rows(None).as_slice(), [Row::Block(4)]));
-        blocks.push(Block::new("user", "Next"));
-        assert_eq!(super::latest_update(&blocks), None);
+        stream.push_str("NO_RE");
+        assert_eq!(stream.rows(true, ToolView::Quiet).count(), 0);
     }
 
     #[test]
@@ -877,8 +807,7 @@ mod tests {
         }
         let expanded = Default::default();
         for view in [ToolView::Quiet, ToolView::Answers] {
-            let rows =
-                |start| transcript_rows(&blocks, view, &expanded, None, start).collect::<Vec<_>>();
+            let rows = |start| transcript_rows(&blocks, view, &expanded, start).collect::<Vec<_>>();
             assert!(matches!(
                 rows(Some(20)).as_slice(),
                 [Row::Work {

@@ -258,12 +258,12 @@ struct Chat: View {
     private var history: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 15) {
-                ForEach(rows(transcript, level, running: running)) { row in
+                ForEach(rows(transcript, level)) { row in
                     readingRow(row.id) {
                         TranscriptRow(row: row, view: level, agent: agent ?? "", bridge: bridge, open: openAttachment)
                     }
                 }
-                ForEach(transcript.visibleStream(level, running: running)) { part in
+                ForEach(transcript.visibleStream(level)) { part in
                     readingRow(part.id) { part.richText }
                 }
                 if running || current?.handoff != nil {
@@ -594,7 +594,7 @@ struct Chat: View {
                 guard self.agent == agent else { return }
                 pages.forEach { transcript.prepend($0) }
                 follow = false
-                if let row = rows(transcript, level, running: running).last(where: { $0.id <= seq }) {
+                if let row = rows(transcript, level).last(where: { $0.id <= seq }) {
                     position.scrollTo(id: row.id, anchor: .center)
                 }
             } catch { self.error = error.localizedDescription }

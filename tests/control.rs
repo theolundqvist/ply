@@ -2021,12 +2021,15 @@ case "$(cat scenario):$(wc -l < requests)" in
     printf '%s\n' 'data: {"type":"text_delta","delta":"Ready for review.\n<st"}'
     printf '%s\n' 'data: {"type":"text_delta","delta":"op/>"}'
     text='Ready for review.\n<stop/>' ;;
+  native:1)
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Ready for review.","textSignature":"{\"v\":1,\"phase\":\"final_answer\"}"}]}}'
+    exit ;;
   check:1|work:1|cancel:1) text="First reply" ;;
   work:2)
     printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"Working\n<stop/>"},{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo performed >> work","timeout":2}]}}]}}'
     exit ;;
   work:3) text="Completed the work" ;;
-  check:2|work:4) text="<stop/>" ;;
+  native:2|check:2|work:4) text="<stop/>" ;;
   cancel:2) touch confirming; exec sleep 15 ;;
   unmarked:1|unmarked:2) text="Unmarked" ;;
   silent:1) text="<stop/>" ;;
@@ -2052,6 +2055,7 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
     for (scenario, attempts) in [
         ("marked", 1),
         ("plain", 1),
+        ("native", 2),
         ("check", 2),
         ("unmarked", 2),
         ("work", 4),
@@ -2122,8 +2126,8 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
                 assert_eq!(bodies("delta").concat(), "Look at `<stop/>` here.\n");
                 assert_eq!(bodies("assistant"), ["Look at `<stop/>` here."]);
             }
-            "plain" => {
-                assert_eq!(bodies("delta").concat(), "Ready for review.\n");
+            "plain" | "native" => {
+                assert_eq!(bodies("delta").concat().trim_end(), "Ready for review.");
                 let page = host.request(&json!({"op":"transcript","agent":agent}));
                 let answer = page["ok"]["events"].as_array().unwrap().last().unwrap();
                 assert_eq!(answer["body"], "Ready for review.");

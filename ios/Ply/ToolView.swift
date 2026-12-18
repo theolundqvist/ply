@@ -11,7 +11,7 @@ enum ToolView: Int, CaseIterable, Identifiable {
         case .calls: "One row per tool call"
         case .grouped: "Group tool calls into one row"
         case .quiet: "Group calls, agent messages and job wakes together"
-        case .answers: "Show replies and the latest live update"
+        case .answers: "Show replies without progress updates"
         }
         return "\(rawValue). \(text)"
     }
@@ -92,39 +92,31 @@ extension Transcript {
         }
     }
 
-    // Only look through tools, wakes and outputs, never past a prompt, answer or error.
-    private var latestUpdate: Int64? {
-        let latest = stream.last(where: \.hasText) ?? events.last(where: { !$0.tool && !$0.background && !$0.output })
-        return latest?.progress == true ? latest?.seq : nil
-    }
-
-    func visibleStream(_ view: ToolView, running: Bool) -> [Event] {
+    func visibleStream(_ view: ToolView) -> [Event] {
         guard !stream.isEmpty else { return [] }
-        let live = view == .answers && running ? latestUpdate : nil
         func visible(_ event: Event) -> Bool {
-            event.hasText && (!view.folds(event) || event.seq == live)
+            event.hasText && !view.folds(event)
         }
         return stream.allSatisfy(visible) ? stream : stream.filter(visible)
     }
 
     final class Rows {
-        private var key: (UUID, ToolView, Bool)?
+        private var key: (UUID, ToolView)?
         private var value: [Row] = []
 
-        func callAsFunction(_ transcript: Transcript, _ view: ToolView, running: Bool) -> [Row] {
-            if let key, key == (transcript.version, view, running) { return value }
-            key = (transcript.version, view, running)
-            value = transcript.rows(view, running: running)
+        func callAsFunction(_ transcript: Transcript, _ view: ToolView) -> [Row] {
+            if let key, key == (transcript.version, view) { return value }
+            key = (transcript.version, view)
+            value = transcript.rows(view)
             return value
         }
     }
 
-    func rows(_ view: ToolView, running: Bool) -> [Row] {
-        let live = view == .answers && running ? latestUpdate : nil
+    func rows(_ view: ToolView) -> [Row] {
         var result: [Row] = []
         var group: Int?
         for event in events {
-            guard view.folds(event), event.seq != live else {
+            guard view.folds(event) else {
                 if !view.keeps(event) { group = nil }
                 result.append(Row(id: event.seq, event: event, work: []))
                 continue

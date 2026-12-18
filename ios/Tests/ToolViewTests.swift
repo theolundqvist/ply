@@ -29,11 +29,11 @@ final class ToolViewTests: XCTestCase {
         var t = Transcript()
         try apply(turn, to: &t)
         for view in [ToolView.full, .inputs, .calls] {
-            XCTAssertEqual(shape(t.rows(view, running: false)), [[1], [2], [3], [4], [5], [6], [7], [8], [9], [11]])
+            XCTAssertEqual(shape(t.rows(view)), [[1], [2], [3], [4], [5], [6], [7], [8], [9], [11]])
         }
-        XCTAssertEqual(shape(t.rows(.grouped, running: false)), [[1], [2], [3, 5], [4], [6], [7], [8], [9], [11]])
-        XCTAssertEqual(shape(t.rows(.quiet, running: false)), [[1], [2], [3], [4], [5, 6], [7], [8], [9], [11]])
-        let answers = t.rows(.answers, running: false)
+        XCTAssertEqual(shape(t.rows(.grouped)), [[1], [2], [3, 5], [4], [6], [7], [8], [9], [11]])
+        XCTAssertEqual(shape(t.rows(.quiet)), [[1], [2], [3], [4], [5, 6], [7], [8], [9], [11]])
+        let answers = t.rows(.answers)
         XCTAssertEqual(shape(answers), [[1], [2, 3, 5, 6, 7, 8], [4], [9], [11]])
         XCTAssertEqual(answers[1].summary, "3 tool calls · 2 updates · 1 job wake")
     }
@@ -41,18 +41,9 @@ final class ToolViewTests: XCTestCase {
     func testQuietFoldsAgentMessagesWithToolCalls() throws {
         var t = Transcript()
         try apply(turn.prefix(5) + [#"{"seq":6,"kind":"user","body":"Review done","sender":"Build review"}"#], to: &t)
-        let rows = t.rows(.quiet, running: false)
+        let rows = t.rows(.quiet)
         XCTAssertEqual(shape(rows), [[1], [2], [3], [4], [5, 6]])
         XCTAssertEqual(rows[4].summary, "1 tool call · 1 agent message")
-    }
-
-    func testLatestUpdateStaysVisibleWhileWorkingWithoutText() throws {
-        var t = Transcript()
-        try apply(turn.prefix(8), to: &t)
-        XCTAssertEqual(shape(t.rows(.answers, running: true)), [[1], [2, 3, 5, 6], [4], [7], [8]])
-        XCTAssertEqual(shape(t.rows(.answers, running: false)), [[1], [2, 3, 5, 6, 7, 8], [4]])
-        try apply([#"{"seq":9,"kind":"delta","body":"Ship"}"#], to: &t)
-        XCTAssertEqual(shape(t.rows(.answers, running: true)), [[1], [2, 3, 5, 6, 7, 8], [4]])
     }
 
     func testReplySurvivesContinuedWorkAndMixedStreaming() throws {
@@ -63,8 +54,8 @@ final class ToolViewTests: XCTestCase {
             #"{"seq":3,"kind":"delta","body":"online.","reply_phase":"reply"}"#,
             #"{"seq":4,"kind":"delta","body":"Testing","reply_phase":"progress"}"#
         ], to: &t)
-        XCTAssertEqual(t.visibleStream(.answers, running: true).map(\.body), ["It is online.", "Testing"])
-        XCTAssertEqual(t.visibleStream(.quiet, running: true).map(\.body), ["Looking", "It is online.", "Testing"])
+        XCTAssertEqual(t.visibleStream(.answers).map(\.body), ["It is online."])
+        XCTAssertEqual(t.visibleStream(.quiet).map(\.body), ["Looking", "It is online.", "Testing"])
         try apply([
             #"{"seq":5,"kind":"assistant","body":"It is online.","calls":1,"reply_phase":"reply"}"#,
             #"{"seq":6,"kind":"shell","body":"test"}"#,
@@ -72,7 +63,7 @@ final class ToolViewTests: XCTestCase {
             #"{"seq":8,"kind":"end","body":"","previous_reply":7}"#
         ], to: &t)
         XCTAssertTrue(t.stream.isEmpty)
-        XCTAssertEqual(t.rows(.answers, running: false).filter { $0.work.isEmpty }.map(\.event.body), ["It is online."])
+        XCTAssertEqual(t.rows(.answers).filter { $0.work.isEmpty }.map(\.event.body), ["It is online."])
     }
 
     func testLevelsPersistAsDefaultAndPerChatOverride() throws {
