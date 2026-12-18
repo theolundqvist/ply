@@ -99,7 +99,7 @@ impl Drop for DisplayFile {
     }
 }
 
-const STOP_CHECK: &str = "Check all outstanding user requests against delivered results. Continue unfinished work now wherever the next step is independent of pending results. Enabled completion notices arrive while you work. A scheduled check covers only what it checks. When done or waiting on user input or a confirmed wake-up, end with <stop/> on its own line. Send it alone only if no reply is needed. Wait directly for a required result without a wake-up.";
+const STOP_CHECK: &str = "Private check, not a request for an update. Continue unfinished work independent of pending results. Enabled notices arrive while you work. A scheduled check covers only what it checks. Wait directly for a required result without a wake-up. If done or waiting on user input or a confirmed wake-up, send <stop/> alone unless a user request still needs an answer.";
 const PROGRESS_CHECK: &str = "Your last message was progress, hidden in answers-only mode. If it contained an undelivered answer or question, send just that inside <reply> and </reply>, each tag on its own line. Do not repeat published replies or include work notes. ";
 const SILENT_CHECK: &str = "Silence only controls what the user sees. ";
 const JOB_CHECK: &str = "You launched background work with completion notifications disabled. Those jobs will not wake you. ";
