@@ -1324,20 +1324,23 @@ impl Preview {
             .gap(unit(if compact { 6. } else { 10. } * scale))
             .items_center()
             .text_color(rgb(DIM));
-        if p.history.loading.is_some() {
-            details = details.child("Loading…");
-        } else if self.settings.show_latest_button && !p.at_bottom() {
-            details = details.child(
-                div()
-                    .id(("latest", id))
-                    .text_color(rgb(accent))
-                    .cursor_pointer()
-                    .child("Latest ↓")
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.panes.get_mut(&id).unwrap().latest(id, cx);
-                        cx.notify();
-                    })),
-            );
+        // Paging back through history must not flash a label in a hidden slot.
+        if self.settings.show_latest_button {
+            if p.history.loading.is_some() {
+                details = details.child("Loading…");
+            } else if !p.at_bottom() {
+                details = details.child(
+                    div()
+                        .id(("latest", id))
+                        .text_color(rgb(accent))
+                        .cursor_pointer()
+                        .child("Latest ↓")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.panes.get_mut(&id).unwrap().latest(id, cx);
+                            cx.notify();
+                        })),
+                );
+            }
         }
         if let Some(level) = override_level {
             details = details.child(

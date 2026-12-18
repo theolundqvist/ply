@@ -93,7 +93,7 @@ Agents put `<reply>` and `</reply>` on their own lines around answers, drafts, r
 
 Enabled job and subagent completion notices arrive between tool batches. During a model switch, messages wait for the next working turn. Private preparation stays out of the conversation.
 
-**Settings → Show Latest ↓ button** controls the shortcut shown when you scroll up in a chat. It defaults to on. Hiding it leaves **⌘K → Jump to latest message** and app update notices available.
+**Settings → Show Latest ↓ button** controls both the shortcut shown when you scroll up in a chat and its temporary **Loading…** label. It defaults to on. Hiding it leaves **⌘K → Jump to latest message** and app update notices available.
 
 **Settings → Show idle status** and **Show unread divider** default to off in sidebar mode and on in tabs. They control the idle footer and the red **New** line independently. Scheduled check times, unread tracking, badges and notifications are unaffected.
 
