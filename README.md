@@ -79,7 +79,7 @@ If the gateway rejects a request with `context_length_exceeded` before any outpu
 
 **Settings → Preferred max context** gives an advisory reminder at 90% of the preference (300k tokens by default). **Hard context limit** tells the agent to compact now at 600k tokens by default, or 90% of the model’s input window if lower. The agent chooses what to trim. **Ctrl+C** stops the focused agent’s current turn.
 
-When an open chat reaches the preference and goes idle, Ply asks it to compact once before estimated cache expiry. For Astra and Sol that’s 25 minutes after the last request started. Cache reuse isn’t guaranteed. New work replaces the timer; stopping or closing the session cancels it.
+When a session goes idle, Ply checks for older context to trim before estimated cache expiry, independently of the active-work reminder. This includes background agents and subagents. For Astra and Sol that's 25 minutes after the last request started. Cache reuse isn't guaranteed. Cleanup aims for about 50K tokens while preserving decisions, outstanding work and useful evidence. A successful edit batch ends cleanup without sending the shortened history back to the model. New work takes priority; stopping or closing the session cancels cleanup.
 
 If the gateway refuses a connection or Codex is temporarily at capacity, Ply shows a countdown and retries the unanswered request up to ten times. Connection retries wait 1, 2, 4, then 8 seconds. Codex uses `retry-after-ms` or exponential backoff. Stop cancels the wait. Ply won’t replay a partial reply or a request that disconnected after reaching the gateway.
 

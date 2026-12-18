@@ -199,6 +199,7 @@ fn deliver(
         params![agent, body, encoded, t, key],
     )?;
     let seq = c.last_insert_rowid();
+    daemon::cancel_cleanup(agent);
     if data["sender"].is_null() {
         cockpit::mention(c, agent, body)?;
         c.execute(

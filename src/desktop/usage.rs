@@ -251,7 +251,11 @@ impl Totals {
         let counts = counts(u);
         if seq > self.last {
             self.last = seq;
-            self.tokens = u["contextTokens"].as_u64().or(counts[0]);
+            self.tokens = if u["agy_turn_ms"].is_number() {
+                runtime::context_input(u)
+            } else {
+                u["contextTokens"].as_u64().or(counts[0])
+            };
         }
         for (total, count) in self.counts.iter_mut().zip(counts) {
             *total = total.and_then(|n| n.checked_add(count?));

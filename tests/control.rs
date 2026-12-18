@@ -3908,6 +3908,112 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
 }
 
 #[test]
+fn idle_cleanup_finishes_on_the_edit_and_yields_to_new_work() {
+    let host = Host::new("idle-cleanup");
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > request
+echo request >> calls
+if grep -q 'Private idle cleanup' request; then
+    grep -q '50,000' request
+    if test -f block; then
+        touch started
+        exec sleep 30
+    fi
+    printf 'data: {"type":"done","message":{"content":[{"type":"toolCall","id":"trim","name":"shell","arguments":{"commands":[{"command":"ply context replace %s retained","timeout":5,"limit":null}],"parallel":false}}],"usage":{"input":200,"cacheRead":189800,"cacheWrite":0,"output":100}}}\n' "$(cat stale)"
+    exit
+fi
+printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"old detail\\n<stop/>"}],"usage":{"input":200,"cacheRead":189800,"cacheWrite":0,"output":100}}}\n'
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = host.db();
+    let parent = host.root();
+    let agent = host.call(
+        &["agent", "spawn", "-m", "astra", "-e", "high"],
+        Some(&parent),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let send = |text: &str| {
+        host.call(&["agent", "send", &agent, text], None);
+        assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+    };
+    send("Preserve JUNIPER.");
+    let stale: i64 = db
+        .query_row(
+            "SELECT seq FROM events WHERE agent=? AND kind='assistant'",
+            [&agent],
+            |r| r.get(0),
+        )
+        .unwrap();
+    fs::write(host.dir.join("stale"), stale.to_string()).unwrap();
+    send("Keep this recent result.");
+    host.request(&json!({"op":"agent-panes","opened":[parent]}));
+    let due = || {
+        assert_eq!(db.execute("UPDATE context_wakes SET due=0 WHERE agent=? AND input=190000 AND expires-due=300000",[&agent]).unwrap(),1)
+    };
+    due();
+    let wait = || {
+        let until = Instant::now() + Duration::from_secs(8);
+        while db
+            .prepare("SELECT 1 FROM context_wakes WHERE agent=?")
+            .unwrap()
+            .exists([&agent])
+            .unwrap()
+        {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait();
+    let calls = || {
+        fs::read_to_string(host.dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(calls(), 3);
+    send("Next real request.");
+    let request = fs::read_to_string(host.dir.join("request")).unwrap();
+    assert!(
+        request.contains("retained")
+            && request.contains("JUNIPER")
+            && !request.contains("Private idle cleanup")
+    );
+    assert_eq!(calls(), 4);
+    db.execute(
+        "UPDATE context_wakes SET expires=0,due=0 WHERE agent=?",
+        [&agent],
+    )
+    .unwrap();
+    wait();
+    assert_eq!(calls(), 4);
+    send("Another real request.");
+    fs::write(host.dir.join("block"), "").unwrap();
+    due();
+    host.wait_for_file("started");
+    send("Urgent input.");
+    assert!(
+        fs::read_to_string(host.dir.join("request"))
+            .unwrap()
+            .contains("Urgent input.")
+    );
+    assert_eq!(calls(), 7);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM events WHERE agent=? AND kind='context'",
+            [&agent],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn model_handoff_preserves_the_prefix_and_delivers_new_work_to_the_destination() {
     check_model_handoff("idle");
 }

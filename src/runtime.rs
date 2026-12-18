@@ -9,11 +9,11 @@ mod tools;
 
 use crate::{Result, db, emit, home, id, provider};
 use bash::Batch;
-pub(crate) use handoff::{apply_handoff, cache_minutes, prepare_handoff};
+pub(crate) use handoff::{Preparation, apply_handoff, cache_minutes, prepare_context};
 use history::History;
 pub use history::{context, fork};
 pub(crate) use history::{full_messages, replay_start};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -23,6 +23,14 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+
+pub(crate) fn context_input(usage: &Value) -> Option<u64> {
+    if usage["agy_turn_ms"].is_number() {
+        usage["context_used"].as_u64()
+    } else {
+        usage["input"].as_u64()
+    }
+}
 
 pub(crate) fn preferred_context(db: &Connection) -> Result<u16> {
     Ok(db.query_row("SELECT coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key='preferred_context'),300)",[],|r|r.get(0))?)
@@ -201,19 +209,20 @@ fn infer(
     if let Some(window) = history.meter.window {
         usage["context_window"] = window.into();
     }
+    if acp {
+        usage["agy_turn_ms"] = elapsed;
+        usage["context_used"] = db.prepare_cached("SELECT json_extract(data,'$.used') FROM events WHERE agent=? AND seq>? AND kind='activity' AND body='Context usage' ORDER BY seq DESC LIMIT 1")?
+            .query_row((agent,history.cursor), |r|r.get::<_,Option<u64>>(0)).optional()?.flatten().into();
+    } else {
+        usage["request_ms"] = elapsed;
+        usage["cached_prefix_tokens"] = usage["cached"].clone();
+    }
     if let Some(reminder) = history.meter.reminder(&usage) {
         usage["context_reminder"] = reminder.into();
     }
     if let Some(source) = req.get("effort_source") {
         usage["effort_source"] = source.clone();
         usage["effort"] = req["effort"].clone();
-    }
-    if acp {
-        // ACP wraps a whole agent turn, not an observable individual inference.
-        usage["agy_turn_ms"] = elapsed;
-    } else {
-        usage["request_ms"] = elapsed;
-        usage["cached_prefix_tokens"] = usage["cached"].clone();
     }
     if response.is_ok() || usage["input"].is_number() {
         history.meter.feedback(&mut usage, turn_cost);

@@ -18,6 +18,7 @@ use std::{
 
 struct Turn {
     cancel: Arc<AtomicBool>,
+    cleanup: bool,
     preparation: Option<Arc<AtomicBool>>,
     background: HashMap<String, i64>,
     parked: bool,
@@ -109,6 +110,13 @@ pub(crate) fn work_version() -> u64 {
 pub fn dispatch() {
     WORK.fetch_add(1, Ordering::Release);
     wake();
+}
+pub(crate) fn cancel_cleanup(id: &str) {
+    if let Some(turn) = ACTIVE.lock().unwrap().turns.get(id)
+        && turn.cleanup
+    {
+        turn.stop();
+    }
 }
 pub fn cancel(id: &str) {
     if let Some(turn) = ACTIVE.lock().unwrap().turns.get(id) {
@@ -210,7 +218,11 @@ fn run_turn(agent: String, seq: i64, cancel: Arc<AtomicBool>) {
     ACTIVE.lock().unwrap().turns.remove(&agent);
     dispatch();
 }
-fn register(tx: rusqlite::Transaction<'_>, agent: &str) -> Result<Option<Arc<AtomicBool>>> {
+fn register(
+    tx: rusqlite::Transaction<'_>,
+    agent: &str,
+    cleanup: bool,
+) -> Result<Option<Arc<AtomicBool>>> {
     let mut active = ACTIVE.lock().unwrap();
     if active.draining() {
         return Ok(None);
@@ -221,6 +233,7 @@ fn register(tx: rusqlite::Transaction<'_>, agent: &str) -> Result<Option<Arc<Ato
         agent.to_owned(),
         Turn {
             cancel: cancel.clone(),
+            cleanup,
             preparation: None,
             background: HashMap::new(),
             parked: false,
@@ -264,28 +277,24 @@ fn start_pending(c: &mut Connection) -> Result<()> {
             .query_row([&agent], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         if let Some((seq, target)) = pending {
-            if let Some(cancel) = register(tx, &agent)? {
+            if let Some(cancel) = register(tx, &agent, false)? {
                 handoff::start(c, agent, seq, target, cancel)?;
             }
             continue;
         }
         let seq=tx.query_row("SELECT seq FROM inbox WHERE agent=? AND state='pending' ORDER BY (mode='interrupt') DESC,(mode='steer') DESC,seq LIMIT 1",[&agent],|r|r.get::<_,i64>(0)).optional()?;
-        let seq = if let Some(seq) = seq {
-            tx.execute("DELETE FROM context_wakes WHERE agent=?", [&agent])?;
-            seq
-        } else if let Some(seq) = compaction::take(&tx, &agent)? {
-            seq
-        } else {
-            tx.commit()?;
+        let Some(seq) = seq else {
+            compaction::start(tx, agent)?;
             continue;
         };
+        tx.execute("DELETE FROM context_wakes WHERE agent=?", [&agent])?;
         if !lifetime::ready(&tx, &agent)? {
             tx.commit()?;
             continue;
         }
         if tx.execute("UPDATE agents SET state='running',resolved_effort=NULL,updated=? WHERE id=? AND state NOT IN ('running','killed','killing')",(now(),&agent))?==0{continue}
         tx.execute("UPDATE inbox SET state='running' WHERE seq=?", [seq])?;
-        let Some(cancel) = register(tx, &agent)? else {
+        let Some(cancel) = register(tx, &agent, false)? else {
             continue;
         };
         let name = agent.clone();
@@ -333,6 +342,7 @@ fn recover(c: &mut Connection) -> Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Restart incomplete preparations on the outgoing model, never publish partial edits.
     tx.execute("DELETE FROM handoff_edits", [])?;
+    tx.execute("DELETE FROM idle_edits", [])?;
     tx.execute("UPDATE agents SET state='killed' WHERE id IN (SELECT agent FROM import_moves WHERE acked=1)
         AND parent IS NOT NULL AND state='idle'
         AND NOT EXISTS(SELECT 1 FROM inbox WHERE agent=agents.id)
@@ -657,8 +667,14 @@ pub fn serve() -> Result<()> {
     lock.try_lock()
         .map_err(|_| "another Ply daemon owns this home")?;
     let mut c = worker_db()?;
+    let upgrade = !c
+        .prepare("SELECT 1 FROM sqlite_schema WHERE name='idle_edits'")?
+        .exists([])?;
     init_schema(&c)?;
     recover(&mut c)?;
+    if upgrade {
+        compaction::restore(&c)?;
+    }
     let socket = home().join("server.sock");
     if socket.exists() {
         fs::remove_file(&socket)?;

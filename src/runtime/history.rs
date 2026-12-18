@@ -851,11 +851,13 @@ pub fn context(args: &[String]) -> Result<Value> {
                             .into(),
                     );
                 }
-                if conn.execute(
-                    "INSERT INTO handoff_edits(handoff,data) SELECT seq,? FROM model_handoffs WHERE seq=? AND agent=?",
-                    (edit.to_string(), seq, &agent),
-                )? == 0 {
-                    return Err("Model switch cancelled".into());
+                let stage = if seq < 0 {
+                    "INSERT INTO idle_edits(agent,data) SELECT agent,? FROM context_wakes WHERE after_seq=-? AND agent=?"
+                } else {
+                    "INSERT INTO handoff_edits(handoff,data) SELECT seq,? FROM model_handoffs WHERE seq=? AND agent=?"
+                };
+                if conn.execute(stage, (edit.to_string(), seq, &agent))? == 0 {
+                    return Err("Context preparation cancelled".into());
                 }
             } else {
                 emit(&conn, &agent, "context", "", Some(&edit))?;

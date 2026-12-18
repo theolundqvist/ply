@@ -37,7 +37,8 @@ pub fn sync(c: &mut Connection, opened: &Value) -> Result<Value> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let snapshot = opened.to_string();
     tx.execute(
-        "DELETE FROM context_wakes WHERE agent NOT IN (SELECT value FROM json_each(?))",
+        "DELETE FROM context_wakes WHERE agent IN (SELECT agent FROM agent_panes)
+         AND agent NOT IN (SELECT value FROM json_each(?))",
         [&snapshot],
     )?;
     if tx.execute(

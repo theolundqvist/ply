@@ -349,6 +349,7 @@ fn change_model(c: &Connection, id: &str, a: &Args, req: &Value) -> Result<Value
     }
     if changing {
         c.execute("DELETE FROM context_wakes WHERE agent=?", [id])?;
+        daemon::cancel_cleanup(id);
     }
     if automatic
         && (state == "running"
@@ -501,6 +502,7 @@ pub fn kill(c: &Connection, id: &str) -> Result<Vec<String>> {
             (now(), target),
         )?;
         c.execute("DELETE FROM model_handoffs WHERE agent=?", [target])?;
+        c.execute("DELETE FROM context_wakes WHERE agent=?", [target])?;
         c.execute(
             "UPDATE inbox SET state='cancelled' WHERE agent=? AND state IN ('pending','held')",
             [target],

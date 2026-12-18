@@ -409,7 +409,7 @@ impl Preview {
                 match typed {
                     None=>"Use multiples of 1,000 tokens, e.g. 300000 or 300k.".to_owned(),
                     Some(_) if menu.page==HardContext=>"Tells the agent to compact now. Earlier if the model has less room.".to_owned(),
-                    Some(v)=>format!("Reminder at {} tokens. Larger idle chats compact before estimated cache expiry.",u32::from(v)*900),
+                    Some(v)=>format!("Reminder at {} tokens. Idle cleanup targets 50K before estimated cache expiry.",u32::from(v)*900),
                 }
             )))
             .child(

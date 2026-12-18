@@ -55,7 +55,7 @@ impl Meter {
     }
 
     pub(super) fn reminder(&self, usage: &Value) -> Option<String> {
-        let input = usage["input"].as_u64()?;
+        let input = super::context_input(usage)?;
         if input >= self.hard {
             return Some(format!(
                 "Hard context limit reached ({input}/{} tokens). Compact now with ply context list, replace and drop before continuing. Preserve user requests, decisions and open work.",
@@ -63,7 +63,7 @@ impl Meter {
             ));
         }
         let previous = if self.last["model"] == usage["model"] {
-            self.last["input"].as_u64().unwrap_or_default()
+            super::context_input(&self.last).unwrap_or_default()
         } else {
             0
         };
@@ -206,7 +206,10 @@ impl Meter {
     }
 
     fn remaining(&self) -> Option<u64> {
-        Some(self.window?.saturating_sub(self.last["input"].as_u64()?))
+        Some(
+            self.window?
+                .saturating_sub(super::context_input(&self.last)?),
+        )
     }
 
     fn uncached(&self) -> Option<u64> {

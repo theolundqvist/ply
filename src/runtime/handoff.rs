@@ -12,14 +12,33 @@ pub(crate) fn cache_minutes(model: &str, usage: &Value) -> Option<i64> {
     }
 }
 
-pub(crate) fn prepare_handoff(
+#[derive(Clone, Copy)]
+pub(crate) enum Preparation<'a> {
+    Switch { seq: i64, target: &'a str },
+    Idle { end: i64, input: u64, expires: i64 },
+}
+
+impl Preparation<'_> {
+    pub(crate) fn generation(self) -> i64 {
+        match self {
+            Self::Switch { seq, .. } => seq,
+            // Private replay must distinguish idle passes from model handoffs.
+            Self::Idle { end, .. } => -end,
+        }
+    }
+}
+
+pub(crate) fn prepare_context(
     db: &mut Connection,
     agent: &str,
-    seq: i64,
-    to: &str,
+    preparation: Preparation<'_>,
     cancel: &AtomicBool,
 ) -> Result<Option<i64>> {
+    let seq = preparation.generation();
     let tx = db.transaction()?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
     let mut history = History::new(&tx, agent)?;
     let ids = history::handoff_candidates(&tx, agent)?;
     if ids.is_empty()
@@ -60,9 +79,17 @@ pub(crate) fn prepare_handoff(
     } else {
         "Run direct ply context commands with the shell."
     };
+    let goal = match preparation {
+        Preparation::Switch { target, .. } => format!(
+            "Private model handoff: reduce context before switching to {}.",
+            catalog::route(target)
+        ),
+        Preparation::Idle { input, .. } => format!(
+            "Private idle cleanup before cache expiry: trim stale context ({input} tokens) toward 50,000 tokens or less when safe."
+        ),
+    };
     history.messages.push(json!({"role":"user","content":format!(
-        "Private model handoff: reduce context before switching to {}. Preserve user messages, decisions, open work and useful evidence. Keep completed requests paired with their outcomes: shorten bulky answers with ply context replace ID 'completed: result'. Use ply context drop ID ... for obsolete tool exchanges. {delivery} Inspect with ply context list or ply context read ID as needed. Batch edits together; the switch follows that batch. If nothing is safe to remove, send <stop/> alone.{eligible}",
-        catalog::route(to))}));
+        "{goal} Preserve user messages, decisions, open work and useful evidence. Keep completed requests paired with their outcomes: shorten bulky answers with ply context replace ID 'completed: result'. Use ply context drop ID ... for obsolete tool exchanges. {delivery} Inspect with ply context list or ply context read ID as needed. Put all edits in one batch: a successful edit batch ends preparation immediately without another request. If nothing is safe to remove, send <stop/> alone.{eligible}")}));
     let shutdown = AtomicBool::new(false);
     let mut cost = Some(0.);
     std::thread::scope(|scope| {
@@ -71,6 +98,11 @@ pub(crate) fn prepare_handoff(
         loop {
             if cancel.load(Ordering::Acquire) || history::changed(db, agent, cursor)? {
                 return Err("Switch preparation interrupted".into());
+            }
+            if let Preparation::Idle { expires, .. } = preparation
+                && crate::now() >= expires
+            {
+                return Ok(None);
             }
             let mut answer = infer(db, agent, &mut req, acp, &mut history, cancel, &mut cost)?;
             if answer["refused"] == true {
@@ -114,10 +146,7 @@ pub(crate) fn prepare_handoff(
             if db.prepare_cached("SELECT 1 FROM events WHERE agent=? AND seq>? AND kind='tool' AND json_extract(data,'$.handoff')=? AND json_extract(data,'$.isError')=1")?.exists((agent,group,seq))? {
                 return Err("Context preparation failed. No edits were applied.".into());
             }
-            if db
-                .prepare_cached("SELECT 1 FROM handoff_edits WHERE handoff=?")?
-                .exists([seq])?
-            {
+            if db.prepare_cached(edits(seq))?.exists([seq])? {
                 return Ok(Some(cursor));
             }
             history.refresh(db, agent, false)?;
@@ -125,12 +154,19 @@ pub(crate) fn prepare_handoff(
     })
 }
 
+fn edits(seq: i64) -> &'static str {
+    if seq < 0 {
+        "SELECT data FROM idle_edits WHERE agent=(SELECT agent FROM context_wakes WHERE after_seq=-?1) ORDER BY seq"
+    } else {
+        "SELECT data FROM handoff_edits WHERE handoff=? ORDER BY seq"
+    }
+}
+
 pub(crate) fn apply_handoff(db: &Connection, agent: &str, seq: i64, cursor: i64) -> Result<()> {
     if history::changed(db, agent, cursor)? {
-        return Err("History changed during model switch".into());
+        return Err("History changed during context preparation".into());
     }
-    let mut stmt =
-        db.prepare_cached("SELECT data FROM handoff_edits WHERE handoff=? ORDER BY seq")?;
+    let mut stmt = db.prepare_cached(edits(seq))?;
     let mut rows = stmt.query([seq])?;
     while let Some(row) = rows.next()? {
         let edit: Value = serde_json::from_slice(row.get_ref(0)?.as_bytes()?)?;

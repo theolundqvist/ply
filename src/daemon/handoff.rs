@@ -97,7 +97,12 @@ fn prepare(agent: &str, seq: i64, target: &str, cancel: &AtomicBool) -> Result<(
             return Ok(());
         }
         let mut db = worker_db()?;
-        let cursor = runtime::prepare_handoff(&mut db, agent, seq, target, cancel)?;
+        let cursor = runtime::prepare_context(
+            &mut db,
+            agent,
+            runtime::Preparation::Switch { seq, target },
+            cancel,
+        )?;
         finish(&mut db, agent, seq, cursor)
     })
     .unwrap_or_else(|_| Err("handoff panicked".into()));
