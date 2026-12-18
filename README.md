@@ -71,7 +71,7 @@ Parallel Bash commands return individual results to the agent as they finish, wi
 
 Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `ply agent spawn` or `ply agent model`. Auto keeps your model and asks `typesafe/jev-latest` through the OMP gateway to choose low, medium, high or extra high once per turn. Only the first 16,000 characters of the incoming prompt go to Jev, not attachments, tools or earlier messages. Tool calls and steering keep that turn’s choice. If Jev is unavailable or takes more than two seconds, Ply requests high, adjusted to the model’s supported levels. The session header changes from `auto` to the chosen level, for example `medium (auto)`, before generation starts. `ply agent logs ID` shows the requested level and its source in usage events. The default remains high.
 
-`ply context meter` shows how much room is left and how much input came from cache. Agents can `ply context drop` and `ply context restore` messages without deleting the original conversation.
+`ply context meter` shows how much room is left and how much input came from cache. `ply context list --largest 10` ranks active messages by estimated tokens (text and shell command bytes divided by four, excluding images). Use `--origin human` to revisit instructions or `--origin tool --largest 10` to find bulky results. Plain `list` includes hidden entries in conversation order. `ply context read ID` shows the full entry. Agents can `ply context drop` and `ply context restore` messages without deleting the original conversation.
 
 `/compact` asks the agent to trim redundant context itself. `/compact soft` summarizes older turns with the current model and keeps the latest turn verbatim. Both leave the original transcript searchable.
 

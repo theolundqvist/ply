@@ -1725,6 +1725,73 @@ fn agent_cwd_persists_across_shells_and_is_local_to_one_agent() {
 }
 
 #[test]
+fn context_inspection_distinguishes_inputs_and_finds_active_tool_output() {
+    let host = Host::new("context-inspect");
+    let agent = host.root();
+    let db = host.db();
+    let event = |kind: &str, body: &str, data: Value| {
+        db.execute(
+            "INSERT INTO events(agent,kind,body,time,data) VALUES(?,?,?,1,?)",
+            (&agent, kind, body, data.to_string()),
+        )
+        .unwrap();
+        db.last_insert_rowid()
+    };
+    let human = event("user", "Approved after slides", json!({}));
+    event("user", "check", json!({"sender":"schedule:1"}));
+    event("user", "finished", json!({"sender":"job:2"}));
+    event("user", "review", json!({"sender":"peer"}));
+    let call = event(
+        "assistant",
+        "",
+        json!({"calls":[{"id":"test","name":"shell","arguments":{"commands":[{"command":"cargo test"}]}}]}),
+    );
+    let result = event("tool",&json!({"meter":{"input":5678},"results":[{"exit":1,"stderr":"expected 12, got 17","stdout":""}]}).to_string(),json!({"id":"test","group":call,"preview":true}));
+    event("tool_result", "ok", json!({}));
+    let list = host.call(&["context", "list"], Some(&agent));
+    assert_eq!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["origin"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "human",
+            "schedule",
+            "job",
+            "agent",
+            "assistant",
+            "tool",
+            "tool"
+        ]
+    );
+    assert_eq!(list[4]["preview"], "cargo test");
+    let largest = || {
+        host.call(
+            &["context", "list", "--origin", "tool", "--largest", "1"],
+            Some(&agent),
+        )
+    };
+    let row = &largest()[0];
+    assert_eq!(row["id"], result);
+    assert_eq!(row["group"], call);
+    assert_eq!(row["preview"], "expected 12, got 17");
+    assert!(row["estimated_tokens"].as_u64().unwrap() > 10);
+    host.call(
+        &["context", "drop", &result.to_string(), &human.to_string()],
+        Some(&agent),
+    );
+    assert!(
+        host.call(&["context", "list", "--origin", "human"], Some(&agent))[0]["hidden"] == true
+    );
+    assert_eq!(largest()[0]["preview"], "[Recorded tool_result]\nok");
+    host.call(&["context", "restore", &human.to_string()], Some(&agent));
+    let restored = host.call(&["context", "read", &human.to_string()], Some(&agent));
+    assert_eq!(restored[0]["origin"], "human");
+    assert_eq!(restored[0]["message"]["content"], "Approved after slides");
+}
+
+#[test]
 fn context_overflow_retries_once_and_only_commits_a_successful_reduction() {
     let host = Host::new("overflow");
     let curl = host.dir.join("curl");

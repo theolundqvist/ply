@@ -139,9 +139,10 @@ pub fn help(scope: Option<&str>, options: &[String]) -> Result<Value> {
             Some("agent") => out.push_str(
                 "Models: astra sol opus fable neon. Effort: auto low medium high xhigh. Use -- before literal arguments.\n",
             ),
-            Some("context" | "reply") => {
-                out.push_str("Use event sequence numbers or inclusive A..B ranges for reads.\n")
-            }
+            Some("context") => out.push_str(
+                "Find bulky output: ply context list --origin tool --largest 10. Estimates count text and shell commands (~4 bytes/token), not images. Drop/restore affect whole tool exchanges. Use IDs or inclusive A..B ranges.\n",
+            ),
+            Some("reply") => out.push_str("Use event sequence numbers or inclusive A..B ranges for reads.\n"),
             Some("ui") => out.push_str("Find desktop actions with ply ui --help QUERY.\n"),
             _ => {}
         }

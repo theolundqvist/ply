@@ -381,7 +381,7 @@ host! {
     "ply schedule remove" => "ID  Unschedule future runs",
     "ply reply read" => "SEQ... | A..B | --history SEQ  Read your published chat replies, not the live screen",
     "ply context meter" => "Inspect private context size, remaining tokens and cache use",
-    "ply context list" => "[ID...]  Preview private model context entries",
+    "ply context list" => "[--origin human|agent|job|schedule|assistant|tool|system] [--largest N] [ID...]  Preview private context; --largest ranks visible entries by estimated text tokens",
     "ply context read" => "[ID...]  Read full private context entries",
     "ply context drop" => "ID...  Hide entries from future model input only",
     "ply context replace" => "ID TEXT|-  Replace private model input only; published chat unchanged",

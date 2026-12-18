@@ -646,6 +646,21 @@ impl History {
             if !media.is_empty() {
                 msg["media"] = Value::Array(media);
             }
+            if mode == Replay::Inspect {
+                msg["origin"] = match kind {
+                    "user" if data["compact"].is_string() => "system",
+                    "user" => match data["sender"].as_str() {
+                        Some(s) if s.starts_with("schedule:") => "schedule",
+                        Some(s) if s.starts_with("job:") => "job",
+                        Some(_) => "agent",
+                        None => "human",
+                    },
+                    "assistant" => "assistant",
+                    "tool" | "tool_call" | "tool_result" => "tool",
+                    _ => "system",
+                }
+                .into();
+            }
             msg["timestamp"] = row.get::<_, i64>(5)?.into();
             msg["content"] = Value::String(body);
             self.entries.push(Entry {
@@ -717,7 +732,8 @@ pub fn fork(db: &Connection, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-const HELP: &str = "ply context list [ID ...] | read [ID ...] | meter | drop ID ... | replace ID TEXT|- | restore ID ...
+const HELP: &str = "ply context list [--origin SOURCE] [--largest N] [ID ...] | read [ID ...] | meter | drop ID ... | replace ID TEXT|- | restore ID ...
+Origins: human, assistant, agent, job, schedule, tool, system. --largest ranks visible entries by estimated text and call size (bytes / 4, excludes images). Example: ply context list --origin tool --largest 10
 IDs are event sequence numbers or inclusive A..B ranges. Drop/restore act on entire tool exchanges. Replace edits only the chosen message, removing its media.
 These changes affect private model context only. Originals stay in ply agent logs. Use ply reply read SEQ for published replies.
 Changes apply on the next inference; for Antigravity the next user turn starts a new AGY session with the edited history.";
@@ -737,6 +753,28 @@ fn select(entries: &[Entry], ids: &[String]) -> Result<HashSet<i64>> {
         }
     }
     Ok(selected)
+}
+
+fn preview(msg: &Value) -> String {
+    let text = msg["content"].as_str().unwrap_or_default();
+    let command = msg["calls"][0]["arguments"]["commands"][0]["command"].as_str();
+    if text.is_empty()
+        && let Some(command) = command
+    {
+        return command.chars().take(96).collect();
+    }
+    if msg["role"] == "tool"
+        && let Ok(result) = serde_json::from_str::<Value>(text)
+        && let Some(rows) = result["results"].as_array()
+    {
+        for row in rows {
+            let stream = if row["exit"] == 0 { "stdout" } else { "stderr" };
+            if let Some(output) = row[stream].as_str().filter(|s| !s.is_empty()) {
+                return output.chars().take(96).collect();
+            }
+        }
+    }
+    text.chars().take(96).collect()
 }
 
 pub fn context(args: &[String]) -> Result<Value> {
@@ -770,6 +808,33 @@ pub fn context(args: &[String]) -> Result<Value> {
             Ok(meter)
         }
         "list" | "read" => {
+            let mut args = args;
+            let mut origin = None;
+            let mut largest = None;
+            while op == "list" && args.first().is_some_and(|s| s.starts_with("--")) {
+                let [flag, value, rest @ ..] = args else {
+                    return Err(HELP.into());
+                };
+                match flag.as_str() {
+                    "--origin"
+                        if matches!(
+                            value.as_str(),
+                            "human"
+                                | "assistant"
+                                | "agent"
+                                | "job"
+                                | "schedule"
+                                | "tool"
+                                | "system"
+                        ) =>
+                    {
+                        origin = Some(value.as_str())
+                    }
+                    "--largest" => largest = Some(value.parse::<std::num::NonZeroUsize>()?.get()),
+                    _ => return Err(HELP.into()),
+                }
+                args = rest;
+            }
             let ids = select(entries, args)?;
             let published = conn
                 .prepare_cached(
@@ -778,13 +843,35 @@ pub fn context(args: &[String]) -> Result<Value> {
                 .query_map([&agent], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<HashMap<i64, i64>>>()?;
             eprintln!("Context: {}", history.meter.snapshot());
-            let mut values = Vec::new();
-            for e in entries
+            let mut selected = entries
                 .iter()
-                .filter(|e| ids.is_empty() || ids.contains(&e.seq))
-            {
+                .filter(|e| {
+                    (ids.is_empty() || ids.contains(&e.seq)) && (largest.is_none() || !e.hidden)
+                })
+                .filter(|e| origin.is_none_or(|o| history.messages[e.slot]["origin"] == o))
+                .map(|e| {
+                    let msg = &history.messages[e.slot];
+                    let bytes = msg["content"].as_str().unwrap_or_default().len();
+                    let calls = msg["calls"].as_array().map_or(0, |calls| {
+                        calls
+                            .iter()
+                            .filter_map(|call| call["arguments"]["commands"].as_array())
+                            .flatten()
+                            .filter_map(|cmd| cmd["command"].as_str())
+                            .map(str::len)
+                            .sum::<usize>()
+                    });
+                    (e, bytes, bytes + calls)
+                })
+                .collect::<Vec<_>>();
+            if let Some(n) = largest {
+                selected.sort_unstable_by_key(|(e, _, size)| (std::cmp::Reverse(*size), e.seq));
+                selected.truncate(n);
+            }
+            let mut values = Vec::with_capacity(selected.len());
+            for (e, bytes, size) in selected {
                 let msg = &mut history.messages[e.slot];
-                let mut row = json!({"id":e.seq,"group":e.group,"role":msg["role"],"edited":e.edited,"hidden":e.hidden});
+                let mut row = json!({"id":e.seq,"group":e.group,"role":msg["role"],"origin":msg.as_object_mut().unwrap().remove("origin"),"estimated_tokens":size.div_ceil(4),"edited":e.edited,"hidden":e.hidden});
                 if let Some(&revision) = published.get(&e.seq) {
                     row["published_revision"] = revision.into();
                 }
@@ -792,9 +879,8 @@ pub fn context(args: &[String]) -> Result<Value> {
                     msg.as_object_mut().unwrap().remove("native");
                     row["message"] = msg.take();
                 } else {
-                    let text = msg["content"].as_str().unwrap_or_default();
-                    row["bytes"] = text.len().into();
-                    row["preview"] = text.chars().take(96).collect::<String>().into();
+                    row["bytes"] = bytes.into();
+                    row["preview"] = preview(msg).into();
                     row["images"] = msg["media"].as_array().map_or(0, Vec::len).into();
                 }
                 values.push(row);
