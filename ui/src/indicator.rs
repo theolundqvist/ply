@@ -92,7 +92,13 @@ impl Indicator {
                     .rounded_full()
                     .bg(rgb(self.color))
                     .when(self.unread && self.state != "done", |d| {
-                        d.border_1().border_color(rgb(0xfafafa))
+                        d.shadow(vec![BoxShadow {
+                            color: rgba((self.color << 8) | 0xb3).into(),
+                            offset: Default::default(),
+                            blur_radius: px(4.),
+                            spread_radius: px(1.),
+                            inset: false,
+                        }])
                     }),
             )
             .tooltip(move |_, cx| cx.new(|_| quota::Tip(tooltip.clone())).into())
