@@ -1,6 +1,6 @@
 use super::*;
 use jiff::{Timestamp, Zoned, tz::TimeZone};
-use std::{f32::consts::TAU, time::Duration};
+use std::{f32::consts::TAU, rc::Rc, time::Duration};
 
 pub(super) const SURFACE: u32 = 0x141414;
 pub(super) const HOVER: u32 = 0x1f1f1f;
@@ -17,10 +17,13 @@ const UNREAD: u32 = 0x4c8dff;
 pub(super) struct History {
     rows: Vec<Value>,
     by_id: std::collections::HashMap<String, usize>,
+    timeline: Option<(Order, Rc<[Row]>)>,
+    pub reveal: Option<usize>,
 }
 
 impl History {
     pub fn replace(&mut self, rows: Vec<Value>) {
+        self.timeline = None;
         self.by_id.clear();
         self.by_id.extend(
             rows.iter()
@@ -41,15 +44,77 @@ impl History {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Entry {
     Tab(usize),
-    Session(String),
+    Session(SharedString),
+}
+
+// Cache order and day headings, never titles, status, unread state or ages.
+#[derive(PartialEq)]
+struct Order {
+    tabs: Vec<(usize, i64)>,
+    // History indices of open panes. None means a filter excludes all history.
+    open: Option<Vec<usize>>,
+    pinned: Option<(usize, i64)>,
+    today: jiff::civil::Date,
+    zone: TimeZone,
 }
 
 pub(super) enum Row {
-    Day(String),
+    Day(SharedString),
     Entry(Entry),
+}
+
+fn shortcuts(rows: &[Row]) -> Vec<Entry> {
+    rows.iter()
+        .filter_map(|row| match row {
+            Row::Entry(entry) => Some(entry.clone()),
+            Row::Day(_) => None,
+        })
+        .collect()
+}
+
+impl History {
+    fn timeline(&mut self, order: Order) -> Rc<[Row]> {
+        if let Some((cached, rows)) = &self.timeline
+            && *cached == order
+        {
+            return rows.clone();
+        }
+        let mut items: Vec<_> = order
+            .tabs
+            .iter()
+            .map(|&(i, ms)| (ms, Entry::Tab(i)))
+            .collect();
+        if let Some(open) = &order.open {
+            let open: std::collections::HashSet<_> = open.iter().copied().collect();
+            for row in self.roots() {
+                let id = live::s(&row["id"]);
+                if !open.contains(&self.by_id[id]) {
+                    items.push((sent(row), Entry::Session(id.to_owned().into())));
+                }
+            }
+        }
+        // Stable ties: workspace order first, then the daemon's directory order.
+        items.sort_by_key(|(ms, _)| std::cmp::Reverse(*ms));
+        if let Some((i, ms)) = order.pinned {
+            items.insert(0, (ms, Entry::Tab(i)));
+        }
+        let mut rows = Vec::with_capacity(items.len() + 4);
+        let mut last = None;
+        for (ms, entry) in items {
+            let label = day(ms, order.today, &order.zone);
+            if last.as_ref() != Some(&label) {
+                rows.push(Row::Day(label.clone().into()));
+                last = Some(label);
+            }
+            rows.push(Row::Entry(entry));
+        }
+        let rows: Rc<[Row]> = rows.into();
+        self.timeline = Some((order, rows.clone()));
+        rows
+    }
 }
 
 impl Preview {
@@ -61,17 +126,6 @@ impl Preview {
 
     pub(super) fn tab_updated(&self, tab: &Tab) -> i64 {
         self.tab_panes(tab).map(|p| p.updated).max().unwrap_or(0)
-    }
-
-    fn sent(&self, entry: &Entry) -> i64 {
-        match entry {
-            Entry::Tab(i) => self
-                .tab_panes(&self.tabs[*i])
-                .map(|p| p.sent)
-                .max()
-                .unwrap_or(0),
-            Entry::Session(id) => self.session_row(id).map_or(0, sent),
-        }
     }
 
     pub(super) fn session_row(&self, id: &str) -> Option<&Value> {
@@ -95,40 +149,44 @@ impl Preview {
 
     // Chat history: open tabs plus recent top-level sessions, ordered by
     // your last message so only sending moves a row. ⌘1… follows this order.
-    pub(super) fn sidebar_entries(&self) -> Vec<Entry> {
-        let tabs = self.visible_tabs();
-        let mut entries: Vec<Entry> = tabs.iter().map(|&i| Entry::Tab(i)).collect();
-        if self.filter.is_none() {
-            let open: std::collections::HashSet<&str> = self
-                .tabs
-                .iter()
-                .flat_map(|t| self.tab_panes(t).map(|p| p.agent.as_str()))
-                .collect();
-            entries.extend(
-                self.history_index
-                    .roots()
-                    .filter(|r| !open.contains(live::s(&r["id"])))
-                    .map(|r| Entry::Session(live::s(&r["id"]).to_owned())),
-            );
-        }
-        entries.sort_by_cached_key(|e| std::cmp::Reverse(self.sent(e)));
-        entries
+    pub(super) fn sidebar_entries(&mut self) -> Vec<Entry> {
+        shortcuts(&self.sidebar_rows(&self.visible_tabs()))
     }
 
-    pub(super) fn sidebar_rows(&self, entries: Vec<Entry>) -> Vec<Row> {
-        let today = Zoned::now().date();
-        let zone = TimeZone::system();
-        let mut rows = Vec::with_capacity(entries.len() + 4);
-        let mut last = None;
-        for entry in entries {
-            let label = day(self.sent(&entry), today, &zone);
-            if last.as_ref() != Some(&label) {
-                rows.push(Row::Day(label.clone()));
-                last = Some(label);
-            }
-            rows.push(Row::Entry(entry));
-        }
-        rows
+    pub(super) fn sidebar_rows(&mut self, visible: &[usize]) -> Rc<[Row]> {
+        let history = &mut self.history_index;
+        let mut open = self.filter.is_none().then(Vec::new);
+        let mut ids = Vec::new();
+        let mut tab = |i: usize| {
+            ids.clear();
+            self.tabs[i].tree.order(&mut ids);
+            let sent = ids
+                .iter()
+                .map(|id| {
+                    let pane = &self.panes[id];
+                    if let Some(open) = &mut open
+                        && let Some(&ix) = history.by_id.get(&pane.agent)
+                    {
+                        open.push(ix);
+                    }
+                    pane.sent
+                })
+                .max()
+                .unwrap_or(0);
+            (i, sent)
+        };
+        let tabs = visible.iter().copied().map(&mut tab).collect();
+        // Keep the text editor mounted even if a live status change hides its tab.
+        let pinned =
+            (self.rename.is_some() && !visible.contains(&self.current)).then(|| tab(self.current));
+        let now = Zoned::now();
+        history.timeline(Order {
+            tabs,
+            open,
+            pinned,
+            today: now.date(),
+            zone: now.time_zone().clone(),
+        })
     }
 
     pub(super) fn open_entry(&mut self, entry: &Entry, w: &mut Window, cx: &mut Context<Self>) {
@@ -255,7 +313,75 @@ fn ring(b: Bounds<Pixels>, delta: f32, w: &mut Window) {
 
 #[cfg(test)]
 mod tests {
-    use super::{History, Value, json, notice, sent};
+    use super::{
+        Entry::{Session, Tab},
+        History, Order, Rc, Row, TimeZone, Value, json, notice, sent, shortcuts,
+    };
+    use jiff::civil::date;
+
+    fn order() -> Order {
+        Order {
+            tabs: vec![(3, 5)],
+            open: Some(vec![0]),
+            pinned: None,
+            today: date(1970, 1, 1),
+            zone: TimeZone::UTC,
+        }
+    }
+
+    #[test]
+    fn shortcuts_follow_cached_rows_across_sends_and_history_refreshes() {
+        let mut history = History::default();
+        history.replace(vec![
+            json!({"id":"open", "sent":9}),
+            json!({"id":"a", "sent":6}),
+            json!({"id":"b", "sent":5}),
+            json!({"id":"c", "sent":5}),
+        ]);
+        let rows = history.timeline(order());
+        assert!(Rc::ptr_eq(&rows, &history.timeline(order())));
+        assert_eq!(
+            shortcuts(&rows),
+            [
+                Session("a".into()),
+                Tab(3),
+                Session("b".into()),
+                Session("c".into())
+            ]
+        );
+        let sent = history.timeline(Order {
+            tabs: vec![(3, 7)],
+            ..order()
+        });
+        assert!(matches!(sent[1], Row::Entry(Tab(3))));
+        history.replace(vec![]);
+        assert_eq!(
+            shortcuts(&history.timeline(Order {
+                tabs: vec![(3, 7)],
+                ..order()
+            })),
+            [Tab(3)]
+        );
+    }
+
+    #[test]
+    fn local_midnight_and_filtered_rename_refresh_the_timeline() {
+        let mut history = History::default();
+        history.replace(vec![json!({"id":"a"}), json!({"id":"b"})]);
+        let rows = history.timeline(order());
+        assert!(matches!(&rows[0], Row::Day(s) if s.as_ref() == "Today"));
+        let tomorrow = history.timeline(Order {
+            today: date(1970, 1, 2),
+            ..order()
+        });
+        assert!(matches!(&tomorrow[0], Row::Day(s) if s.as_ref() == "Yesterday"));
+        let filtered = history.timeline(Order {
+            open: None,
+            pinned: Some((1, 0)),
+            ..order()
+        });
+        assert_eq!(shortcuts(&filtered), [Tab(1), Tab(3)]);
+    }
 
     #[test]
     fn history_excludes_open_children_and_imports_and_rebuilds_its_index() {

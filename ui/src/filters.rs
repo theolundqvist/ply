@@ -97,15 +97,10 @@ impl Preview {
         }
     }
 
-    pub(super) fn reveal_tab(&self, i: usize) {
+    pub(super) fn reveal_tab(&mut self, i: usize) {
         if self.settings.sidebar_mode {
-            if let Some(pos) = self
-                .sidebar_rows(self.sidebar_entries())
-                .iter()
-                .position(|row| matches!(row, rail::Row::Entry(rail::Entry::Tab(id)) if *id == i))
-            {
-                self.sidebar.scroll_to_item(pos);
-            }
+            // Resolve against the next frame's actual rows, after send/filter changes.
+            self.history_index.reveal = Some(i);
             return;
         }
         if self.filter.is_none() {

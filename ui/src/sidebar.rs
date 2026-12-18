@@ -26,7 +26,7 @@ impl Preview {
         )
     }
     pub(super) fn sidebar(
-        &self,
+        &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -41,18 +41,15 @@ impl Preview {
             .px(unit(6.))
             .overflow_y_scroll()
             .track_scroll(&self.sidebar);
-        let current = self.tabs[self.current].project_path();
         let visible = self.visible_tabs();
-        let mut entries = self.sidebar_entries();
-        // Keep the text editor mounted even if a live status change hides its tab.
-        if self.rename.is_some() && !visible.contains(&self.current) {
-            entries.insert(0, rail::Entry::Tab(self.current));
-        }
+        let rows = self.sidebar_rows(&visible);
+        let reveal = self.history_index.reveal.take();
+        let current = self.tabs[self.current].project_path();
         let mixed = visible
             .iter()
             .any(|&i| self.tabs[i].project_path() != current);
         let now = rail::now();
-        for (n, item) in self.sidebar_rows(entries).into_iter().enumerate() {
+        for (n, item) in rows.iter().enumerate() {
             let entry = match item {
                 rail::Row::Day(label) => {
                     list = list.child(
@@ -63,14 +60,17 @@ impl Preview {
                             .pb(unit(4.))
                             .text_size(unit(12.))
                             .text_color(rgb(rail::FAINT))
-                            .child(label),
+                            .child(label.clone()),
                     );
                     continue;
                 }
-                rail::Row::Entry(entry) => entry,
+                rail::Row::Entry(entry) => entry.clone(),
             };
             let (tab, title, indicator, updated, id) = match &entry {
                 rail::Entry::Tab(i) => {
+                    if reveal == Some(*i) {
+                        self.sidebar.scroll_to_item(n);
+                    }
                     let t = &self.tabs[*i];
                     let title = self.tab_label(t);
                     let id = ElementId::from(("tab", *i));
