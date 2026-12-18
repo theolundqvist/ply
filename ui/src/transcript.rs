@@ -325,7 +325,7 @@ impl Pane {
     fn progress(&self, status: Indicator, show_idle: bool) -> Option<(String, bool)> {
         if self.handoff.is_none() && self.state != "running" {
             return if self.pending() {
-                Some(("Sending…".into(), false))
+                (self.continuing || self.outbox.slow()).then(|| ("Sending…".into(), false))
             } else if self.activity == "Queued" {
                 Some(("Queued".into(), false))
             } else if !show_idle
@@ -446,11 +446,20 @@ impl Pane {
         } else {
             status
         };
-        let progress = latest
+        // The receipt sets running before the first snapshot. Don't flash a new
+        // turn's spinner above the local echo while waiting for the transcript.
+        let starting =
+            self.started.is_none() && self.queued.first().is_some_and(|q| q.preview.is_none());
+        let progress = (latest && !starting)
             .then(|| self.progress(status, settings.show_idle_status()))
             .flatten();
         let queue_start = rows.len() + usize::from(progress.is_some());
-        let count = queue_start + if latest { self.queued.len() } else { 0 };
+        let count = queue_start
+            + if latest {
+                self.queued.len() + self.outbox.len()
+            } else {
+                0
+            };
         let old = self.scroll.item_count();
         if let Some((row, offset)) = self.history.anchor.take() {
             self.scroll.reset(count);
@@ -502,7 +511,15 @@ impl Pane {
                     }
                     if position >= queue_start {
                         let i = position - queue_start;
-                        return pane.queued[i].draw(id, i, cx).into_any_element();
+                        // Receipts swap rows from the local outbox into the server queue.
+                        let item = pane
+                            .queued
+                            .get(i)
+                            .or_else(|| pane.outbox.echo(i - pane.queued.len()));
+                        return item
+                            .map(|q| q.draw(id, i, cx))
+                            .unwrap_or_else(div)
+                            .into_any_element();
                     }
                     let (label, animate) = progress.clone().unwrap();
                     let (font_size, line_height) = view.chat_type(cx);

@@ -1113,6 +1113,14 @@ impl super::Pane {
     }
 }
 
+pub(super) fn user_bubble<D: Styled>(d: D) -> D {
+    d.max_w(relative(0.80))
+        .bg(rgb(0x303030))
+        .rounded(unit(18.))
+        .px(unit(15.))
+        .py(unit(8.))
+}
+
 impl Block {
     pub fn new(kind: &str, body: &str) -> Self {
         let sections = if kind == "text-file" {
@@ -1516,13 +1524,7 @@ impl Block {
             .id(("message", index))
             .min_w_0()
             .when(!self.user, |d| d.w_full())
-            .when(self.user, |d| {
-                d.max_w(relative(0.80))
-                    .bg(rgb(0x303030))
-                    .rounded(unit(18.))
-                    .px(unit(15.))
-                    .py(unit(8.))
-            });
+            .when(self.user, user_bubble);
         let index = if self.seq == 0 {
             usize::MAX
         } else {

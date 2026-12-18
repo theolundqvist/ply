@@ -25,6 +25,26 @@ pub(super) enum Poll {
     Visible,
     Restore,
     Live,
+    // Between workspace sweeps only refresh visible chats and ongoing work.
+    Fast,
+}
+
+impl Poll {
+    fn includes(self, tab: &Tab, id: usize, busy: bool) -> bool {
+        match self {
+            Self::Visible => tab.visible(id),
+            Self::Fast => busy || tab.visible(id),
+            Self::Restore | Self::Live => true,
+        }
+    }
+
+    fn periodic(since_full: Option<Duration>) -> Self {
+        if since_full.is_some_and(|elapsed| elapsed < Duration::from_millis(600)) {
+            Self::Fast
+        } else {
+            Self::Live
+        }
+    }
 }
 
 impl Tab {
@@ -559,7 +579,7 @@ impl Preview {
                         .values()
                         .any(|p| p.state == "running" || p.pending());
                     if last.elapsed() >= Duration::from_millis(if active { 150 } else { 1200 }) {
-                        v.poll();
+                        v.poll_snapshot(Poll::periodic(v.last_full_poll.map(|t| t.elapsed())));
                         last = std::time::Instant::now();
                     }
                     if terminal {
@@ -600,11 +620,23 @@ impl Preview {
         if !self.online || self.polling.is_some() || !self.workspace.loaded {
             return;
         }
+        let mut poll = match poll {
+            Poll::Fast if self.initial || self.panel.is_some() || self.startup.is_some() => {
+                Poll::Live
+            }
+            other => other,
+        };
         let mut opened = json!({});
         let mut edit_after = json!({});
+        let mut skipped = false;
         for (&id, p) in &mut self.panes {
-            if p.agent.is_empty() || (poll == Poll::Visible && !self.tabs[self.current].visible(id))
-            {
+            if p.agent.is_empty() {
+                continue;
+            }
+            let busy =
+                p.state == "running" || p.pending() || !p.queued.is_empty() || !p.history.received;
+            if !poll.includes(&self.tabs[self.current], id, busy) {
+                skipped = true;
                 continue;
             }
             p.history.polled = p.cursor;
@@ -613,6 +645,11 @@ impl Preview {
                 edit_after[&p.agent] = head.into();
             }
         }
+        // Don't defer global state when there was no idle pane to skip.
+        if poll == Poll::Fast && !skipped {
+            poll = Poll::Live;
+        }
+        let full = poll != Poll::Fast;
         let picker = self.panel.as_ref().filter(|p| p.page == Page::Sessions);
         let session_rows = rows(&self.session_results["rows"]);
         let visible = if picker.is_some() {
@@ -637,7 +674,7 @@ impl Preview {
             }
         }
         let mut children = Vec::new();
-        if self.shown(Field::Subagents) {
+        if full && self.shown(Field::Subagents) {
             children.extend(opened.as_object().unwrap().keys().map(String::as_str));
         }
         if self.extensions.session_list.has_subagents() {
@@ -650,7 +687,7 @@ impl Preview {
         }
         // Open panes are always observed. Give picker and child indicators
         // priority over history within the observer's 200 extra slots.
-        if self.settings.sidebar_mode && indicators.len() < 200 {
+        if full && self.settings.sidebar_mode && indicators.len() < 200 {
             let known: std::collections::HashSet<_> = indicators.iter().copied().map(s).collect();
             let slots = 200 - indicators.len();
             indicators.extend(
@@ -689,9 +726,9 @@ impl Preview {
         }
         let mut request = views::capabilities(json!({
             "op":"desktop", "commands":true, "recent_input":self.report_activity && recent_input(),
-            "children":children, "read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(&self.settings),
+            "children":full.then_some(children), "read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(&self.settings),
             "ping_version":self.ping_inbox.version, "pings":notifications::enabled(&self.settings),
-            "indicators":indicators, "placement_after":self.workspace.placement, "windowed":true,
+            "indicators":full.then_some(indicators), "placement_after":self.workspace.placement, "windowed":true,
             "opened":opened, "edit_after":edit_after, "directory":directory,
             "directory_children":children_only, "directory_parent":parent, "live_activity":self.settings.show_live_activity,
             "defer_usage":poll != Poll::Live || self.initial
@@ -708,6 +745,9 @@ impl Preview {
         }
         self.history_requested = history && !children_only;
         self.polling = self.tx.send((SNAPSHOT, request)).ok().map(|_| poll);
+        if self.polling == Some(Poll::Live) {
+            self.last_full_poll = Some(std::time::Instant::now());
+        }
     }
     fn update_live(&mut self, u: Update, active: bool, cx: &mut Context<Self>) {
         match u {
@@ -766,13 +806,18 @@ impl Preview {
             }
             Update::Delivery(id, request, reply) => {
                 if let Some(p) = self.panes.get_mut(&id)
-                    && let Some(agent) = p.outbox.receive(request, reply)
+                    && let Some(agent) = p.outbox.receive(request, reply, &mut p.queued)
                 {
                     p.agent = agent;
                     p.state = "running".into();
-                    p.latest(id, cx);
                     p.outbox.pump(&self.tx, id, &p.agent);
-                    self.poll();
+                    // A snapshot already on the wire may not include a new agent.
+                    // Coalesce rapid receipts, but never wait for the idle timer.
+                    if self.polling.is_some() {
+                        self.poll_after_send = true;
+                    } else {
+                        self.poll_snapshot(Poll::Fast);
+                    }
                 }
             }
             Update::Reply(id, reply, _)
@@ -856,7 +901,13 @@ impl Preview {
                 if id == notifications::PING_EDIT {
                     self.ping_inbox.ack();
                 }
-                let visible_batch = id == SNAPSHOT && self.polling.take() == Some(Poll::Visible);
+                let batch = if id == SNAPSHOT {
+                    self.polling.take()
+                } else {
+                    None
+                };
+                let visible_batch = batch == Some(Poll::Visible);
+                let fast = batch == Some(Poll::Fast);
                 if let Some(err) = reply["error"].as_str() {
                     self.error = Some(if err == "unknown operation: compact" {
                         "Compaction needs a newer server. Use Update daemon in the command palette."
@@ -964,7 +1015,12 @@ impl Preview {
                     self.unread_alerts.baseline = data["read_baseline"].as_i64();
                 }
                 self.report_activity = data["report_activity"] == true;
-                self.indicators = data["indicators"].take();
+                // Indicators and subagent groups are whole-workspace maps. The
+                // fast path doesn't request either, so never clear hidden state.
+                if !fast {
+                    self.indicators = data["indicators"].take();
+                    self.children.update(data);
+                }
                 // Keep the last observation when a session moves out of view
                 // (including into a collapsed group) instead of bouncing back.
                 if self
@@ -982,7 +1038,6 @@ impl Preview {
                         }
                     }
                 }
-                self.children.update(data);
                 let first = self.initial;
                 if self.initial {
                     self.initial = false;
@@ -1015,11 +1070,15 @@ impl Preview {
                     }
                 }
                 let reading = self.reading_focus(active);
+                let sessions: std::collections::HashMap<_, _> = rows(&data["sessions"])
+                    .iter()
+                    .map(|r| (s(&r["id"]), r))
+                    .collect();
                 for (&id, p) in &mut self.panes {
                     if p.agent.is_empty() {
                         continue;
                     }
-                    if let Some(row) = rows(&data["sessions"]).iter().find(|r| r["id"] == p.agent) {
+                    if let Some(&row) = sessions.get(p.agent.as_str()) {
                         p.title = s(&row["title"]).to_owned().into();
                         let model = registry::model_id(s(&row["model"]));
                         if model != p.model {
@@ -1051,38 +1110,12 @@ impl Preview {
                         if p.handoff.is_some() {
                             p.indicator = Indicator::new("running", "working");
                         }
-                        let waiting = rows(&data["queued"][&p.agent]);
-                        let ids = rows(&data["queue_seqs"][&p.agent]);
-                        let messages = waiting
-                            .iter()
-                            .enumerate()
-                            .map(|(i, line)| (s(line), ids.get(i).and_then(Value::as_i64)));
-                        if p.queued.len() != waiting.len()
-                            || p.queued
-                                .iter()
-                                .zip(messages.clone())
-                                .any(|(m, (text, seq))| m.seq != seq || m.preview.as_str() != text)
-                        {
-                            let mut previous = std::mem::take(&mut p.queued);
-                            p.queued = messages
-                                .map(|(text, seq)| {
-                                    let body = seq.and_then(|seq| {
-                                        if let Some(old) =
-                                            previous.iter_mut().find(|m| m.seq == Some(seq))
-                                        {
-                                            return old.body.take();
-                                        }
-                                        Self::load_queued(id, &p.agent, seq, cx);
-                                        None
-                                    });
-                                    Queued {
-                                        preview: text.to_owned().into(),
-                                        seq,
-                                        body,
-                                    }
-                                })
-                                .collect();
-                        }
+                        Queued::reconcile(
+                            &mut p.queued,
+                            rows(&data["queued"][&p.agent]),
+                            rows(&data["queue_seqs"][&p.agent]),
+                            |seq| Self::load_queued(id, &p.agent, seq, cx),
+                        );
                         p.parent = row["parent"].as_str().map(|parent| {
                             let name = row["parent_title"]
                                 .as_str()
@@ -1099,6 +1132,8 @@ impl Preview {
                         if p.agent_cwd.as_deref() != row["cwd"].as_str() {
                             p.agent_cwd = row["cwd"].as_str().map(str::to_owned);
                         }
+                    } else if fast {
+                        continue;
                     }
                     if !p.history.received {
                         p.tool_view = self.settings.visibility_for(&p.agent);
@@ -1154,6 +1189,7 @@ impl Preview {
                     launch.mark("snapshot_applied");
                 }
                 let placed = self.apply_placements(rows(&data["placements"]), cx);
+                let sent = std::mem::take(&mut self.poll_after_send);
                 if visible_batch {
                     // Use the newly applied cursors for visible chats and zero
                     // for the rest. No idle polling delay or duplicate history.
@@ -1165,6 +1201,8 @@ impl Preview {
                         .is_some_and(|map| map.values().any(|events| rows(events).len() == 200))
                 {
                     self.poll();
+                } else if sent {
+                    self.poll_snapshot(Poll::Fast);
                 }
             }
         }
@@ -1214,6 +1252,7 @@ impl Preview {
         if self.online && !p.continuing {
             p.outbox.pump(&self.tx, id, &p.agent);
         }
+        p.latest(id, cx);
         if self.settings.sidebar_mode {
             self.reveal_tab(self.current);
         }
@@ -1489,6 +1528,28 @@ impl Preview {
 #[cfg(test)]
 mod restore_tests {
     use super::{Layout, Poll, Tab};
+
+    #[test]
+    fn fast_refresh_skips_only_idle_hidden_chats_between_full_sweeps() {
+        use std::time::Duration;
+        let mut tab = Tab::new("Workspace", 2, String::new());
+        tab.tree = Layout::pair(Layout::Pane(1), Layout::Pane(2), true, 0.5);
+        assert_eq!(Poll::periodic(None), Poll::Live);
+        let fast = Poll::periodic(Some(Duration::from_millis(160)));
+        assert_eq!(fast, Poll::Fast);
+        assert!(fast.includes(&tab, 1, false));
+        assert!(fast.includes(&tab, 2, false));
+        assert!(fast.includes(&tab, 3, true));
+        assert!(!fast.includes(&tab, 3, false));
+        tab.zoom = true;
+        assert!(!fast.includes(&tab, 1, false));
+        assert!(fast.includes(&tab, 2, false));
+        let sweep = Poll::periodic(Some(Duration::from_millis(640)));
+        assert_eq!(sweep, Poll::Live);
+        assert!(sweep.includes(&tab, 3, false));
+        assert!(!Poll::Visible.includes(&tab, 3, true));
+        assert!(Poll::Restore.includes(&tab, 3, false));
+    }
 
     #[test]
     fn visible_first_only_when_both_batches_have_chats() {

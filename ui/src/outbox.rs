@@ -10,6 +10,8 @@ use std::{
 pub(super) struct Outbox(VecDeque<Message>);
 
 struct Message {
+    echo: Queued,
+    submitted: Instant,
     request: Value,
     files: Vec<Attachment>,
     // None while the bridge owns the attempt, including across reconnects.
@@ -26,16 +28,81 @@ impl Message {
     }
 }
 
+impl Queued {
+    // The server owns queue membership. Preserve full local text when it only
+    // returns a truncated preview; request bodies only for unseen remote sends.
+    pub(super) fn reconcile(
+        queued: &mut Vec<Self>,
+        waiting: &[Value],
+        ids: &[Value],
+        mut load: impl FnMut(i64),
+    ) {
+        let messages = waiting
+            .iter()
+            .enumerate()
+            .map(|(i, line)| (live::s(line), ids.get(i).and_then(Value::as_i64)));
+        if queued.len() == waiting.len()
+            && queued
+                .iter()
+                .zip(messages.clone())
+                .all(|(m, (text, seq))| m.seq == seq && m.preview.as_deref() == Some(text))
+        {
+            return;
+        }
+        let mut previous = std::mem::take(queued);
+        queued.extend(messages.map(|(text, seq)| {
+            let body = seq.and_then(|seq| {
+                if let Some(old) = previous.iter_mut().find(|m| m.seq == Some(seq)) {
+                    return old.body.take();
+                }
+                load(seq);
+                None
+            });
+            Self {
+                preview: Some(text.to_owned().into()),
+                seq,
+                body,
+            }
+        }));
+    }
+}
+
 impl Outbox {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn echo(&self, index: usize) -> Option<&Queued> {
+        self.0.get(index).map(|m| &m.echo)
+    }
+
+    pub fn slow(&self) -> bool {
+        self.0.front().is_some_and(|m| {
+            m.error.is_none() && m.submitted.elapsed() >= Duration::from_millis(350)
+        })
+    }
+
     pub fn push(&mut self, request: Value, files: Vec<Attachment>) {
+        let submitted = Instant::now();
+        let text = request["args"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         self.0.push_back(Message {
+            echo: Queued {
+                preview: None,
+                body: Some(text.to_owned().into()),
+                seq: None,
+            },
+            submitted,
             request,
             files,
-            ready: Some(Instant::now()),
+            ready: Some(submitted),
             delay: Duration::from_millis(500),
             error: None,
         });
@@ -58,7 +125,12 @@ impl Outbox {
         }
     }
 
-    pub fn receive(&mut self, request: Value, reply: Value) -> Option<String> {
+    pub fn receive(
+        &mut self,
+        request: Value,
+        reply: Value,
+        queued: &mut Vec<Queued>,
+    ) -> Option<String> {
         let m = self.0.front_mut()?;
         if m.ready.is_some() || request["key"] != m.request["key"] {
             return None;
@@ -69,7 +141,12 @@ impl Outbox {
             && let Some(id) = data["id"].as_str().filter(|s| !s.is_empty())
             && (request["op"] == "spawn" || request["args"][0] == id)
         {
-            self.0.pop_front();
+            // The serial bridge delivers the receipt before the next snapshot. Move
+            // (don't copy) the echo across that gap. The real queue can reuse its
+            // body by receipt sequence, even for two identical messages in a row.
+            let mut echo = self.0.pop_front()?.echo;
+            echo.seq = data["seq"].as_i64();
+            queued.push(echo);
             return Some(id.to_owned());
         }
         // A receipt key covers the uploaded paths too. Never upload again once
@@ -88,22 +165,10 @@ impl Outbox {
     }
 
     pub fn status(&self, id: usize, cx: &mut Context<Preview>) -> Option<Div> {
-        let accent = crate::Theme::current(cx).accent();
         let m = self.0.front()?;
-        let count = self.0.len();
-        let label = match &m.error {
-            Some(e) => format!("{count} queued · Retrying: {e}"),
-            None => format!("{count} queued"),
-        };
-        let preview: String = m.request["args"]
-            .as_array()?
-            .last()?
-            .as_str()?
-            .trim()
-            .chars()
-            .take(80)
-            .collect();
-        let label = format!("{label} · {preview}");
+        let error = m.error.as_ref()?;
+        let accent = crate::Theme::current(cx).accent();
+        let label = format!("Retrying: {error}");
         let key = m.request["key"].clone();
         Some(
             div()
@@ -119,7 +184,7 @@ impl Outbox {
                         .truncate()
                         .child(label.replace(['\n', '\r'], " ")),
                 )
-                .when(m.error.is_some() && m.ready.is_some(), |d| {
+                .when(m.ready.is_some(), |d| {
                     d.child(
                         div()
                             .id(("discard-send", id))
@@ -144,13 +209,14 @@ impl Outbox {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Instant, Outbox, json};
+    use super::{Duration, Instant, Outbox, Queued, json};
     use std::sync::mpsc;
 
     #[test]
     fn rapid_submits_spawn_once_and_wait_for_matching_receipts() {
         let (tx, rx) = mpsc::channel();
         let mut queue = Outbox::default();
+        let mut queued = Vec::new();
         for key in ["first", "second"] {
             queue.push(json!({"op":"spawn","key":key,"args":["--",key]}), vec![]);
             queue.pump(&tx, 7, "");
@@ -159,27 +225,70 @@ mod tests {
         assert_eq!(id, 7);
         assert_eq!(first["op"], "spawn");
         assert!(rx.try_recv().is_err());
-        let receipt = |key: &str| json!({"ok":{"accepted":true,"key":key,"id":"agent"}});
-        assert!(queue.receive(first.clone(), receipt("second")).is_none());
+        let receipt = |key: &str| {
+            let seq = if key == "first" { 10 } else { 11 };
+            json!({"ok":{"accepted":true,"key":key,"id":"agent","seq":seq}})
+        };
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.echo(0).unwrap().body.as_deref(), Some("first"));
+        assert_eq!(queue.echo(1).unwrap().body.as_deref(), Some("second"));
+        assert!(
+            queue
+                .receive(first.clone(), receipt("second"), &mut queued)
+                .is_none()
+        );
         queue.0[0].ready = Some(Instant::now());
         queue.pump(&tx, 7, "");
         assert_eq!(rx.try_recv().unwrap().1, first);
-        let agent = queue.receive(first.clone(), receipt("first")).unwrap();
+        let agent = queue
+            .receive(first.clone(), receipt("first"), &mut queued)
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].seq, Some(10));
+        assert_eq!(queued[0].body.as_deref(), Some("first"));
+        assert_eq!(queue.echo(0).unwrap().body.as_deref(), Some("second"));
         queue.pump(&tx, 7, &agent);
         let (_, second) = rx.try_recv().unwrap();
         assert_eq!(
             second,
             json!({"op":"send","key":"second","args":["agent","--steer","--","second"]})
         );
-        assert!(queue.receive(first, receipt("first")).is_none());
-        assert_eq!(queue.receive(second, receipt("second")), Some(agent));
+        assert!(
+            queue
+                .receive(first, receipt("first"), &mut queued)
+                .is_none()
+        );
+        assert_eq!(
+            queue.receive(second, receipt("second"), &mut queued),
+            Some(agent)
+        );
         assert!(queue.is_empty());
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[1].seq, Some(11));
+
+        // The first message is now in the transcript. The second remains queued
+        // alongside an identical message sent from a different device.
+        let mut fetched = vec![];
+        let same = json!("Queued · second");
+        Queued::reconcile(
+            &mut queued,
+            &[same.clone(), same],
+            &[json!(11), json!(12)],
+            |seq| fetched.push(seq),
+        );
+        assert_eq!(fetched, [12]);
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].body.as_deref(), Some("second"));
+        assert!(queued[1].body.is_none());
+        Queued::reconcile(&mut queued, &[], &[], |_| unreachable!());
+        assert!(queued.is_empty());
     }
 
     #[test]
     fn retries_reuse_uploaded_paths_and_back_off_without_giving_up() {
         let (tx, rx) = mpsc::channel();
         let mut queue = Outbox::default();
+        let mut queued = Vec::new();
         queue.push(
             json!({"op":"send","key":"k","args":["a","--","hi"]}),
             vec![],
@@ -190,7 +299,7 @@ mod tests {
         for _ in 0..20 {
             assert!(
                 queue
-                    .receive(request.clone(), json!({"error":"busy"}))
+                    .receive(request.clone(), json!({"error":"busy"}), &mut queued)
                     .is_none()
             );
             queue.pump(&tx, 1, "a");
@@ -199,8 +308,15 @@ mod tests {
             queue.pump(&tx, 1, "a");
             assert_eq!(rx.try_recv().unwrap().1, request);
         }
+        assert!(queued.is_empty());
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.echo(0).unwrap().body.as_deref(), Some("hi"));
         assert_eq!(queue.0[0].delay, Duration::from_secs(10));
-        queue.receive(request, json!({"ok":{"accepted":true,"id":"a","key":"k"}}));
+        queue.receive(
+            request,
+            json!({"ok":{"accepted":true,"id":"a","key":"k"}}),
+            &mut queued,
+        );
         assert!(queue.is_empty());
     }
 }

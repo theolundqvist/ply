@@ -175,7 +175,8 @@ impl ToolView {
 }
 
 struct Queued {
-    preview: SharedString,
+    // None until the server supplies its queue label or the transcript takes over.
+    preview: Option<SharedString>,
     seq: Option<i64>,
     body: Option<SharedString>,
 }
@@ -492,10 +493,17 @@ impl Pane {
 
 impl Queued {
     fn draw(&self, id: usize, i: usize, cx: &mut Context<Preview>) -> Div {
-        let (label, preview) = self
-            .preview
-            .split_once(" · ")
-            .unwrap_or(("", &self.preview));
+        let Some(preview) = &self.preview else {
+            // Plain text until delivery: no speculative transcript IDs, markdown or links.
+            return div()
+                .w_full()
+                .flex()
+                .justify_end()
+                .py(unit(6.))
+                .opacity(0.75)
+                .child(chat::user_bubble(div().min_w_0()).children(self.body.clone()));
+        };
+        let (label, preview) = preview.split_once(" · ").unwrap_or(("", preview));
         let text = self
             .body
             .clone()
@@ -638,6 +646,8 @@ struct Preview {
     alerts: notifications::Alerts,
     authorization: notifications::Authorization,
     polling: Option<live::Poll>,
+    last_full_poll: Option<std::time::Instant>,
+    poll_after_send: bool,
     initial: bool,
     startup: Option<startup::Startup>,
     confirming: bool,
@@ -684,6 +694,8 @@ impl Preview {
             alerts: Default::default(),
             authorization: Default::default(),
             polling: None,
+            last_full_poll: None,
+            poll_after_send: false,
             initial: true,
             startup,
             workspace: Default::default(),
