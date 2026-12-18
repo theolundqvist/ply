@@ -109,6 +109,8 @@ pub struct Preferences {
     pub spacing: u16,
     #[serde(default)]
     pub sidebar_mode: bool,
+    #[serde(default)]
+    pub title_case_chats: bool,
     #[serde(default = "default_sidebar")]
     pub sidebar: u16,
     #[serde(default = "default_bar_scale")]
@@ -264,6 +266,7 @@ impl Default for Preferences {
             font: 18,
             spacing: default_spacing(),
             sidebar_mode: false,
+            title_case_chats: false,
             sidebar: default_sidebar(),
             status_bar_scale: default_bar_scale(),
             context_ring: false,

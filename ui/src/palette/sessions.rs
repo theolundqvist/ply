@@ -395,11 +395,11 @@ impl Preview {
                             };
                             let r = &v.session_results["rows"][i];
                             let id = s(&r["id"]).to_owned();
-                            let title = s(&r["title"]);
+                            let title = v.settings.chat_title(s(&r["title"]));
                             let title = if &id == current {
                                 format!("Current  ·  {title}")
                             } else {
-                                title.to_owned()
+                                title.into_owned()
                             };
                             let mut label = div()
                                 .flex_1()

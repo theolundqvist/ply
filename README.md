@@ -241,6 +241,8 @@ Press **⌘K** to find any command, setting or project, or type `/` in an empty 
 
 **Settings → Sidebar mode** replaces the tab strip with a resizable chat history. Tabs remain the default. Switch back at any time without closing panes or losing drafts. The sidebar groups chats by the day of your last message. Double-click a single chat to rename the session; split tabs keep their own names. Pane details move into the composer. Open **⌘K** for projects, sessions, Inbox and other commands.
 
+**Settings → Title case for all-caps chats** displays `PLY UPDATE` as `Ply Update` in chat lists, rename fields and unread banners. It is off by default. Mixed-case names are left alone, and switching the setting never rewrites saved titles.
+
 In sidebar mode, **⌘N** or **⌘T** opens a tab, **⌘D** splits right and **⇧⌘D** splits down. Number shortcuts follow sidebar order. Custom bindings take priority. On Mac the Dock badge counts unread chats; **Notify on unread chats** is a separate opt-in for reply banners.
 
 **Settings → Chat max width** centers the transcript and composer in either layout. Leave it at **Full width** to use all available space.

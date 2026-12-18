@@ -128,6 +128,7 @@ enum Pick {
     Visibility(ToolView),
     InheritVisibility,
     ToggleFinalAnswers,
+    ToggleTitleCase,
     ToggleIdleStatus,
     ToggleUnreadDivider,
     SetActivity(activity::Group, bool),
@@ -273,7 +274,7 @@ impl Preview {
                 .as_ref()
                 .map(|f| SharedString::from(f.source.clone()))
                 .unwrap_or_default(),
-            Title => p.title.clone(),
+            Title => self.settings.chat_label(&p.title),
             _ => SharedString::default(),
         };
         let input = cx.new(|cx| TextInput::new(initial, cx));
@@ -706,6 +707,11 @@ impl Preview {
                     Pick::Run(Action::ToggleSidebar),
                 ));
                 out.push(Entry::new(
+                    "Title case for all-caps chats",
+                    if pref.title_case_chats { "On" } else { "Off" },
+                    Pick::ToggleTitleCase,
+                ));
+                out.push(Entry::new(
                     "Emphasize final answers",
                     if pref.emphasize_final_answers {
                         "On"
@@ -959,7 +965,11 @@ impl Preview {
                         )
                         .detail(format!(
                             "{}  ·  {}",
-                            if title.is_empty() { agent } else { title },
+                            if title.is_empty() {
+                                agent.into()
+                            } else {
+                                pref.chat_title(title)
+                            },
                             age(now.saturating_sub(row["since"].as_i64().unwrap_or(now)))
                         )),
                     );
@@ -979,12 +989,16 @@ impl Preview {
                     }
                     let id = s(&r["id"]);
                     out.push(
-                        Entry::new(s(&r["title"]), s(&r["state"]), Pick::Session(id.into()))
-                            .detail(format!(
-                                "{}  ·  {}",
-                                self.model_effort(r),
-                                usage(&self.usage, id, false)
-                            )),
+                        Entry::new(
+                            pref.chat_title(s(&r["title"])),
+                            s(&r["state"]),
+                            Pick::Session(id.into()),
+                        )
+                        .detail(format!(
+                            "{}  ·  {}",
+                            self.model_effort(r),
+                            usage(&self.usage, id, false)
+                        )),
                     );
                 }
             }
@@ -1216,8 +1230,12 @@ impl Preview {
                 {
                     let id = s(&r["id"]);
                     out.push(
-                        Entry::new(s(&r["title"]), "Subagent", Pick::Session(id.into()))
-                            .detail(usage(&self.usage, id, false)),
+                        Entry::new(
+                            pref.chat_title(s(&r["title"])),
+                            "Subagent",
+                            Pick::Session(id.into()),
+                        )
+                        .detail(usage(&self.usage, id, false)),
                     );
                 }
             }
@@ -1342,6 +1360,11 @@ impl Preview {
                     group.set(&mut pane.collapsed_activity, folded);
                 }
                 self.save_workspace(cx);
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::ToggleTitleCase => {
+                self.settings.title_case_chats = !self.settings.title_case_chats;
                 self.panel = Some(menu);
                 save = true;
             }
@@ -1570,6 +1593,9 @@ impl Preview {
                             ));
                         }
                     }
+                    Title
+                        if self.settings.title_case_chats
+                            && value == self.settings.chat_title(&p.title).trim() => {}
                     Title => {
                         let _ = self.tx.send((
                             id,

@@ -5,6 +5,44 @@ mod wire;
 
 pub const SAVE: usize = usize::MAX - 18;
 
+impl Preferences {
+    // Old automatic names can be marked manual. Apply this only to display
+    // strings, never to the workspace, search keys or stored session names.
+    pub(super) fn chat_title<'a>(&self, title: &'a str) -> std::borrow::Cow<'a, str> {
+        if !self.title_case_chats || title.chars().any(char::is_lowercase) {
+            return title.into();
+        }
+        let mut out = String::with_capacity(title.len());
+        for part in title.split_inclusive([' ', '-', '_', '/']) {
+            let word = part.trim_end_matches([' ', '-', '_', '/']);
+            match word {
+                "AI" | "API" | "CI" | "CLI" | "CPU" | "CSS" | "DB" | "DNS" | "GPU" | "HTML"
+                | "HTTP" | "HTTPS" | "ID" | "JSON" | "MCP" | "PDF" | "PR" | "QR" | "SDK"
+                | "SQL" | "SSH" | "UI" | "URL" | "UX" | "VM" => out.push_str(word),
+                "GITHUB" => out.push_str("GitHub"),
+                "IOS" => out.push_str("iOS"),
+                "LINKEDIN" => out.push_str("LinkedIn"),
+                "MACOS" => out.push_str("macOS"),
+                "WIFI" => out.push_str("WiFi"),
+                _ => {
+                    let mut chars = word.chars();
+                    out.extend(chars.next());
+                    out.extend(chars.flat_map(char::to_lowercase));
+                }
+            }
+            out.push_str(&part[word.len()..]);
+        }
+        out.into()
+    }
+
+    pub(super) fn chat_label(&self, title: &SharedString) -> SharedString {
+        match self.chat_title(title) {
+            std::borrow::Cow::Borrowed(_) => title.clone(),
+            std::borrow::Cow::Owned(label) => label.into(),
+        }
+    }
+}
+
 // Map entries are independent: forgetting one project or resetting a shortcut
 // must not replace the rest of the catalog on a second desktop.
 fn changes(base: &Value, current: &Value) -> Value {
@@ -218,6 +256,42 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::{Preferences, Sync, fs, json, legacy};
+
+    #[test]
+    fn chat_case_is_opt_in_reversible_and_leaves_mixed_case_alone() {
+        let mut old = json!(Preferences::default());
+        old.as_object_mut().unwrap().remove("title_case_chats");
+        let mut prefs: Preferences = serde_json::from_value(old).unwrap();
+        let original = super::SharedString::from("PLY UPDATE");
+        assert_eq!(prefs.chat_label(&original), original);
+        let before = json!(prefs);
+        prefs.title_case_chats = true;
+        let mut saved = json!(prefs);
+        assert_eq!(
+            super::changes(&before, &saved),
+            json!({"title_case_chats":true})
+        );
+        super::wire::validate(&saved).unwrap();
+        let mut prefs: Preferences = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(prefs.chat_label(&original).as_ref(), "Ply Update");
+        for (raw, expected) in [
+            ("DEV", "Dev"),
+            ("CLAUDE CODE", "Claude Code"),
+            ("PR 23571", "PR 23571"),
+            ("WIFI QR", "WiFi QR"),
+            ("MY-API  FIX", "My-API  Fix"),
+            ("My custom UI", "My custom UI"),
+            ("lowercase", "lowercase"),
+            ("ÜBER TEST", "Über Test"),
+            ("", ""),
+        ] {
+            assert_eq!(prefs.chat_title(raw), expected);
+        }
+        prefs.title_case_chats = false;
+        assert_eq!(prefs.chat_label(&original).as_ref(), "PLY UPDATE");
+        saved["title_case_chats"] = json!("yes");
+        assert!(super::wire::validate(&saved).is_err());
+    }
 
     #[test]
     fn context_ring_is_opt_in_and_does_not_change_status_fields() {

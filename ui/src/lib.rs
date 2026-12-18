@@ -345,7 +345,11 @@ impl Pane {
                 .min_w_0()
                 .max_w(relative(0.52))
                 .truncate()
-                .child(self.title.clone());
+                .child(if self.is_chat() {
+                    view.settings.chat_label(&self.title)
+                } else {
+                    self.title.clone()
+                });
             let header = view
                 .with_extensions(draggable(bar, cx), title, session, cx)
                 .child(details);
@@ -795,10 +799,25 @@ impl Preview {
             _ => None,
         }
     }
-    fn tab_name(&self, t: &Tab) -> SharedString {
-        match self.solo_agent(t) {
-            Some(id) if !self.panes[&id].title.is_empty() => self.panes[&id].title.clone(),
-            _ => t.title.clone(),
+    fn tab_name(&self, tab: &Tab) -> SharedString {
+        let title = match self.solo_agent(tab) {
+            Some(id) if !self.panes[&id].title.is_empty() => &self.panes[&id].title,
+            _ => &tab.title,
+        };
+        if self.settings.title_case_chats
+            && let Layout::Pane(id) = tab.tree
+            && self.panes.get(&id).is_some_and(Pane::is_chat)
+        {
+            return self.settings.chat_label(title);
+        }
+        title.clone()
+    }
+    fn tab_label(&self, tab: &Tab) -> SharedString {
+        let label = self.tab_name(tab);
+        if tab.zoom {
+            format!("{label} · zoom").into()
+        } else {
+            label
         }
     }
     fn rename(&mut self, cx: &mut Context<Self>) {
@@ -808,7 +827,11 @@ impl Preview {
     fn apply_name(&mut self, cx: &App) {
         if let Some(edit) = self.rename.take() {
             let name = edit.read(cx).value().trim().to_owned();
-            if name.is_empty() {
+            // Leaving the prefilled display name untouched isn't a rename.
+            if name.is_empty()
+                || (self.settings.title_case_chats
+                    && name == self.tab_name(&self.tabs[self.current]).trim())
+            {
                 return;
             }
             if let Some(id) = self.solo_agent(&self.tabs[self.current]) {
@@ -1162,11 +1185,7 @@ impl Preview {
                 );
                 continue;
             }
-            let title = if t.zoom {
-                format!("{} · zoom", t.title).into()
-            } else {
-                t.title.clone()
-            };
+            let title = self.tab_label(t);
             bar = bar.child(
                 div()
                     .id(("tab", i))

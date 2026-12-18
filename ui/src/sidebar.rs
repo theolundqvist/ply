@@ -63,11 +63,7 @@ impl Preview {
             let (tab, title, indicator, updated, id) = match &entry {
                 rail::Entry::Tab(i) => {
                     let t = &self.tabs[*i];
-                    let title = if t.zoom {
-                        format!("{} · zoom", self.tab_name(t)).into()
-                    } else {
-                        self.tab_name(t)
-                    };
+                    let title = self.tab_label(t);
                     let id = ElementId::from(("tab", *i));
                     (
                         Some(t),
@@ -81,7 +77,9 @@ impl Preview {
                     let Some(r) = self.session_row(agent) else {
                         continue;
                     };
-                    let title = SharedString::from(live::s(&r["title"]).to_owned());
+                    let title = SharedString::from(
+                        self.settings.chat_title(live::s(&r["title"])).into_owned(),
+                    );
                     let updated = r["updated"].as_i64().unwrap_or(0);
                     let id = ElementId::Name(format!("session-{agent}").into());
                     (None, title, self.session_indicator(r), updated, id)

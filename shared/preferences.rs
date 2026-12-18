@@ -74,6 +74,7 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
             .get("chat_width")
             .is_some_and(|v| !matches!(v.as_u64(), Some(0 | 400..=4000)))
         || [
+            "title_case_chats",
             "show_live_activity",
             "show_idle_status",
             "show_unread_divider",

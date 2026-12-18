@@ -84,10 +84,16 @@ impl Preview {
 
     pub(super) fn chat(&self, id: &str) -> Option<(SharedString, Indicator)> {
         if let Some(pane) = self.panes.values().find(|p| p.agent == id) {
-            return Some((pane.title.clone(), self.pane_indicator(pane)));
+            return Some((
+                self.settings.chat_label(&pane.title),
+                self.pane_indicator(pane),
+            ));
         }
         let row = self.session_row(id)?;
-        let title = live::s(&row["title"]).to_owned();
+        let title = self
+            .settings
+            .chat_title(live::s(&row["title"]))
+            .into_owned();
         Some((title.into(), self.session_indicator(row)))
     }
 
