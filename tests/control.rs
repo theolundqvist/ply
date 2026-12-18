@@ -4222,6 +4222,11 @@ fn model_handoff_corrects_a_piped_inspection_without_executing_shell_syntax() {
 }
 
 #[test]
+fn model_handoff_inspects_context_after_the_checkout_disappears() {
+    check_model_handoff("removed");
+}
+
+#[test]
 fn cancelling_active_preparation_keeps_the_original_turn_alive() {
     check_model_handoff("cancel");
 }
@@ -4332,6 +4337,14 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         fs::write(host.dir.join("release"), "").unwrap();
     }
     host.wait_for_file("preparing");
+    if mode == "removed" {
+        host.db()
+            .execute(
+                "UPDATE agents SET cwd=? WHERE id=?",
+                (host.dir.join("deleted-checkout").to_str().unwrap(), &agent),
+            )
+            .unwrap();
+    }
     let directory = host.dir.clone();
     let read = |file: &str| -> Value {
         serde_json::from_slice(&fs::read(directory.join(file)).unwrap()).unwrap()
@@ -4390,6 +4403,20 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         assert_eq!(next["modelId"], "anthropic/claude-opus-5-5");
     }
     let replay = next["context"]["messages"].to_string();
+    if mode == "removed" {
+        let out: String = host.db().query_row("SELECT json_extract(body,'$.results[0].stdout') FROM events WHERE agent=? AND kind='tool' AND json_extract(data,'$.id')='inspect'", [&agent], |r| r.get(0)).unwrap();
+        let listing: Vec<Value> = serde_json::from_str(&out).unwrap();
+        assert!(
+            listing
+                .iter()
+                .any(|e| e["id"] == stale && e["eligible"] == true)
+        );
+        assert!(
+            listing
+                .iter()
+                .any(|e| e["origin"] == "human" && e["eligible"] == false)
+        );
+    }
     if mode == "pipe" {
         assert!(host.dir.join("corrected").exists());
         assert!(!host.dir.join("leaked").exists());

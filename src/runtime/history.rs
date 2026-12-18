@@ -868,10 +868,22 @@ pub fn context(args: &[String]) -> Result<Value> {
                 selected.sort_unstable_by_key(|(e, _, size)| (std::cmp::Reverse(*size), e.seq));
                 selected.truncate(n);
             }
+            let eligible = if env::var_os("PLY_HANDOFF").is_some() {
+                Some(
+                    handoff_candidates(&conn, &agent)?
+                        .into_iter()
+                        .collect::<HashSet<_>>(),
+                )
+            } else {
+                None
+            };
             let mut values = Vec::with_capacity(selected.len());
             for (e, bytes, size) in selected {
                 let msg = &mut history.messages[e.slot];
                 let mut row = json!({"id":e.seq,"group":e.group,"role":msg["role"],"origin":msg.as_object_mut().unwrap().remove("origin"),"estimated_tokens":size.div_ceil(4),"edited":e.edited,"hidden":e.hidden});
+                if let Some(ids) = &eligible {
+                    row["eligible"] = ids.contains(&e.seq).into();
+                }
                 if let Some(&revision) = published.get(&e.seq) {
                     row["published_revision"] = revision.into();
                 }
@@ -931,11 +943,8 @@ pub fn context(args: &[String]) -> Result<Value> {
                 }
                 let allowed = handoff_candidates(&conn, &agent)?;
                 let allowed: HashSet<_> = allowed.into_iter().collect();
-                if ids.iter().any(|id| !allowed.contains(id)) {
-                    return Err(
-                        "Select only older exchanges, preserving user messages and recent work"
-                            .into(),
-                    );
+                if let Some(id) = ids.iter().find(|id| !allowed.contains(id)) {
+                    return Err(format!("Entry {id} is not eligible. Select individual IDs marked eligible in ply context list; ranges include protected entries too.").into());
                 }
                 let stage = if seq < 0 {
                     "INSERT INTO idle_edits(agent,data) SELECT agent,? FROM context_wakes WHERE after_seq=-? AND agent=?"

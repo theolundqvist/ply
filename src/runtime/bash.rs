@@ -303,15 +303,19 @@ impl Running {
                 std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?,
             );
         }
-        // An earlier command, even in this same batch, may have run `ply agent cwd`.
-        let cwd: String =
-            batch
-                .db
-                .query_row("SELECT cwd FROM agents WHERE id=?", [batch.agent], |r| {
-                    r.get(0)
-                })?;
-        cmd.current_dir(cwd)
-            .process_group(0)
+        if batch.handoff.is_some() {
+            cmd.current_dir(home());
+        } else {
+            // An earlier command, even in this same batch, may have run `ply agent cwd`.
+            let cwd: String =
+                batch
+                    .db
+                    .query_row("SELECT cwd FROM agents WHERE id=?", [batch.agent], |r| {
+                        r.get(0)
+                    })?;
+            cmd.current_dir(cwd);
+        }
+        cmd.process_group(0)
             .env("PLY_AGENT", batch.agent)
             .env("PLY_SHELL_SEQ", seq.to_string())
             .env("PLY_HOME", home())

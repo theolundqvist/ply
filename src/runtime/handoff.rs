@@ -69,7 +69,7 @@ pub(crate) fn prepare_context(
         format!(" Eligible older message IDs: {ids:?}.")
     } else {
         format!(
-            " Older history spans IDs {}..{}.",
+            " Older history spans IDs {}..{}. Use individual IDs marked eligible in ply context list, since ranges can include protected messages.",
             ids[0],
             ids[ids.len() - 1]
         )
