@@ -4,13 +4,15 @@ use charts::{Brush, Chart, Sample, amount, small};
 use quota::{GOLD, bold, card, row, rule, space, stamp};
 use std::{cell::Cell, rc::Rc};
 
+const REFRESH_MS: u64 = 30_000;
+
 const CONTEXT: &[(&str, u32)] = &[
     ("System", 0x8c86cf),
     ("User", 0x6da6e3),
     ("Assistant", 0x64bc93),
     ("Calls", 0xe7b867),
     ("Outputs", 0xd67a61),
-    ("Unknown", 0x71757c),
+    ("Total only", 0x71757c),
 ];
 const USAGE: &[(&str, u32)] = &[
     ("Cached", 0x65b38b),
@@ -24,6 +26,7 @@ pub(super) struct Panel {
     state: State,
     request: Value,
     updated: Option<i64>,
+    last_attempt: Option<i64>,
     stale: bool,
     expanded: Option<String>,
     detail: Option<(String, String)>,
@@ -273,8 +276,15 @@ impl Timeline {
                 let index = context.len();
                 context.push(Sample {
                     time,
-                    parts: ["system", "user", "assistant", "calls", "outputs", "unknown"]
-                        .map(|key| c[key].as_f64().unwrap_or_default()),
+                    parts: [
+                        "system",
+                        "user",
+                        "assistant",
+                        "calls",
+                        "outputs",
+                        "total_only",
+                    ]
+                    .map(|key| c[key].as_f64().unwrap_or_default()),
                     ..Default::default()
                 });
                 Some(index)
@@ -516,8 +526,24 @@ impl Timeline {
     }
 }
 impl Preview {
-    pub(crate) fn warm_analytics(&mut self, cx: &mut Context<Self>) {
-        if !self.online || self.initial || self.startup.is_some() || self.panel.is_some() {
+    pub(crate) fn refresh_analytics(&mut self, cx: &mut Context<Self>) {
+        if !self.online || self.initial || self.startup.is_some() {
+            return;
+        }
+        if let Some(menu) = &self.panel {
+            if menu.page == Analytics
+                && menu
+                    .analytics
+                    .last_attempt
+                    .is_some_and(|at| rail::now().abs_diff(at) >= REFRESH_MS)
+                && !self
+                    .analytics_cache
+                    .pending
+                    .contains(&menu.analytics.request)
+            {
+                self.fetch_analytics(menu.analytics.request.clone(), true, cx);
+                cx.notify();
+            }
             return;
         }
         let Some(pane) = self
@@ -557,6 +583,7 @@ impl Preview {
             panel.stale = false;
             panel.expanded = None;
             panel.updated = None;
+            panel.last_attempt = None;
             panel.state = State::Loading;
             if let Some((_, at, state)) = self
                 .analytics_cache
@@ -566,6 +593,7 @@ impl Preview {
             {
                 panel.state = state.clone();
                 panel.updated = Some(*at);
+                panel.last_attempt = Some(*at);
             }
         }
         self.fetch_analytics(args, false, cx);
@@ -578,7 +606,7 @@ impl Preview {
                 && cache
                     .recent
                     .iter()
-                    .any(|(q, at, _)| q == &args && rail::now().abs_diff(*at) < 30_000))
+                    .any(|(q, at, _)| q == &args && rail::now().abs_diff(*at) < REFRESH_MS))
         {
             return;
         }
@@ -588,10 +616,14 @@ impl Preview {
             let _ = view.update(cx, |v, cx| {
                 let cache = &mut v.analytics_cache;
                 cache.pending.retain(|q| q != &args);
-                let visible = v
+                let mut visible = v
                     .panel
                     .as_mut()
                     .filter(|p| p.page == Analytics && p.analytics.request == args);
+                let at = rail::now();
+                if let Some(menu) = &mut visible {
+                    menu.analytics.last_attempt = Some(at);
+                }
                 let state = match result {
                     Ok(data) if args[0] == "--top" => State::Ranked(Rc::new(data)),
                     Ok(data) => State::Ready(Box::new(Timeline::parse(data))),
@@ -607,7 +639,6 @@ impl Preview {
                         return;
                     }
                 };
-                let at = rail::now();
                 cache.recent.retain(|(q, _, _)| q != &args);
                 cache.recent.push_front((args, at, state.clone()));
                 cache.recent.truncate(4);
@@ -813,7 +844,7 @@ impl Preview {
                     )
                     .child(t.plot(&t.context,inner,h,cursor.clone(),cx))
                     .child(small(
-                        "Drag to zoom  ·  Estimated composition  ·  White: context command  ·  Gold: compaction",
+                        "Drag to zoom  ·  Measured total, estimated shares  ·  White: context command  ·  Gold: compaction",
                         DIM,
                     ))
                     .child(rule());

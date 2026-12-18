@@ -527,7 +527,7 @@ impl Preview {
                         v.save_workspace(cx);
                         v.poll_import();
                         v.refresh_views(cx);
-                        v.warm_analytics(cx);
+                        v.refresh_analytics(cx);
                         if v.online
                             && v.panel.as_ref().is_some_and(|p| {
                                 matches!(p.page, Page::Usage | Page::Accounts | Page::AddAccount)

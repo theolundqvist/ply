@@ -40,24 +40,23 @@ struct Context {
     assistant: u64,
     calls: u64,
     outputs: u64,
-    unknown: u64,
+    total_only: u64,
 }
 
-// Text size is a proxy, not a tokenizer. Infer fixed instructions/tool schemas only
-// from a clean first prompt. Later unexplained growth (images, hidden reasoning,
-// provider formatting, etc.) is not evidence that the system prompt grew.
-fn estimate(mut mix: Mix, input: u64, budget: u64, overhead: u64) -> Context {
-    mix[SYSTEM] += overhead;
+// Keep inferred overhead fixed. Round cumulative shares so the split sums to the measured window.
+fn estimate(mut mix: Mix, budget: u64, overhead: u64) -> Context {
     let total = mix.iter().sum::<u64>();
-    if total > budget {
+    if total > 0 {
+        let overhead = overhead.min(budget);
         let mut used = 0;
         let mut assigned = 0;
         for n in &mut mix {
             used += *n;
-            let end = (u128::from(used) * u128::from(budget) / u128::from(total)) as u64;
+            let end = (u128::from(used) * u128::from(budget - overhead) / u128::from(total)) as u64;
             *n = end - assigned;
             assigned = end;
         }
+        mix[SYSTEM] += overhead;
     }
     let [system, user, assistant, calls, outputs] = mix;
     Context {
@@ -66,7 +65,7 @@ fn estimate(mut mix: Mix, input: u64, budget: u64, overhead: u64) -> Context {
         assistant,
         calls,
         outputs,
-        unknown: input - total.min(budget),
+        total_only: if total == 0 { budget } else { 0 },
     }
 }
 
@@ -340,10 +339,14 @@ impl Timeline {
             return None;
         }
         let context = spend.input.and_then(|input| {
-            if matches!(kind, "turn" | "auxiliary") {
+            if kind == "auxiliary" {
                 return None;
             }
-            let budget = u["contextTokens"].as_u64().unwrap_or(input).min(input);
+            let budget = if kind == "turn" {
+                runtime::context_input(u)?
+            } else {
+                u["contextTokens"].as_u64().unwrap_or(input)
+            };
             let mut overhead = 0;
             if let Some(mix) = mix
                 && kind == "inference"
@@ -356,7 +359,7 @@ impl Timeline {
                     self.overhead.insert(key.to_owned(), overhead);
                 }
             }
-            Some(estimate(mix.unwrap_or_default(), input, budget, overhead))
+            Some(estimate(mix.unwrap_or_default(), budget, overhead))
         });
         let capacity = u["context_window"]
             .as_u64()
@@ -420,7 +423,7 @@ impl Timeline {
             }
             if p.kind == "turn" {
                 self.gaps.insert(
-                    "Antigravity reports live usage per turn, not individual prompt sizes.",
+                    "Antigravity usage is per turn; only reported window readings are plotted as context.",
                 );
             } else if p.kind == "auxiliary" {
                 self.gaps

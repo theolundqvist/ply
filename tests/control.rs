@@ -1725,6 +1725,64 @@ fn agent_cwd_persists_across_shells_and_is_local_to_one_agent() {
 }
 
 #[test]
+fn analytics_distinguishes_measured_windows_from_billed_input() {
+    let host = Host::new("context-shares");
+    let agent = host.root();
+    let db = host.db();
+    let event = |kind, body, data: Value| {
+        db.execute(
+            "INSERT INTO events(agent,kind,body,time,data) VALUES(?,?,?,1,?)",
+            (&agent, kind, body, data.to_string()),
+        )
+        .unwrap();
+    };
+    event(
+        "assistant",
+        "",
+        json!({"model":"astra","usage":{"input":250}}),
+    );
+    event("user", "Remember this", json!({}));
+    event(
+        "assistant",
+        "Noted",
+        json!({"model":"astra","usage":{"input":1200,"contextTokens":900}}),
+    );
+    event("tool", "Diagnostic log", json!({}));
+    event(
+        "assistant",
+        "Done",
+        json!({"model":"astra","usage":{"input":3000}}),
+    );
+    event(
+        "assistant",
+        "Done",
+        json!({"model":"neon","usage":{"agy_turn_ms":7030,"input":2800000,"context_used":81868}}),
+    );
+    let report = host.call(&["agent", "analytics", &agent], None);
+    let points = report["points"].as_array().unwrap();
+    assert_eq!(points.len(), 4);
+    assert_eq!(points[0]["context"]["total_only"], 250);
+    for (point, total) in points.iter().zip([250, 900, 3000, 81868]) {
+        let c = &point["context"];
+        assert_eq!(
+            c.as_object()
+                .unwrap()
+                .values()
+                .map(|n| n.as_u64().unwrap())
+                .sum::<u64>(),
+            total
+        );
+    }
+    assert_eq!(points[2]["context"]["total_only"], 0);
+    assert_eq!(
+        points[2]["context"]["system"],
+        points[1]["context"]["system"]
+    );
+    assert!(points[2]["context"]["outputs"].as_u64().unwrap() > 0);
+    assert_eq!(points[3]["input"], 2800000);
+}
+
+#[test]
 fn context_inspection_distinguishes_inputs_and_finds_active_tool_output() {
     let host = Host::new("context-inspect");
     let agent = host.root();
