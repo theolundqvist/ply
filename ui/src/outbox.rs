@@ -51,6 +51,7 @@ impl Queued {
         queued: &mut Vec<Self>,
         waiting: &[Value],
         ids: &[Value],
+        running_events: Option<&[Value]>,
         mut load: impl FnMut(i64),
     ) {
         let messages = waiting
@@ -79,6 +80,26 @@ impl Queued {
             item.preview = Some(text.to_owned().into());
             item
         }));
+
+        // The worker claims a pending input in one transaction, then writes its
+        // delivery in another. In between, it is in neither the queue nor the
+        // transcript. Keep the local bubble until the published user row replaces
+        // it. Delivery has a later sequence than the receipt, never the same one.
+        let Some(events) = running_events else { return };
+        let mut delivered = events
+            .iter()
+            .filter(|e| e["kind"] == "user" && e["sender"].is_null())
+            .filter_map(|e| e["seq"].as_i64());
+        for mut item in previous {
+            // Entries still listed by the server were moved out of previous above.
+            let Some(seq) = item.seq else { continue };
+            if delivered.any(|delivery| delivery > seq) || item.submitted.is_none() {
+                continue;
+            }
+            item.preview = None;
+            let position = queued.partition_point(|m| m.seq < Some(seq));
+            queued.insert(position, item);
+        }
     }
 }
 
@@ -292,6 +313,7 @@ mod tests {
             &mut queued,
             &[same.clone(), same],
             &[json!(11), json!(12)],
+            Some(&[json!({"kind":"user","seq":13})]),
             |seq| fetched.push(seq),
         );
         assert_eq!(fetched, [12]);
@@ -301,7 +323,47 @@ mod tests {
         assert!(queued[0].submitted.is_some());
         assert!(!queued[1].transient());
         assert!(queued[1].block().is_none());
-        Queued::reconcile(&mut queued, &[], &[], |_| unreachable!());
+        Queued::reconcile(&mut queued, &[], &[], None, |_| unreachable!());
+        assert!(queued.is_empty());
+    }
+
+    #[test]
+    fn new_tab_keeps_its_first_bubble_between_claim_and_delivery() {
+        let (tx, rx) = mpsc::channel();
+        let mut outbox = Outbox::default();
+        let mut queued = vec![];
+        outbox.push(json!({"op":"spawn","key":"a","args":["--","hey"]}), vec![]);
+        outbox.pump(&tx, 7, "");
+        let (_, request) = rx.try_recv().unwrap();
+        let receipt = json!({"ok":{"accepted":true,"key":"a","id":"new","seq":10}});
+        outbox.receive(request, receipt, &mut queued).unwrap();
+        // The worker has claimed the inbox entry, but hasn't published delivery yet.
+        for _ in 0..2 {
+            Queued::reconcile(&mut queued, &[], &[], Some(&[]), |_| unreachable!());
+            assert_eq!(queued.len(), 1, "empty frame while starting the new chat");
+            assert_eq!(queued[0].body.as_deref(), Some("hey"));
+        }
+        // A second send may already be queued while the first is starting.
+        let waiting = [json!("Queued · hey")];
+        let ids = [json!(11)];
+        Queued::reconcile(&mut queued, &waiting, &ids, Some(&[]), |seq| {
+            assert_eq!(seq, 11)
+        });
+        assert_eq!(
+            queued.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            [Some(10), Some(11)]
+        );
+        let events = [json!({"kind":"user","seq":12,"body":"hey"})];
+        Queued::reconcile(
+            &mut queued,
+            &waiting,
+            &ids,
+            Some(&events),
+            |_| unreachable!(),
+        );
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].seq, Some(11));
+        Queued::reconcile(&mut queued, &[], &[], None, |_| unreachable!());
         assert!(queued.is_empty());
     }
 

@@ -1111,12 +1111,21 @@ impl Preview {
                         if p.handoff.is_some() {
                             p.indicator = Indicator::new("running", "working");
                         }
-                        Queued::reconcile(
-                            &mut p.queued,
-                            rows(&data["queued"][&p.agent]),
-                            rows(&data["queue_seqs"][&p.agent]),
-                            |seq| Self::load_queued(id, &p.agent, seq, cx),
-                        );
+                        // A directory request sent during spawn can already list the
+                        // new session, but won't include its queue or transcript yet.
+                        if p.history.received
+                            || data["head"][&p.agent].is_number()
+                            || data["events"][&p.agent].is_array()
+                            || data["queued"][&p.agent].is_array()
+                        {
+                            Queued::reconcile(
+                                &mut p.queued,
+                                rows(&data["queued"][&p.agent]),
+                                rows(&data["queue_seqs"][&p.agent]),
+                                (p.state == "running").then(|| rows(&data["events"][&p.agent])),
+                                |seq| Self::load_queued(id, &p.agent, seq, cx),
+                            );
+                        }
                         p.parent = row["parent"].as_str().map(|parent| {
                             let name = row["parent_title"]
                                 .as_str()
