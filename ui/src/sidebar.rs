@@ -8,6 +8,15 @@ fn width(saved: u16, scale: f32, viewport: f32) -> f32 {
     (f32::from(saved).clamp(*WIDTH.start(), *WIDTH.end()) * scale).min((viewport - 280.).max(0.))
 }
 
+fn row_hover(row: Stateful<Div>, drop_target: bool, accent: u32) -> Stateful<Div> {
+    let (background, text) = if drop_target {
+        (0x2a2a2a, accent)
+    } else {
+        (rail::HOVER, FG)
+    };
+    row.hover(|d| d.bg(rgb(background)).text_color(rgb(text)))
+}
+
 impl Preview {
     pub(super) fn sidebar_width(&self, window: &Window) -> f32 {
         width(
@@ -116,7 +125,7 @@ impl Preview {
                 .when(active || indicator.unread, |d| d.text_color(rgb(FG)))
                 .when(active, |d| d.bg(rgb(rail::SELECTED)))
                 .when(!active, |d| {
-                    d.hover(|d| d.bg(rgb(rail::HOVER)).text_color(rgb(FG)))
+                    row_hover(d, tab.is_some() && self.moving.is_some(), accent)
                 })
                 .child(rail::marker(indicator, ("ring", n)))
                 .when_some(tab.filter(|t| mixed && t.project), |d, t| {
@@ -133,10 +142,7 @@ impl Preview {
             let item = match (index, tab) {
                 (Some(i), Some(t)) => item
                     .when(!active, |d| {
-                        d.when(self.moving.is_some(), |d| {
-                            d.hover(|d| d.bg(rgb(0x2a2a2a)).text_color(rgb(accent)))
-                        })
-                        .on_mouse_up(
+                        d.on_mouse_up(
                             MouseButton::Left,
                             cx.listener(move |this, _, w, cx| {
                                 if this.moving.is_some() {
@@ -281,7 +287,16 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
-    use super::width;
+    use super::{row_hover, width};
+    use gpui::{InteractiveElement, div};
+
+    #[test]
+    fn inactive_tab_can_highlight_a_pane_drag() {
+        // GPUI panics if a drag target registers a second hover style.
+        for drop_target in [false, true] {
+            let _row = row_hover(div().id(("tab", 1usize)), drop_target, 0x4488ff);
+        }
+    }
 
     #[test]
     fn resizing_respects_scale_limits_and_chat_space() {
