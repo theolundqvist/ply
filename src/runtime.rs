@@ -13,7 +13,7 @@ pub(crate) use handoff::{Preparation, apply_handoff, cache_minutes, prepare_cont
 use history::History;
 pub use history::{context, fork};
 pub(crate) use history::{full_messages, replay_start};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -180,6 +180,7 @@ fn infer(
     }
     req["messages"] = Value::Array(std::mem::take(&mut history.messages));
     let started = Instant::now();
+    let mut context_used = None;
     let mut response = provider::turn(
         db,
         req,
@@ -190,6 +191,13 @@ fn infer(
         },
         cancel,
         &mut |kind, body, data| {
+            if kind == "activity"
+                && let Some(update) = data
+                && update["sessionUpdate"] == "usage_update"
+                && let Some(used) = update["used"].as_u64()
+            {
+                context_used = Some(used);
+            }
             if history.handoff.is_some() && kind != "usage" {
                 return Ok(());
             }
@@ -212,8 +220,7 @@ fn infer(
     }
     if acp {
         usage["agy_turn_ms"] = elapsed;
-        usage["context_used"] = db.prepare_cached("SELECT json_extract(data,'$.used') FROM events WHERE agent=? AND seq>? AND kind='activity' AND body='Context usage' ORDER BY seq DESC LIMIT 1")?
-            .query_row((agent,history.cursor), |r|r.get::<_,Option<u64>>(0)).optional()?.flatten().into();
+        usage["context_used"] = context_used.into();
     } else {
         usage["request_ms"] = elapsed;
         usage["cached_prefix_tokens"] = usage["cached"].clone();
