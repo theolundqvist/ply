@@ -99,7 +99,8 @@ impl Drop for DisplayFile {
     }
 }
 
-const STOP_CHECK: &str = "Check all outstanding user requests against delivered results. Continue unfinished work now wherever the next step is independent of pending results. Enabled completion notices arrive while you work. A scheduled check covers only what it checks. Send <stop/> alone when done or every remaining step needs user input or a confirmed wake-up. Wait directly for a required result without a wake-up.";
+const STOP_CHECK: &str = "Check all outstanding user requests against delivered results. Continue unfinished work now wherever the next step is independent of pending results. Enabled completion notices arrive while you work. A scheduled check covers only what it checks. When done or waiting on user input or a confirmed wake-up, end with <stop/> on its own line. Send it alone only if no reply is needed. Wait directly for a required result without a wake-up.";
+const PROGRESS_CHECK: &str = "Your last message was progress, hidden in answers-only mode. If it contained an undelivered answer or question, send just that inside <reply> and </reply>, each tag on its own line. Do not repeat published replies or include work notes. ";
 const SILENT_CHECK: &str = "Silence only controls what the user sees. ";
 const JOB_CHECK: &str = "You launched background work with completion notifications disabled. Those jobs will not wake you. ";
 
@@ -549,7 +550,16 @@ fn run_loop(
                 {
                     return Ok(());
                 }
-                ""
+                // A separate stop cannot publish the previous message. Mixed
+                // messages may already have published a reply before progress.
+                if assistant["reply_phase"] == "progress"
+                    && assistant["quiet"] != true
+                    && assistant["source_text"].is_null()
+                {
+                    PROGRESS_CHECK
+                } else {
+                    ""
+                }
             });
             checked_work |= assistant["quiet"] == true || assistant["explicit_stop"] == true;
             worked = false;

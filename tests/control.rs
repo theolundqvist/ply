@@ -2029,7 +2029,8 @@ case "$(cat scenario):$(wc -l < requests)" in
     printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"Working\n<stop/>"},{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo performed >> work","timeout":2}]}}]}}'
     exit ;;
   work:3) text="Completed the work" ;;
-  native:2|check:2|work:4) text="<stop/>" ;;
+  native:2|work:4) text='<reply>\nReady for review.\n</reply>\n<stop/>' ;;
+  check:2) text="<stop/>" ;;
   cancel:2) touch confirming; exec sleep 15 ;;
   unmarked:1|unmarked:2) text="Unmarked" ;;
   silent:1) text="<stop/>" ;;
@@ -2104,11 +2105,15 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
                 .unwrap()
                 .last()
                 .unwrap();
-            assert!(
-                last["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("unfinished work")
+            let check_text = last["content"][0]["text"].as_str().unwrap();
+            assert!(check_text.contains("unfinished work"));
+            assert_eq!(
+                check_text.contains("hidden in answers-only mode"),
+                matches!(
+                    scenario,
+                    "native" | "work" | "check" | "unmarked" | "quiet" | "cancel"
+                ),
+                "{scenario}"
             );
         }
         let log = host.call(&["agent", "logs", &agent], None);
@@ -2126,12 +2131,22 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
                 assert_eq!(bodies("delta").concat(), "Look at `<stop/>` here.\n");
                 assert_eq!(bodies("assistant"), ["Look at `<stop/>` here."]);
             }
-            "plain" | "native" => {
-                assert_eq!(bodies("delta").concat().trim_end(), "Ready for review.");
+            "plain" => {
+                assert_eq!(bodies("delta").concat(), "Ready for review.\n");
                 let page = host.request(&json!({"op":"transcript","agent":agent}));
                 let answer = page["ok"]["events"].as_array().unwrap().last().unwrap();
                 assert_eq!(answer["body"], "Ready for review.");
                 assert_eq!(answer["reply_phase"], "reply");
+            }
+            "native" => {
+                let page = host.request(&json!({"op":"transcript","agent":agent}));
+                let rows = page["ok"]["events"].as_array().unwrap();
+                let phases: Vec<_> = rows
+                    .iter()
+                    .filter(|e| e["kind"] == "assistant")
+                    .map(|e| e["reply_phase"].as_str().unwrap())
+                    .collect();
+                assert_eq!(phases, ["progress", "reply"]);
             }
             "check" => {
                 assert_eq!(bodies("assistant"), ["First reply"]);
@@ -2145,7 +2160,12 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
                 );
                 let working = events.iter().find(|e| e["body"] == "Working").unwrap();
                 assert_eq!(working["data"]["reply_phase"], "progress");
-                assert_eq!(bodies("assistant").last(), Some(&"Completed the work"));
+                let replies: Vec<_> = events
+                    .iter()
+                    .filter(|e| e["data"]["reply_phase"] == "reply" && e["kind"] == "assistant")
+                    .map(|e| e["body"].as_str().unwrap())
+                    .collect();
+                assert_eq!(replies, ["Ready for review."]);
             }
             "silent" => {
                 assert!(bodies("delta").is_empty() && bodies("assistant").concat().is_empty())

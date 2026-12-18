@@ -109,25 +109,6 @@ impl Parser {
     }
 }
 
-// Codex can send a final answer before a separate stop confirmation.
-// Never promote a concatenation that includes commentary or unsigned text.
-fn native_answer(data: &Value) -> bool {
-    let Some(content) = data["native"]["content"].as_array() else {
-        return false;
-    };
-    let mut found = false;
-    for block in content.iter().filter(|b| b["type"] == "text") {
-        let signature = block["textSignature"]
-            .as_str()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok());
-        if !signature.is_some_and(|s| s["phase"] == "final_answer") {
-            return false;
-        }
-        found = true;
-    }
-    found
-}
-
 pub(super) fn publish(
     db: &Connection,
     agent: &str,
@@ -153,7 +134,7 @@ pub(super) fn publish(
         }
     }
     // Only classify a plain final message. Explicit replies keep surrounding progress separate.
-    let plain_answer = no_calls && parts.len() == 1 && (parser.stopped || native_answer(data));
+    let plain_answer = parser.stopped && no_calls && parts.len() == 1;
     let (phase, text) = parts.pop().unwrap_or(("progress", ""));
     data["reply_phase"] = if plain_answer || data["refused"] == true {
         "reply"
@@ -206,19 +187,6 @@ pub(crate) fn saved_reply(body: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn final_signature_does_not_promote_adjacent_progress() {
-        let answer = json!({"type":"text", "textSignature":r#"{"phase":"final_answer"}"#});
-        for other in [
-            json!({"type":"text"}),
-            json!({"type":"text", "textSignature":r#"{"phase":"commentary"}"#}),
-        ] {
-            assert!(!native_answer(
-                &json!({"native":{"content":[other, answer]}})
-            ));
-        }
-    }
 
     #[test]
     fn joined_progress_ends_the_answer_at_every_chunk_boundary() {
