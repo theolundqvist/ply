@@ -6,16 +6,20 @@ use std::collections::{BTreeMap, HashSet};
 // A live request emits one meter reading, even on failure. Its assistant event
 // repeats the reading and may also be copied into a fork. Imports instead carry
 // per-request usage on keyed events. Never assign undated history totals to a window.
-const REQUESTS: &str = "SELECT kind, CASE WHEN kind='usage' THEN data
-        ELSE json_extract(data,'$.usage') END,
+// Match request_usage in schema.sql so SQLite can read the meter fields directly
+// from the time range. Sequence, not time, decides which streamed copy wins.
+const REQUESTS: &str = "SELECT kind,
+        CASE WHEN kind='usage' THEN data ELSE json_extract(data,'$.usage') END,
         CASE WHEN kind!='usage' THEN json_extract(data,'$.model') END,
         CASE WHEN kind!='usage' THEN json_extract(data,'$.provider') END,
-        CASE WHEN kind!='usage' AND ?5='claude' THEN coalesce(json_extract(data,'$.id'),json_extract(data,'$.requestId')) END
-    FROM events INDEXED BY transcript
-    WHERE agent=?1 AND (
-        kind='usage' OR (((kind='assistant' AND NOT ?4) OR kind='compaction' OR
-            (kind='import_usage' AND key!='i:'||?1||':agy:usage')) AND key IS NOT NULL))
-    AND time BETWEEN ?2 AND ?3 ORDER BY seq DESC";
+        CASE WHEN ?5='claude' THEN CASE WHEN kind!='usage' THEN
+            coalesce(json_extract(data,'$.id'),json_extract(data,'$.requestId')) END END
+    FROM events INDEXED BY request_usage
+    WHERE agent=?1 AND time BETWEEN ?2 AND ?3
+    AND (kind='usage' OR (key IS NOT NULL AND kind IN ('assistant','compaction','import_usage')
+        AND (kind!='import_usage' OR key!='i:'||agent||':agy:usage') AND json_valid(data)))
+    AND NOT (kind='assistant' AND ?4)
+    ORDER BY seq DESC";
 
 #[derive(Default, Serialize)]
 struct Total {
@@ -319,6 +323,32 @@ mod tests {
         assert_eq!(all["total"]["priced_usd"], 98.0);
         assert_eq!(all["sessions"][1]["root"]["priced_usd"], 11.0);
         assert!(report(&db, &["forever".into()], NOW).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn window_lookup_skips_old_requests_and_unrelated_transcript_rows() -> Result<()> {
+        let db = fixture()?;
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+             INSERT INTO events(agent,kind,time,body,data)
+             SELECT 'root','usage',0,'','{}' FROM n
+             UNION ALL SELECT 'root','tool',100,'','{}' FROM n;",
+        )?;
+        db.execute(
+            "INSERT INTO events(agent,kind,time,body,data,key) VALUES
+             ('root','import_usage',100,'',?1,'i:root:agy:usage'),
+             ('root','compaction',100,'',?1,'compact')",
+            [json!({"usage":{"usd":2}}).to_string()],
+        )?;
+        let mut stmt = db.prepare(REQUESTS)?;
+        let kinds = stmt
+            .query_map(("root", 100, 100, false, ""), |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(kinds, ["compaction"]);
+        // Bound work rather than wall time: a transcript or all-time meter scan
+        // would have to visit at least 1,000 rows for this single reading.
+        assert!(stmt.get_status(rusqlite::StatementStatus::VmStep) < 1000);
         Ok(())
     }
 

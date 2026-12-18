@@ -21,6 +21,15 @@ CREATE INDEX IF NOT EXISTS deliveries ON events(agent,seq) WHERE kind='delivery'
 CREATE INDEX IF NOT EXISTS responses ON events(agent,seq) WHERE kind='assistant';
 CREATE INDEX IF NOT EXISTS native_sessions ON events(agent,seq) WHERE kind='session';
 CREATE INDEX IF NOT EXISTS imported_usage ON events(agent,seq) WHERE kind='import_usage';
+-- Keep the projection and predicate in sync with analytics/ranking.rs. Cover
+-- windowed reads without copying assistant bodies or attachments into the index.
+CREATE INDEX IF NOT EXISTS request_usage ON events(agent,time,kind,
+ CASE WHEN kind='usage' THEN data ELSE json_extract(data,'$.usage') END,
+ CASE WHEN kind!='usage' THEN json_extract(data,'$.model') END,
+ CASE WHEN kind!='usage' THEN json_extract(data,'$.provider') END,
+ CASE WHEN kind!='usage' THEN coalesce(json_extract(data,'$.id'),json_extract(data,'$.requestId')) END
+) WHERE kind='usage' OR (key IS NOT NULL AND kind IN ('assistant','compaction','import_usage')
+ AND (kind!='import_usage' OR key!='i:'||agent||':agy:usage') AND json_valid(data));
 CREATE INDEX IF NOT EXISTS completed_streams ON events(agent,seq) WHERE kind IN ('assistant','error','end');
 CREATE INDEX IF NOT EXISTS replay_markers ON events(agent,seq) WHERE kind IN ('compaction','reset_boundary','context');
 CREATE INDEX IF NOT EXISTS tool_finishes ON events(agent,coalesce(json_extract(data,'$.toolCallId'),json_extract(data,'$.id')),seq) WHERE kind IN ('shell_end','tool_result');
