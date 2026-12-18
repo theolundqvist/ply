@@ -338,6 +338,8 @@ On the host, `ply import paseo --agent ID` copies one unarchived session by its 
 
 The pane price includes all nested subagents, even closed ones. `/session-usage` shows their combined cost separately. The context meter counts only the current agent’s input.
 
+The desktop prepares Analytics for the focused chat in the background. Reopening a recent report shows the last result immediately and refreshes it in the background if it’s over 30 seconds old. **Refresh** requests fresh data without clearing the charts.
+
 `/analytics` plots measured input with an estimated split by role. Drag across either graph to zoom both, press **3** for the last three hours or **0** to reset. Use ←/→ to step through compactions and Tab to cycle between tokens, per-request USD and cumulative USD. The running total starts at the beginning of the session even when zoomed. Cache writes count toward uncached input; charges without a breakdown appear as Unsplit. `ply agent analytics [ID]` returns the data without opening the desktop.
 
 **`/analytics` → All sessions** ranks the top 50 session trees on this host by API-equivalent cost. It starts with Codex in the last 24 hours; choose 5h, 24h, 7d or All models. Each row includes the root and all nested subagents, even closed ones. Expand it to see the root and the 20 most expensive subagents by direct cost. Click any contributor for its full timeline across models. Totals include sessions and subagents outside the displayed lists.

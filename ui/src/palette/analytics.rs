@@ -22,25 +22,36 @@ const USAGE: &[(&str, u32)] = &[
 #[derive(Default)]
 pub(super) struct Panel {
     state: State,
-    ranking: Value,
-    expanded: Option<usize>,
+    request: Value,
+    updated: Option<i64>,
+    stale: bool,
+    expanded: Option<String>,
     detail: Option<(String, String)>,
     window: &'static str,
     provider: &'static str,
 }
 #[derive(Default)]
+pub(crate) struct Cache {
+    recent: std::collections::VecDeque<(Value, i64, State)>,
+    pending: Vec<Value>,
+    focus: String,
+    warmed: bool,
+}
+
+#[derive(Clone, Default)]
 enum State {
     #[default]
     Loading,
     Failed(String),
     Ready(Box<Timeline>),
-    Ranked,
+    Ranked(Rc<Value>),
 }
+#[derive(Clone)]
 pub(super) struct Timeline {
     context: Chart,
     usage: [Chart; 3],
     mode: usize,
-    episodes: Vec<Episode>,
+    episodes: Rc<[Episode]>,
     selected: usize,
     full: (i64, i64),
     window: (i64, i64),
@@ -497,7 +508,7 @@ impl Timeline {
                 rows(&data["tools"]).len(),
                 spend
             ),
-            episodes,
+            episodes: episodes.into(),
             full: (start, end),
             window: (start, end),
             brush: Default::default(),
@@ -505,40 +516,123 @@ impl Timeline {
     }
 }
 impl Preview {
+    pub(crate) fn warm_analytics(&mut self, cx: &mut Context<Self>) {
+        if !self.online || self.initial || self.startup.is_some() || self.panel.is_some() {
+            return;
+        }
+        let Some(pane) = self
+            .tabs
+            .get(self.current)
+            .and_then(|t| self.panes.get(&t.focus))
+        else {
+            return;
+        };
+        let cache = &mut self.analytics_cache;
+        if cache.focus != pane.agent {
+            cache.focus.clone_from(&pane.agent);
+            cache.warmed = false;
+            return;
+        }
+        if cache.warmed
+            || pane.agent.is_empty()
+            || !pane.history.received
+            || !cache.pending.is_empty()
+        {
+            return;
+        }
+        cache.warmed = true;
+        self.fetch_analytics(json!([pane.agent]), false, cx);
+    }
+
     pub(super) fn load_analytics(&mut self, cx: &mut Context<Self>) {
         let p = &self.panes[&self.tabs[self.current].focus];
-        let menu = self.panel.as_mut().unwrap();
-        let id = menu.input.entity_id();
-        let panel = &mut menu.analytics;
-        let ranking = !panel.window.is_empty() && panel.detail.is_none();
-        let q = if ranking {
-            panel.expanded = None;
-            panel.ranking = Value::Null;
-            json!({"op":"analytics","args":["--top",panel.window,panel.provider]})
+        let panel = &mut self.panel.as_mut().unwrap().analytics;
+        let args = if !panel.window.is_empty() && panel.detail.is_none() {
+            json!(["--top", panel.window, panel.provider])
         } else {
-            let agent = panel.detail.as_ref().map_or(p.agent.as_str(), |(id, _)| id);
-            json!({"op":"analytics","args":[agent]})
+            json!([panel.detail.as_ref().map_or(p.agent.as_str(), |(id, _)| id)])
         };
-        panel.state = State::Loading;
-        menu.search = Some(cx.spawn(async move |view, cx| {
-            let data = remote::metadata(q).await;
+        if panel.request != args {
+            panel.request = args.clone();
+            panel.stale = false;
+            panel.expanded = None;
+            panel.updated = None;
+            panel.state = State::Loading;
+            if let Some((_, at, state)) = self
+                .analytics_cache
+                .recent
+                .iter()
+                .find(|(q, _, _)| q == &args)
+            {
+                panel.state = state.clone();
+                panel.updated = Some(*at);
+            }
+        }
+        self.fetch_analytics(args, false, cx);
+    }
+
+    fn fetch_analytics(&mut self, args: Value, force: bool, cx: &mut Context<Self>) {
+        let cache = &mut self.analytics_cache;
+        if cache.pending.contains(&args)
+            || (!force
+                && cache
+                    .recent
+                    .iter()
+                    .any(|(q, at, _)| q == &args && rail::now().abs_diff(*at) < 30_000))
+        {
+            return;
+        }
+        cache.pending.push(args.clone());
+        cx.spawn(async move |view, cx| {
+            let result = remote::metadata(json!({"op":"analytics","args":args})).await;
             let _ = view.update(cx, |v, cx| {
-                if let Some(menu) = &mut v.panel
-                    && menu.input.entity_id() == id
-                {
-                    menu.analytics.state = match data {
-                        Ok(data) if ranking => {
-                            menu.analytics.ranking = data;
-                            State::Ranked
+                let cache = &mut v.analytics_cache;
+                cache.pending.retain(|q| q != &args);
+                let visible = v
+                    .panel
+                    .as_mut()
+                    .filter(|p| p.page == Analytics && p.analytics.request == args);
+                let state = match result {
+                    Ok(data) if args[0] == "--top" => State::Ranked(Rc::new(data)),
+                    Ok(data) => State::Ready(Box::new(Timeline::parse(data))),
+                    Err(error) => {
+                        if let Some(menu) = visible {
+                            if menu.analytics.updated.is_some() {
+                                menu.analytics.stale = true;
+                            } else {
+                                menu.analytics.state = State::Failed(error);
+                            }
+                            cx.notify();
                         }
-                        Ok(data) => State::Ready(Box::new(Timeline::parse(data))),
-                        Err(e) => State::Failed(e),
-                    };
+                        return;
+                    }
+                };
+                let at = rail::now();
+                cache.recent.retain(|(q, _, _)| q != &args);
+                cache.recent.push_front((args, at, state.clone()));
+                cache.recent.truncate(4);
+                if let Some(menu) = visible {
+                    let panel = &mut menu.analytics;
+                    let mut state = state;
+                    if let (State::Ready(old), State::Ready(new)) = (&panel.state, &mut state) {
+                        new.mode = old.mode;
+                        if old.window != old.full {
+                            new.zoom(old.window);
+                        }
+                        if old.selected + 1 < old.episodes.len() {
+                            new.selected = old.selected.min(new.episodes.len().saturating_sub(1));
+                        }
+                    }
+                    panel.state = state;
+                    panel.updated = Some(at);
+                    panel.stale = false;
                     cx.notify();
                 }
             });
-        }));
+        })
+        .detach();
     }
+
     pub(super) fn analytics_key(&mut self, key: &str, cmd: bool, cx: &mut Context<Self>) -> bool {
         let menu = self.panel.as_mut().unwrap();
         let panel = &mut menu.analytics;
@@ -549,16 +643,11 @@ impl Preview {
             panel.detail = None;
             match key {
                 "current" => *panel = Panel::default(),
-                "top" if panel.ranking.is_object() => {
-                    panel.state = State::Ranked;
-                    menu.search = None;
-                    cx.notify();
-                    return true;
-                }
-                "top" => {
+                "top" if panel.window.is_empty() => {
                     panel.window = "24h";
                     panel.provider = "codex";
                 }
+                "top" => (),
                 "5h" => panel.window = "5h",
                 "24h" => panel.window = "24h",
                 "7d" => panel.window = "7d",
@@ -570,7 +659,8 @@ impl Preview {
             return true;
         }
         if cmd && key == "r" {
-            self.load_analytics(cx);
+            let request = panel.request.clone();
+            self.fetch_analytics(request, true, cx);
             cx.notify();
             return true;
         }
@@ -649,8 +739,24 @@ impl Preview {
             .gap(unit(7.))
             .pb(unit(14.))
             .child(
-                head.child(button("Refresh", "r", false))
-                    .child(button("Esc", "escape", false)),
+                head.when_some(panel.updated, |d, at| {
+                    let updating = self.analytics_cache.pending.contains(&panel.request);
+                    let label = if updating {
+                        "Updating"
+                    } else if panel.stale {
+                        "Refresh failed"
+                    } else {
+                        "Updated"
+                    };
+                    d.when(inner > 680., |d| {
+                        d.child(small(
+                            format!("{label} {}", stamp(at, "%H:%M:%S")),
+                            if panel.stale { GOLD } else { DIM },
+                        ))
+                    })
+                })
+                .child(button("Refresh", "r", false))
+                .child(button("Esc", "escape", false)),
             )
             .child(rule());
         if let Some((id, title)) = &panel.detail {
@@ -671,7 +777,7 @@ impl Preview {
             );
         }
         match &panel.state {
-            State::Ranked => body = body.child(panel.ranking_view(inner, cx)),
+            State::Ranked(report) => body = body.child(panel.ranking_view(report, inner, cx)),
             State::Failed(e) => body = body.child(div().child(e.clone()).text_color(rgb(GOLD))),
             State::Ready(t) => {
                 let selected = t.episodes.get(t.selected);
@@ -764,7 +870,7 @@ impl Preview {
         }
         card(width, pad).child(
             div()
-                .id(if matches!(panel.state, State::Ranked) {
+                .id(if matches!(panel.state, State::Ranked(_)) {
                     "analytics-ranking"
                 } else {
                     "session-analytics"

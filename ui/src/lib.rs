@@ -653,6 +653,7 @@ struct Preview {
     confirming: bool,
     refocus_needed: bool,
     panel: Option<palette::Palette>,
+    analytics_cache: palette::analytics::Cache,
     #[cfg(feature = "plugins")]
     plugin_catalog: palette::PluginCatalog,
     viewer: Option<viewer::Viewer>,
@@ -716,6 +717,7 @@ impl Preview {
             confirming: false,
             refocus_needed: false,
             panel: None,
+            analytics_cache: Default::default(),
             #[cfg(feature = "plugins")]
             plugin_catalog: Default::default(),
             viewer: None,

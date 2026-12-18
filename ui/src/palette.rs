@@ -3,7 +3,7 @@ use commands::Page::*;
 use live::{rows, s, usage};
 
 mod accounts;
-mod analytics;
+pub(super) mod analytics;
 mod filters;
 mod mcp;
 pub(super) mod models;

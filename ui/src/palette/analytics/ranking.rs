@@ -75,9 +75,8 @@ fn breakdown(t: &Value) -> Div {
 }
 
 impl Panel {
-    pub(super) fn ranking_view(&self, inner: f32, cx: &Context<Preview>) -> Div {
+    pub(super) fn ranking_view(&self, report: &Value, inner: f32, cx: &Context<Preview>) -> Div {
         let accent = crate::Theme::current(cx).accent();
-        let report = &self.ranking;
         let total = &report["total"];
         let sessions = rows(&report["sessions"]);
         let mut body = div()
@@ -156,7 +155,8 @@ impl Panel {
         for (i, session) in sessions.iter().enumerate() {
             let root = &session["root"];
             let total = &session["total"];
-            let expanded = self.expanded == Some(i);
+            let root_id = s(&root["id"]).to_owned();
+            let expanded = self.expanded.as_ref() == Some(&root_id);
             let mut bar = div()
                 .flex()
                 .h(unit(3.))
@@ -206,7 +206,8 @@ impl Panel {
                 .child(cell(children, 110., DIM))
                 .child(columns(total))
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    v.panel.as_mut().unwrap().analytics.expanded = (!expanded).then_some(i);
+                    v.panel.as_mut().unwrap().analytics.expanded =
+                        (!expanded).then(|| root_id.clone());
                     cx.notify();
                 }));
             body = body.child(header);
