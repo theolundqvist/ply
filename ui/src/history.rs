@@ -922,6 +922,18 @@ impl Preview {
                 .mark(&pane.agent, pane.history.result_seq);
             return;
         }
+        let through = pane.history.result_seq;
+        if self.settings.mark_read_immediately {
+            self.reading = None;
+            // No timer. Wait only for layout so we check the new transcript's
+            // bounds, not the previous frame's, before clearing its dot.
+            cx.on_next_frame(window, move |v, w, cx| {
+                if v.settings.mark_read_immediately {
+                    v.finish_read(id, through, w, cx);
+                }
+            });
+            return;
+        }
         if self
             .reading
             .as_ref()
@@ -929,7 +941,6 @@ impl Preview {
         {
             return;
         }
-        let through = pane.history.result_seq;
         cx.on_next_frame(window, move |v, _, cx| {
             let Some(p) = v.panes.get_mut(&id) else {
                 return;
@@ -943,19 +954,26 @@ impl Preview {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             let _ = view.update_in(cx, |v, w, cx| {
                 v.reading = None;
-                if v.reading_pane(w) == Some(id) {
-                    let p = v.panes.get_mut(&id).unwrap();
-                    if !p.end_visible() {
-                        p.following = false;
-                    } else if p.history.result_seq == through {
-                        v.workspace.reads.mark(&p.agent, through);
-                        p.history.unread.acknowledge();
-                    }
-                }
-                cx.notify();
+                v.finish_read(id, through, w, cx);
             });
         });
         self.reading = Some((id, dwell));
+    }
+
+    fn finish_read(&mut self, id: usize, through: i64, window: &Window, cx: &mut Context<Self>) {
+        if self.reading_pane(window) == Some(id) {
+            let p = self.panes.get_mut(&id).unwrap();
+            if !p.end_visible() {
+                p.following = false;
+            } else if p.history.result_seq == through {
+                self.workspace.reads.mark(&p.agent, through);
+                p.history.unread.acknowledge();
+                if self.settings.sidebar_mode {
+                    self.sync_alerts(cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn scroll_chat(

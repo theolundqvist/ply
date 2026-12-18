@@ -130,6 +130,7 @@ enum Pick {
     ToggleFinalAnswers,
     ToggleTitleCase,
     ToggleLatestButton,
+    ToggleImmediateRead,
     ToggleIdleStatus,
     ToggleUnreadDivider,
     SetActivity(activity::Group, bool),
@@ -672,6 +673,11 @@ impl Preview {
                         "Show Latest ↓ button",
                         pref.show_latest_button,
                         Pick::ToggleLatestButton,
+                    ),
+                    (
+                        "Mark chats read immediately",
+                        pref.mark_read_immediately,
+                        Pick::ToggleImmediateRead,
                     ),
                     (
                         "Show unread divider",
@@ -1371,6 +1377,11 @@ impl Preview {
             }
             Pick::ToggleTitleCase => {
                 self.settings.title_case_chats = !self.settings.title_case_chats;
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::ToggleImmediateRead => {
+                self.settings.mark_read_immediately = !self.settings.mark_read_immediately;
                 self.panel = Some(menu);
                 save = true;
             }

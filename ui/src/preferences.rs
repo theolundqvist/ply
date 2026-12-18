@@ -309,6 +309,31 @@ mod tests {
     }
 
     #[test]
+    fn immediate_reads_are_opt_in_and_independent_of_layout_and_divider() {
+        let mut stored = json!(Preferences::default());
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("mark_read_immediately");
+        let mut prefs: Preferences = serde_json::from_value(stored).unwrap();
+        assert!(!prefs.mark_read_immediately);
+        prefs.sidebar_mode = true;
+        assert!(!prefs.mark_read_immediately);
+        let before = json!(prefs);
+        prefs.mark_read_immediately = true;
+        let mut saved = json!(prefs);
+        assert_eq!(
+            super::changes(&before, &saved),
+            json!({"mark_read_immediately":true})
+        );
+        super::wire::validate(&saved).unwrap();
+        let restored: Preferences = serde_json::from_value(saved.clone()).unwrap();
+        assert!(restored.mark_read_immediately && !restored.show_unread_divider());
+        saved["mark_read_immediately"] = json!(0);
+        assert!(super::wire::validate(&saved).is_err());
+    }
+
+    #[test]
     fn latest_button_defaults_on_and_can_be_hidden_independently() {
         let mut stored = json!(Preferences::default());
         stored.as_object_mut().unwrap().remove("show_latest_button");

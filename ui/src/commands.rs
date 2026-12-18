@@ -127,6 +127,8 @@ pub struct Preferences {
     pub(super) show_live_activity: bool,
     #[serde(default = "default_on")]
     pub(super) show_latest_button: bool,
+    #[serde(default)]
+    pub(super) mark_read_immediately: bool,
     // Inherit the layout's defaults until the user chooses explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) show_idle_status: Option<bool>,
@@ -277,6 +279,7 @@ impl Default for Preferences {
             chat_visibility: BTreeMap::new(),
             show_live_activity: default_on(),
             show_latest_button: default_on(),
+            mark_read_immediately: false,
             show_idle_status: None,
             show_unread_divider: None,
             collapsed_activity: Default::default(),
