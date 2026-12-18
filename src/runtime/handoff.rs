@@ -77,7 +77,7 @@ pub(crate) fn prepare_context(
     let delivery = if acp {
         "Return direct ply context commands as plain text, one per line. Ply executes them for you. Use no native tools."
     } else {
-        "Run direct ply context commands with the shell."
+        "Use one direct ply context invocation per shell command, e.g. ply context list --largest 10. Arguments are literal: pipes, redirects, variables and shell chaining are unavailable."
     };
     let goal = match preparation {
         Preparation::Switch { target, .. } => format!(
@@ -95,6 +95,7 @@ pub(crate) fn prepare_context(
     std::thread::scope(|scope| {
         let mut tools = Tools::new(scope, agent, cancel, &shutdown);
         tools.handoff = Some(seq);
+        let mut corrected = false;
         loop {
             if cancel.load(Ordering::Acquire) || history::changed(db, agent, cursor)? {
                 return Err("Switch preparation interrupted".into());
@@ -143,10 +144,17 @@ pub(crate) fn prepare_context(
             )?;
             history.refresh(db, agent, false)?;
             tools.execute(db, answer["calls"].as_array_mut().unwrap(), group, &history)?;
+            let staged = db.prepare_cached(edits(seq))?.exists([seq])?;
             if db.prepare_cached("SELECT 1 FROM events WHERE agent=? AND seq>? AND kind='tool' AND json_extract(data,'$.handoff')=? AND json_extract(data,'$.isError')=1")?.exists((agent,group,seq))? {
-                return Err("Context preparation failed. No edits were applied.".into());
+                if corrected || staged {
+                    return Err("Context preparation failed. No edits were applied.".into());
+                }
+                corrected = true;
+                history.refresh(db, agent, false)?;
+                history.messages.push(json!({"role":"user","content":format!("Correct the failed context command. {delivery} Use literal IDs from the eligible history. No edits have been applied.")}));
+                continue;
             }
-            if db.prepare_cached(edits(seq))?.exists([seq])? {
+            if staged {
                 return Ok(Some(cursor));
             }
             history.refresh(db, agent, false)?;

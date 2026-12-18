@@ -4159,6 +4159,11 @@ fn running_model_handoff_compacts_after_the_tool_and_resumes_once() {
 }
 
 #[test]
+fn model_handoff_corrects_a_piped_inspection_without_executing_shell_syntax() {
+    check_model_handoff("pipe");
+}
+
+#[test]
 fn cancelling_active_preparation_keeps_the_original_turn_alive() {
     check_model_handoff("cancel");
 }
@@ -4194,7 +4199,13 @@ if grep -q 'Private model handoff' request; then
         test -f proceed
         if [ "$(cat mode)" = failure ]; then exit 7; fi
         command='ply context list'
+        if [ "$(cat mode)" = pipe ]; then command='ply context list --largest 12 | jq .; touch leaked'; fi
         id=inspect
+    elif [ "$(cat mode)" = pipe ] && ! test -f corrected; then
+        grep -q 'Correct the failed context command' request
+        touch corrected
+        command='ply context list --largest 12'
+        id=inspect2
     else
         grep -q 'obsolete track data' request
         grep -q '"role":"toolResult"' request
@@ -4321,6 +4332,11 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         assert_eq!(next["modelId"], "anthropic/claude-opus-5-5");
     }
     let replay = next["context"]["messages"].to_string();
+    if mode == "pipe" {
+        assert!(host.dir.join("corrected").exists());
+        assert!(!host.dir.join("leaked").exists());
+        assert!(!replay.contains("Correct the failed context command"));
+    }
     if !matches!(mode, "idle" | "restart") {
         assert_eq!(
             fs::read_to_string(host.dir.join("effect")).unwrap(),
