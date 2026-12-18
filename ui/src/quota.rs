@@ -31,6 +31,112 @@ pub(super) struct Usage {
     resetting: bool,
     pub(super) awaiting_sample: Option<String>,
     reset_message: Option<String>,
+    updating_credits: bool,
+    credits_error: Option<String>,
+}
+
+fn credit_amount(amount: f64) -> String {
+    if amount > 0. && amount < 0.01 {
+        return "<0.01".into();
+    }
+    let mut text = format!("{amount:.2}");
+    for i in (1..text.len() - 3).rev().skip(2).step_by(3) {
+        text.insert(i, ',');
+    }
+    text
+}
+
+impl Usage {
+    fn credit_panel(&self, cx: &Context<Preview>) -> Div {
+        let setting = &self.data["codexCredits"];
+        let enabled = setting["enabled"] == true;
+        let available = setting["available"] == true;
+        let mut balances = div().text_size(unit(13.));
+        let mut total = 0.;
+        let mut partial = false;
+        for profile in rows(&self.data["accounts"])
+            .iter()
+            .filter(|a| a["provider"] == "codex")
+        {
+            let balance = profile["creditBalance"].as_f64();
+            total += balance.unwrap_or_default();
+            partial |= balance.is_none();
+            balances = balances.child(
+                row()
+                    .h(unit(23.))
+                    .gap(unit(8.))
+                    .child(
+                        label(s(&profile["label"]).to_owned(), SOFT)
+                            .flex_1()
+                            .truncate(),
+                    )
+                    .child(mono(
+                        balance.map(credit_amount).unwrap_or_else(|| "—".into()),
+                        FG,
+                    )),
+            );
+        }
+        let sum = if !available {
+            "Unavailable".into()
+        } else {
+            format!(
+                "{}{}",
+                if partial { "≥ " } else { "" },
+                credit_amount(total)
+            )
+        };
+        let active = (enabled || available) && !self.updating_credits;
+        let toggle = row()
+            .id("astra-credits")
+            .h(unit(37.))
+            .text_size(unit(14.))
+            .child(label(
+                "Use credits for Astra",
+                if active { FG } else { DIM },
+            ))
+            .child(space())
+            .child(
+                bold(if self.updating_credits {
+                    "…"
+                } else if enabled {
+                    "On"
+                } else {
+                    "Off"
+                })
+                .w(unit(44.))
+                .line_height(unit(23.))
+                .text_center()
+                .rounded(unit(12.))
+                .bg(rgb(if enabled { GOLD } else { LINE }))
+                .when(enabled, |d| d.text_color(rgb(0x191919))),
+            )
+            .when(active, |d| {
+                d.cursor_pointer()
+                    .hover(|d| d.bg(rgb(0x2a2a2a)))
+                    .on_click(cx.listener(move |v, _, w, cx| v.toggle_credits(!enabled, w, cx)))
+            });
+        div()
+            .mt(unit(12.))
+            .child(rule())
+            .child(
+                row()
+                    .h(unit(35.))
+                    .child(bold("Paid Codex credits"))
+                    .child(space())
+                    .child(mono(sum, GOLD)),
+            )
+            .child(balances)
+            .child(toggle)
+            .child(label("After all Codex plans run out · Host-wide", DIM).text_size(unit(12.)))
+            .when_some(self.credits_error.clone(), |d, error| {
+                d.child(
+                    div()
+                        .text_size(unit(13.))
+                        .text_color(rgb(GOLD))
+                        .child(error),
+                )
+            })
+    }
 }
 
 fn price(usd: &Value, missing: &Value) -> String {
@@ -347,8 +453,8 @@ impl Account<'_> {
                 cx.new(|_| {
                     let mut text = name.to_string();
                     if credits > 0 {
-                        let noun = if credits == 1 { "credit" } else { "credits" };
-                        text.push_str(&format!("  ·  {credits} reset {noun} available"));
+                        let noun = if credits == 1 { "reset" } else { "resets" };
+                        text.push_str(&format!("  ·  {credits} saved {noun} available"));
                     }
                     if clickable {
                         text.push_str("  ·  Click to use a saved reset");
@@ -644,6 +750,57 @@ impl Pool<'_> {
 }
 
 impl Preview {
+    fn toggle_credits(&mut self, enabled: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.confirming || self.quota.updating_credits {
+            return;
+        }
+        self.confirming = enabled;
+        self.quota.updating_credits = true;
+        self.quota.credits_error = None;
+        cx.notify();
+        let prompt = enabled.then(|| {
+            w.prompt(
+                PromptLevel::Warning,
+                "Let all Astra sessions spend paid Codex credits after all plans run out?",
+                Some("All accounts · Until turned off"),
+                &["Cancel", "Use credits"],
+                cx,
+            )
+        });
+        cx.spawn_in(w, async move |view, cx| {
+            if let Some(prompt) = prompt {
+                let approved = prompt.await == Ok(1);
+                if view
+                    .update_in(cx, |v, _, cx| {
+                        v.confirming = false;
+                        v.quota.updating_credits = approved;
+                        cx.notify();
+                    })
+                    .is_err()
+                    || !approved
+                {
+                    return;
+                }
+            }
+            // One dedicated bridge, no replay on reconnect.
+            let request = json!({"op":"codex-credits","enabled":enabled,"confirm":true});
+            let result = remote::metadata(request).await;
+            let _ = view.update_in(cx, |v, _, cx| {
+                v.quota.updating_credits = false;
+                match result {
+                    Ok(data) if data["codexCredits"]["enabled"] == enabled => v.quota.data = data,
+                    Ok(_) => {
+                        v.quota.credits_error =
+                            Some("Refresh Usage to check the credit setting.".into())
+                    }
+                    Err(e) => v.quota.credits_error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn confirm_reset(&mut self, id: &str, label: &str, w: &mut Window, cx: &mut Context<Self>) {
         if self.confirming || self.quota.resetting {
             return;
@@ -798,6 +955,10 @@ impl Preview {
             let (track, height) = &mut tracks[index];
             track.push(div().mb(unit(16.)).child(pool.section(column, cx)));
             *height += 255 + pool.accounts.len() * 25;
+            if pool.key == "codex" && usage.data["codexCredits"].is_object() {
+                track.push(div().mb(unit(16.)).child(usage.credit_panel(cx)));
+                *height += 120 + pool.accounts.len() * 23;
+            }
         }
         if usage.data["costs"].is_object() && count > 0 {
             let index = shortest(&tracks);
@@ -920,5 +1081,16 @@ impl Preview {
                 .child(rule())
                 .child(legend)
         }
+    }
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::credit_amount;
+    #[test]
+    fn credit_balances_are_not_dollars_or_reset_counts() {
+        assert_eq!(credit_amount(131122.059), "131,122.06");
+        assert_eq!(credit_amount(0.), "0.00");
+        assert_eq!(credit_amount(0.001), "<0.01");
     }
 }

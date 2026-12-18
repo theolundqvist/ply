@@ -1,3 +1,4 @@
+pub(crate) mod credits;
 mod history;
 mod providers;
 pub use providers::{reset, spend_reset};
@@ -232,5 +233,6 @@ pub fn report(c: &Connection) -> Result<Value> {
     });
     result["accounts"] = Value::Array(accounts);
     result["series"] = Value::Array(series);
+    credits::append(&mut result);
     Ok(result)
 }

@@ -1,0 +1,13 @@
+[Unit]
+Description=Ply Codex quota and credit routing
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/.local/share/ply-codex-credits
+ExecStart=%h/.bun/bin/bun gateway.ts
+UMask=0077
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

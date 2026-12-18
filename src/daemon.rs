@@ -578,6 +578,7 @@ fn request(
             Ok(Value::Null)
         }
         Some("costs") => crate::costs::report(crate::now(), true),
+        Some("codex-credits") => quota::credits::toggle(c, &q),
         Some("quota-reset") => quota::spend_reset(c, &q),
         Some("quota") => {
             if let Some(after) = q["after"].as_i64()

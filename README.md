@@ -352,6 +352,12 @@ The desktop prepares Analytics for the focused chat in the background. Recent re
 
 Tracking starts with the updated host. `~/.ply/costs.db` stores timestamps, purpose, model, token counts, estimated USD and failure flags, never prompts or replies.
 
+**Paid Codex credits** are separate from saved resets and API-equivalent costs. On a Linux host with Bun and OMP, run `deploy/codex-credits/install.sh` to install the private Codex router for the current user. This uses the default `~/.ply` home and `~/.bun/bin/bun`. The desktop’s `/usage` → **Weekly** shows balances by account and a total. A dash means no reading. `ply quota` exposes `accounts[].creditBalance` and `codexCredits`.
+
+**Use credits for Astra** is off by default. Confirming it lets all GPT-6.3 Astra sessions on this host use paid balances once every connected Codex plan reports exhaustion. It stays on until disabled. Sol and other models get no paid fallback. The router checks provider usage before routing, not an OpenAI billing limit: concurrent or in-flight calls can cross a plan boundary. Turning it off applies to new requests. It does not change other clients or provider billing settings.
+
+The companion service (`systemctl --user status ply-codex-credits`) uses OMP’s account scopes, including on retries. Missing plan readings block paid fallback. A stopped service blocks Codex calls rather than falling back to unrestricted routing. Rerun the installer after changes to `deploy/codex-credits/`.
+
 ![Claude, Codex and Antigravity usage history](docs/images/usage.png)
 
 ## Running it

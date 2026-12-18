@@ -443,7 +443,34 @@ pub(super) fn turn(
 
 fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
     let body = request(model, req, cancel)?;
-    let mut cmd = gateway("/v1/pi/stream", "Accept: text/event-stream")?;
+    let mut cmd = if let Some(socket) = crate::quota::credits::router(model)? {
+        // Private local OMP instance. No gateway bearer, proxies or TCP fallback.
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "--disable",
+            "--silent",
+            "--no-buffer",
+            "--noproxy",
+            "*",
+            "--unix-socket",
+        ])
+        .arg(socket)
+        .args([
+            "--header",
+            "Content-Type: application/json",
+            "--header",
+            "Accept: text/event-stream",
+            "--header",
+            "Expect:",
+            "--data-binary",
+            "@-",
+            "--url",
+            "http://localhost/v1/pi/stream",
+        ]);
+        cmd
+    } else {
+        gateway("/v1/pi/stream", "Accept: text/event-stream")?
+    };
     cmd.args([
         "--write-out",
         "\nply-http:%{http_code}:%{exitcode}:%{errormsg}\n",
