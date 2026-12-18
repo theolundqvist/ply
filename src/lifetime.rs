@@ -17,6 +17,7 @@ pub(super) fn close_idle_subagents(c: &mut Connection) -> Result<()> {
            AND NOT EXISTS (SELECT 1 FROM automations WHERE next IS NOT NULL AND (owner=a.id OR target=a.id OR creator=a.id))
            AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=a.id AND state IN ('running','pending','held'))
            AND NOT EXISTS (SELECT 1 FROM jobs WHERE (owner=a.id OR creator=a.id) AND (ended IS NULL OR ended>?1 OR notified=0))
+           AND NOT EXISTS (SELECT 1 FROM agents child WHERE child.parent=a.id AND child.state='running')
            AND NOT EXISTS (SELECT 1 FROM subscriptions s JOIN agents t ON t.id=s.target WHERE s.owner=a.id AND t.state='running')
            AND NOT EXISTS (SELECT 1 FROM import_moves WHERE agent=a.id AND acked=0)
            AND NOT EXISTS (SELECT 1 FROM import_continuations WHERE agent=a.id)",

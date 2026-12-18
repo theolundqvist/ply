@@ -552,7 +552,8 @@ fn run_loop(
                 if assistant["explicit_stop"] == true
                     && (!worked || checked_work || !db.prepare_cached(
                         "SELECT 1 FROM jobs INDEXED BY pending_job_notices WHERE owner=?1 AND notified=0 AND ended IS NULL
-                         UNION ALL SELECT 1 FROM subscriptions WHERE owner=?1 LIMIT 1",
+                         UNION ALL SELECT 1 FROM subscriptions WHERE owner=?1
+                         UNION ALL SELECT 1 FROM agents WHERE parent=?1 AND state='running' LIMIT 1",
                     )?.exists([agent])?)
                 {
                     return Ok(());

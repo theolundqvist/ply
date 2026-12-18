@@ -341,7 +341,7 @@ macro_rules! host {
 // Executed by the same CLI binary whether launched from a terminal or the palette.
 host! {
     "ply help" => "[GROUP] [VERB | QUERY | --all]  Find local commands and desktop actions",
-    "ply agent spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify] [--pane | --right | --down] [--from ID] [--image FILE] [PROMPT]  Starts a hidden background subagent; --root creates an independent root. Visibility is separate from parentage.",
+    "ply agent spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify] [--pane | --right | --down] [--from ID] [--image FILE] [PROMPT]  Starts a hidden background subagent that reports every completion to its parent; --root creates an independent root. Visibility is separate from parentage.",
     "ply agent send" => "ID TEXT [--steer|--interrupt|--queue] [--key KEY] [--image FILE]  Send a message (IPC); reports wake an idle background parent",
     "ply agent list" => "[--all|--by ID] [--limit N] [--offset N]",
     "ply agent tree" => "[ID]  Show the agent and its descendants",
@@ -350,7 +350,7 @@ host! {
     "ply agent search" => "QUERY [--by ID] [--kind user|assistant|tool_call|title] [--limit N] [--offset N]  Search original history",
     "ply agent logs" => "ID [--after SEQ|--before SEQ] [--limit N]  Read original events",
     "ply agent wait" => "ID  Block until the agent is idle",
-    "ply agent watch" => "ID  Subscribe to completion without blocking",
+    "ply agent watch" => "ID  Subscribe to the next completion without blocking. Parents already receive every subagent completion.",
     "ply agent stop" => "ID  Interrupt the current turn",
     "ply agent resume" => "ID  Resume a stopped agent",
     "ply agent kill" => "ID  Stop the whole agent tree and its jobs",

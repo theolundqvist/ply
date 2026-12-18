@@ -17,7 +17,7 @@ Use `ply --help` to explore eight groups: `agent`, `job`, `schedule`, `reply`, `
 Agents use `rg` to search, `git diff` to review changes and `ply agent spawn` to start other agents:
 
 ```bash
-ply agent spawn -m astra -e high --notify 'Review the offline map changes.'
+ply agent spawn -m astra -e high 'Review the offline map changes.'
 ply agent tree
 ```
 
@@ -25,11 +25,11 @@ Use `-m neon`, `-m astra`, `-m fable`, `-m opus` or `-m sol` for both agents and
 
 Unless you supply `--title`, Ply names a session in the background. It sends up to 1,600 characters of the first text request to `anthropic/claude-haiku-4-5` through the host gateway, without attachments, tools or history. Set `PLY_TITLE_MODEL` on the daemon to choose another gateway chat model, or set it to an empty string to disable naming. A manual rename always wins. If naming fails, the directory name stays in place.
 
-`ply agent spawn` runs in the background. Add `--pane`, `--right` or `--down` to show the session. From an agent it starts a subagent that stops with its parent; `--notify` reports completion. A terminal launch or `--root` creates an independent session. It stays hidden until you open it. See `ply agent spawn --help`.
+`ply agent spawn` runs in the background. Add `--pane`, `--right` or `--down` to show the session. From an agent it starts a subagent that stops with its parent. Every time the subagent finishes, including after a follow-up, its name, outcome and final reply go to its parent. The notice wakes an idle parent or arrives between tool batches. A terminal launch or `--root` creates an independent session. Use `--root --notify` from an agent for a one-time completion notice. See `ply agent spawn --help`.
 
 `ply agent send` wakes an idle background parent with the full report. Peers can also reach an idle background session while it owns a live job or owns or receives an enabled schedule. To take over a worker, send it instructions or use `ply agent watch ID` so it can report back while you’re idle.
 
-`ply agent watch ID` asks for a completion notice. `ply agent wait ID` blocks until the agent finishes. `ply job run COMMAND` starts a persistent process and wakes its owner on completion. `--no-wake` suppresses that notice without changing ownership. Use `ply schedule add`, `list`, `pause`, `resume` or `remove` for timed prompts.
+`ply agent watch ID` asks for the next completion notice. Watching your own subagent does not duplicate its automatic notice. `ply agent wait ID` blocks until the agent finishes. `ply job run COMMAND` starts a persistent process and wakes its owner on completion. `--no-wake` suppresses that notice without changing ownership. Use `ply schedule add`, `list`, `pause`, `resume` or `remove` for timed prompts.
 
 You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for the current batch of tools to finish and joins the next model request without interrupting those tools. If the agent finishes its reply first, the message starts a new turn. Scheduled prompts and compaction requests always get their own turn.
 
@@ -231,7 +231,7 @@ Run `ply agent states` on the host for a JSON snapshot of the 50 most recently u
 
 Each row has `state` (`working`, `done`, `waiting_user`, `waiting_other` or `erroring`), `reason` and the original `runtime` state. `done` means inactive, not necessarily successful: `reason: stopped` distinguishes interruptions and kills. Turn errors and active provider backoff count as `erroring`. A failed shell command alone doesn't. Recognizable waits like `ply job wait`, `sleep` and `pr-cockpit listen` count as `waiting_other` after 30 seconds if all foreground commands are waits. Long builds still count as work.
 
-A running top-level agent can use `ply ui notify` after explaining something in chat that warrants a ping. Reserve this for an alert the user requested or an urgent action, not routine questions or completion. Use `ply ui notify "Build failed — check signing"` for a concise, lock-screen-safe preview (one line, up to 100 characters), or omit the message for a generic body. The banner opens the calling chat. On iOS Apple receives the agent and tab names and the supplied message. This is separate from `ply agent spawn --notify` (child completion). The host accepts one ping per turn, at most one per chat and three total in five minutes. Acceptance is not a delivery receipt.
+A running top-level agent can use `ply ui notify` after explaining something in chat that warrants a ping. Reserve this for an alert the user requested or an urgent action, not routine questions or completion. Use `ply ui notify "Build failed — check signing"` for a concise, lock-screen-safe preview (one line, up to 100 characters), or omit the message for a generic body. The banner opens the calling chat. On iOS Apple receives the agent and tab names and the supplied message. Subagent completion notices go to the parent, not the phone. The host accepts one ping per turn, at most once per chat and three total per five minutes. Acceptance is not a delivery receipt.
 
 On desktop, Inbox appears only while it contains at least one ping, read or unread. Click **Inbox** in the top right or search for **Inbox** in ⌘K. The count shows unread pings, even when banners are off. The host keeps up to 100 accepted `ply ui notify` messages, newest first. Click a row or press Enter to mark it read and open the chat. With the search field empty, Backspace deletes the selected ping without deleting the chat.
 

@@ -12,11 +12,11 @@ pub const SPAWN_HELP: &str = "ply agent spawn -m MODEL -e EFFORT [--title TITLE]
           [--pane | --right | --down] [--from ID] [--] [PROMPT]
 
 Returns an ID and stays hidden. Visibility is separate from parentage.
-From an agent: starts a background subagent. --notify reports completion. --root creates an independent root.
+From an agent: starts a background subagent. Every completion reports back automatically. --root creates an independent root; add --notify for its next completion.
 From a terminal: starts an independent root. Model and effort are optional.
 Show it with --pane, or split with --right or --down. --from ID selects the split target.
 
-Example: ply agent spawn -m astra -e high --notify -- 'Review the changes.'";
+Example: ply agent spawn -m astra -e high -- 'Review the changes.'";
 
 pub const NOTIFY_HELP: &str = "ply ui notify [\"Short reason\"]   Ping this chat. One line, max 100 characters. Visible on lock screens and sent to Apple for iOS. Omit for a generic ping.
 Only for a running top-level agent when the user requested a ping or must act now. Explain why in chat first.

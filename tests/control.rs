@@ -2423,10 +2423,89 @@ fi
 }
 
 #[test]
+fn subagent_completion_wakes_parent_each_time_without_replaying_old_replies() {
+    let host = Host::new("parent-completion");
+    let parent = host.root();
+    let child = host.call(
+        &[
+            "agent", "spawn", "--title", "SCOUT", "-m", "astra", "-e", "high",
+        ],
+        Some(&parent),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+input=$(cat)
+case "$input" in
+  *'finished: idle.'*) echo "$input" >> parent; text='<stop/>' ;;
+  *'silent pass'*) text='<stop/>' ;;
+  *'second pass'*) text='<reply>\nsecond finding\n</reply>\n<stop/>' ;;
+  *) text='<reply>\nfirst finding\n</reply>\n<stop/>' ;;
+esac
+printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"%s"}],"stopReason":"stop"}}\n' "$text"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    for (i, prompt) in ["first pass", "second pass", "silent pass"]
+        .iter()
+        .enumerate()
+    {
+        if i == 1 {
+            host.call(&["agent", "watch", &child], Some(&parent));
+        }
+        host.call(&["agent", "send", &child, prompt], Some(&parent));
+        assert_eq!(host.call(&["agent", "wait", &child], None)["state"], "idle");
+        assert_eq!(
+            host.call(&["agent", "wait", &parent], None)["state"],
+            "idle"
+        );
+        let log = host.call(&["agent", "logs", &parent], None);
+        let events = log.as_array().unwrap();
+        let notices: Vec<_> = events.iter().filter(|e| e["kind"] == "user").collect();
+        assert_eq!(notices.len(), i + 1);
+        let notice = notices[i];
+        let body = notice["body"].as_str().unwrap();
+        assert!(
+            body.starts_with(&format!("SCOUT ({child}) finished: idle.")),
+            "{body}"
+        );
+        assert_eq!(body.contains("first finding"), i == 0);
+        assert_eq!(body.contains("second finding"), i == 1);
+        assert_eq!(notice["data"]["sender"], child);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["kind"] == "delivery" && e["data"]["seq"] == notice["seq"])
+                .count(),
+            1
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["kind"] == "assistant" && e["data"]["reply_phase"] == "reply")
+        );
+    }
+    let requests = fs::read_to_string(host.dir.join("parent")).unwrap();
+    assert!(requests.contains("first finding") && requests.contains("second finding"));
+}
+
+#[test]
 fn queued_messages_reach_the_next_model_step_without_interrupting_a_running_tool() {
     let host = Host::new("queued-at-tool");
     let agent = host.root();
     let peer = host.root();
+    let worker = host.call(
+        &[
+            "agent", "spawn", "--notify", "--title", "PROBE", "-m", "astra", "-e", "high",
+        ],
+        Some(&agent),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let curl = host.dir.join("curl");
     fs::write(&curl, r#"#!/bin/sh
 set -eu
@@ -2434,8 +2513,10 @@ cd "$PLY_HOME"
 if [ ! -f first ]; then
     cat > first
     echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"touch running; while [ ! -f release ]; do sleep .01; done; echo completed","timeout":8}]}}]}}'
+elif tee incoming | grep -q 'worker task'; then
+    printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<reply>\nprobe result\n</reply>\n<stop/>"}]}}'
 else
-    cat >> later
+    cat incoming >> later
     echo >> later
     printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<reply>\ndone\n</reply>\n<stop/>"}]}}'
 fi
@@ -2450,6 +2531,11 @@ fi
     }
     host.call(&["agent", "send", &agent, "--queue", "alert"], None);
     host.call(&["agent", "send", &agent, "peer update"], Some(&peer));
+    host.call(&["agent", "send", &worker, "worker task"], Some(&agent));
+    assert_eq!(
+        host.call(&["agent", "wait", &worker], None)["state"],
+        "idle"
+    );
     assert_eq!(
         snapshot()["ok"]["queued"][&agent],
         json!(["Queued · alert"])
@@ -2472,6 +2558,13 @@ fi
         messages[4]["content"][0]["text"],
         format!("[From {peer}]\npeer update")
     );
+    assert_eq!(
+        messages[5]["content"][0]["text"],
+        format!(
+            "[From {worker}]\nPROBE ({worker}) finished: idle. Read with ply agent logs {worker}\nprobe result"
+        )
+    );
+    assert_eq!(messages.as_array().unwrap().len(), 6);
     assert_eq!(later.lines().count(), 1);
 }
 
@@ -2823,6 +2916,7 @@ set -eu
 cd "$PLY_HOME"
 input=$(cat)
 case "$input" in
+    *'finished: interrupted.'*|*'finished: idle.'*) printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<stop/>"}]}}' ;;
     *'server updated'*) printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<reply>\ndone\n</reply>\n<stop/>"}]}}' ;;
     *'pause here'*) touch paused; exec sleep 15 ;;
     *) touch working; exec sleep 15 ;;
@@ -2833,6 +2927,7 @@ esac
     host.wait_for_file("paused");
     host.call(&["agent", "stop", &stopped], None);
     host.call(&["agent", "wait", &stopped], None);
+    host.call(&["agent", "wait", &parent], None);
     host.call(&["agent", "send", &active, "start"], None);
     host.wait_for_file("working");
     host.crash();
@@ -2841,6 +2936,7 @@ esac
         host.call(&["agent", "wait", &active], None)["state"],
         "idle"
     );
+    host.call(&["agent", "wait", &parent], None);
     host.crash();
     host.start();
     let db = host.db();
@@ -2851,6 +2947,17 @@ esac
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
+    let notices = db
+        .prepare("SELECT body FROM events WHERE agent=? AND key LIKE 'finish:%' ORDER BY seq")
+        .unwrap()
+        .query_map([&parent], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(notices[0].contains(&format!("({stopped}) finished: interrupted")));
+    assert!(notices[1].contains(&format!("({active}) finished: idle")));
+    assert!(notices[1].ends_with("\ndone"));
     assert_eq!(resumed, [active]);
     for (id, state) in [(idle, "idle"), (stopped, "interrupted"), (closed, "killed")] {
         assert_eq!(host.call(&["agent", "show", &id], None)["state"], state);

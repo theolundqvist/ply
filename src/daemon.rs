@@ -185,22 +185,62 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
     }
     let mut s =
         tx.prepare("DELETE FROM subscriptions WHERE target=? AND after_seq<? RETURNING owner")?;
-    let owners = s
+    let mut owners = s
         .query_map((agent, end), |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(s);
-    for owner in owners {
-        let title: String =
-            tx.query_row("SELECT title FROM agents WHERE id=?", [agent], |r| r.get(0))?;
+    let (title, parent): (String, Option<String>) = tx.query_row(
+        "SELECT a.title,p.id FROM agents a LEFT JOIN agents p
+         ON p.id=a.parent AND p.state NOT IN ('killing','killed') WHERE a.id=?",
+        [agent],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if let Some(parent) = &parent {
+        owners.retain(|owner| owner != parent);
+    }
+    if parent.is_some() || !owners.is_empty() {
         let address = agents::address(&tx, agent)?;
-        enqueue(
-            &tx,
-            &owner,
-            &format!("{title} ({address}) finished: {state}. Read with ply agent logs {address}"),
-            "queue",
-            &format!("finish:{end}:{owner}"),
-            Some(agent),
-        )?;
+        let notice =
+            format!("{title} ({address}) finished: {state}. Read with ply agent logs {address}");
+        for owner in owners {
+            enqueue(
+                &tx,
+                &owner,
+                &notice,
+                "queue",
+                &format!("finish:{end}:{owner}"),
+                Some(agent),
+            )?;
+        }
+        if let Some(parent) = parent {
+            let mut message = notice;
+            if state == "idle" {
+                // A queued request can predate the previous run's final response.
+                let reply: Option<String> = tx.query_row(
+                    "SELECT body FROM events WHERE agent=?1 AND kind='assistant'
+                     AND seq>(SELECT seq FROM events WHERE agent=?1 AND kind='delivery'
+                         AND seq>?2 AND json_extract(data,'$.seq')=?2 ORDER BY seq LIMIT 1)
+                     AND json_extract(data,'$.handoff') IS NULL AND json_extract(data,'$.reply_phase')='reply'
+                     AND body<>'' ORDER BY seq DESC LIMIT 1",
+                    (agent, seq), |r| r.get(0),
+                ).optional()?;
+                if let Some(text) = reply {
+                    message.push('\n');
+                    message.push_str(&text);
+                }
+            } else if !detail.is_empty() {
+                message.push('\n');
+                message.push_str(detail);
+            }
+            enqueue(
+                &tx,
+                &parent,
+                &message,
+                "queue",
+                &format!("finish:{end}:{parent}"),
+                Some(agent),
+            )?;
+        }
     }
     tx.commit()?;
     Ok(())
