@@ -196,7 +196,7 @@ pub(super) fn page(db: &Connection, id: &str, req: &Value) -> Result<Value> {
 }
 
 fn results(db: &Connection, id: &str, seq: i64) -> Result<Vec<Value>> {
-    let (shell,call,index,imported):(bool,Option<String>,Option<i64>,bool)=db.query_row("SELECT kind='shell',CASE WHEN kind='shell' THEN json_extract(data,'$.id') ELSE json_extract(data,'$.toolCallId') END,json_extract(data,'$.index'),key IS NOT NULL FROM events WHERE agent=? AND seq=? AND kind IN ('shell','tool_call')",(id,seq),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let (shell,call,index,imported):(bool,Option<String>,Option<i64>,bool)=db.query_row(&format!("SELECT kind='shell',CASE WHEN kind='shell' THEN json_extract(data,'$.id') ELSE json_extract(data,'$.toolCallId') END,json_extract(data,'$.index'),key IS NOT NULL FROM events WHERE agent=? AND seq=? AND kind IN ('shell','tool_call') AND {PUBLIC_EVENT}"),(id,seq),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let mut stmt=db.prepare_cached(&format!("{EVENT_FIELDS} FROM events WHERE agent=?1 AND seq>?2 AND kind IN ('shell','tool_call','output','shell_end','tool_result','tool') AND (kind!='tool' OR key GLOB 'i:*') ORDER BY seq"))?;
     let mut rows = stmt.query((id, seq))?;
     let mut out = Vec::new();

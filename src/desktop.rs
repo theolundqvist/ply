@@ -191,7 +191,7 @@ const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' 
 const SUCCESSFUL_END: &str = "kind='end' AND json_extract(data,'$.state')='idle'
     AND NOT coalesce(json_extract(data,'$.stopped'),0)";
 
-const PUBLIC_EVENT: &str = "CASE
+pub(crate) const PUBLIC_EVENT: &str = "CASE
     WHEN events.kind='assistant' THEN json_extract(events.data,'$.handoff') IS NULL
     WHEN events.kind IN ('shell','output','shell_end') AND events.key IS NULL THEN
         (SELECT json_extract(a.data,'$.handoff') FROM events a

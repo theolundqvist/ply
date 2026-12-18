@@ -174,11 +174,14 @@ pub(crate) fn row_value(r: &rusqlite::Row<'_>) -> Result<Value> {
     }
     Ok(Value::Object(fields))
 }
-const SUMMARY:&str="a.id,a.title,a.cwd,a.model,a.effort,a.parent,a.creator,a.state,a.status,a.attention,a.updated,a.created,a.source,
+static SUMMARY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!(
+    "a.id,a.title,a.cwd,a.model,a.effort,a.parent,a.creator,a.state,a.status,a.attention,a.updated,a.created,a.source,
  (SELECT count(*) FROM agents b WHERE b.parent=a.id AND b.state='running') running_children,
  (SELECT count(*) FROM jobs j WHERE j.owner=a.id AND j.state IN ('starting','running')) running_jobs,
  (SELECT count(*) FROM automations t WHERE t.owner=a.id AND t.enabled=1) automations,
- (SELECT substr(body,1,240) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error') ORDER BY seq DESC LIMIT 1) activity";
+ (SELECT substr(body,1,240) FROM events WHERE agent=a.id AND kind IN ('user','assistant','shell','tool_call','error') AND {} ORDER BY seq DESC LIMIT 1) activity",
+    desktop::PUBLIC_EVENT
+));
 fn listing(c: &Connection, scope: Option<&str>, only: Option<&str>, a: &Args) -> Result<Value> {
     let filter = if only.is_some() {
         "a.id=?1"
@@ -190,7 +193,8 @@ fn listing(c: &Connection, scope: Option<&str>, only: Option<&str>, a: &Args) ->
     rows(
         c,
         &format!(
-            "SELECT {SUMMARY} FROM agents a WHERE {filter} {} ORDER BY updated DESC,id LIMIT ?2 OFFSET ?3",
+            "SELECT {} FROM agents a WHERE {filter} {} ORDER BY updated DESC,id LIMIT ?2 OFFSET ?3",
+            *SUMMARY,
             if a.has("unread") {
                 "AND a.attention=1"
             } else {
@@ -486,7 +490,7 @@ fn tree(c: &Connection, root: &str) -> Result<Value> {
     rows(
         c,
         &format!(
-            "WITH RECURSIVE tree(id,depth) AS (SELECT ?1,0 UNION ALL SELECT a.id,t.depth+1 FROM agents a JOIN tree t ON a.parent=t.id) SELECT {SUMMARY},tree.depth FROM tree JOIN agents a ON a.id=tree.id ORDER BY depth,updated DESC"
+            "WITH RECURSIVE tree(id,depth) AS (SELECT ?1,0 UNION ALL SELECT a.id,t.depth+1 FROM agents a JOIN tree t ON a.parent=t.id) SELECT {},tree.depth FROM tree JOIN agents a ON a.id=tree.id ORDER BY depth,updated DESC", *SUMMARY
         ),
         [root],
     )
@@ -653,7 +657,7 @@ pub fn handle(
             let mut item = v[0].take();
             item["children"] = rows(
                 c,
-                &format!("SELECT {SUMMARY} FROM agents a WHERE parent=? ORDER BY updated DESC"),
+                &format!("SELECT {} FROM agents a WHERE parent=? ORDER BY updated DESC", *SUMMARY),
                 [&id],
             )?;
             item["jobs"] = rows(
