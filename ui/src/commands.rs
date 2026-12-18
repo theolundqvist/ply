@@ -132,8 +132,6 @@ pub struct Preferences {
     pub(super) collapsed_activity: activity::Collapsed,
     #[serde(default)]
     pub emphasize_final_answers: bool,
-    #[serde(default)]
-    pub center_zoomed_chat: bool,
     // Widest a chat column may grow, in points at default zoom; 0 fills the pane.
     #[serde(default)]
     pub chat_width: u16,
@@ -231,16 +229,11 @@ impl Preferences {
     }
 
     // `limit` is passed in so the slider can preview a width before saving it.
-    pub fn chat_inset(&self, limit: u16, zoomed: bool, width: f32) -> f32 {
-        let mut column = if limit == 0 {
-            f32::INFINITY
-        } else {
-            f32::from(limit)
-        };
-        if zoomed && self.center_zoomed_chat {
-            column = column.min(760.);
+    pub fn chat_inset(&self, limit: u16, width: f32) -> f32 {
+        if limit == 0 {
+            return 0.;
         }
-        ((width - column * self.scale()) / 2.).max(0.)
+        ((width - f32::from(limit) * self.scale()) / 2.).max(0.)
     }
 
     pub fn scale(&self) -> f32 {
@@ -282,7 +275,6 @@ impl Default for Preferences {
             show_unread_divider: None,
             collapsed_activity: Default::default(),
             emphasize_final_answers: false,
-            center_zoomed_chat: false,
             chat_width: 0,
             pr_all_sessions: false,
             colours: Default::default(),

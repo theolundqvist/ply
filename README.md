@@ -93,8 +93,6 @@ A plain message ending with `<stop/>` on its own line becomes a reply when it fi
 
 With live activity on, subagents appear above the composer immediately. Background tools appear after five seconds, with elapsed time counted from launch. Each group fits up to three tasks per row and three rows per page. Tasks launched together share a timer in the heading. Click **+N more** to page through the rest. In **Settings**, expand or collapse either group across all current and future panes. Click a heading or arrow to change only that pane. Click a subagent to open its chat. **Waiting for** names a subagent only during an explicit wait. Finished tasks disappear.
 
-On desktop, **Settings → Center chat when zoomed** centers the transcript and compact composer in a column up to 760 px wide at default scale and adds extra space between turns. It is off by default and leaves unzoomed panes unchanged.
-
 On desktop, **Settings → Emphasize final answers** dims progress updates and adds space before a completed answer after tool use. Direct replies look the same. The setting is off by default.
 
 Ply commands do one job and write to standard output. Use shell pipelines for filtering and formatting. From the agent’s Bash session, `ply view` prints the region (`before`, `visible`, `after`), sequence number, role, text and links separated by tabs. It includes half a screen above and below. For example, `ply view | grep -F 'sample/routes'` finds links without scrolling. Hidden panes and busy windows report unavailable.
@@ -239,7 +237,7 @@ Press **⌘K** to find any command, setting or project, or type `/` in an empty 
 
 In sidebar mode, **⌘N** or **⌘T** opens a tab, **⌘D** splits right and **⇧⌘D** splits down. Number shortcuts follow sidebar order. Custom bindings take priority. On Mac the Dock badge counts unread chats; **Notify on unread chats** is a separate opt-in for reply banners.
 
-**Settings → Chat max width** centers the transcript and composer in either layout. Leave it at **Full width** to use all available space. **Center chat when zoomed** can narrow it further.
+**Settings → Chat max width** centers the transcript and composer in either layout. Leave it at **Full width** to use all available space.
 
 Use **⌘K → Font** or `/font` to choose an installed chat and composer font. Code and terminal panes keep their fixed-width font. **Font size** and **Line spacing** are separate settings.
 

@@ -128,7 +128,6 @@ enum Pick {
     Visibility(ToolView),
     InheritVisibility,
     ToggleFinalAnswers,
-    ToggleCenterZoomedChat,
     ToggleIdleStatus,
     ToggleUnreadDivider,
     SetActivity(activity::Group, bool),
@@ -702,11 +701,6 @@ impl Preview {
                     "Sidebar mode",
                     if pref.sidebar_mode { "On" } else { "Off" },
                     Pick::Run(Action::ToggleSidebar),
-                ));
-                out.push(Entry::new(
-                    "Center chat when zoomed",
-                    if pref.center_zoomed_chat { "On" } else { "Off" },
-                    Pick::ToggleCenterZoomedChat,
                 ));
                 out.push(Entry::new(
                     "Emphasize final answers",
@@ -1355,11 +1349,6 @@ impl Preview {
             }
             Pick::ToggleUnreadDivider => {
                 self.settings.show_unread_divider = Some(!self.settings.show_unread_divider());
-                self.panel = Some(menu);
-                save = true;
-            }
-            Pick::ToggleCenterZoomedChat => {
-                self.settings.center_zoomed_chat = !self.settings.center_zoomed_chat;
                 self.panel = Some(menu);
                 save = true;
             }

@@ -168,14 +168,14 @@ impl Preview {
             .unwrap_or(self.settings.status_bar_scale);
         f32::from(percent) / 100.
     }
-    pub(crate) fn chat_inset(&self, zoomed: bool, width: f32, cx: &App) -> f32 {
+    pub(crate) fn chat_inset(&self, width: f32, cx: &App) -> f32 {
         let limit = self
             .panel
             .as_ref()
             .filter(|m| m.page == ChatWidth)
             .and_then(|m| m.typed(cx))
             .unwrap_or(self.settings.chat_width);
-        self.settings.chat_inset(limit, zoomed, width)
+        self.settings.chat_inset(limit, width)
     }
     pub(crate) fn chat_type(&self, cx: &App) -> (f32, f32) {
         let mut size = self.settings.font;

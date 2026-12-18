@@ -256,7 +256,7 @@ impl Pane {
             20.
         };
         let inset = view
-            .chat_inset(tab.zoom, r.size()[0], cx)
+            .chat_inset(r.size()[0], cx)
             .max(gutter * view.settings.scale());
         let column = r.size()[0] - 2. * inset;
         let compact = self.is_chat() && view.settings.sidebar_mode;

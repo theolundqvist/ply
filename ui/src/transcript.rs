@@ -100,7 +100,6 @@ impl Stream {
 #[derive(Clone, Copy)]
 pub(super) struct RowStyle {
     emphasize: bool,
-    relaxed: bool,
     headerless: bool,
 }
 
@@ -131,11 +130,9 @@ impl RowStyle {
 
 impl Preview {
     pub(super) fn row_style(&self, id: usize) -> RowStyle {
-        let tab = &self.tabs[self.current];
         RowStyle {
             emphasize: self.settings.emphasize_final_answers,
             headerless: self.settings.sidebar_mode && id != import::PREVIEW,
-            relaxed: self.settings.center_zoomed_chat && tab.zoom && tab.focus == id,
         }
     }
 }
@@ -598,9 +595,7 @@ impl Pane {
                     .revision_row(i, id, cx)
                     .when(self.page == Some(block.seq), |d| d.bg(rgb(0x303030)));
                 if block.user && i > 0 {
-                    div()
-                        .pt(unit(if style.relaxed { 32. } else { 14. }))
-                        .child(row)
+                    div().pt(unit(14.)).child(row)
                 } else {
                     style.message(row, block.reply, || {
                         !self.is_folded(block.seq) && after_work(&self.blocks[..i])
@@ -645,7 +640,7 @@ impl Pane {
                         }
                     }
                 };
-                div().pt(unit(if style.relaxed { 16. } else { 6. })).child(
+                div().pt(unit(6.)).child(
                     div()
                         .id(("work", start))
                         .flex()
@@ -735,7 +730,6 @@ mod tests {
     fn opening_space_belongs_only_to_the_start_of_a_headerless_chat() {
         let mut style = super::RowStyle {
             emphasize: false,
-            relaxed: false,
             headerless: true,
         };
         assert_eq!(style.opening_inset(0, false), 20.);
