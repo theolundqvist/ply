@@ -1,4 +1,6 @@
-use super::{Connection, EVENT_FIELDS, Result, SUCCESSFUL_END, Value, json, revisions};
+use super::{
+    Connection, EVENT_FIELDS, PUBLIC_EVENT, Result, SUCCESSFUL_END, Value, json, revisions,
+};
 use crate::agents::row_value;
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
@@ -58,7 +60,7 @@ fn slice(
              WHERE b.agent=events.agent AND b.seq>events.seq AND b.kind IN ('assistant','error','end')
              ORDER BY b.seq LIMIT 1
          ) END) reply_phase
-         FROM desktop_events AS events WHERE agent=?1 AND {VISIBLE} AND seq{ordering} LIMIT ?4"
+         FROM desktop_events AS events WHERE agent=?1 AND {VISIBLE} AND {PUBLIC_EVENT} AND seq{ordering} LIMIT ?4"
     ))?;
     let mut rows = stmt.query((id, cursor, delta, limit + 1))?;
     let mut out: Vec<Value> = Vec::new();
@@ -225,13 +227,13 @@ fn results(db: &Connection, id: &str, seq: i64) -> Result<Vec<Value>> {
 }
 
 fn find(db: &Connection, id: &str, query: &str, before: i64, tools: bool) -> Result<Value> {
-    let mut stmt=db.prepare_cached("SELECT seq,kind,body,
+    let mut stmt=db.prepare_cached(&format!("SELECT seq,kind,body,
         CASE WHEN kind IN ('shell','output') OR (kind='tool' AND json_extract(data,'$.role')='bashExecution') THEN json_extract(data,'$.id') WHEN kind IN ('tool_call','tool_result','tool') THEN json_extract(data,'$.toolCallId') END,
         CASE WHEN kind IN ('shell','output') THEN json_extract(data,'$.index') END,
         CASE WHEN kind='user' THEN json_extract(data,'$.sender') END
-        FROM desktop_events WHERE agent=?1 AND (seq<?4 OR ?3) AND (kind IN ('shell','tool_call')
+        FROM desktop_events AS events WHERE agent=?1 AND (seq<?4 OR ?3) AND {PUBLIC_EVENT} AND (kind IN ('shell','tool_call')
             OR (?2 AND (kind IN ('user','error','media') OR (kind='assistant' AND body<>'')))
-            OR (?3 AND (kind IN ('output','tool_result') OR (kind='tool' AND key GLOB 'i:*')))) ORDER BY seq DESC")?;
+            OR (?3 AND (kind IN ('output','tool_result') OR (kind='tool' AND key GLOB 'i:*')))) ORDER BY seq DESC"))?;
     let mut rows = stmt.query((id, !tools, !query.is_empty(), before))?;
     let mut hits = Vec::new();
     let mut older = false;

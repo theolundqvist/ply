@@ -81,7 +81,7 @@ pub(crate) fn prepare_context(
     };
     let goal = match preparation {
         Preparation::Switch { target, .. } => format!(
-            "Private model handoff: reduce context before switching to {}.",
+            "Private model handoff: pause the assignment. The next model handles user messages and unfinished work. Your only task is to reduce context before switching to {}.",
             catalog::route(target)
         ),
         Preparation::Idle { input, .. } => format!(

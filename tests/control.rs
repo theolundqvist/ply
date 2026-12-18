@@ -4105,7 +4105,7 @@ if grep -q 'Private model handoff' request; then
         command="ply context drop $(cat stale)"
         id=reduce
     fi
-    printf 'data: {"type":"done","message":{"content":[{"type":"toolCall","id":"%s","name":"shell","arguments":{"commands":[{"command":"%s","timeout":5,"limit":null}],"parallel":false}}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}\n' "$id" "$command"
+    printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply>\\nPrivate handoff answer\\n</reply>"},{"type":"toolCall","id":"%s","name":"shell","arguments":{"commands":[{"command":"%s","timeout":5,"limit":null}],"parallel":false}}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}\n' "$id" "$command"
     exit 0
 elif ! test -f first; then
     touch first
@@ -4150,6 +4150,18 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         None,
     );
     assert_eq!(switch["handoff"], "opus", "{switch}");
+    if mode == "active" {
+        host.call(
+            &[
+                "agent",
+                "send",
+                &agent,
+                "--steer",
+                "Continue with the remaining checks.",
+            ],
+            None,
+        );
+    }
     if !matches!(mode, "idle" | "restart") {
         assert!(!host.dir.join("preparing").exists());
         fs::write(host.dir.join("release"), "").unwrap();
@@ -4168,6 +4180,11 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     let prefix = latest["context"]["messages"].as_array().unwrap();
     let preparing = prep["context"]["messages"].as_array().unwrap();
     assert!(preparing.starts_with(prefix));
+    assert!(
+        !prep
+            .to_string()
+            .contains("Continue with the remaining checks.")
+    );
     assert!(
         preparing
             .last()
@@ -4223,6 +4240,14 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         assert!(replay.contains(expected), "missing {expected}");
     }
     assert_eq!(replay.matches("Compare the lake trail.").count(), 1);
+    if mode == "active" {
+        assert_eq!(
+            replay
+                .matches("Continue with the remaining checks.")
+                .count(),
+            1
+        );
+    }
     assert!(!replay.contains("Private model handoff"));
     assert_eq!(replay.contains("obsolete track data"), skip);
     if mode == "failure" {
@@ -4239,8 +4264,19 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     let page = host.request(&json!({"op":"transcript","agent":agent}));
     let visible = page["ok"]["events"].to_string();
     assert!(visible.contains("obsolete track data"));
-    assert!(visible.contains("context list") && visible.contains(&format!("context drop {stale}")));
-    assert!(!visible.contains("Private model handoff"));
+    for page in [
+        visible,
+        host.request(&json!({"op":"transcript","agent":agent,"windowed":true}))["ok"]["events"]
+            .to_string(),
+        host.request(&json!({"op":"desktop","opened":{(&agent):0}}))["ok"]["events"][&agent]
+            .to_string(),
+    ] {
+        assert!(page.contains("71f3ad"), "{mode} missing public reply");
+        assert!(
+            !page.contains("Private handoff answer") && !page.contains("Private model handoff")
+        );
+        assert!(!page.contains("context list") && !page.contains(&format!("context drop {stale}")));
+    }
     let edits: Vec<String> = host
         .db()
         .prepare("SELECT kind FROM events WHERE kind IN ('compaction','context','custom_message')")

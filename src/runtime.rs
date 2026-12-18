@@ -292,6 +292,13 @@ enum Drain {
 
 fn drain(db: &mut Connection, agent: &str, when: Drain, notification: &mut bool) -> Result<usize> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Reserve queued inputs for the next working inference, not private preparation.
+    if tx
+        .prepare_cached("SELECT 1 FROM model_handoffs WHERE agent=?")?
+        .exists([agent])?
+    {
+        return Ok(0);
+    }
     let inputs = tx
         .prepare_cached(
             "SELECT i.seq, i.mode='steer' OR json_extract(e.data,'$.sender') IS NULL
@@ -394,7 +401,6 @@ fn run_loop(
             })?;
         if switching && !tools.idle() {
             tools.collect(&db, true)?;
-            fresh += drain(&mut db, agent, Drain::Steers, &mut notification)?;
             continue;
         }
         if switching {

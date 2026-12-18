@@ -28,7 +28,7 @@ pub(crate) fn notice(db: &Connection, agent: &str) -> Result<i64> {
          FROM events e INDEXED BY completed_streams
          LEFT JOIN events r ON e.kind='end' AND r.seq=(SELECT max(seq) FROM events
              WHERE agent=?1 AND kind='assistant' AND seq<e.seq AND seq>json_extract(e.data,'$.seq')
-               AND json_extract(data,'$.reply_phase') IS NOT 'progress')
+               AND json_extract(data,'$.reply_phase') IS NOT 'progress' AND json_extract(data,'$.handoff') IS NULL)
          WHERE e.agent=?1 AND e.seq>(SELECT min(seq) FROM events WHERE agent=?1 AND kind='delivery')
            AND e.kind IN ('assistant','error','end') AND e.kind!='assistant'
            AND (e.kind='error' OR (json_extract(e.data,'$.state')='idle'
@@ -191,6 +191,14 @@ const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' 
 const SUCCESSFUL_END: &str = "kind='end' AND json_extract(data,'$.state')='idle'
     AND NOT coalesce(json_extract(data,'$.stopped'),0)";
 
+const PUBLIC_EVENT: &str = "CASE
+    WHEN events.kind='assistant' THEN json_extract(events.data,'$.handoff') IS NULL
+    WHEN events.kind IN ('shell','output','shell_end') AND events.key IS NULL THEN
+        (SELECT json_extract(a.data,'$.handoff') FROM events a
+         WHERE a.agent=events.agent AND a.kind='assistant' AND a.seq<events.seq
+         ORDER BY a.seq DESC LIMIT 1) IS NULL
+    ELSE 1 END";
+
 fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> {
     let order = if older {
         "<? ORDER BY seq DESC LIMIT 101"
@@ -207,7 +215,7 @@ fn events(db: &Connection, id: &str, cursor: i64, older: bool) -> Result<Value> 
                  ORDER BY b.seq DESC LIMIT 1
              ) END previous_reply
              FROM desktop_events AS events WHERE agent=? AND (kind IN ('user','assistant','delta','shell','output','shell_end','error','end','tool_call','tool_result','media')
-             OR (kind='tool' AND key GLOB 'i:*')) AND seq{order}"
+             OR (kind='tool' AND key GLOB 'i:*')) AND {PUBLIC_EVENT} AND seq{order}"
         ),
         (id, cursor),
     )

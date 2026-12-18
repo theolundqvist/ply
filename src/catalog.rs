@@ -1,7 +1,7 @@
 use crate::{Connection, OptionalExtension, Result, Value, json, now};
 use std::{process::Command, sync::Mutex, thread};
 
-const ALIASES: [(&str, &str, &str); 5] = [
+pub(crate) const ALIASES: [(&str, &str, &str); 5] = [
     ("neon", "antigravity-cli/gemini-4-neon", "Gemini 4 Neon"),
     ("astra", "openai-codex/gpt-6.3-astra", "GPT-6.3 Astra"),
     ("fable", "anthropic/claude-fable-5-2", "Claude Fable 5.2"),

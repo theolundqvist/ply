@@ -72,7 +72,8 @@ impl<'s, 'env> Tools<'s, 'env> {
         }
         let pending = c
             .prepare_cached(
-                "SELECT 1 FROM inbox WHERE agent=? AND mode='steer' AND state='pending' LIMIT 1",
+                "SELECT 1 FROM inbox WHERE agent=?1 AND mode='steer' AND state='pending'
+                 AND NOT EXISTS (SELECT 1 FROM model_handoffs WHERE agent=?1) LIMIT 1",
             )?
             .exists([self.agent])?;
         if !pending {

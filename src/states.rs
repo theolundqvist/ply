@@ -107,9 +107,9 @@ fn final_reply(c: &Connection, id: &str) -> Result<Option<(i64, String)>> {
                             THEN substr(r.body,1,2048)||'…'||substr(r.body,-2048) ELSE r.body END
                      FROM events e JOIN events r ON r.seq=(SELECT max(seq) FROM events
                          WHERE agent=?1 AND kind='assistant' AND seq<e.seq AND seq>json_extract(e.data,'$.seq')
-                           AND json_extract(data,'$.reply_phase') IS NOT 'progress')
+                           AND json_extract(data,'$.reply_phase') IS NOT 'progress' AND json_extract(data,'$.handoff') IS NULL)
                      WHERE e.seq=(SELECT max(seq) FROM events WHERE agent=?1
-                         AND kind IN ('assistant','error','end'))
+                         AND kind IN ('assistant','error','end') AND json_extract(data,'$.handoff') IS NULL)
                        AND e.kind='end' AND json_extract(e.data,'$.state')='idle'
                        AND r.seq>json_extract(e.data,'$.seq')",
             [&id],
@@ -311,6 +311,8 @@ pub fn run(args: &[String]) -> Result<Value> {
         .map(|s| agents::resolve(&db, s))
         .transpose()?;
     let cache = enabled(&db).then(cache_db).flatten();
+    let _guard = (!local && cache.is_some())
+        .then(|| crate::telemetry::init("cli", option_env!("PLY_REVISION").map(str::to_owned)));
     observe(&db, cache.as_ref(), id.as_deref(), limit.into(), |reply| {
         if local { None } else { judge(reply) }
     })
