@@ -90,11 +90,12 @@ setInterval(() => {
     void refresh().catch(() => console.warn('Codex usage unavailable'));
 }, 60_000);
 rmSync(socket, { force: true });
+// @ts-expect-error Bun 1.4 honors idleTimeout on Unix sockets but declares it only for TCP.
 Bun.serve({
   unix: socket,
-  fetch(req, server) {
-    server.timeout(req, 0);
-    return dispatch(req);
-  },
+  // Bun can reapply its default idle timeout once the response starts streaming.
+  // Match OMP's server-wide limit so silent reasoning doesn't cut the stream short.
+  idleTimeout: 255,
+  fetch: dispatch,
   error: () => Response.json({ error: 'Codex usage unavailable; credit routing paused.' }, { status: 503 }),
 });
