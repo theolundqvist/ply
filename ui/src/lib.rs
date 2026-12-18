@@ -317,12 +317,13 @@ impl Pane {
             // In sidebar mode the chat status line lives inside the composer.
             let bar = bar
                 .h(unit((ROW + 4.) * scale))
-                .px(unit(12.))
+                .pl(unit(input::FIELD_INSET))
+                .pr(unit(12.))
                 .pb(unit(4.))
                 .text_size(unit(13. * scale))
                 .text_color(rgb(0x9b9b9b));
             let footer = view
-                .with_extensions(bar, div(), session, cx)
+                .with_extensions(bar, None, session, cx)
                 .child(draggable(div().flex_1().h_full(), cx))
                 .child(details);
             (pane, Some(footer))
@@ -351,7 +352,7 @@ impl Pane {
                     self.title.clone()
                 });
             let header = view
-                .with_extensions(draggable(bar, cx), title, session, cx)
+                .with_extensions(draggable(bar, cx), Some(title), session, cx)
                 .child(details);
             (pane.child(header), None)
         };

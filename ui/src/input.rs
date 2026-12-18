@@ -13,6 +13,7 @@ use unicode_segmentation::*;
 use super::{attachments::Attachment, unit};
 
 const MAX_ROWS: usize = 10;
+pub(super) const FIELD_INSET: f32 = 14.;
 
 actions!(
     text_input,
@@ -1327,7 +1328,7 @@ impl Render for TextInput {
             .w_full()
             .when(self.multiline, |d| {
                 let compact = self.edits.is_none() && crate::sidebar_mode(cx);
-                d.px(unit(14.))
+                d.px(unit(FIELD_INSET))
                     .pt(unit(if compact { 10. } else { 8. }))
                     .pb(unit(if compact { 2. } else { 8. }))
                     .when(self.edits.is_some(), |d| {

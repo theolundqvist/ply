@@ -239,7 +239,7 @@ impl Preview {
     pub(super) fn with_extensions(
         &self,
         container: Div,
-        title: Div,
+        title: Option<Div>,
         session: Session<'_>,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -250,7 +250,7 @@ impl Preview {
             row,
         } = session;
         if agent.is_empty() {
-            return container.child(title);
+            return container.children(title);
         }
         let (layout, dot, children) = if row.is_some() {
             (
@@ -339,7 +339,8 @@ impl Preview {
                     .filter_map(&mut render),
             )
             .children(parent)
-            .child(title)
+            // An empty title element would still insert a flex gap in the compact footer.
+            .children(title)
             .children(layout.after_title.iter().chain(after).filter_map(render))
     }
 }

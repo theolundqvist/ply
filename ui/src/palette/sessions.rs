@@ -429,7 +429,7 @@ impl Preview {
                                 .cursor_pointer();
                             v.with_extensions(
                                 row,
-                                label,
+                                Some(label),
                                 extensions::Session {
                                     agent: &id,
                                     index: i,
