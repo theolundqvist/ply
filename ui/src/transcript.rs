@@ -96,6 +96,23 @@ impl RowStyle {
         }
     }
 
+    fn user(self, row: Div, after_message: bool) -> Div {
+        if after_message {
+            div().pt(unit(14.)).child(row)
+        } else {
+            row
+        }
+    }
+
+    fn with_opening(self, row: Div, position: usize, older: bool) -> Div {
+        let inset = self.opening_inset(position, older);
+        if inset > 0. {
+            div().pt(unit(inset)).child(row)
+        } else {
+            row
+        }
+    }
+
     fn message(self, row: Div, reply: chat::Reply, after_work: impl FnOnce() -> bool) -> Div {
         if reply == chat::Reply::Progress {
             row.opacity(0.75)
@@ -256,6 +273,47 @@ fn new_divider() -> Div {
         .child(div().flex_none().child("New"))
 }
 
+impl Queued {
+    fn draw(&self, id: usize, i: usize, cx: &mut Context<Preview>) -> Div {
+        let (label, preview) = self
+            .preview
+            .as_deref()
+            .map(|line| line.split_once(" · ").unwrap_or(("", line)))
+            .unwrap_or_default();
+        // A label sits next to the bubble, in the space outside its 80% width.
+        let row = chat::user_row().when(
+            !label.is_empty() && (label != "Queued" || !self.transient()),
+            |row| {
+                row.child(
+                    div()
+                        .max_w(relative(0.19))
+                        .pr(unit(6.))
+                        .pt(unit(8.))
+                        .truncate()
+                        .text_size(unit(13.))
+                        .text_color(rgb(DIM))
+                        .child(label.to_owned()),
+                )
+            },
+        );
+        if let Some(block) = self.block() {
+            // Unpublished selection keys sort after all positive i64 event IDs.
+            let key = (1usize << (usize::BITS - 1)) + i;
+            row.child(block.bubble(key, id, None, cx))
+        } else {
+            // Only remote sends may need a separate fetch for the complete text.
+            row.child(chat::user_bubble(div().min_w_0()).child(preview.to_owned()))
+        }
+    }
+}
+
+// Progress always follows the messages, even while the first receipt is in
+// flight. Reserve that row so starting the spinner doesn't shift the transcript.
+fn tail_layout(rows: usize, pending: usize, progress: bool) -> (std::ops::Range<usize>, usize) {
+    let end = rows + pending;
+    (rows..end, end + usize::from(progress || pending != 0))
+}
+
 impl Pane {
     pub(super) fn at_bottom(&self) -> bool {
         self.following && self.page.is_none() && !self.history.newer
@@ -327,7 +385,8 @@ impl Pane {
             return if self.pending() {
                 (self.continuing || self.outbox.slow()).then(|| ("Sending…".into(), false))
             } else if self.activity == "Queued" {
-                Some(("Queued".into(), false))
+                // A visible queue already has a label next to each bubble.
+                self.queued.is_empty().then(|| ("Queued".into(), false))
             } else if !show_idle
                 && self.state == "idle"
                 && status.state == "done"
@@ -446,20 +505,18 @@ impl Pane {
         } else {
             status
         };
-        // The receipt sets running before the first snapshot. Don't flash a new
-        // turn's spinner above the local echo while waiting for the transcript.
+        // A receipt sets running before the first authoritative status arrives.
         let starting =
             self.started.is_none() && self.queued.first().is_some_and(|q| q.preview.is_none());
         let progress = (latest && !starting)
             .then(|| self.progress(status, settings.show_idle_status()))
             .flatten();
-        let queue_start = rows.len() + usize::from(progress.is_some());
-        let count = queue_start
-            + if latest {
-                self.queued.len() + self.outbox.len()
-            } else {
-                0
-            };
+        let pending = if latest {
+            self.queued.len() + self.outbox.len()
+        } else {
+            0
+        };
+        let (queue, count) = tail_layout(rows.len(), pending, progress.is_some());
         let old = self.scroll.item_count();
         if let Some((row, offset)) = self.history.anchor.take() {
             self.scroll.reset(count);
@@ -509,19 +566,23 @@ impl Pane {
                         }
                         return item.into_any_element();
                     }
-                    if position >= queue_start {
-                        let i = position - queue_start;
+                    if queue.contains(&position) {
+                        let i = position - queue.start;
                         // Receipts swap rows from the local outbox into the server queue.
                         let item = pane
                             .queued
                             .get(i)
                             .or_else(|| pane.outbox.echo(i - pane.queued.len()));
                         return item
-                            .map(|q| q.draw(id, i, cx))
+                            .map(|q| {
+                                let row =
+                                    style.user(q.draw(id, i, cx), !pane.blocks.is_empty() || i > 0);
+                                style.with_opening(row, position, pane.history.older)
+                            })
                             .unwrap_or_else(div)
                             .into_any_element();
                     }
-                    let (label, animate) = progress.clone().unwrap();
+                    let (label, animate) = progress.clone().unwrap_or_default();
                     let (font_size, line_height) = view.chat_type(cx);
                     div()
                         .flex()
@@ -557,8 +618,8 @@ impl Pane {
                 let row = self
                     .revision_row(i, id, cx)
                     .when(self.page == Some(block.seq), |d| d.bg(rgb(0x303030)));
-                if block.user && i > 0 {
-                    div().pt(unit(14.)).child(row)
+                if block.user {
+                    style.user(row, i > 0)
                 } else {
                     style.message(row, block.reply, || {
                         !self.is_folded(block.seq) && after_work(&self.blocks[..i])
@@ -630,12 +691,7 @@ impl Pane {
                 )
             }
         };
-        let inset = style.opening_inset(position, self.history.older);
-        if inset > 0. {
-            div().pt(unit(inset)).child(item)
-        } else {
-            item
-        }
+        style.with_opening(item, position, self.history.older)
     }
 }
 
@@ -688,6 +744,19 @@ impl Preview {
 mod tests {
     use super::{Block, Row, ToolView, after_work, chat::Reply, transcript_rows};
     use serde_json::json;
+
+    #[test]
+    fn pending_messages_keep_their_slots_until_delivery() {
+        use super::tail_layout;
+        for rows in [0, 15] {
+            let end = rows + 2;
+            assert_eq!(tail_layout(rows, 0, false), (rows..rows, rows));
+            assert_eq!(tail_layout(rows, 2, false), (rows..end, end + 1));
+            assert_eq!(tail_layout(rows, 2, true), (rows..end, end + 1));
+            assert_eq!(tail_layout(rows + 1, 1, true), (rows + 1..end, end + 1));
+            assert_eq!(tail_layout(end, 0, true), (end..end, end + 1));
+        }
+    }
 
     #[test]
     fn opening_space_belongs_only_to_the_start_of_a_headerless_chat() {

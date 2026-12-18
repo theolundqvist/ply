@@ -1519,18 +1519,40 @@ impl Block {
         turn_start: Option<u64>,
         cx: &mut Context<Preview>,
     ) -> Div {
+        let bubble = self.bubble(index, pane, turn_start, cx);
+        if self.user {
+            return user_row().child(bubble);
+        }
+        div()
+            .flex()
+            .w_full()
+            .min_w_0()
+            .py(unit(if self.is_tool() { 1. } else { 6. }))
+            .child(bubble)
+    }
+
+    pub(super) fn bubble(
+        &self,
+        index: usize,
+        pane: usize,
+        turn_start: Option<u64>,
+        cx: &mut Context<Preview>,
+    ) -> Stateful<Div> {
         viewport::drawing(pane, self, cx);
         let bubble = div()
             .id(("message", index))
             .min_w_0()
             .when(!self.user, |d| d.w_full())
             .when(self.user, user_bubble);
-        let index = if self.seq == 0 {
+        let index = if self.seq == 0 && self.user {
+            // Pending user rows have distinct local keys, not transcript sequences.
+            index
+        } else if self.seq == 0 {
             usize::MAX
         } else {
             self.seq as usize
         };
-        let bubble = match &self.body {
+        match &self.body {
             Body::Media(artifact, sent) => bubble
                 .when(*sent, |d| d.flex().justify_end())
                 .child(artifact.draw(pane, *sent, cx)),
@@ -1544,15 +1566,12 @@ impl Block {
                     |d| d.w_full(),
                 )
                 .children(Section::draw(sections, 0..sections.len(), index, pane, cx)),
-        };
-        div()
-            .flex()
-            .w_full()
-            .min_w_0()
-            .when(self.user, |d| d.justify_end())
-            .py(unit(if self.is_tool() { 1. } else { 6. }))
-            .child(bubble)
+        }
     }
+}
+
+pub(super) fn user_row() -> Div {
+    div().flex().w_full().min_w_0().justify_end().py(unit(6.))
 }
 
 #[cfg(test)]

@@ -174,11 +174,14 @@ impl ToolView {
     }
 }
 
+#[derive(Default)]
 struct Queued {
     // None until the server supplies its queue label or the transcript takes over.
     preview: Option<SharedString>,
     seq: Option<i64>,
     body: Option<SharedString>,
+    parsed: std::cell::OnceCell<Box<Block>>,
+    submitted: Option<std::time::Instant>,
 }
 
 struct Pane {
@@ -491,63 +494,6 @@ impl Pane {
     }
 }
 
-impl Queued {
-    fn draw(&self, id: usize, i: usize, cx: &mut Context<Preview>) -> Div {
-        let Some(preview) = &self.preview else {
-            // Plain text until delivery: no speculative transcript IDs, markdown or links.
-            return div()
-                .w_full()
-                .flex()
-                .justify_end()
-                .py(unit(6.))
-                .opacity(0.75)
-                .child(chat::user_bubble(div().min_w_0()).children(self.body.clone()));
-        };
-        let (label, preview) = preview.split_once(" · ").unwrap_or(("", preview));
-        let text = self
-            .body
-            .clone()
-            .unwrap_or_else(|| SharedString::from(preview.to_owned()));
-        let key = [id, usize::MAX, 1, self.seq.map_or(i, |n| n as usize), 0];
-        let mut run = TextRun {
-            len: text.len(),
-            font: font(UI),
-            color: rgb(FG).into(),
-            ..Default::default()
-        };
-        Theme::current(cx).paint(std::slice::from_mut(&mut run));
-        let body = selection::styled(key, text.clone(), vec![run], cx);
-        div()
-            .w_full()
-            .flex()
-            .justify_end()
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(unit(5.))
-                    .max_w(relative(0.85))
-                    .rounded(unit(8.))
-                    .bg(rgb(0x343434))
-                    .px(unit(10.))
-                    .py(unit(3.))
-                    .mb(unit(3.))
-                    .when(!label.is_empty(), |d| {
-                        d.child(div().flex_none().child(format!("{label} ·")))
-                    })
-                    .child(selection::selectable(
-                        key,
-                        text,
-                        body.layout().clone(),
-                        body,
-                    )),
-            )
-            .text_size(unit(14.))
-            .line_height(unit(21.))
-            .text_color(rgb(FG))
-            .opacity(0.65)
-    }
-}
 fn at(r: Rect) -> Div {
     div()
         .absolute()

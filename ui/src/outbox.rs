@@ -11,7 +11,6 @@ pub(super) struct Outbox(VecDeque<Message>);
 
 struct Message {
     echo: Queued,
-    submitted: Instant,
     request: Value,
     files: Vec<Attachment>,
     // None while the bridge owns the attempt, including across reconnects.
@@ -29,6 +28,23 @@ impl Message {
 }
 
 impl Queued {
+    // Parse on first display, never in the send path. Keep the same block through
+    // the receipt and queue label changes; it is not a published transcript event.
+    pub(super) fn block(&self) -> Option<&Block> {
+        let body = self.body.as_deref()?;
+        Some(
+            self.parsed
+                .get_or_init(|| Box::new(Block::new("user", body))),
+        )
+    }
+
+    // Don't flash a label on a normal fast handoff. Pauses, server updates
+    // and messages already waiting on another device are visible immediately.
+    pub(super) fn transient(&self) -> bool {
+        self.submitted
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(350))
+    }
+
     // The server owns queue membership. Preserve full local text when it only
     // returns a truncated preview; request bodies only for unseen remote sends.
     pub(super) fn reconcile(
@@ -51,18 +67,17 @@ impl Queued {
         }
         let mut previous = std::mem::take(queued);
         queued.extend(messages.map(|(text, seq)| {
-            let body = seq.and_then(|seq| {
+            let mut item = Self::default();
+            if let Some(seq) = seq {
                 if let Some(old) = previous.iter_mut().find(|m| m.seq == Some(seq)) {
-                    return old.body.take();
+                    item = std::mem::take(old);
+                } else {
+                    load(seq);
                 }
-                load(seq);
-                None
-            });
-            Self {
-                preview: Some(text.to_owned().into()),
-                seq,
-                body,
             }
+            item.seq = seq;
+            item.preview = Some(text.to_owned().into());
+            item
         }));
     }
 }
@@ -81,9 +96,9 @@ impl Outbox {
     }
 
     pub fn slow(&self) -> bool {
-        self.0.front().is_some_and(|m| {
-            m.error.is_none() && m.submitted.elapsed() >= Duration::from_millis(350)
-        })
+        self.0
+            .front()
+            .is_some_and(|m| m.error.is_none() && !m.echo.transient())
     }
 
     pub fn push(&mut self, request: Value, files: Vec<Attachment>) {
@@ -95,11 +110,10 @@ impl Outbox {
             .unwrap_or_default();
         self.0.push_back(Message {
             echo: Queued {
-                preview: None,
                 body: Some(text.to_owned().into()),
-                seq: None,
+                submitted: Some(submitted),
+                ..Default::default()
             },
-            submitted,
             request,
             files,
             ready: Some(submitted),
@@ -230,6 +244,9 @@ mod tests {
             json!({"ok":{"accepted":true,"key":key,"id":"agent","seq":seq}})
         };
         assert_eq!(queue.len(), 2);
+        let second_block = queue.echo(1).unwrap().block().unwrap();
+        assert!(second_block.user && !second_block.published());
+        let rendered = std::ptr::from_ref(second_block);
         assert_eq!(queue.echo(0).unwrap().body.as_deref(), Some("first"));
         assert_eq!(queue.echo(1).unwrap().body.as_deref(), Some("second"));
         assert!(
@@ -265,6 +282,7 @@ mod tests {
         assert!(queue.is_empty());
         assert_eq!(queued.len(), 2);
         assert_eq!(queued[1].seq, Some(11));
+        assert_eq!(std::ptr::from_ref(queued[1].block().unwrap()), rendered);
 
         // The first message is now in the transcript. The second remains queued
         // alongside an identical message sent from a different device.
@@ -279,7 +297,10 @@ mod tests {
         assert_eq!(fetched, [12]);
         assert_eq!(queued.len(), 2);
         assert_eq!(queued[0].body.as_deref(), Some("second"));
-        assert!(queued[1].body.is_none());
+        assert_eq!(std::ptr::from_ref(queued[0].block().unwrap()), rendered);
+        assert!(queued[0].submitted.is_some());
+        assert!(!queued[1].transient());
+        assert!(queued[1].block().is_none());
         Queued::reconcile(&mut queued, &[], &[], |_| unreachable!());
         assert!(queued.is_empty());
     }
