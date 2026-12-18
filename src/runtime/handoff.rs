@@ -56,12 +56,12 @@ pub(crate) fn prepare_handoff(
         )
     };
     let delivery = if acp {
-        "Return the direct context commands as plain text, one per line. Ply executes them for you. Use no native tools."
+        "Return direct ply context commands as plain text, one per line. Ply executes them for you. Use no native tools."
     } else {
-        "Run direct context commands with the shell."
+        "Run direct ply context commands with the shell."
     };
     history.messages.push(json!({"role":"user","content":format!(
-        "Private model handoff: reduce context before switching to {}. Preserve user messages, decisions, open work and useful evidence. Keep completed requests paired with their outcomes: shorten bulky answers with context replace ID 'completed: result'. Use context drop ID ... for obsolete tool exchanges. {delivery} Inspect with context list or context read ID as needed. Batch edits together; the switch follows that batch. If nothing is safe to remove, send <stop/> alone.{eligible}",
+        "Private model handoff: reduce context before switching to {}. Preserve user messages, decisions, open work and useful evidence. Keep completed requests paired with their outcomes: shorten bulky answers with ply context replace ID 'completed: result'. Use ply context drop ID ... for obsolete tool exchanges. {delivery} Inspect with ply context list or ply context read ID as needed. Batch edits together; the switch follows that batch. If nothing is safe to remove, send <stop/> alone.{eligible}",
         catalog::route(to))}));
     let shutdown = AtomicBool::new(false);
     let mut cost = Some(0.);

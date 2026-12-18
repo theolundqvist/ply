@@ -1,13 +1,14 @@
 use crate::{
     Connection, Result, Value, agents, id, json,
-    registry::{COMMANDS, Command, HOST},
+    registry::{COMMANDS, Command, HOST, HostCommand},
 };
 use std::{
+    fmt::Write,
     sync::{Mutex, mpsc},
     time::Duration,
 };
 
-pub const SPAWN_HELP: &str = "ply spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify]
+pub const SPAWN_HELP: &str = "ply agent spawn -m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify] [--image FILE]
           [--pane | --right | --down] [--from ID] [--] [PROMPT]
 
 Returns an ID and stays hidden. Visibility is separate from parentage.
@@ -15,13 +16,14 @@ From an agent: starts a background subagent. --notify reports completion. --root
 From a terminal: starts an independent root. Model and effort are optional.
 Show it with --pane, or split with --right or --down. --from ID selects the split target.
 
-Example: ply spawn -m astra -e high --notify -- 'Review the changes.'";
+Example: ply agent spawn -m astra -e high --notify -- 'Review the changes.'";
 
-pub const NOTIFY_HELP: &str = "ply notify [\"Short reason\"]   Ping this chat. One line, max 100 characters. Visible on lock screens and sent to Apple for iOS. Omit for a generic ping.
+pub const NOTIFY_HELP: &str = "ply ui notify [\"Short reason\"]   Ping this chat. One line, max 100 characters. Visible on lock screens and sent to Apple for iOS. Omit for a generic ping.
 Only for a running top-level agent when the user requested a ping or must act now. Explain why in chat first.
 Once per turn, at most once per chat and three total per five minutes. Subject to device settings and focus; not a delivery receipt.";
 
-pub const VIEW_HELP: &str = "ply view    Print region (before/visible/after), sequence, role, text and links separated by tabs";
+pub const VIEW_HELP: &str = "ply ui view  Print region (before/visible/after), sequence, role, text and links separated by tabs.
+Only visible rows are on screen. For published Markdown anywhere in this chat use ply reply read SEQ...";
 
 pub fn view(db: &Connection, caller: Option<&str>, args: &[String]) -> Result<Value> {
     if !args.is_empty() {
@@ -35,55 +37,120 @@ pub fn view(db: &Connection, caller: Option<&str>, args: &[String]) -> Result<Va
     Ok(answer["result"].take())
 }
 
-pub const UI_HELP: &str = "ply ui commands [QUERY]   List desktop actions without opening anything
-ply ui [--agent ID] NAME  Run an action on the user’s screen (connected desktop required)
-Target the caller’s pane, or the focused pane outside an agent. --agent selects another pane.
-Example: ply ui session-usage opens a panel. For usage data only, use ply usage [ID].";
+const GROUPS: &[(&str, &str)] = &[
+    ("agent", "sessions, messages and original history"),
+    ("job", "background processes and terminals"),
+    ("schedule", "one-time and recurring prompts"),
+    ("reply", "published chat replies"),
+    ("context", "private model input"),
+    ("ui", "desktop and current viewport"),
+    ("file", "inspect privately or display to the user"),
+    ("mcp", "live external tools; only call executes one"),
+];
 
-pub fn usage(topic: &str) -> Option<Value> {
-    HOST.iter()
-        .find(|cmd| cmd.name.strip_prefix("ply ") == Some(topic))
-        .map(|cmd| format!("{} {}", cmd.name, cmd.usage).into())
+pub fn group(name: &str) -> bool {
+    GROUPS.iter().any(|&(g, _)| g == name)
 }
 
-pub fn help() -> Value {
-    let mut lines: Vec<_> = HOST
-        .iter()
-        .map(|h| format!("{} {}", h.name, h.usage).trim_end().to_owned())
-        .collect();
-    lines.push("Models: neon astra sol fable opus. Effort: auto low medium high xhigh. Use -- before literal arguments.".into());
-    lines.push("Board: vb read CHANNEL | vb post CHANNEL TEXT | vb reply THREAD TEXT".into());
-    lines.join("\n").into()
-}
-
-pub fn list(query: &[String], desktop: Option<&str>) -> Value {
-    let query = query.join(" ").to_lowercase();
-    let matches = |s: &str| {
-        if query.is_empty() {
-            return true;
+pub fn command(group: Option<&str>, verb: &str) -> Option<&'static HostCommand> {
+    HOST.iter().find(|cmd| {
+        let path = cmd.name.strip_prefix("ply ").unwrap();
+        match path.split_once(' ') {
+            Some((name, sub)) => group == Some(name) && sub == verb,
+            None => group.is_none() && path == verb,
         }
-        let text = s.to_lowercase();
-        query.split_whitespace().all(|word| text.contains(word))
-    };
-    if let Some(prefix) = desktop {
-        COMMANDS
-            .iter()
-            .filter_map(|c| {
-                // `help` alone prints CLI usage rather than opening the command palette.
-                let name = c.name();
-                let name = if name == "help" { "-- help" } else { &name };
-                let command = format!("{prefix} {name}");
-                matches(&format!("{command} {}", c.label)).then(
-                    || json!({"command":command,"label":c.label,"confirmation":c.confirm_remote()}),
-                )
-            })
-            .collect()
-    } else {
-        HOST.iter()
-            .filter(|c| matches(&format!("{} {}", c.name, c.usage)))
-            .map(|c| json!({"command":c.name,"usage":c.usage}))
-            .collect()
+    })
+}
+
+fn host_commands(scope: Option<&str>) -> impl Iterator<Item = &'static HostCommand> {
+    HOST.iter().filter(move |cmd| {
+        let Some(scope) = scope else { return true };
+        let name = cmd.name.split_ascii_whitespace().nth(1).unwrap();
+        name == scope || scope == "host" && !group(name)
+    })
+}
+
+fn overview() -> Value {
+    let mut out = String::from("ply GROUP VERB [ARGS]\n");
+    for &(name, meaning) in GROUPS {
+        let _ = write!(out, "\n  {name:9}");
+        for cmd in host_commands(Some(name)) {
+            let _ = write!(out, " {}", cmd.name.rsplit_once(' ').unwrap().1);
+        }
+        let _ = write!(out, "  · {meaning}");
     }
+    out.push_str(
+        "\n\nply GROUP --help · ply GROUP VERB --help · ply help host\n\
+         ply --help \"session usage\" · ply help --all  (local commands and desktop actions)",
+    );
+    out.into()
+}
+
+pub fn help(scope: Option<&str>, options: &[String]) -> Result<Value> {
+    let mut query = match options {
+        [] if scope.is_none() => return Ok(overview()),
+        [] => String::new(),
+        [flag] if flag == "--all" => String::new(),
+        [first, ..] if !first.starts_with('-') => {
+            let query = options.join(" ");
+            if query.trim().is_empty() {
+                return Err("Expected a non-empty help query".into());
+            }
+            query
+        }
+        _ => return Err("Expected ply --help [GROUP] [QUERY | --all]".into()),
+    };
+    query.make_ascii_lowercase();
+    let mut out = String::new();
+    let mut text = String::new();
+    let mut line = |args: std::fmt::Arguments<'_>| {
+        let start = out.len();
+        let _ = out.write_fmt(args);
+        if !query.is_empty() {
+            text.clear();
+            text.push_str(&out[start..]);
+            text.make_ascii_lowercase();
+            if query.split_whitespace().any(|term| !text.contains(term)) {
+                out.truncate(start);
+                return;
+            }
+        }
+        out.push('\n');
+    };
+    for cmd in host_commands(scope) {
+        line(format_args!("{} {}", cmd.name, cmd.usage));
+    }
+    if !options.is_empty() && matches!(scope, None | Some("ui")) {
+        for action in COMMANDS {
+            let name = action.name();
+            let name = if name == "help" { "-- help" } else { &name };
+            let confirmation = if action.confirm_remote() {
+                " [confirmation required]"
+            } else {
+                ""
+            };
+            line(format_args!(
+                "ply ui run {name}  {}{confirmation}",
+                action.label
+            ));
+        }
+    } else if options.is_empty() {
+        match scope {
+            Some("agent") => out.push_str(
+                "Models: astra sol opus fable neon. Effort: auto low medium high xhigh. Use -- before literal arguments.\n",
+            ),
+            Some("context" | "reply") => {
+                out.push_str("Use event sequence numbers or inclusive A..B ranges for reads.\n")
+            }
+            Some("ui") => out.push_str("Find desktop actions with ply ui --help QUERY.\n"),
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        return Ok("No matching local commands.".into());
+    }
+    out.pop();
+    Ok(out.into())
 }
 
 // Unlike durable layout changes, interactive commands must never replay on
@@ -98,17 +165,25 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 pub fn run(db: &Connection, caller: Option<&str>, args: &[String]) -> Result<Value> {
     let args = agents::Args::parse(args)?;
     if args.flags.keys().any(|key| key != "agent") {
-        return Err(UI_HELP.into());
+        return Err("Expected ply ui run [--agent ID] NAME".into());
     }
     let name = args.words.join(" ");
-    let command =
-        Command::find(&name).ok_or("unknown desktop action; search with ply ui commands QUERY")?;
+    let command = if name == "focus" {
+        if args.get("agent").is_none() {
+            return Err("Expected ply ui focus ID".into());
+        }
+        "focus"
+    } else {
+        Command::find(&name)
+            .ok_or("unknown desktop action; search with ply ui --help QUERY")?
+            .id
+    };
     let target = args
         .get("agent")
         .or(caller)
         .map(|id| agents::resolve(db, id))
         .transpose()?;
-    dispatch(json!({"command":command.id,"target":target}))
+    dispatch(json!({"command":command,"target":target}))
 }
 
 pub fn dispatch(mut request: Value) -> Result<Value> {

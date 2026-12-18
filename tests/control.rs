@@ -89,7 +89,7 @@ impl Host {
             .unwrap_or_else(|_| String::from_utf8(o.stdout).unwrap().into())
     }
     fn root(&self) -> String {
-        self.call(&["spawn", "--title", "SEARCH INDEX"], None)["id"]
+        self.call(&["agent", "spawn", "--title", "SEARCH INDEX"], None)["id"]
             .as_str()
             .unwrap()
             .to_string()
@@ -182,7 +182,7 @@ fn phone_chats_survive_retries_and_wait_for_desktop_save_without_replacing_draft
 #[test]
 fn mobile_desktop_returns_navigation_layout_and_open_sessions_in_one_reply() {
     let host = Host::new("mobile-desktop");
-    assert_eq!(host.call(&["tabs"], None), json!([]));
+    assert_eq!(host.call(&["ui", "tabs"], None), json!([]));
     let agent = host.root();
     let terminal = host.root();
     let saved = json!({"current":0,"placement":3,"reads":{"baseline":7},
@@ -199,7 +199,7 @@ fn mobile_desktop_returns_navigation_layout_and_open_sessions_in_one_reply() {
     let layout: Value = serde_json::from_str(reply["workspace"].as_str().unwrap()).unwrap();
     assert_eq!(layout["tabs"], saved["tabs"]);
     assert_eq!(
-        host.call(&["tabs"], None),
+        host.call(&["ui", "tabs"], None),
         json!([{"name":"Work","current":true,"panes":[
             {"pane_id":0,"agent":agent,"title":"SEARCH INDEX","focused":true},{"pane_id":1,"agent":null,"title":null,"focused":false}
         ]}])
@@ -293,16 +293,16 @@ fn mobile_split_stays_in_the_selected_tab_even_before_desktop_ack() {
     assert_eq!(phone["panes"]["-3"]["agent"], by_id);
     assert_eq!(phone["panes"]["-4"]["agent"], closed);
     assert_eq!(
-        host.call(&["tabs", "work"], None),
+        host.call(&["ui", "tabs", "work"], None),
         json!([{"name":"Work","current":false,"panes":[
             {"pane_id":1,"agent":agent,"title":"SEARCH INDEX","focused":true},
             {"pane_id":-1,"agent":first,"title":"First","focused":false},
             {"pane_id":-2,"agent":second,"title":"Second","focused":false}
         ]}])
     );
-    assert_eq!(host.call(&["tabs", "Wor"], None), json!([]));
+    assert_eq!(host.call(&["ui", "tabs", "Wor"], None), json!([]));
     assert_eq!(
-        host.call(&["tabs"], None)[0]["panes"][0]["agent"],
+        host.call(&["ui", "tabs"], None)[0]["panes"][0]["agent"],
         Value::Null
     );
     let placements =
@@ -410,7 +410,7 @@ fn tmux_commands_move_only_named_agents_in_order() {
     assert_eq!(tab["tab"], "DB");
     call(&["join-pane", "-v", "-s", &n, "-t", &m]);
     call(&["join-pane", "-bh", "-s", &a, "-t", &m]);
-    call(&["joinp", "-s", &b, "-t", &a]);
+    call(&["join-pane", "-s", &b, "-t", &a]);
     call(&["split-window", "-b", "-v", "-t", &n]);
     call(&["new-window", "-n", "Notes"]);
     let requests =
@@ -443,18 +443,21 @@ fn tmux_commands_move_only_named_agents_in_order() {
 #[test]
 fn spawn_help_and_discovery_explain_parentage_without_spawning() {
     let host = Host::new("spawn-help");
-    let help = host.call(&["spawn", "--help"], None);
-    assert_eq!(help, host.call(&["help", "spawn"], None));
-    assert_eq!(help, host.call(&["spawn", "-h"], None));
-    assert_eq!(help, host.call(&["spawn", "help"], None));
-    let rows = host.call(&["commands", "spawn"], None);
-    let spawn = rows
-        .as_array()
+    let help = host.call(&["agent", "spawn", "--help"], None);
+    assert_eq!(help, host.call(&["help", "agent", "spawn"], None));
+    assert_eq!(help, host.call(&["agent", "spawn", "-h"], None));
+    assert_eq!(help, host.call(&["agent", "spawn", "help"], None));
+    let rows = host.call(&["--help", "spawn"], None);
+    let usage = rows
+        .as_str()
         .unwrap()
-        .iter()
-        .find(|r| r["command"] == "ply spawn")
+        .lines()
+        .find(|r| r.starts_with("ply agent spawn "))
         .unwrap();
-    let usage = spawn["usage"].as_str().unwrap();
+    assert_eq!(
+        help,
+        host.call(&["agent", "spawn", "-m", "astra", "--help"], None)
+    );
     for term in [
         "background subagent",
         "hidden",
@@ -468,8 +471,8 @@ fn spawn_help_and_discovery_explain_parentage_without_spawning() {
     }
     assert!(!usage.contains("--detach"));
     assert_eq!(
-        host.call(&["send", "--help"], None),
-        host.call(&["help", "send"], None)
+        host.call(&["agent", "send", "--help"], None),
+        host.call(&["help", "agent", "send"], None)
     );
     for (op, args) in [
         ("spawn", vec!["--pane", "--right"]),
@@ -480,8 +483,13 @@ fn spawn_help_and_discovery_explain_parentage_without_spawning() {
         let reply = host.request(&json!({"op":op,"args":args,"key":"invalid"}));
         assert!(reply["error"].as_str().unwrap().contains("--"));
     }
-    let layout = host.call(&["help", "tab"], None);
-    assert_eq!(layout, host.call(&["tab", "--help"], None));
+    let layout = host.call(&["ui", "tab", "--help"], None);
+    assert!(
+        host.call(&["--help", "tab"], None)
+            .as_str()
+            .unwrap()
+            .contains("ply ui tab")
+    );
     assert!(
         layout
             .as_str()
@@ -489,7 +497,7 @@ fn spawn_help_and_discovery_explain_parentage_without_spawning() {
             .contains("never selects an existing tab")
     );
     assert!(!host.dir.join("bin/agent").is_symlink());
-    assert_eq!(host.call(&["list", "--all"], None), json!([]));
+    assert_eq!(host.call(&["agent", "list", "--all"], None), json!([]));
 }
 
 #[test]
@@ -497,10 +505,10 @@ fn spawn_root_is_independent_of_notifications_and_pane_placement() {
     let host = Host::new("spawn-root");
     let caller = host.root();
     let spawn = |flags: &[&str]| {
-        let mut args = vec!["spawn", "-m", "astra", "-e", "high"];
+        let mut args = vec!["agent", "spawn", "-m", "astra", "-e", "high"];
         args.extend_from_slice(flags);
         let spawned = host.call(&args, Some(&caller));
-        let agent = host.call(&["show", spawned["id"].as_str().unwrap()], None);
+        let agent = host.call(&["agent", "show", spawned["id"].as_str().unwrap()], None);
         assert_eq!(agent["creator"], caller);
         agent
     };
@@ -508,7 +516,6 @@ fn spawn_root_is_independent_of_notifications_and_pane_placement() {
     assert_eq!(child["parent"], caller);
     let root = spawn(&["--root", "--notify", "--down"]);
     assert!(root["parent"].is_null());
-    assert!(spawn(&["--detach"])["parent"].is_null());
     let subscriptions: i64 = host
         .db()
         .query_row(
@@ -528,9 +535,10 @@ fn spawn_root_is_independent_of_notifications_and_pane_placement() {
     assert_eq!(placements.as_array().unwrap().len(), 1);
     assert_eq!(placements[0]["data"]["agents"], json!([root["id"]]));
     assert_eq!(placements[0]["data"]["direction"], "down");
-    host.call(&["kill", &caller], None);
-    let state =
-        |agent: &Value| host.call(&["show", agent["id"].as_str().unwrap()], None)["state"].take();
+    host.call(&["agent", "kill", &caller], None);
+    let state = |agent: &Value| {
+        host.call(&["agent", "show", agent["id"].as_str().unwrap()], None)["state"].take()
+    };
     assert_eq!(state(&child), "killed");
     assert_eq!(state(&root), "idle");
 }
@@ -542,18 +550,20 @@ fn directional_panes_and_main_chat_layouts_keep_ownership() {
     let anchor = host.root();
     let worker = host.call(
         &[
-            "spawn", "-m", "astra", "-e", "high", "--right", "--from", &anchor,
+            "agent", "spawn", "-m", "astra", "-e", "high", "--right", "--from", &anchor,
         ],
         Some(&root),
     );
     let id = worker["id"].as_str().unwrap();
-    assert_eq!(host.call(&["show", id], None)["parent"], root);
-    host.call(&["split", "down", id, "--from", &anchor], Some(&root));
-    host.call(&["split", "right"], Some(&root));
+    assert_eq!(host.call(&["agent", "show", id], None)["parent"], root);
+    host.call(&["ui", "split", "down", id, "--from", &anchor], Some(&root));
+    host.call(&["ui", "split", "right"], Some(&root));
     let bad = host.request(&json!({"op":"pane","key":"bad","args":["--right","--down"]}));
     assert!(bad["error"].is_string());
     let tab = host.call(
-        &["tab", "--title", "Review", "--layout", "grid", "self", id],
+        &[
+            "ui", "tab", "--title", "Review", "--layout", "grid", "self", id,
+        ],
         Some(&root),
     );
     assert_eq!(tab["agents"], json!([root, id]));
@@ -576,12 +586,17 @@ fn pane_requests_follow_spawns_and_survive_until_workspace_save() {
     let mut host = Host::new("placements");
     let root = host.root();
     let spawn = |extra: &str| {
-        host.call(&["spawn", "-m", "astra", "-e", "high", extra], Some(&root))["id"].clone()
+        host.call(
+            &["agent", "spawn", "-m", "astra", "-e", "high", extra],
+            Some(&root),
+        )["id"]
+            .clone()
     };
     let a = spawn("--pane");
     let b = spawn("--notify");
     spawn("--notify");
     let args = [
+        "ui",
         "tab",
         "--title",
         "Workers",
@@ -594,7 +609,7 @@ fn pane_requests_follow_spawns_and_survive_until_workspace_save() {
     assert_eq!(tab["agents"], json!([a, b]));
     assert_eq!(host.call(&args, Some(&root)), tab);
     let pane = host.call(
-        &["pane", b.as_str().unwrap(), b.as_str().unwrap()],
+        &["ui", "open", b.as_str().unwrap(), b.as_str().unwrap()],
         Some(&root),
     );
     assert_eq!(pane["agents"], json!([b]));
@@ -612,7 +627,7 @@ fn pane_requests_follow_spawns_and_survive_until_workspace_save() {
     host.request(&json!({"op":"workspace","state":"{}","placement_ack":tab["queued"]}));
     assert_eq!(poll(0), json!([all[2]]));
     assert_eq!(
-        host.call(&["show", a.as_str().unwrap()], None)["parent"],
+        host.call(&["agent", "show", a.as_str().unwrap()], None)["parent"],
         root
     );
 }
@@ -650,7 +665,7 @@ fn exact_paseo_history_import_waits_and_links_a_closed_child_without_starting_it
         .unwrap();
     assert!(waiting.contains("Waiting"));
     assert!(
-        host.call(&["list", "--all"], None)
+        host.call(&["agent", "list", "--all"], None)
             .as_array()
             .unwrap()
             .is_empty()
@@ -662,7 +677,7 @@ fn exact_paseo_history_import_waits_and_links_a_closed_child_without_starting_it
     let id = child["id"].as_str().unwrap();
     assert_eq!(child["imported"], true);
     assert_eq!(
-        host.call(&["list", "--all"], None)
+        host.call(&["agent", "list", "--all"], None)
             .as_array()
             .unwrap()
             .len(),
@@ -670,10 +685,10 @@ fn exact_paseo_history_import_waits_and_links_a_closed_child_without_starting_it
     );
     assert_eq!(host.call(&args, None), json!({"id":id,"imported":false}));
     let parent = host.call(&["import", "paseo", "--agent", "parent"], None);
-    let info = host.call(&["show", id], None);
+    let info = host.call(&["agent", "show", id], None);
     assert_eq!(info["parent"], parent["id"]);
     assert_eq!(info["state"], "idle");
-    let log = host.call(&["logs", id], None);
+    let log = host.call(&["agent", "logs", id], None);
     assert_eq!(log.as_array().unwrap().len(), 2);
     assert_eq!(log[0]["body"], "original");
     assert_eq!(log[1]["body"], "finished");
@@ -725,7 +740,7 @@ exit 1
     let send = json!({"op":"send","key":key,"args":[first,"--",message]});
     let accepted = host.request(&send);
     assert_eq!(accepted["ok"]["accepted"], true);
-    host.call(&["wait", &first], None);
+    host.call(&["agent", "wait", &first], None);
     host.crash();
     host.start();
     assert_eq!(host.request(&send), accepted);
@@ -749,7 +764,7 @@ exit 1
     assert_eq!(host.request(&ack)["ok"]["moved"], json!([]));
     host.request(&json!({"op":"send","key":"move:paseo:fake:x","args":[history,"--",message]}));
     for id in [&first, &second, &history] {
-        host.call(&["wait", id], None);
+        host.call(&["agent", "wait", id], None);
     }
     assert_eq!(messages(&history), [message]);
     assert!(!host.dir.join("notices").exists());
@@ -788,18 +803,24 @@ fn typed_search_and_dedup_across_reconnect() {
         .unwrap();
     }
     assert_eq!(
-        host.call(&["search", "zebra"], None)
+        host.call(&["agent", "search", "zebra"], None)
             .as_array()
             .unwrap()
             .len(),
         3
     );
     assert_eq!(
-        host.call(&["search", "ze"], None).as_array().unwrap().len(),
+        host.call(&["agent", "search", "ze"], None)
+            .as_array()
+            .unwrap()
+            .len(),
         3
     );
-    assert_eq!(host.call(&["search", "payload"], None), json!([]));
-    assert_eq!(host.call(&["show", "search index"], None)["id"], root);
+    assert_eq!(host.call(&["agent", "search", "payload"], None), json!([]));
+    assert_eq!(
+        host.call(&["agent", "show", "search index"], None)["id"],
+        root
+    );
     let q = json!({"op":"send","key":"stable","args":[root,"hello once"]});
     let accepted = host.request(&q);
     assert_eq!(accepted["ok"]["accepted"], true);
@@ -811,7 +832,7 @@ fn typed_search_and_dedup_across_reconnect() {
             .is_string()
     );
     assert_eq!(
-        host.call(&["search", "hello once"], None)
+        host.call(&["agent", "search", "hello once"], None)
             .as_array()
             .unwrap()
             .len(),
@@ -833,7 +854,7 @@ echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"
     let other = h.root();
     let spawn = |parent: &str| {
         h.call(
-            &["spawn", "--notify", "-m", "astra", "-e", "high"],
+            &["agent", "spawn", "--notify", "-m", "astra", "-e", "high"],
             Some(parent),
         )["id"]
             .as_str()
@@ -851,18 +872,21 @@ echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"
         &json!({"op":"send","args":[owner,"unrelated"],"caller":worker,"key":"unrelated"}),
     );
     assert!(rejected["error"].as_str().unwrap().contains("dormant"));
-    h.call(&["send", &worker, "Report back to me"], Some(&owner));
-    h.call(&["wait", &worker], None);
-    h.call(&["wait", &other], None);
-    h.call(&["watch", &watched], Some(&owner));
+    h.call(
+        &["agent", "send", &worker, "Report back to me"],
+        Some(&owner),
+    );
+    h.call(&["agent", "wait", &worker], None);
+    h.call(&["agent", "wait", &other], None);
+    h.call(&["agent", "watch", &watched], Some(&owner));
     for (sender, report) in [
         (&child, "child result"),
         (&worker, "handover result"),
         (&watched, "watched result"),
     ] {
-        assert_eq!(h.call(&["show", &owner], None)["state"], "idle");
-        h.call(&["send", &owner, report], Some(sender));
-        assert_eq!(h.call(&["wait", &owner], None)["state"], "idle");
+        assert_eq!(h.call(&["agent", "show", &owner], None)["state"], "idle");
+        h.call(&["agent", "send", &owner, report], Some(sender));
+        assert_eq!(h.call(&["agent", "wait", &owner], None)["state"], "idle");
         assert!(
             fs::read_to_string(h.dir.join("request"))
                 .unwrap()
@@ -884,7 +908,10 @@ fn peer_send_cannot_reactivate_dormant_history() {
     let peer = h.root();
     let history = h.root();
     let native = h.root();
-    let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&peer));
+    let child = h.call(
+        &["agent", "spawn", "-m", "astra", "-e", "high"],
+        Some(&peer),
+    );
     let db = h.db();
     db.execute(
         "UPDATE agents SET source='omp',external_id='archive' WHERE id=?",
@@ -928,6 +955,7 @@ fn peer_send_cannot_reactivate_dormant_history() {
     h.call(
         &[
             "schedule",
+            "add",
             "--at",
             "1",
             "--agent",
@@ -967,21 +995,24 @@ fn peer_send_cannot_reactivate_dormant_history() {
 #[test]
 fn only_a_new_user_send_resumes_a_killed_session() {
     let h = Host::new("resume-on-send");
-    let root = h.call(&["spawn", "--pane"], None)["id"]
+    let root = h.call(&["agent", "spawn", "--pane"], None)["id"]
         .as_str()
         .unwrap()
         .to_owned();
     let other = h.root();
-    let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&root));
+    let child = h.call(
+        &["agent", "spawn", "-m", "astra", "-e", "high"],
+        Some(&root),
+    );
     let child = child["id"].as_str().unwrap();
     // Leave the requested pane unacknowledged so accepted messages stay pending.
     assert_eq!(
         h.request(&json!({"op":"agent-panes","opened":[]}))["ok"],
         true
     );
-    h.call(&["send", &root, "old task"], None);
-    h.call(&["kill", &root], None);
-    let state = || h.call(&["show", &root], None)["state"].take();
+    h.call(&["agent", "send", &root, "old task"], None);
+    h.call(&["agent", "kill", &root], None);
+    let state = || h.call(&["agent", "show", &root], None)["state"].take();
     let send = json!({"op":"send","key":"new","args":[root,"--steer","--","new task"]});
     let mut from_agent = send.clone();
     from_agent["caller"] = json!(other);
@@ -992,17 +1023,23 @@ fn only_a_new_user_send_resumes_a_killed_session() {
     let receipt = h.request(&send);
     assert_eq!(receipt["ok"]["accepted"], true);
     assert_eq!(state(), "idle");
-    assert_eq!(h.call(&["show", child], None)["state"], "killed");
-    let log = h.call(&["logs", &root], None);
+    assert_eq!(h.call(&["agent", "show", child], None)["state"], "killed");
+    let log = h.call(&["agent", "logs", &root], None);
     assert_eq!(log[0]["delivery"], "cancelled");
     assert_eq!(log[1]["delivery"], "pending");
     assert_eq!(log[1]["body"], "new task");
 
     // A lost receipt retried after another kill must not undo that kill.
-    h.call(&["kill", &root], None);
+    h.call(&["agent", "kill", &root], None);
     assert_eq!(h.request(&send), receipt);
     assert_eq!(state(), "killed");
-    assert_eq!(h.call(&["logs", &root], None).as_array().unwrap().len(), 2);
+    assert_eq!(
+        h.call(&["agent", "logs", &root], None)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -1012,35 +1049,58 @@ fn nested_ownership_and_detached_terminal() {
     assert!(
         !h.cmd()
             .env("PLY_AGENT", &root)
-            .args(["spawn", "-m", "sol"])
+            .args(["agent", "spawn", "-m", "sol"])
             .output()
             .unwrap()
             .status
             .success()
     );
-    let spawn = ["spawn", "-m", "astra", "-e", "medium", "--title", "WORKER"];
+    let spawn = [
+        "agent", "spawn", "-m", "astra", "-e", "medium", "--title", "WORKER",
+    ];
     let child = h.call(&spawn, Some(&root));
     let id = child["id"].as_str().unwrap();
     let grand = h.call(&spawn, Some(id));
     let leaf = grand["id"].as_str().unwrap();
-    h.call(&["title", "NEW TOPIC"], Some(id));
-    assert_eq!(h.call(&["list"], Some(&root))[0]["title"], "NEW TOPIC");
-    assert_eq!(h.call(&["tree", &root], None).as_array().unwrap().len(), 3);
-    assert_eq!(h.call(&["list", "--by", id], Some(&root))[0]["id"], leaf);
+    h.call(&["agent", "title", "NEW TOPIC"], Some(id));
     assert_eq!(
-        h.call(&["list", "--all"], Some(id))
+        h.call(&["agent", "list"], Some(&root))[0]["title"],
+        "NEW TOPIC"
+    );
+    assert_eq!(
+        h.call(&["agent", "tree", &root], None)
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        h.call(&["agent", "list", "--by", id], Some(&root))[0]["id"],
+        leaf
+    );
+    assert_eq!(
+        h.call(&["agent", "list", "--all"], Some(id))
             .as_array()
             .unwrap()
             .len(),
         3
     );
     h.call(
-        &["schedule", "--every", "1h", "--agent", id, "next task"],
+        &[
+            "schedule",
+            "add",
+            "--every",
+            "1h",
+            "--agent",
+            id,
+            "next task",
+        ],
         Some(id),
     );
     h.call(
         &[
             "schedule",
+            "add",
             "--cron",
             "*/5 * * * *",
             "--agent",
@@ -1049,15 +1109,15 @@ fn nested_ownership_and_detached_terminal() {
         ],
         Some(leaf),
     );
-    h.call(&["detach", leaf], None);
+    h.call(&["agent", "promote", leaf], None);
     let active = h.call(&["job", "run", "sleep 60"], Some(id));
-    let detached = h.call(&["job", "pty", "--detach", "cat"], Some(id));
+    let detached = h.call(&["job", "pty", "--no-wake", "cat"], Some(id));
     let pty = detached["id"].as_str().unwrap();
     h.crash();
     h.start();
     h.call(&["job", "resize", pty, "80", "25"], None);
     h.call(&["job", "input", pty, "survived\n"], None);
-    h.call(&["kill", &root], None);
+    h.call(&["agent", "kill", &root], None);
     let work = h.call(&["job", "list", "--by", id], None);
     assert_eq!(work.as_array().unwrap().len(), 2);
     assert_eq!(
@@ -1072,15 +1132,15 @@ fn nested_ownership_and_detached_terminal() {
     );
     assert_eq!(h.call(&["job", "status", pty], None)["state"], "stopped");
     assert_eq!(
-        h.call(&["automations", "--by", id], None)[0]["enabled"],
+        h.call(&["schedule", "list", "--by", id], None)[0]["enabled"],
         false
     );
     assert_eq!(
-        h.call(&["automations", "--by", leaf], None)[0]["enabled"],
+        h.call(&["schedule", "list", "--by", leaf], None)[0]["enabled"],
         true
     );
-    assert_eq!(h.call(&["show", leaf], None)["state"], "idle");
-    assert_eq!(h.call(&["show", id], None)["state"], "killed");
+    assert_eq!(h.call(&["agent", "show", leaf], None)["state"], "idle");
+    assert_eq!(h.call(&["agent", "show", id], None)["state"], "killed");
 }
 
 #[test]
@@ -1100,7 +1160,7 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
     )
     .unwrap();
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
-    let agent = host.call(&["spawn", "-m", "astra", "--", "test"], None);
+    let agent = host.call(&["agent", "spawn", "-m", "astra", "--", "test"], None);
     let id = agent["id"].as_str().unwrap();
     host.wait_for_file("requests");
     let db = host.db();
@@ -1109,14 +1169,14 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
     host.wait_for_file("sent");
     // Exceed the RPC busy timeout while the provider response is being persisted.
     std::thread::sleep(Duration::from_secs(11));
-    assert_eq!(host.call(&["show", id], None)["state"], "running");
+    assert_eq!(host.call(&["agent", "show", id], None)["state"], "running");
     db.execute_batch("ROLLBACK").unwrap();
-    assert_eq!(host.call(&["wait", id], None)["state"], "idle");
+    assert_eq!(host.call(&["agent", "wait", id], None)["state"], "idle");
     assert_eq!(
         fs::read_to_string(host.dir.join("requests")).unwrap(),
         "request\n"
     );
-    let log = host.call(&["logs", id], None);
+    let log = host.call(&["agent", "logs", id], None);
     assert!(
         log.as_array()
             .unwrap()
@@ -1369,7 +1429,7 @@ fn inspect_and_replayed_images_use_the_bytes_not_the_filename() {
     fs::write(&out, "").unwrap();
     let inspect = || {
         host.cmd()
-            .arg("inspect")
+            .args(["file", "inspect"])
             .arg(&path)
             .env("PLY_INSPECT_FILE", &out)
             .output()
@@ -1403,8 +1463,8 @@ cat > "$PLY_HOME/request"
 printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<stop/>"}]}}'
 "#).unwrap();
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
-    host.call(&["send", &agent, "Resume"], None);
-    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    host.call(&["agent", "send", &agent, "Resume"], None);
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     let request: Value =
         serde_json::from_slice(&fs::read(host.dir.join("request")).unwrap()).unwrap();
     let image = request["context"]["messages"]
@@ -1458,7 +1518,7 @@ esac
             [json!({"openai-codex/gpt-6.3-astra":["low","high","max"]}).to_string()],
         )
         .unwrap();
-    let id = host.call(&["spawn", "-m", "astra", "-e", "auto"], None)["id"]
+    let id = host.call(&["agent", "spawn", "-m", "astra", "-e", "auto"], None)["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1473,7 +1533,7 @@ esac
             json!({"usage":{"input_tokens":500,"output_tokens":20},"answers":{"effort":{"type":"choice","choice":choice}}}).to_string(),
         )
         .unwrap();
-        host.call(&["send", &id, prompt], None);
+        host.call(&["agent", "send", &id, prompt], None);
         if prompt == "rename" {
             host.wait_for_file("requests");
             let live = session();
@@ -1482,14 +1542,17 @@ esac
             assert_eq!(live["resolved_effort"], "low");
             fs::write(host.dir.join("release"), "").unwrap();
         }
-        host.call(&["wait", &id], None);
+        host.call(&["agent", "wait", &id], None);
     }
-    assert_eq!(host.call(&["show", &id], None)["effort"], "auto");
+    assert_eq!(host.call(&["agent", "show", &id], None)["effort"], "auto");
     assert_eq!(session()["resolved_effort"], "high");
-    host.call(&["model", &id, "-m", "astra", "-e", "medium"], None);
+    host.call(
+        &["agent", "model", &id, "-m", "astra", "-e", "medium"],
+        None,
+    );
     assert!(session()["resolved_effort"].is_null());
-    host.call(&["send", &id, "manual"], None);
-    host.call(&["wait", &id], None);
+    host.call(&["agent", "send", &id, "manual"], None);
+    host.call(&["agent", "wait", &id], None);
     let read = |file: &str| {
         fs::read_to_string(host.dir.join(file))
             .unwrap()
@@ -1507,7 +1570,10 @@ esac
     assert_eq!(group["input"], 1000);
     assert_eq!(group["output"], 40);
     assert!((costs["24h"]["jev_priced_usd"].as_f64().unwrap() - 0.000042).abs() < 1e-12);
-    assert_eq!(host.call(&["states", &id], None)[0]["reason"], "idle");
+    assert_eq!(
+        host.call(&["agent", "states", &id], None)[0]["reason"],
+        "idle"
+    );
     host.request(&json!({"op":"jev-status","enabled":true}));
     // Only the first status lookup hits the gateway, and this response lacks usage.
     fs::write(
@@ -1516,7 +1582,10 @@ esac
     )
     .unwrap();
     for _ in 0..2 {
-        assert_eq!(host.call(&["states", &id], None)[0]["reason"], "jev");
+        assert_eq!(
+            host.call(&["agent", "states", &id], None)[0]["reason"],
+            "jev"
+        );
     }
     let quota = host.call(&["quota"], None);
     let week = &quota["costs"]["7d"];
@@ -1562,7 +1631,7 @@ fi
     )
     .unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
-    host.call(&["send", &agent, "go"], None);
+    host.call(&["agent", "send", &agent, "go"], None);
     let end = Instant::now() + Duration::from_secs(8);
     while !host.dir.join("first").exists() {
         assert!(Instant::now() < end);
@@ -1573,7 +1642,7 @@ fi
     assert_eq!(pending["ok"]["handoff"], "opus");
     let accepted = change("astra");
     fs::write(host.dir.join("release"), "").unwrap();
-    host.call(&["wait", &agent], None);
+    host.call(&["agent", "wait", &agent], None);
     assert!(accepted["ok"]["handoff"].is_null());
     assert_eq!(accepted["ok"]["effort"], "low");
     let read = |file: &str| {
@@ -1594,20 +1663,26 @@ fn agent_cwd_persists_across_shells_and_is_local_to_one_agent() {
     let other = h.root();
     let dir = h.dir.join("new dir");
     fs::create_dir(&dir).unwrap();
-    let batch = json!({"commands":[{"command":"ply cwd 'new dir'"},{"command":"pwd"}]});
+    let batch = json!({"commands":[{"command":"ply agent cwd 'new dir'"},{"command":"pwd"}]});
     let result = h.call(&["shell", &batch.to_string()], Some(&id));
     assert_eq!(
         result["results"][1]["stdout"],
         format!("{}\n", dir.display())
     );
     assert_eq!(
-        h.call(&["cwd"], Some(&id)).as_str().unwrap().trim(),
+        h.call(&["agent", "cwd"], Some(&id))
+            .as_str()
+            .unwrap()
+            .trim(),
         dir.to_str().unwrap()
     );
-    assert_eq!(h.call(&["show", &other], None)["cwd"], json!(h.dir));
+    assert_eq!(
+        h.call(&["agent", "show", &other], None)["cwd"],
+        json!(h.dir)
+    );
     let invalid = h.request(&json!({"op":"cwd","caller":id,"args":[h.dir.join("sessions.db")]}));
     assert!(invalid["error"].is_string());
-    assert_eq!(h.call(&["show", &id], None)["cwd"], json!(dir));
+    assert_eq!(h.call(&["agent", "show", &id], None)["cwd"], json!(dir));
 }
 
 #[test]
@@ -1650,11 +1725,11 @@ echo 'data: {"type":"error","error":{"errorMessage":"Input too long (code=contex
         event("assistant", "keep decision", json!({}));
         fs::write(host.dir.join("scenario"), scenario).unwrap();
         fs::write(host.dir.join("requests"), "").unwrap();
-        host.call(&["send", &agent, "new task"], None);
-        let state = host.call(&["wait", &agent], None);
+        host.call(&["agent", "send", &agent, "new task"], None);
+        let state = host.call(&["agent", "wait", &agent], None);
         let success = scenario == "recover";
         assert_eq!(state["state"], if success { "idle" } else { "error" });
-        let logs = host.call(&["logs", &agent], None);
+        let logs = host.call(&["agent", "logs", &agent], None);
         let edits: Vec<_> = logs
             .as_array()
             .unwrap()
@@ -1667,8 +1742,8 @@ echo 'data: {"type":"error","error":{"errorMessage":"Input too long (code=contex
                 edits[0]["data"]["ids"],
                 json!([imported, output, call, result])
             );
-            host.call(&["send", &agent, "next task"], None);
-            assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+            host.call(&["agent", "send", &agent, "next task"], None);
+            assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
         }
         let requests = fs::read_to_string(host.dir.join("requests")).unwrap();
         assert_eq!(requests.lines().count(), attempts + usize::from(success));
@@ -1756,7 +1831,7 @@ esac
         fs::write(host.dir.join("scenario"), scenario).unwrap();
         fs::write(host.dir.join("requests"), "").unwrap();
         let agent = host.root();
-        host.call(&["send", &agent, "go"], None);
+        host.call(&["agent", "send", &agent, "go"], None);
         agent
     };
     let requests = || {
@@ -1766,13 +1841,13 @@ esac
             .count()
     };
     let agent = submit("recover");
-    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     assert_eq!(requests(), 2);
     assert_eq!(
         fs::read(host.dir.join("first")).unwrap(),
         fs::read(host.dir.join("latest")).unwrap()
     );
-    let logs = host.call(&["logs", &agent], None);
+    let logs = host.call(&["agent", "logs", &agent], None);
     let log = logs.as_array().unwrap();
     assert_eq!(log.iter().filter(|e| e["kind"] == "user").count(), 1);
     assert!(
@@ -1781,7 +1856,7 @@ esac
     );
     assert!(!log.iter().any(|e| e["kind"] == "error"));
     let delays = |id: &str| {
-        host.call(&["logs", id], None)
+        host.call(&["agent", "logs", id], None)
             .as_array()
             .unwrap()
             .iter()
@@ -1790,11 +1865,11 @@ esac
     };
     assert_eq!(delays(&agent), [500]);
     let agent = submit("refused");
-    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     assert_eq!(requests(), 2);
     assert_eq!(delays(&agent), [1000]);
     assert!(
-        host.call(&["logs", &agent], None)
+        host.call(&["agent", "logs", &agent], None)
             .as_array()
             .unwrap()
             .iter()
@@ -1807,8 +1882,8 @@ esac
         ("whitespace_stuck", 3, false),
     ] {
         let agent = submit(scenario);
-        host.call(&["wait", &agent], None);
-        let events = host.call(&["logs", &agent], None);
+        host.call(&["agent", "wait", &agent], None);
+        let events = host.call(&["agent", "logs", &agent], None);
         let events = events.as_array().unwrap();
         assert_eq!(requests(), attempts, "{scenario}");
         if scenario == "whitespace_partial" {
@@ -1849,7 +1924,7 @@ esac
         );
     }
     let agent = submit("fallback");
-    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     assert_eq!(delays(&agent), [1000, 2000]);
     let agent = submit("cancel");
     let end = Instant::now() + Duration::from_secs(8);
@@ -1864,8 +1939,11 @@ esac
         assert!(Instant::now() < end, "{snapshot}");
         std::thread::sleep(Duration::from_millis(10));
     }
-    host.call(&["stop", &agent], None);
-    assert_eq!(host.call(&["wait", &agent], None)["state"], "interrupted");
+    host.call(&["agent", "stop", &agent], None);
+    assert_eq!(
+        host.call(&["agent", "wait", &agent], None)["state"],
+        "interrupted"
+    );
     assert_eq!(requests(), 1);
     assert_eq!(delays(&agent), [26000]);
     for (scenario, attempts) in [
@@ -1875,7 +1953,10 @@ esac
         ("limited", 11),
     ] {
         let agent = submit(scenario);
-        assert_eq!(host.call(&["wait", &agent], None)["state"], "error");
+        assert_eq!(
+            host.call(&["agent", "wait", &agent], None)["state"],
+            "error"
+        );
         assert_eq!(requests(), attempts, "{scenario}");
     }
 }
@@ -1919,7 +2000,7 @@ case "$(cat scenario):$(wc -l < requests)" in
     echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"start","name":"shell","arguments":{"parallel":false,"commands":[{"command":"ply job run sleep 60","timeout":2}]}}]}}'
     exit ;;
   background:1|visible:1)
-    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"start","name":"shell","arguments":{"parallel":false,"commands":[{"command":"ply job run --detach true","timeout":2}]}}]}}'
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"start","name":"shell","arguments":{"parallel":false,"commands":[{"command":"ply job run --no-wake true","timeout":2}]}}]}}'
     exit ;;
   background:2) text="<stop/>" ;;
   visible:2|notifying:2) text='<reply>\nStarted\n</reply>\n<stop/>' ;;
@@ -1946,14 +2027,14 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
         fs::write(host.dir.join("requests"), "").unwrap();
         fs::write(host.dir.join("scenario"), scenario).unwrap();
         host.call(
-            &["send", &agent, "start"],
+            &["agent", "send", &agent, "start"],
             matches!(scenario, "silent" | "quiet" | "background").then_some(&peer),
         );
         if scenario == "cancel" {
             host.wait_for_file("confirming");
-            host.call(&["stop", &agent], None);
+            host.call(&["agent", "stop", &agent], None);
         }
-        let state = host.call(&["wait", &agent], None);
+        let state = host.call(&["agent", "wait", &agent], None);
         assert_eq!(
             state["state"],
             if scenario == "cancel" {
@@ -1987,7 +2068,7 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
                     .contains("unfinished work")
             );
         }
-        let log = host.call(&["logs", &agent], None);
+        let log = host.call(&["agent", "logs", &agent], None);
         let events = log.as_array().unwrap();
         assert_eq!(events.iter().filter(|e| e["kind"] == "user").count(), 1);
         let bodies = |kind| {
@@ -2041,7 +2122,7 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
                         .db()
                         .query_row("SELECT id FROM jobs WHERE owner=?", [&agent], |r| r.get(0))
                         .unwrap();
-                    host.call(&["job", "detach", &job], Some(&agent));
+                    host.call(&["job", "mute", &job], Some(&agent));
                     host.call(&["job", "stop", &job], Some(&agent));
                 }
             }
@@ -2069,8 +2150,8 @@ else
 fi
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
-    host.call(&["send", &agent, "Check the service"], None);
-    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    host.call(&["agent", "send", &agent, "Check the service"], None);
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     assert_eq!(
         fs::read_to_string(host.dir.join("effect")).unwrap(),
         "once\n"
@@ -2124,8 +2205,8 @@ if [ "$(wc -l < requests)" -gt 1 ]; then
 fi
 "#).unwrap();
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
-    host.call(&["send", &agent, "start"], None);
-    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    host.call(&["agent", "send", &agent, "start"], None);
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     let requests = fs::read_to_string(host.dir.join("requests")).unwrap();
     let mut turns = requests.lines().skip(1);
     for (index, text, left) in [(1, "FIRST", 2), (2, "SECOND", 1), (0, "THIRD", 0)] {
@@ -2173,20 +2254,20 @@ fi
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
     let snapshot = || host.request(&json!({"op":"desktop","opened":{(agent.as_str()):0}}));
-    host.call(&["send", &agent, "start"], None);
+    host.call(&["agent", "send", &agent, "start"], None);
     let end = Instant::now() + Duration::from_secs(8);
     while !host.dir.join("running").exists() {
         assert!(Instant::now() < end);
         std::thread::sleep(Duration::from_millis(5));
     }
-    host.call(&["send", &agent, "--queue", "alert"], None);
-    host.call(&["send", &agent, "peer update"], Some(&peer));
+    host.call(&["agent", "send", &agent, "--queue", "alert"], None);
+    host.call(&["agent", "send", &agent, "peer update"], Some(&peer));
     assert_eq!(
         snapshot()["ok"]["queued"][&agent],
         json!(["Queued · alert"])
     );
     fs::write(host.dir.join("release"), "").unwrap();
-    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     assert!(snapshot()["ok"]["queued"][&agent].is_null());
     let later = fs::read_to_string(host.dir.join("later")).unwrap();
     let next: Value = serde_json::from_str(later.lines().next().unwrap()).unwrap();
@@ -2286,7 +2367,7 @@ fn spawn_keeps_model_aliases_for_agents_and_subagents() {
     let db = host.db();
     for alias in ["neon", "astra", "fable", "opus", "sol"] {
         for caller in [None, Some(parent.as_str())] {
-            let agent = host.call(&["spawn", "-m", alias, "-e", "medium"], caller);
+            let agent = host.call(&["agent", "spawn", "-m", alias, "-e", "medium"], caller);
             let stored: String = db
                 .query_row(
                     "SELECT model FROM agents WHERE id=?",
@@ -2450,7 +2531,7 @@ esac
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
     for id in [&agent, &stopped] {
-        host.call(&["send", id, "start"], None);
+        host.call(&["agent", "send", id, "start"], None);
     }
     let deadline = Instant::now() + Duration::from_secs(8);
     while fs::read_to_string(host.dir.join("running"))
@@ -2464,7 +2545,7 @@ esac
     }
     let prepare = || host.request(&json!({"op":"prepare-update"}))["ok"].take();
     assert_eq!(prepare()["busy"], 2);
-    host.call(&["send", &queued, "queued message"], None);
+    host.call(&["agent", "send", &queued, "queued message"], None);
     fs::write(host.dir.join("release"), "").unwrap();
     while prepare()["parked"] != 2 {
         assert!(Instant::now() < deadline);
@@ -2483,8 +2564,11 @@ esac
         [],
     )
     .unwrap();
-    host.call(&["stop", &stopped], None);
-    assert_eq!(host.call(&["wait", &stopped], None)["state"], "interrupted");
+    host.call(&["agent", "stop", &stopped], None);
+    assert_eq!(
+        host.call(&["agent", "wait", &stopped], None)["state"],
+        "interrupted"
+    );
     let mut child = host.child.take().unwrap();
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
@@ -2492,9 +2576,12 @@ esac
     assert!(child.wait().unwrap().success());
     host.start();
     for id in [&agent, &queued] {
-        assert_eq!(host.call(&["wait", id], None)["state"], "idle");
+        assert_eq!(host.call(&["agent", "wait", id], None)["state"], "idle");
     }
-    assert_eq!(host.call(&["show", &stopped], None)["state"], "interrupted");
+    assert_eq!(
+        host.call(&["agent", "show", &stopped], None)["state"],
+        "interrupted"
+    );
     host.crash();
     host.start();
     assert_eq!(
@@ -2529,7 +2616,10 @@ fn restart_only_continues_the_child_that_was_working() {
     let mut host = Host::new("recover-child");
     let parent = host.root();
     let child = || {
-        host.call(&["spawn", "-m", "astra", "-e", "high"], Some(&parent))["id"]
+        host.call(
+            &["agent", "spawn", "-m", "astra", "-e", "high"],
+            Some(&parent),
+        )["id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -2538,7 +2628,7 @@ fn restart_only_continues_the_child_that_was_working() {
     let idle = child();
     let stopped = child();
     let closed = child();
-    host.call(&["kill", &closed], None);
+    host.call(&["agent", "kill", &closed], None);
     let curl = host.dir.join("curl");
     fs::write(&curl,r#"#!/bin/sh
 set -eu
@@ -2551,15 +2641,18 @@ case "$input" in
 esac
 "#).unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
-    host.call(&["send", &stopped, "pause here"], None);
+    host.call(&["agent", "send", &stopped, "pause here"], None);
     host.wait_for_file("paused");
-    host.call(&["stop", &stopped], None);
-    host.call(&["wait", &stopped], None);
-    host.call(&["send", &active, "start"], None);
+    host.call(&["agent", "stop", &stopped], None);
+    host.call(&["agent", "wait", &stopped], None);
+    host.call(&["agent", "send", &active, "start"], None);
     host.wait_for_file("working");
     host.crash();
     host.start();
-    assert_eq!(host.call(&["wait", &active], None)["state"], "idle");
+    assert_eq!(
+        host.call(&["agent", "wait", &active], None)["state"],
+        "idle"
+    );
     host.crash();
     host.start();
     let db = host.db();
@@ -2572,7 +2665,7 @@ esac
         .unwrap();
     assert_eq!(resumed, [active]);
     for (id, state) in [(idle, "idle"), (stopped, "interrupted"), (closed, "killed")] {
-        assert_eq!(host.call(&["show", &id], None)["state"], state);
+        assert_eq!(host.call(&["agent", "show", &id], None)["state"], state);
     }
 }
 
@@ -2590,16 +2683,16 @@ printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"
         host.request(&json!({"op":"prepare-update"}))["ok"]["busy"],
         0
     );
-    host.call(&["send", &agent, "first message"], None);
+    host.call(&["agent", "send", &agent, "first message"], None);
     let db = host.db();
     let deadline = Instant::now() + Duration::from_secs(15);
     while !host.dir.join("requests").exists() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     host.request(&json!({"op":"prepare-update"}));
-    host.call(&["send", &agent, "unseen message"], None);
+    host.call(&["agent", "send", &agent, "unseen message"], None);
     host.crash();
     db.execute_batch(
         "INSERT INTO settings SELECT 'update_after',max(seq) FROM events;
@@ -2608,7 +2701,7 @@ printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"
     )
     .unwrap();
     host.start();
-    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     let requests = fs::read_to_string(host.dir.join("requests")).unwrap();
     assert!(requests.contains("unseen message"));
     assert!(!requests.contains("server updated"));
@@ -2619,11 +2712,17 @@ fn dashboard_waits_for_a_capable_desktop_and_reads_only_changed_host_json() {
     let host = Host::new("dashboard");
     let root = host.root();
     let path = host.dir.join("live board.json");
-    let args = ["dashboard", path.to_str().unwrap(), "--key", "live-board"];
+    let args = [
+        "ui",
+        "dashboard",
+        path.to_str().unwrap(),
+        "--key",
+        "live-board",
+    ];
     let queued = host.call(&args, Some(&root));
     assert_eq!(queued["dashboard"], json!(path));
     assert_eq!(host.call(&args, Some(&root)), queued);
-    host.call(&["tab"], Some(&root));
+    host.call(&["ui", "tab"], Some(&root));
     let mut poll = json!({"op":"desktop","opened":{},"placement_after":0});
     assert_eq!(host.request(&poll)["ok"]["placements"], json!([]));
     poll["dashboard_version"] = 1.into();
@@ -2660,7 +2759,7 @@ fn dashboard_waits_for_a_capable_desktop_and_reads_only_changed_host_json() {
         assert!(
             !host
                 .cmd()
-                .args(["dashboard", invalid])
+                .args(["ui", "dashboard", invalid])
                 .output()
                 .unwrap()
                 .status
@@ -2675,7 +2774,7 @@ fn filter_cli_preserves_quoted_queries_and_returns_desktop_json() {
     let query = r#"(status:waiting_user status:errored) AND -project:"My games""#;
     let child = host
         .cmd()
-        .args(["filter", "save", "needs me", query])
+        .args(["ui", "filter", "save", "needs me", query])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -2708,7 +2807,7 @@ fn project_cli_targets_the_callers_tab_and_returns_desktop_json() {
     let child = host
         .cmd()
         .env("PLY_AGENT", &agent)
-        .args(["project", "select", "My app"])
+        .args(["ui", "project", "select", "My app"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -2767,6 +2866,36 @@ fn historical_revisions_remain_readable_but_agents_cannot_change_them() {
     }
     let history =
         host.request(&json!({"op":"revision-history","agent":agent,"seq":first}))["ok"].take();
+    db.execute(
+        "INSERT INTO events(agent,kind,body,time,data) VALUES(?,'assistant','Still checking',3,?)",
+        (&agent, json!({"reply_phase":"progress"}).to_string()),
+    )
+    .unwrap();
+    let progress = db.last_insert_rowid();
+    assert!(
+        !host
+            .cmd()
+            .env("PLY_AGENT", &agent)
+            .args(["reply", "read", &progress.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let read = host.call(&["reply", "read", &first.to_string()], Some(&agent));
+    assert_eq!(read["body"], "Take the south route");
+    assert_eq!(
+        host.call(
+            &["reply", "read", &format!("{first}..{progress}")],
+            Some(&agent)
+        ),
+        json!([read])
+    );
+    let versions = host.call(
+        &["reply", "read", "--history", &first.to_string()],
+        Some(&agent),
+    );
+    assert_eq!(versions["versions"][0]["body"], "Take the north route");
     assert_eq!(history["versions"][0]["body"], "Take the north route");
     assert_eq!(history["folded"], false);
     assert_eq!(history["body"], "Take the south route");
@@ -2789,33 +2918,50 @@ fn historical_revisions_remain_readable_but_agents_cannot_change_them() {
 fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     let host = Host::new("commands");
     let agent = host.root();
-    let rows = host.call(&["commands", "pane"], None);
-    let rows = rows.as_array().unwrap();
-    assert!(rows.iter().any(|r| r["command"] == "ply join-pane"));
-    let rows = host.call(&["commands", "ui"], None);
-    assert!(
-        rows.as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["command"] == "ply ui")
-    );
+    let rows = host.call(&["help", "pane"], None);
+    assert!(rows.as_str().unwrap().contains("ply ui focus"));
+    let rows = host.call(&["--help", "ui"], None);
+    assert!(rows.as_str().unwrap().contains("ply ui view"));
     let help = host.call(&["ui", "--help"], None);
     assert_eq!(help, host.call(&["help", "ui"], None));
-    assert!(help.as_str().unwrap().contains("ply ui commands"));
-    let actions = host.call(&["ui", "commands", "session-usage"], None);
-    assert_eq!(actions[0]["command"], "ply ui session-usage");
-    let actions = host.call(&["ui", "commands", "help"], None);
-    assert_eq!(actions[0]["command"], "ply ui -- help");
+    let actions = host.call(&["ui", "--help", "session-usage"], None);
     assert!(
-        host.call(&["commands", "session-usage"], None)
-            .as_array()
+        actions
+            .as_str()
             .unwrap()
-            .is_empty()
+            .contains("ply ui run session-usage")
     );
+    assert_eq!(host.call(&["--help", "session-usage"], None), actions);
+    let actions = host.call(&["ui", "--help", "help"], None);
+    assert!(actions.as_str().unwrap().contains("ply ui run -- help"));
+    let scoped = host.call(&["job", "--help", "output"], None);
+    let lines = scoped.as_str().unwrap();
+    assert!(lines.contains("ply job logs") && lines.contains("ply job read"));
+    assert!(lines.lines().all(|l| l.starts_with("ply job ")));
+    let missing = host.call(&["--help", "asdasd"], None);
+    assert_eq!(
+        missing.as_str().unwrap().trim(),
+        "No matching local commands."
+    );
+    let sensitive = host.call(&["help", "quit-ply"], None);
+    assert!(
+        sensitive
+            .as_str()
+            .unwrap()
+            .contains("[confirmation required]")
+    );
+    let edit = host.call(&["--help", "published REPLIES"], None);
+    assert!(edit.as_str().unwrap().contains("ply reply read"));
+    let all = host.call(&["help", "--all"], None);
+    assert!(all.as_str().unwrap().contains("ply reply read"));
+    assert!(all.as_str().unwrap().contains("ply ui run session-usage"));
+    for args in [vec!["--help", "--search", "edit"], vec!["help", "  "]] {
+        assert!(!host.cmd().args(args).output().unwrap().status.success());
+    }
     host.db().execute("INSERT INTO events(agent,kind,body,time,data) VALUES(?,'assistant','reply',1,?)",(&agent,json!({"usage":{"model":"astra","input":150,"output":12,"cached":100,"cache_write":0}}).to_string())).unwrap();
-    let usage = host.call(&["usage"], Some(&agent));
+    let usage = host.call(&["agent", "usage"], Some(&agent));
     assert_eq!(usage[0]["input"], 150);
-    assert_eq!(usage, host.call(&["usage", &agent], None));
+    assert_eq!(usage, host.call(&["agent", "usage", &agent], None));
     let poll = || {
         host.request(&json!({"op":"desktop","opened":{},"commands":true}))["ok"]["command"].take()
     };
@@ -2823,21 +2969,22 @@ fn desktop_commands_are_discoverable_claimed_once_and_acknowledged() {
     let other = host.root();
     for (args, expected, target, success) in [
         (
-            &["ui", "session-usage"][..],
+            &["ui", "run", "session-usage"][..],
             "Show(SessionUsage)",
             &agent,
             true,
         ),
         (
-            &["ui", "--agent", &other, "balance"],
+            &["ui", "run", "--agent", &other, "balance"],
             "Balance",
             &other,
             true,
         ),
-        (&["ui", "--", "help"], "Show(Commands)", &agent, true),
-        (&["ui", "promote"], "Detach", &agent, true),
-        (&["ui", "detach"], "Detach", &agent, true),
-        (&["ui", "Split down"], "Split(false)", &agent, false),
+        (&["ui", "focus", other.as_str()], "focus", &other, true),
+        (&["ui", "close", other.as_str()], "Close", &other, true),
+        (&["ui", "run", "--", "help"], "Show(Commands)", &agent, true),
+        (&["ui", "run", "promote"], "Detach", &agent, true),
+        (&["ui", "run", "Split down"], "Split(false)", &agent, false),
     ] {
         let child = host
             .cmd()
@@ -2885,7 +3032,7 @@ fn plugin_placements_require_installation_and_a_capable_desktop() {
     assert!(
         !host
             .cmd()
-            .args(["plugin", "demo"])
+            .args(["ui", "plugin", "demo"])
             .output()
             .unwrap()
             .status
@@ -2897,14 +3044,14 @@ fn plugin_placements_require_installation_and_a_capable_desktop() {
     let path = dir.join("demo");
     fs::copy("/bin/true", &path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    let args = ["plugin", "demo", "--key", "demo1"];
+    let args = ["ui", "plugin", "demo", "--key", "demo1"];
     let receipt = host.call(&args, Some(&parent));
     assert_eq!(host.call(&args, Some(&parent)), receipt);
     host.call(
         &["split-window", "-bv", "-t", &target, "--plugin", "demo"],
         Some(&parent),
     );
-    let tab = host.call(&["tab"], Some(&parent));
+    let tab = host.call(&["ui", "tab"], Some(&parent));
     let poll = |version| {
         host.request(&json!({"op":"desktop","opened":{},"placement_after":0,"dashboard_version":1,"plugin_version":version}))["ok"]["placements"].take()
     };
@@ -2920,7 +3067,7 @@ fn plugin_placements_require_installation_and_a_capable_desktop() {
     assert_eq!(items[1]["data"]["direction"], "up");
     // Legacy workspace saves must not discard the skipped opens. After an
     // upgrade, a new bridge can acknowledge just the re-delivered plugins.
-    host.call(&["plugin", "demo", "--down"], Some(&parent));
+    host.call(&["ui", "plugin", "demo", "--down"], Some(&parent));
     let cursor = &tab["queued"];
     host.request(&json!({"op":"workspace","state":"{}","placement_ack":cursor}));
     assert_eq!(poll(0), json!([]));
@@ -2953,7 +3100,7 @@ fn plugin_renders_with_cli_and_round_trips_only_explicit_state() {
     fs::write(&path, r#"#!/bin/sh
 set -eu
 cat > request
-ply list --all > sessions
+ply agent list --all > sessions
 case "$(cat request)" in
   *'"action":"add"'*) count=1 ;;
   *'"state":1'*) count=1 ;;
@@ -3009,7 +3156,7 @@ printf '{"version":1,"title":"Count","root":{"kind":"text","text":"%s","action":
             "{reply}"
         );
     }
-    assert_eq!(host.call(&["show", &agent], None)["state"], "idle");
+    assert_eq!(host.call(&["agent", "show", &agent], None)["state"], "idle");
 }
 
 #[test]
@@ -3042,7 +3189,7 @@ fn core_build_cannot_open_or_run_installed_plugins() {
             .contains("plugin")
     );
     for args in [
-        &["plugin", "demo"][..],
+        &["ui", "plugin", "demo"][..],
         &["split-window", "--plugin", "demo"],
     ] {
         assert!(!host.cmd().args(args).output().unwrap().status.success());
@@ -3081,7 +3228,7 @@ echo '{"error":"local failure"}'
         let render = scope.spawn(|| host.request(&json!({"op":"plugin-render","plugin":"slow"})));
         host.wait_for_file("plugin-data/slow/ready");
         let agent = host.root();
-        assert_eq!(host.call(&["show", &agent], None)["state"], "idle");
+        assert_eq!(host.call(&["agent", "show", &agent], None)["state"], "idle");
         let save = host.request(&json!({"op":"workspace", "state":"{}"}));
         assert_eq!(save["ok"], true);
         fs::write(host.dir.join("plugin-data/slow/release"), "").unwrap();
@@ -3094,7 +3241,10 @@ fn idle_subagents_close_individually_without_losing_work_or_history() {
     let mut h = Host::new("idle-children");
     let root = h.root();
     let spawn = |parent: &str| {
-        h.call(&["spawn", "-m", "astra", "-e", "high"], Some(parent))["id"]
+        h.call(
+            &["agent", "spawn", "-m", "astra", "-e", "high"],
+            Some(parent),
+        )["id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -3113,6 +3263,7 @@ fn idle_subagents_close_individually_without_losing_work_or_history() {
     h.call(
         &[
             "schedule",
+            "add",
             "--cron",
             "0 0 1 1 *",
             "--agent",
@@ -3143,19 +3294,26 @@ fn idle_subagents_close_individually_without_losing_work_or_history() {
     db.execute("UPDATE agents SET updated=unixepoch('now')*1000-CASE WHEN id=? THEN 10740000 ELSE 10800000 END",[&recent]).unwrap();
     h.start();
     let until = Instant::now() + Duration::from_secs(5);
-    while h.call(&["show", &stale], None)["state"] != "killed" {
+    while h.call(&["agent", "show", &stale], None)["state"] != "killed" {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(10));
     }
     for id in [
         &root, &visible, &scheduled, &owner, &recent, &working, &held,
     ] {
-        assert_eq!(h.call(&["show", id], None)["state"], "idle", "{id}");
+        assert_eq!(
+            h.call(&["agent", "show", id], None)["state"],
+            "idle",
+            "{id}"
+        );
     }
     assert_eq!(h.call(&["job", "status", job], None)["state"], "running");
     h.call(&["job", "stop", job], None);
-    h.call(&["resume", &stale], None);
-    assert_eq!(h.call(&["logs", &stale], None)[0]["body"], "old request");
+    h.call(&["agent", "resume", &stale], None);
+    assert_eq!(
+        h.call(&["agent", "logs", &stale], None)[0]["body"],
+        "old request"
+    );
 }
 
 #[test]
@@ -3176,6 +3334,7 @@ echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"
     host.call(
         &[
             "schedule",
+            "add",
             "--at",
             "1",
             "-m",
@@ -3202,7 +3361,7 @@ fn pane_lifetime_is_durable_and_only_the_root_owns_the_tree() {
     let mut h = Host::new("pane-life");
     let root = h.root();
     let other = h.root();
-    let spawn = ["spawn", "-m", "astra", "-e", "high"];
+    let spawn = ["agent", "spawn", "-m", "astra", "-e", "high"];
     let child = h.call(&spawn, Some(&root));
     let child = child["id"].as_str().unwrap();
     let grand = h.call(&spawn, Some(child));
@@ -3214,7 +3373,7 @@ fn pane_lifetime_is_durable_and_only_the_root_owns_the_tree() {
         );
     };
     sync(&h, &[&root, child, grand, &other]);
-    let term = h.call(&["job", "pty", "--detach", "cat"], Some(grand));
+    let term = h.call(&["job", "pty", "--no-wake", "cat"], Some(grand));
     let term = term["id"].as_str().unwrap();
     let deadline = |h: &Host| {
         h.db()
@@ -3239,22 +3398,22 @@ fn pane_lifetime_is_durable_and_only_the_root_owns_the_tree() {
         .unwrap();
     h.start();
     let until = Instant::now() + Duration::from_secs(5);
-    while h.call(&["show", &root], None)["state"] != "killed" {
+    while h.call(&["agent", "show", &root], None)["state"] != "killed" {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(10));
     }
     for id in [child, grand] {
-        assert_eq!(h.call(&["show", id], None)["state"], "killed");
+        assert_eq!(h.call(&["agent", "show", id], None)["state"], "killed");
     }
     assert_eq!(h.call(&["job", "status", term], None)["state"], "stopped");
-    assert_eq!(h.call(&["show", &other], None)["state"], "idle");
+    assert_eq!(h.call(&["agent", "show", &other], None)["state"], "idle");
 }
 
 #[test]
 fn promoted_subtree_follows_its_own_pane_instead_of_the_old_root() {
     let h = Host::new("promote");
     let root = h.root();
-    let spawn = ["spawn", "-m", "astra", "-e", "high"];
+    let spawn = ["agent", "spawn", "-m", "astra", "-e", "high"];
     let child = h.call(&spawn, Some(&root));
     let child = child["id"].as_str().unwrap();
     let grand = h.call(&spawn, Some(child));
@@ -3277,7 +3436,7 @@ fn promoted_subtree_follows_its_own_pane_instead_of_the_old_root() {
             1
         );
         let until = Instant::now() + Duration::from_secs(5);
-        while h.call(&["show", id], None)["state"] != "killed" {
+        while h.call(&["agent", "show", id], None)["state"] != "killed" {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -3285,23 +3444,29 @@ fn promoted_subtree_follows_its_own_pane_instead_of_the_old_root() {
     sync(&[&root, child]);
     let job = h.call(&["job", "run", "sleep 60"], Some(grand));
     let job = job["id"].as_str().unwrap();
-    assert_eq!(h.call(&["promote", child], None)["id"], child);
-    let promoted = h.call(&["show", child], None);
+    assert_eq!(h.call(&["agent", "promote", child], None)["id"], child);
+    let promoted = h.call(&["agent", "show", child], None);
     assert!(promoted["parent"].is_null());
     assert_eq!(promoted["creator"], root);
     assert_eq!(promoted["children"][0]["id"], grand);
-    assert_eq!(h.call(&["tree", &root], None).as_array().unwrap().len(), 1);
+    assert_eq!(
+        h.call(&["agent", "tree", &root], None)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let desktop = h.request(&json!({"op":"desktop","opened":{},"placement_after":0}));
     assert_eq!(desktop["ok"]["placements"], json!([]));
 
     sync(&[child]);
     expire(&root);
-    assert_eq!(h.call(&["show", child], None)["state"], "idle");
+    assert_eq!(h.call(&["agent", "show", child], None)["state"], "idle");
     assert_eq!(h.call(&["job", "status", job], None)["state"], "running");
 
     sync(&[]);
     expire(child);
-    assert_eq!(h.call(&["show", grand], None)["state"], "killed");
+    assert_eq!(h.call(&["agent", "show", grand], None)["state"], "killed");
     assert_eq!(h.call(&["job", "status", job], None)["state"], "stopped");
 }
 
@@ -3324,7 +3489,7 @@ printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
     let raw = h.call(&["rpc", &json!({"op":"spawn","key":"hidden-rpc","cwd":h.dir,"args":["-m","astra","-e","high","--","review"]}).to_string()], None);
     let id = raw["id"].as_str().unwrap();
-    assert_eq!(h.call(&["wait", id], None)["state"], "idle");
+    assert_eq!(h.call(&["agent", "wait", id], None)["state"], "idle");
     assert_eq!(
         h.request(&json!({"op":"desktop","opened":{},"placement_after":0}))["ok"]["placements"],
         json!([])
@@ -3332,27 +3497,30 @@ printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"
     for (owner, flag) in [
         (None, "--"),
         (Some(caller.as_str()), "--root"),
-        (None, "--detach"),
+        (None, "--root"),
     ] {
-        let root = h.call(&["spawn", "-m", "sol", "-e", "medium", flag, "go"], owner);
+        let root = h.call(
+            &["agent", "spawn", "-m", "sol", "-e", "medium", flag, "go"],
+            owner,
+        );
         let id = root["id"].as_str().unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         loop {
             let poll = h.request(&json!({"op":"desktop","opened":{},"placement_after":0}));
             assert_eq!(poll["ok"]["placements"], json!([]));
-            let logs = h.call(&["logs", id], None);
+            let logs = h.call(&["agent", "logs", id], None);
             if logs.as_array().unwrap().iter().any(|e| e["kind"] == "end") {
                 break;
             }
             assert!(Instant::now() < until, "hidden root did not finish: {logs}");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(h.call(&["wait", id], None)["state"], "idle");
+        assert_eq!(h.call(&["agent", "wait", id], None)["state"], "idle");
         if let Some(creator) = owner {
-            h.call(&["send", id, "again"], Some(creator));
-            assert_eq!(h.call(&["wait", id], None)["state"], "idle");
+            h.call(&["agent", "send", id, "again"], Some(creator));
+            assert_eq!(h.call(&["agent", "wait", id], None)["state"], "idle");
         }
-        let job = h.call(&["job", "run", "--detach", "true"], Some(id));
+        let job = h.call(&["job", "run", "--no-wake", "true"], Some(id));
         assert_eq!(
             h.call(&["job", "wait", job["id"].as_str().unwrap()], None)["code"],
             0
@@ -3372,11 +3540,14 @@ printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"
 #[test]
 fn explicit_pane_root_waits_for_placement_but_child_runs_and_kill_stops_its_shell() {
     let h = Host::new("pane-start");
-    let root = h.call(&["spawn", "--pane"], None)["id"]
+    let root = h.call(&["agent", "spawn", "--pane"], None)["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let child = h.call(&["spawn", "-m", "astra", "-e", "high"], Some(&root));
+    let child = h.call(
+        &["agent", "spawn", "-m", "astra", "-e", "high"],
+        Some(&root),
+    );
     let child = child["id"].as_str().unwrap();
     let curl = h.dir.join("curl");
     fs::write(&curl,r#"#!/bin/sh
@@ -3388,10 +3559,10 @@ echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse",
         h.request(&json!({"op":"agent-panes","opened":[]}))["ok"],
         true
     );
-    h.call(&["send", &root, "go"], None);
-    h.call(&["send", child, "go"], None);
+    h.call(&["agent", "send", &root, "go"], None);
+    h.call(&["agent", "send", child, "go"], None);
     h.wait_for_file(child);
-    assert_eq!(h.call(&["show", &root], None)["state"], "idle");
+    assert_eq!(h.call(&["agent", "show", &root], None)["state"], "idle");
     let placements = h.request(&json!({"op":"desktop","opened":{},"placement_after":0}));
     assert_eq!(
         placements["ok"]["placements"][0]["data"]["agents"],
@@ -3402,9 +3573,9 @@ echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse",
         true
     );
     h.wait_for_file(&root);
-    h.call(&["kill", &root], None);
+    h.call(&["agent", "kill", &root], None);
     for id in [root.as_str(), child] {
-        assert_eq!(h.call(&["wait", id], None)["state"], "killed");
+        assert_eq!(h.call(&["agent", "wait", id], None)["state"], "killed");
         let pid = fs::read_to_string(h.dir.join(id)).unwrap();
         assert!(!PathBuf::from(format!("/proc/{}", pid.trim())).exists());
     }
@@ -3444,7 +3615,7 @@ fn plugin_crash_memory_limit_and_bad_output_leave_host_alive() {
             reply["error"].as_str().unwrap().contains(expected),
             "{reply}"
         );
-        assert_eq!(host.call(&["show", &agent], None)["state"], "idle");
+        assert_eq!(host.call(&["agent", "show", &agent], None)["state"], "idle");
     }
     let ok = render(r#"echo '{"version":1,"title":"OK","root":{"kind":"text"}}'"#);
     assert_eq!(ok["ok"]["view"]["title"], "OK");
@@ -3520,6 +3691,40 @@ fn desktop_preferences_migrate_once_and_survive_restarts_and_stale_clients() {
 }
 
 #[test]
+fn job_help_never_launches_work_or_steals_the_childs_arguments() {
+    let host = Host::new("job-help");
+    let usage = host.call(&["job", "run", "--help"], None);
+    assert!(usage.as_str().unwrap().contains("--no-wake"));
+    assert_eq!(
+        usage,
+        host.call(&["job", "run", "--cwd", "/tmp", "--help"], None)
+    );
+    assert_eq!(host.call(&["job", "list"], None), json!([]));
+    let job = host.call(
+        &[
+            "job",
+            "run",
+            "--no-wake",
+            "sh",
+            "-c",
+            "echo child:$1",
+            "sh",
+            "--help",
+        ],
+        None,
+    );
+    let id = job["id"].as_str().unwrap();
+    assert_eq!(host.call(&["job", "wait", id], None)["code"], 0);
+    assert_eq!(
+        host.call(&["job", "logs", id], None)
+            .as_str()
+            .unwrap()
+            .trim(),
+        "child:--help"
+    );
+}
+
+#[test]
 fn mcp_discovery_and_search_use_one_connection_but_keep_explicit_routes() {
     let host = Host::new("mcp");
     let ply = host.dir.join(".config/ply");
@@ -3532,8 +3737,11 @@ for line in sys.stdin:
     if 'id' not in msg: continue
     if msg['method'] == 'initialize':
         result = {'protocolVersion':'2025-03-26','capabilities':{'tools':{}}}
+    elif msg['method'] == 'tools/call':
+        with open('calls','a') as f: print(msg['params']['name'], file=f)
+        result = {'content':[{'type':'text','text':json.dumps(msg['params']['arguments'])}]}
     else:
-        result = {'tools':[{'name':sys.argv[1]}]}
+        result = {'tools':[{'name':sys.argv[1],'inputSchema':{'type':'object'}}]}
     print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
 "#,
     )
@@ -3563,7 +3771,7 @@ for line in sys.stdin:
             {"name":"db","source":"Ply"}, {"name":"db-1","source":"Ply, Claude Code"}
         ])
     );
-    let list = host.call(&["mcp"], None);
+    let list = host.call(&["mcp", "list"], None);
     assert!(!list.as_str().unwrap().contains("db-2"));
     let search = host.call(&["mcp", "search", "db"], None);
     let hits = search.as_str().unwrap();
@@ -3572,14 +3780,46 @@ for line in sys.stdin:
         "{hits}"
     );
     assert!(!hits.contains("db-2"), "{hits}");
-    let all = host.call(&["mcp", "--all"], None);
+    let all = host.call(&["mcp", "list", "--all"], None);
     assert!(
         all.as_str()
             .unwrap()
             .contains("db-2 — Claude Code (alternate)")
     );
-    let other = host.call(&["mcp", "db-2"], None);
+    let other = host.call(&["mcp", "tools", "db-2"], None);
     assert!(other.as_str().unwrap().contains("secondary"));
+    let schema = host.call(&["mcp", "describe", "db", "primary"], None);
+    assert!(schema.as_str().unwrap().contains("Arguments"));
+    for args in [
+        vec!["db", "primary"],
+        vec!["call", "db"],
+        vec!["call", "db", "primary", "[]"],
+        vec!["tools", "db", "primary"],
+    ] {
+        assert!(
+            !host
+                .cmd()
+                .arg("mcp")
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert!(!host.dir.join("calls").exists());
+    assert_eq!(
+        host.call(&["mcp", "call", "db", "primary"], None),
+        json!({})
+    );
+    assert_eq!(
+        host.call(&["mcp", "call", "db", "primary", r#"{"value":7}"#], None),
+        json!({"value":7})
+    );
+    assert_eq!(
+        fs::read_to_string(host.dir.join("calls")).unwrap(),
+        "primary\nprimary\n"
+    );
 }
 
 #[test]
@@ -3601,8 +3841,8 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
     fs::write(&file, format!("{stable}Use north.\n")).unwrap();
     let agent = host.root();
     let turn = |host: &Host, prompt: &str| {
-        host.call(&["send", &agent, prompt], None);
-        assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+        host.call(&["agent", "send", &agent, prompt], None);
+        assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
         let body = fs::read(host.dir.join("request.json")).unwrap();
         serde_json::from_slice::<Value>(&body).unwrap()["context"].take()
     };
@@ -3614,10 +3854,12 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
         .find(|line| line.contains("<reply>"))
         .unwrap();
     let old = "Publish answers using the earlier protocol.";
-    let original = system.replacen(builtin, old, 1);
+    let original = system
+        .replacen(builtin, old, 1)
+        .replace("ply file inspect IMAGE", "inspect IMAGE");
     host.db()
         .execute(
-            "UPDATE agent_prompts SET header=replace(header,?1,?2) WHERE agent=?3",
+            "UPDATE agent_prompts SET header=replace(replace(header,?1,?2),'ply file inspect IMAGE','inspect IMAGE') WHERE agent=?3",
             (builtin, old, &agent),
         )
         .unwrap();
@@ -3630,6 +3872,7 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
         .unwrap();
     assert!(change.contains(&format!("-{old}")));
     assert!(change.contains(&format!("+{builtin}")));
+    assert!(change.contains("+Read pixels privately: ply file inspect IMAGE"));
     let messages = second["messages"].to_string();
     assert!(
         messages.contains("AGENTS.md")
@@ -3709,12 +3952,12 @@ if grep -q 'Private model handoff' request; then
         for attempt in $(seq 1 800); do test -f proceed && break; sleep .01; done
         test -f proceed
         if [ "$(cat mode)" = failure ]; then exit 7; fi
-        command='context list'
+        command='ply context list'
         id=inspect
     else
         grep -q 'obsolete track data' request
         grep -q '"role":"toolResult"' request
-        command="context drop $(cat stale)"
+        command="ply context drop $(cat stale)"
         id=reduce
     fi
     printf 'data: {"type":"done","message":{"content":[{"type":"toolCall","id":"%s","name":"shell","arguments":{"commands":[{"command":"%s","timeout":5,"limit":null}],"parallel":false}}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}\n' "$id" "$command"
@@ -3739,12 +3982,12 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
 "#).unwrap();
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
     for message in ["Preserve all trail names.", "Check the route."] {
-        host.call(&["send", &agent, message], None);
-        assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+        host.call(&["agent", "send", &agent, message], None);
+        assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     }
-    host.call(&["send", &agent, "Check the latest build."], None);
+    host.call(&["agent", "send", &agent, "Check the latest build."], None);
     if matches!(mode, "idle" | "restart") {
-        assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+        assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     } else {
         host.wait_for_file("effect");
     }
@@ -3757,7 +4000,10 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         )
         .unwrap();
     fs::write(host.dir.join("stale"), stale.to_string()).unwrap();
-    let switch = host.call(&["model", &agent, "-m", "opus", "-e", "high"], None);
+    let switch = host.call(
+        &["agent", "model", &agent, "-m", "opus", "-e", "high"],
+        None,
+    );
     assert_eq!(switch["handoff"], "opus", "{switch}");
     if !matches!(mode, "idle" | "restart") {
         assert!(!host.dir.join("preparing").exists());
@@ -3785,7 +4031,14 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
             .contains("Private model handoff")
     );
     host.call(
-        &["send", &agent, "--steer", "--", "Compare the lake trail."],
+        &[
+            "agent",
+            "send",
+            &agent,
+            "--steer",
+            "--",
+            "Compare the lake trail.",
+        ],
         None,
     );
     let skip = matches!(mode, "cancel" | "instant" | "failure");
@@ -3802,7 +4055,7 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     } else {
         fs::write(host.dir.join("proceed"), "").unwrap();
     }
-    assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     let next = read("request");
     if matches!(mode, "cancel" | "failure") {
         assert_eq!(next["modelId"], latest["modelId"]);
@@ -3879,8 +4132,8 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
     let step = |tokens: usize| {
         fs::write(host.dir.join("input"), tokens.to_string()).unwrap();
-        host.call(&["send", &agent, "continue"], None);
-        assert_eq!(host.call(&["wait", &agent], None)["state"], "idle");
+        host.call(&["agent", "send", &agent, "continue"], None);
+        assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
         let body = fs::read(host.dir.join("request")).unwrap();
         serde_json::from_slice::<Value>(&body).unwrap()["context"].take()
     };
@@ -3923,7 +4176,10 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
             notices
         );
     }
-    host.call(&["model", &agent, "-m", "opus", "-e", "high"], None);
+    host.call(
+        &["agent", "model", &agent, "-m", "opus", "-e", "high"],
+        None,
+    );
     let flat = step(10_000);
     let header = flat["systemPrompt"][0].as_str().unwrap();
     let transition = "Ply model switch: openai-codex/gpt-6.3-astra → anthropic/claude-opus-5-5";
@@ -3939,7 +4195,7 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     assert!(!page["ok"]["events"].to_string().contains(transition));
     assert!(header.contains("anthropic/claude-opus-5-5"));
     assert!(!header.contains("272000"));
-    host.call(&["model", &agent, "-m", "sol", "-e", "high"], None);
+    host.call(&["agent", "model", &agent, "-m", "sol", "-e", "high"], None);
     let sol = step(10_000);
     assert_eq!(
         fs::read_to_string(host.dir.join("preparations")).unwrap(),
@@ -3965,7 +4221,7 @@ fn desktop_instructions_follow_session_scope_and_reject_stale_writes() {
     let local = dir.join("AGENTS.md");
     fs::write(&global, "global\n").unwrap();
     std::os::unix::fs::symlink(&global, h.dir.join("AGENTS.md")).unwrap();
-    h.call(&["cwd", dir.to_str().unwrap()], Some(&agent));
+    h.call(&["agent", "cwd", dir.to_str().unwrap()], Some(&agent));
     let mut request = json!({"op":"desktop-instructions","agent":agent,"cwd":"/ignored"});
     let reply = h.request(&request);
     let view = &reply["ok"];
@@ -4122,8 +4378,16 @@ fn notify_is_an_explicit_rate_limited_ping_not_a_transcript_message() {
     let db = host.db();
     let snapshot = || host.request(&json!({"op":"desktop","opened":{},"pings":true}))["ok"].clone();
     assert_eq!(snapshot()["ping_head"], 0);
-    assert!(!host.cmd().arg("notify").output().unwrap().status.success());
-    let notify = || host.call(&["notify"], Some(&agent));
+    assert!(
+        !host
+            .cmd()
+            .args(["ui", "notify"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let notify = || host.call(&["ui", "notify"], Some(&agent));
     assert!(host.request(&json!({"op":"notify","caller":agent}))["error"].is_string());
     db.execute(
         "INSERT INTO events(agent,kind,body,time) VALUES(?,'user','private',1)",
@@ -4147,7 +4411,10 @@ fn notify_is_an_explicit_rate_limited_ping_not_a_transcript_message() {
             .is_string()
     );
     assert_eq!(
-        host.call(&["notify", "Build failed — check signing"], Some(&agent))["requested"],
+        host.call(
+            &["ui", "notify", "Build failed — check signing"],
+            Some(&agent)
+        )["requested"],
         true
     );
     assert_eq!(notify()["requested"], false);
@@ -4186,7 +4453,7 @@ esac
 "#).unwrap();
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
     let spawn = || {
-        host.call(&["spawn", "-m", "astra", "-e", "medium"], None)["id"]
+        host.call(&["agent", "spawn", "-m", "astra", "-e", "medium"], None)["id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -4202,8 +4469,8 @@ esac
     let b = spawn();
     let prompt = "clone example/icg (icleangreen) and set up a project in Ply";
     for id in [&a, &b] {
-        host.call(&["send", id, prompt], None);
-        host.call(&["wait", id], None);
+        host.call(&["agent", "send", id, prompt], None);
+        host.call(&["agent", "wait", id], None);
     }
     let until = Instant::now() + Duration::from_secs(5);
     while fs::read_to_string(host.dir.join("titles"))
@@ -4215,19 +4482,19 @@ esac
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(10));
     }
-    host.call(&["title", "--agent", &b, "MY NAME"], None);
+    host.call(&["agent", "title", "--agent", &b, "MY NAME"], None);
     fs::write(host.dir.join("release"), "").unwrap();
     while title(&a) != "ICLEANGREEN SETUP" {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(10));
     }
-    host.call(&["send", &a, "another task"], None);
-    host.call(&["wait", &a], None);
+    host.call(&["agent", "send", &a, "another task"], None);
+    host.call(&["agent", "wait", &a], None);
     assert_eq!(title(&b), "MY NAME");
     assert!(
         !fs::read_to_string(host.dir.join("main"))
             .unwrap()
-            .contains("ply title --auto")
+            .contains("ply agent title --auto")
     );
     let requests = fs::read_to_string(host.dir.join("titles")).unwrap();
     assert_eq!(requests.lines().count(), 2);

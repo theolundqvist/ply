@@ -141,7 +141,7 @@ impl Hub {
         let server = self
             .servers
             .get(name)
-            .ok_or_else(|| format!("Unknown MCP service {name}. Run mcp to list services."))?;
+            .ok_or_else(|| format!("Unknown MCP service {name}. Run ply mcp list."))?;
         let mut slot = server.client.lock().unwrap();
         if let Some(client) = &*slot
             && !matches!(&**client,Client::Stdio(c) if c.closed())
@@ -215,29 +215,39 @@ fn summary(tool: &Value) -> String {
     }
 }
 
-const USAGE: &str = "mcp                              list one connection per service
-mcp --all                        show sources and alternate connections
-mcp SERVICE                      list tool summaries
-mcp SERVICE TOOL --help          show arguments
-mcp SERVICE TOOL [JSON|-]        run with an object (or stdin); default {}
-mcp search QUERY                 search summaries across all services";
+const USAGE: &str =
+    "ply mcp list [--all]                list services; --all includes sources and alternates
+ply mcp search QUERY                search default services and tool summaries
+ply mcp tools SERVICE               list tool summaries
+ply mcp describe SERVICE TOOL       show arguments
+ply mcp call SERVICE TOOL [JSON|-]  run with a JSON object or - for stdin; default {}";
 
-pub fn cli(args: &[String], rpc: impl FnOnce(&Value) -> Result<Value>) -> Result<Value> {
-    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+pub fn cli(mut args: Vec<String>, run: impl FnOnce(&[String]) -> Result<Value>) -> Result<Value> {
+    let Some((verb, rest)) = args.split_first() else {
         return Ok(USAGE.into());
-    }
-    let mut request = json!({"op":"mcp", "args":args});
-    let stdin = match args {
-        [service, _, input] if service != "search" && service != "--" => input == "-",
-        [flag, _, _, input] if flag == "--" => input == "-",
-        _ => false,
     };
-    if stdin {
-        let mut text = String::new();
-        std::io::stdin().read_to_string(&mut text)?;
-        request["args"][args.len() - 1] = Value::String(text);
+    match (verb.as_str(), rest) {
+        ("help" | "--help" | "-h", []) => return Ok(USAGE.into()),
+        (_, _) if rest.iter().any(|s| matches!(s.as_str(), "--help" | "-h")) => {
+            return Ok(USAGE.into());
+        }
+        ("list", []) => return run(&[]),
+        ("list", [flag]) if flag == "--all" => return run(rest),
+        ("search", [_, ..]) if rest.iter().any(|s| !s.trim().is_empty()) => return run(&args),
+        (_, _) if rest.iter().take(2).any(|s| s.trim().is_empty()) => return Err(USAGE.into()),
+        ("tools", [_]) | ("call", [_, _]) => (),
+        ("describe", [_, _]) => args.push("--help".into()),
+        ("call", [_, _, input]) => {
+            if input == "-" {
+                args[3].clear();
+                std::io::stdin().read_to_string(&mut args[3])?;
+            }
+        }
+        _ => return Err(USAGE.into()),
     }
-    rpc(&request)
+    // Escape the service name on the positional wire, even if it is literally "search".
+    args[0] = "--".into();
+    run(&args)
 }
 
 pub fn shutdown() {
@@ -336,12 +346,13 @@ pub fn handle(args: &[String]) -> Result<Value> {
                 };
                 write!(out, "\n- {name} — {} ({kind})", server.origin)?;
             }
+            out.push_str("\n\nply mcp tools SERVICE");
             return Ok(out.into());
         }
         [cmd, words @ ..] if cmd == "search" => {
             let query = words.join(" ").to_lowercase();
             if query.trim().is_empty() {
-                return Err("usage: mcp search QUERY".into());
+                return Err("usage: ply mcp search QUERY".into());
             }
             return search(&query);
         }
@@ -358,9 +369,9 @@ pub fn handle(args: &[String]) -> Result<Value> {
             for name in &hub.defaults {
                 write!(out, "\n- {name}")?;
             }
-            out.push_str("\n\nmcp SERVICE | mcp search QUERY");
+            out.push_str("\n\nply mcp tools SERVICE | ply mcp search QUERY");
             if hub.defaults.len() < hub.servers.len() {
-                out.push_str(" | mcp --all for alternate connections");
+                out.push_str(" | ply mcp list --all for alternate connections");
             }
             Ok(out.into())
         }
@@ -370,14 +381,14 @@ pub fn handle(args: &[String]) -> Result<Value> {
             for t in tools {
                 write!(out, "\n- {} — {}", t["name"].as_str().unwrap(), summary(&t))?;
             }
-            write!(out, "\n\nmcp {service} TOOL --help")?;
+            write!(out, "\n\nply mcp describe {service} TOOL")?;
             Ok(out.into())
         }
         [service, name, flag] if flag == "--help" => {
             let tool = hub.tool(service, name)?;
             let about = tool["description"].as_str().unwrap_or_default();
             let schema = serde_json::to_string_pretty(&tool["inputSchema"])?;
-            Ok(format!("# {service}/{name}\n\n{about}\n\n## Arguments\n```json\n{schema}\n```\nmcp {service} {name} 'JSON'").into())
+            Ok(format!("# {service}/{name}\n\n{about}\n\n## Arguments\n```json\n{schema}\n```\nply mcp call {service} {name} 'JSON'").into())
         }
         [service, name] | [service, name, _] => {
             let object: Value = serde_json::from_str(args.get(2).map_or("{}", String::as_str))
@@ -474,7 +485,7 @@ fn search(query: &str) -> Result<Value> {
                 .filter(|word| !name.contains(*word))
                 .collect();
             if remaining.is_empty() {
-                writeln!(hits, "{service}")?;
+                writeln!(hits, "ply mcp tools {service}")?;
             }
             let list = match call {
                 Ok(list) => list,
@@ -491,7 +502,7 @@ fn search(query: &str) -> Result<Value> {
                         continue;
                     }
                 }
-                writeln!(hits, "{service} {tool}")?;
+                writeln!(hits, "ply mcp describe {service} {tool}")?;
             }
         }
     }

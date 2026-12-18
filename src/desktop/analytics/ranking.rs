@@ -116,7 +116,7 @@ pub(crate) fn report(db: &Connection, args: &[String], now: i64) -> Result<Value
         _ => 0,
     };
     if hours == 0 || !matches!(provider, "codex" | "all") || args.len() > 2 {
-        return Err("usage: ply analytics --top [5h|24h|7d] [codex|all]".into());
+        return Err("usage: ply agent analytics --top [5h|24h|7d] [codex|all]".into());
     }
     let since = now - hours * 3_600_000;
     let db = db.unchecked_transaction()?;

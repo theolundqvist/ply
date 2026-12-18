@@ -603,7 +603,7 @@ impl History {
                 "user" => {
                     msg["role"] = "user".into();
                     if data["compact"] == "manual" {
-                        body="Manual compaction requested. Available: context meter, list, drop, replace. Advisory priority: lower total cost while retaining user messages, goals, constraints, decisions, open work and recent evidence.".into();
+                        body="Manual compaction requested. Available: ply context meter, list, drop, replace. Advisory priority: lower total cost while retaining user messages, goals, constraints, decisions, open work and recent evidence.".into();
                     } else if data["mode"] != "steer" {
                         self.recent_turn = Some((cursor, self.messages.len()));
                     }
@@ -717,7 +717,10 @@ pub fn fork(db: &Connection, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-const HELP: &str = "context list [ID ...] | read [ID ...] | meter | drop ID ... | replace ID TEXT|- | restore ID ...\nIDs are event sequence numbers or inclusive A..B ranges. Drop/restore act on entire tool exchanges. Replace edits only the chosen message, removing its media. Originals stay in the transcript. Changes apply on the next inference; for Antigravity the next user turn starts a new AGY session with the edited history.";
+const HELP: &str = "ply context list [ID ...] | read [ID ...] | meter | drop ID ... | replace ID TEXT|- | restore ID ...
+IDs are event sequence numbers or inclusive A..B ranges. Drop/restore act on entire tool exchanges. Replace edits only the chosen message, removing its media.
+These changes affect private model context only. Originals stay in ply agent logs. Use ply reply read SEQ for published replies.
+Changes apply on the next inference; for Antigravity the next user turn starts a new AGY session with the edited history.";
 
 fn select(entries: &[Entry], ids: &[String]) -> Result<HashSet<i64>> {
     let mut selected = HashSet::new();
@@ -768,6 +771,12 @@ pub fn context(args: &[String]) -> Result<Value> {
         }
         "list" | "read" => {
             let ids = select(entries, args)?;
+            let published = conn
+                .prepare_cached(
+                    "SELECT seq,max(revision) FROM revisions WHERE agent=? GROUP BY seq",
+                )?
+                .query_map([&agent], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<HashMap<i64, i64>>>()?;
             eprintln!("Context: {}", history.meter.snapshot());
             let mut values = Vec::new();
             for e in entries
@@ -776,6 +785,9 @@ pub fn context(args: &[String]) -> Result<Value> {
             {
                 let msg = &mut history.messages[e.slot];
                 let mut row = json!({"id":e.seq,"group":e.group,"role":msg["role"],"edited":e.edited,"hidden":e.hidden});
+                if let Some(&revision) = published.get(&e.seq) {
+                    row["published_revision"] = revision.into();
+                }
                 if op == "read" {
                     msg.as_object_mut().unwrap().remove("native");
                     row["message"] = msg.take();
@@ -805,7 +817,7 @@ pub fn context(args: &[String]) -> Result<Value> {
                     text.clone()
                 };
                 if text.is_empty() {
-                    return Err("replacement is empty; use context drop instead".into());
+                    return Err("replacement is empty; use ply context drop instead".into());
                 }
                 edit["text"] = text.into();
                 vec![id]
@@ -827,7 +839,9 @@ pub fn context(args: &[String]) -> Result<Value> {
             if let Ok(seq) = env::var("PLY_HANDOFF") {
                 let seq = seq.parse::<i64>()?;
                 if !matches!(op.as_str(), "drop" | "replace") {
-                    return Err("Use context drop or replace when switching models".into());
+                    return Err(
+                        "Use ply context drop or ply context replace when switching models".into(),
+                    );
                 }
                 let allowed = handoff_candidates(&conn, &agent)?;
                 let allowed: HashSet<_> = allowed.into_iter().collect();
@@ -847,7 +861,8 @@ pub fn context(args: &[String]) -> Result<Value> {
                 emit(&conn, &agent, "context", "", Some(&edit))?;
             }
             Ok(
-                json!({"op":op,"ids":ids,"before_next_inference":history.meter.snapshot(),
+                json!({"op":op,"ids":ids,"scope":"private_context","published":"unchanged",
+                "before_next_inference":history.meter.snapshot(),
                 "cache_impact":"The next request may have to reprocess everything from the earliest edit onward."}),
             )
         }

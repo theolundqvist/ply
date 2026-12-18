@@ -23,7 +23,7 @@ fn respond(mut msg: Value) -> Value {
         }
         "ping" => json!({}),
         "tools/list" => {
-            json!({"tools":[{"name":"mcp","description":"Ply MCP hub. No arguments lists services. A service lists its tools. Add tool and op=schema for arguments, or tool and args to call it.","inputSchema":{"type":"object","properties":{"service":{"type":"string"},"tool":{"type":"string"},"op":{"type":"string","enum":["schema","call"]},"args":{"type":"object"}}}}]})
+            json!({"tools":[{"name":"mcp","description":"Ply MCP hub. No arguments lists services. A service lists its tools. Add tool and op=schema to inspect arguments, or tool, op=call and args to run it.","inputSchema":{"type":"object","properties":{"service":{"type":"string"},"tool":{"type":"string"},"op":{"type":"string","enum":["schema","call"]},"args":{"type":"object"}}}}]})
         }
         "tools/call" if msg["params"]["name"] == "mcp" => {
             hub::adapter(msg["params"]["arguments"].take()).unwrap_or_else(
@@ -41,7 +41,7 @@ fn respond(mut msg: Value) -> Value {
 
 fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--cli") {
-        let result = hub::handle(&std::env::args().skip(2).collect::<Vec<_>>())?;
+        let result = hub::cli(std::env::args().skip(2).collect(), hub::handle)?;
         if let Some(text) = result.as_str() {
             println!("{text}");
         } else {

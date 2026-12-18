@@ -58,7 +58,7 @@ impl Meter {
         let input = usage["input"].as_u64()?;
         if input >= self.hard {
             return Some(format!(
-                "Hard context limit reached ({input}/{} tokens). Compact now with context list, replace and drop before continuing. Preserve user requests, decisions and open work.",
+                "Hard context limit reached ({input}/{} tokens). Compact now with ply context list, replace and drop before continuing. Preserve user requests, decisions and open work.",
                 self.hard
             ));
         }

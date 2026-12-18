@@ -74,22 +74,23 @@ fn init_home() -> Result<()> {
         .mode(0o700)
         .create(&bin)?;
     let exe = env::current_exe()?;
-    let legacy = bin.join("agent");
-    if let Ok(target) = fs::read_link(&legacy)
-        && (target == exe || fs::read_link(bin.join("ply")).as_ref().ok() == Some(&target))
-    {
-        fs::remove_file(legacy)?;
+    let link = bin.join("ply");
+    let previous = fs::read_link(&link).ok();
+    if previous.is_none() && link.exists() {
+        return Err(format!("{} already exists", link.display()).into());
     }
-    for name in ["ply", "ui", "context", "job", "display", "inspect", "mcp"] {
-        let link = bin.join(name);
-        if fs::read_link(&link).ok().as_ref() != Some(&exe) {
-            if link.exists() && !link.is_symlink() {
-                return Err(format!("{} already exists", link.display()).into());
-            }
-            let temp = bin.join(id());
-            symlink(&exe, &temp)?;
-            fs::rename(temp, link)?;
+    for name in ["agent", "ui", "context", "job", "display", "inspect", "mcp"] {
+        let legacy = bin.join(name);
+        if let Ok(target) = fs::read_link(&legacy)
+            && (target == exe || previous.as_ref() == Some(&target))
+        {
+            fs::remove_file(legacy)?;
         }
+    }
+    if previous.as_ref() != Some(&exe) {
+        let temp = bin.join(id());
+        symlink(&exe, &temp)?;
+        fs::rename(temp, link)?;
     }
     Ok(())
 }
@@ -310,11 +311,11 @@ fn publish_media(item: &Value) -> Result<()> {
     Ok(())
 }
 
-const INSPECT_HELP: &str = "inspect IMAGE...   Read PNG, JPEG, GIF or WebP pixels into the model only. Nothing is posted to chat.";
-const DISPLAY_HELP: &str = r#"display FILE...          Show files to the user only. Use inspect IMAGE... to read pixels yourself.
-display --table FILE...   One native image or file per column, with filename headers.
-display --table JSON|-    Text headers, then equal-width rows of text or {"file":"path"} cells. Use - for stdin.
-Example: display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'
+const INSPECT_HELP: &str = "ply file inspect IMAGE...   Read PNG, JPEG, GIF or WebP pixels into the model only. Nothing is posted to chat.";
+const DISPLAY_HELP: &str = r#"ply file display FILE...          Show files to the user only. Use ply file inspect IMAGE... to read pixels yourself.
+ply file display --table FILE...   One native image or file per column, with filename headers.
+ply file display --table JSON|-    Text headers, then equal-width rows of text or {"file":"path"} cells. Use - for stdin.
+Example: ply file display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'
 Each file opens separately. Tables go to chat; only row and file counts are returned."#;
 
 fn artifact_file(arg: &str) -> Result<PathBuf> {
@@ -326,14 +327,11 @@ fn artifact_file(arg: &str) -> Result<PathBuf> {
 }
 
 fn inspect_images(args: &[String]) -> Result<Value> {
-    if matches!(args,[flag] if matches!(flag.as_str(),"--help"|"-h")) {
-        return Ok(INSPECT_HELP.into());
-    }
     if args.is_empty() {
         return Err(INSPECT_HELP.into());
     }
     let out = env::var_os("PLY_INSPECT_FILE").ok_or(
-        "inspect requires a Ply Bash tool call. In Antigravity, use the native image reader.",
+        "ply file inspect requires a Ply Bash tool call. In Antigravity, use the native image reader.",
     )?;
     let paths = args
         .iter()
@@ -354,7 +352,7 @@ fn inspect_images(args: &[String]) -> Result<Value> {
 fn display(args: &[String]) -> Result<Value> {
     let table = args.first().is_some_and(|s| s == "--table");
     let inputs = &args[usize::from(table)..];
-    if matches!(inputs, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
+    if table && matches!(inputs, [flag] if flag == "-h") {
         return Ok(DISPLAY_HELP.into());
     }
     if inputs.is_empty() {
@@ -409,66 +407,143 @@ fn display(args: &[String]) -> Result<Value> {
     }
     Ok(json!({"files":args.len()}))
 }
-fn run() -> Result<Value> {
-    let mut a = env::args();
-    let exe = a.next().unwrap();
-    let mut args: Vec<_> = a.collect();
-    if let Some(name @ ("ui" | "job" | "context" | "mcp" | "display" | "inspect")) =
-        exe.rsplit('/').next()
+
+fn usage(cmd: &registry::HostCommand) -> Value {
+    match cmd.name {
+        "ply agent spawn" => commands::SPAWN_HELP.into(),
+        "ply ui view" => commands::VIEW_HELP.into(),
+        "ply ui notify" => commands::NOTIFY_HELP.into(),
+        "ply ui filter" => filters::HELP.into(),
+        "ply ui project" => projects::HELP.into(),
+        "ply ui tab" | "ply ui tabs" | "ply ui split" | "ply ui open" | "ply break-pane"
+        | "ply join-pane" | "ply new-window" | "ply split-window" => panes::help().into(),
+        "ply file display" => DISPLAY_HELP.into(),
+        "ply file inspect" => INSPECT_HELP.into(),
+        _ => format!("{} {}", cmd.name, cmd.usage).into(),
+    }
+}
+
+fn wants_help(cmd: &registry::HostCommand, args: &[String]) -> Result<bool> {
+    if let Some(flag) = args.first()
+        && (flag == "-h" && !matches!(cmd.name, "ply join-pane" | "ply split-window")
+            || flag == "help" && matches!(cmd.name, "ply agent spawn" | "ply ui run"))
     {
-        args.insert(0, name.into());
+        return Ok(true);
     }
-    panes::normalize(&mut args)?;
-    if args.first().is_some_and(|s| s == "split") {
-        let direction = match args.get(1).map(String::as_str) {
-            Some("right") => "--right",
-            Some("down") => "--down",
-            _ => return Err("expected ply split right|down [ID...] [--from ID]".into()),
-        };
-        args[0] = "pane".into();
-        args[1] = direction.into();
-    }
-    let Some((op, rest)) = args.split_first() else {
-        return Ok(commands::help());
+    let Some(i) = args
+        .iter()
+        .take_while(|s| *s != "--")
+        .position(|s| s == "--help")
+    else {
+        return Ok(false);
     };
-    let wants_help = matches!(
-        rest.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    );
-    match op.as_str() {
-        "help" | "--help" | "-h" => match rest.first().map(String::as_str) {
-            Some(
-                "window" | "windows" | "layout" | "pane" | "panes" | "tab" | "tabs"
-                | "split-window" | "new-window" | "join-pane" | "break-pane",
-            ) => Ok(panes::help().into()),
-            Some("notify") => Ok(commands::NOTIFY_HELP.into()),
-            Some("spawn") => Ok(commands::SPAWN_HELP.into()),
-            Some("ui") => Ok(commands::UI_HELP.into()),
-            Some("view") => Ok(commands::VIEW_HELP.into()),
-            Some("display") => Ok(DISPLAY_HELP.into()),
-            Some("inspect") => Ok(INSPECT_HELP.into()),
-            Some("filter" | "filters") => Ok(filters::HELP.into()),
-            Some("project" | "projects") => Ok(projects::HELP.into()),
-            Some(topic) => Ok(commands::usage(topic).unwrap_or_else(commands::help)),
-            None => Ok(commands::help()),
-        },
-        "project" | "projects" if wants_help => Ok(projects::HELP.into()),
-        "filter" | "filters" if wants_help => Ok(filters::HELP.into()),
-        "tab" | "tabs" | "pane" if wants_help => Ok(panes::help().into()),
-        "tabs" => panes::tabs(rest),
-        "notify" if wants_help => Ok(commands::NOTIFY_HELP.into()),
-        "spawn" if wants_help => Ok(commands::SPAWN_HELP.into()),
-        "commands" => Ok(commands::list(rest, None)),
-        "view" if wants_help => Ok(commands::VIEW_HELP.into()),
-        "ui" if rest.is_empty() || wants_help => Ok(commands::UI_HELP.into()),
-        "ui" if rest[0] == "commands" => {
-            let prefix = if exe.rsplit('/').next() == Some("ui") {
-                "ui"
-            } else {
-                "ply ui"
-            };
-            Ok(commands::list(&rest[1..], Some(prefix)))
+    if matches!(cmd.name, "ply job run" | "ply job pty") && jobs::has_launch_command(&args[..i])? {
+        return Ok(false);
+    }
+    if i + 1 != args.len() {
+        return Err("Expected ply --help [GROUP] [QUERY | --all]".into());
+    }
+    Ok(true)
+}
+
+fn run() -> Result<Value> {
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let Some((name, tail)) = args.split_first() else {
+        return commands::help(None, &[]);
+    };
+    let name = name.as_str();
+    if matches!(name, "help" | "--help" | "-h") {
+        if let [group, verb] = tail
+            && let Some(cmd) = commands::command(Some(group), verb)
+        {
+            return Ok(usage(cmd));
         }
+        return match tail {
+            [flag] if name == "help" && matches!(flag.as_str(), "--help" | "-h") => {
+                commands::help(None, &[])
+            }
+            [scope, query @ ..] if commands::group(scope) || scope == "host" => {
+                commands::help(Some(scope), query)
+            }
+            _ => commands::help(None, tail),
+        };
+    }
+    if !commands::group(name) {
+        let cmd = if name == "quota" && tail.first().is_some_and(|s| s == "reset") {
+            commands::command(Some(name), "reset")
+        } else {
+            commands::command(None, name)
+        }
+        .ok_or_else(|| format!("Unknown command: {name}. See ply --help"))?;
+        if wants_help(cmd, tail)? {
+            return Ok(usage(cmd));
+        }
+        panes::normalize(&mut args)?;
+        return execute(&args[0], &args[1..]);
+    }
+    let Some((verb, rest)) = tail.split_first() else {
+        return commands::help(Some(name), &[]);
+    };
+    let verb = verb.as_str();
+    if matches!(verb, "help" | "-h" | "--help") {
+        return commands::help(Some(name), rest);
+    }
+    if name == "job" && verb == "__supervise" {
+        return jobs::cli(tail);
+    }
+    let cmd = commands::command(Some(name), verb)
+        .ok_or_else(|| format!("Unknown {name} command: {verb}. See ply {name} --help"))?;
+    if wants_help(cmd, rest)? {
+        return Ok(usage(cmd));
+    }
+    match (name, verb) {
+        ("job", "run" | "pty") => jobs::start(verb == "pty", rest),
+        ("job", _) => jobs::cli(tail),
+        ("mcp", _) => {
+            args.remove(0);
+            hub::cli(args, |wire| rpc(&json!({"op":"mcp","args":wire})))
+        }
+        ("context", "compact") => execute("compact", rest),
+        ("context", _) => runtime::context(tail),
+        ("reply", "read") => execute("reply-read", rest),
+        ("schedule", "add") => execute("schedule", rest),
+        ("schedule", "list") => execute("automations", rest),
+        ("schedule", "resume") => execute("enable", rest),
+        ("schedule", "remove") => execute("unschedule", rest),
+        ("ui", "tabs") => panes::tabs(rest),
+        ("ui", "run" | "open") if rest.is_empty() => {
+            Err(format!("Expected {} {}", cmd.name, cmd.usage).into())
+        }
+        ("ui", "run") => execute("ui", rest),
+        ("ui", "open") => execute("pane", rest),
+        ("ui", "close") if rest.is_empty() => execute("ui", tail),
+        ("ui", "close" | "focus") => {
+            if rest.len() != 1 {
+                return Err(format!("Expected {} {}", cmd.name, cmd.usage).into());
+            }
+            args.swap(1, 2);
+            args[0] = "--agent".into();
+            execute("ui", &args)
+        }
+        ("ui", "split") => {
+            args[2] = match rest.first().map(String::as_str) {
+                Some("right") => "--right".into(),
+                Some("down") => "--down".into(),
+                _ => return Err("Expected ply ui split right|down [ID...] [--from ID]".into()),
+            };
+            execute("pane", &args[2..])
+        }
+        ("agent", "spawn")
+            if rest.iter().any(|s| s == "--detach") && agents::Args::parse(rest)?.has("detach") =>
+        {
+            Err("Use ply agent spawn --root to create an independent root".into())
+        }
+        _ => execute(verb, rest),
+    }
+}
+
+fn execute(op: &str, rest: &[String]) -> Result<Value> {
+    match op {
         "init" => {
             init()?;
             Ok(json!({"home":home(),"bin":home().join("bin")}))
@@ -516,12 +591,8 @@ fn run() -> Result<Value> {
         "rpc" => rpc(&serde_json::from_str(
             rest.first().ok_or("expected JSON request")?,
         )?),
-        #[cfg(not(feature = "plugins"))]
-        "plugin" | "plugin-render" => Err("plugin support is disabled".into()),
         "quota" if rest.first().is_some_and(|s| s == "reset") => quota::reset(&rest[1..]),
         "states" => states::run(rest),
-        "job" => jobs::cli(rest),
-        "context" => runtime::context(rest),
         "shell" => runtime::shell(rest),
         "login" => {
             let [name] = rest else {
@@ -548,7 +619,6 @@ fn run() -> Result<Value> {
             db()?.execute("DELETE FROM settings WHERE key='catalog'", [])?;
             rpc(&json!({"op":"refresh-usage"}))
         }
-        "mcp" => hub::cli(rest, rpc),
         "display" => display(rest),
         "inspect" => inspect_images(rest),
         "import" => {
@@ -562,11 +632,6 @@ fn run() -> Result<Value> {
             Ok(answer)
         }
         _ => {
-            if matches!(rest, [flag] if matches!(flag.as_str(), "--help" | "-h"))
-                && let Some(usage) = commands::usage(op)
-            {
-                return Ok(usage);
-            }
             let mut q = json!({"op":op,"args":rest,"caller":env::var("PLY_AGENT").ok(),"cwd":env::current_dir()?});
             if op == "wait" {
                 if env::var_os("PLY_JOB").is_some() {
@@ -576,7 +641,7 @@ fn run() -> Result<Value> {
                 }
             }
             if matches!(
-                op.as_str(),
+                op,
                 "spawn"
                     | "pane"
                     | "tab"
@@ -590,8 +655,22 @@ fn run() -> Result<Value> {
                 q["key"] = id().into();
             }
             let mut answer = rpc(&q)?;
+            if op == "view" {
+                let mut visible = 0;
+                let mut nearby = 0;
+                for line in answer.as_str().unwrap_or_default().lines() {
+                    if line.starts_with("visible\t") {
+                        visible += 1;
+                    } else {
+                        nearby += 1;
+                    }
+                }
+                eprintln!(
+                    "Viewport only: {visible} visible rows, {nearby} nearby. Check published replies with ply reply read SEQ..."
+                );
+            }
             if matches!(
-                op.as_str(),
+                op,
                 "list"
                     | "tree"
                     | "show"

@@ -2,14 +2,14 @@ use crate::{Result, Value, commands, json};
 include!("../shared/filters.rs");
 
 pub const HELP: &str = "Tab filters on the connected desktop:
-  ply filter list
-  ply filter save NAME QUERY    Create or replace a named query
-  ply filter rename NAME NEW_NAME
-  ply filter delete NAME
-  ply filter use NAME
-  ply filter apply QUERY
-  ply filter clear
-Example: ply filter save 'needs me' '(status:waiting_user status:errored) AND -project:games'
+  ply ui filter list
+  ply ui filter save NAME QUERY    Create or replace a named query
+  ply ui filter rename NAME NEW_NAME
+  ply ui filter delete NAME
+  ply ui filter use NAME
+  ply ui filter apply QUERY
+  ply ui filter clear
+Example: ply ui filter save 'needs me' '(status:waiting_user status:errored) AND -project:games'
 Fields: name:, cwd:, project:, status:waiting_user|errored|working|unread|waiting_other|idle.
 Adjacent terms mean OR. Use AND, parentheses, - to exclude, and double quotes for spaces.";
 

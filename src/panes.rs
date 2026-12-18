@@ -5,16 +5,18 @@ const HELP: &str = r#"Desktop (tmux-style, use agent IDs as pane targets; self =
 ply break-pane [-n NAME] [-s ID]  Move one agent into a new tab
 ply join-pane [-h|-v] [-b] [-s ID] [-t ID]  Move source beside target (-h right, -v below, -b before)
 ply new-window [-n NAME] [ID] | ply split-window [-h|-v] [-b] [-t ID] [ID]  Omit ID for blank
-ply tabs [NAME]  List saved tabs and pending iPhone panes, optionally by exact name (case-insensitive).
-ply tab [--title TITLE] [ID...]  Always creates a new visible tab. --title names it, never selects an existing tab.
-ply pane ID...  Show agents in the current tab.
+ply ui tabs [NAME]  List saved tabs and pending iPhone panes, optionally by exact name (case-insensitive).
+ply ui tab [--title TITLE] [--layout grid|stack|row] [ID...]  Always creates a new visible tab. --title names it, never selects an existing tab.
+ply ui open ID...  Show agents in the current tab.
+ply ui split right|down [ID...] [--from ID]  Split beside an agent.
+ply ui focus ID | ply ui close [ID]  Focus or close an existing pane.
 
 Keep background work hidden. Only change the desktop for the user. For an existing tab, use a non-null agent
-from ply tabs NAME with --from or -t, not the numeric pane ID. Negative pane IDs are temporary.
-ply spawn -m MODEL -e EFFORT [--pane | --right | --down] [--from ID] PROMPT
+from ply ui tabs NAME with --from or -t, not the numeric pane ID. Negative pane IDs are temporary.
+ply agent spawn -m MODEL -e EFFORT [--pane | --right | --down] [--from ID] PROMPT
 
-Spawn placement never changes parentage. See ply spawn --help.
-Find IDs with ply tree, ply list --all or ply search QUERY. Unique ID prefixes work.
+Spawn placement never changes parentage. See ply agent spawn --help.
+Find IDs with ply agent tree, ply agent list --all or ply agent search QUERY. Unique ID prefixes work.
 -s source and -t target default to the caller. -h puts the source to the right, -v below (default).
 -b reverses the order: -bh left, -bv above. Commands queue in order and preserve existing chats.
 
@@ -22,12 +24,12 @@ Examples (replace A, B and C with agent IDs):
   ply break-pane -s A -n DB      Move A to a new tab named DB
   ply join-pane -bh -s B -t A    Move B to the left of A
   ply join-pane -v -s C -t B     Move C below B
-  ply tab self A B               Tile your chat with A and B in a new tab"#;
+  ply ui tab self A B            Tile your chat with A and B in a new tab"#;
 
 pub fn help() -> String {
     #[cfg(feature = "plugins")]
     return format!(
-        "{HELP}\nply plugin NAME [--right|--down] [--from ID] | ply split-window [-h|-v] [-b] [-t ID] --plugin NAME"
+        "{HELP}\nply ui plugin NAME [--right|--down] [--from ID] | ply split-window [-h|-v] [-b] [-t ID] --plugin NAME"
     );
     #[cfg(not(feature = "plugins"))]
     HELP.into()
@@ -40,7 +42,7 @@ pub fn tabs(args: &[String]) -> Result<Value> {
         [] => None,
         [name] if !name.starts_with('-') => Some(name),
         [flag, name] if flag == "--" => Some(name),
-        _ => return Err("expected ply tabs [NAME]".into()),
+        _ => return Err("expected ply ui tabs [NAME]".into()),
     };
     let snapshot = crate::rpc(&serde_json::json!({
         "op":"desktop", "mobile_workspace":true, "usage":false, "indicators":[]
@@ -99,10 +101,10 @@ pub fn normalize(args: &mut Vec<String>) -> Result<()> {
         return Ok(());
     };
     let (window, existing) = match command.as_str() {
-        "break-pane" | "breakp" => (true, true),
-        "new-window" | "neww" => (true, false),
-        "join-pane" | "joinp" => (false, true),
-        "split-window" | "splitw" => (false, false),
+        "break-pane" => (true, true),
+        "new-window" => (true, false),
+        "join-pane" => (false, true),
+        "split-window" => (false, false),
         _ => return Ok(()),
     };
     let mut out = vec![String::from(if window { "tab" } else { "pane" })];

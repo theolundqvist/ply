@@ -184,7 +184,7 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
         enqueue(
             &tx,
             &owner,
-            &format!("{title} ({address}) finished: {state}. Read with ply logs {address}"),
+            &format!("{title} ({address}) finished: {state}. Read with ply agent logs {address}"),
             "queue",
             &format!("finish:{end}:{owner}"),
             Some(agent),
@@ -425,7 +425,7 @@ fn request(
                 c,
                 q["caller"]
                     .as_str()
-                    .ok_or("ply notify requires a running agent")?,
+                    .ok_or("ply ui notify requires a running agent")?,
                 now(),
                 text,
             )
@@ -496,6 +496,12 @@ fn request(
         Some("filter" | "filters") => crate::filters::run(&args),
         Some("project" | "projects") => crate::projects::run(c, &q, &args),
         Some("view") => crate::commands::view(c, q["caller"].as_str(), &args),
+        Some("reply-read") => {
+            let caller = q["caller"]
+                .as_str()
+                .ok_or("Run this command from a Ply agent")?;
+            desktop::revisions::read(c, &agents::resolve(c, caller)?, &args)
+        }
         Some("revision-history") => desktop::revisions::history(c, &q),
         Some("ui") => crate::commands::run(c, q["caller"].as_str(), &args),
         Some("analytics") if args.first().is_some_and(|s| s == "--top") => {
@@ -505,9 +511,9 @@ fn request(
             let target = match args.as_slice() {
                 [] => q["caller"]
                     .as_str()
-                    .ok_or_else(|| format!("usage: agent {op} ID"))?,
+                    .ok_or_else(|| format!("usage: ply agent {op} ID"))?,
                 [id] => id,
-                _ => return Err(format!("usage: agent {op} [ID]").into()),
+                _ => return Err(format!("usage: ply agent {op} [ID]").into()),
             };
             let id = agents::resolve(c, target)?;
             if op == "analytics" {

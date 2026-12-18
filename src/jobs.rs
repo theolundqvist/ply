@@ -92,7 +92,7 @@ fn list(db: &Connection, args: &[String]) -> Result<Value> {
         [] => env::var("PLY_AGENT").ok().filter(|s| !s.is_empty()),
         [all] if all == "--all" => None,
         [by, creator] if by == "--by" => Some(crate::agents::resolve(db, creator)?),
-        _ => return Err("usage: job list [--all | --by CREATOR]".into()),
+        _ => return Err("usage: ply job list [--all | --by CREATOR]".into()),
     };
     let filter = if creator.is_some() {
         " WHERE creator=?"
@@ -122,7 +122,7 @@ fn notify(db: &Connection, id: &str) -> Result<()> {
         if let Some(error) = error {
             message.push_str(&format!(": {error}"));
         }
-        message.push_str(&format!(". Output: job logs {id}"));
+        message.push_str(&format!(". Output: ply job logs {id}"));
         enqueue(
             &tx,
             &owner,
@@ -247,10 +247,18 @@ fn size(value: &str) -> Result<u16> {
     Ok(n)
 }
 
-fn launch(db: &Connection, pty: bool, mut args: &[String]) -> Result<Value> {
-    let creator = env::var("PLY_AGENT").ok().filter(|s| !s.is_empty());
-    let mut requested_owner = None;
-    let mut cwd = env::current_dir()?;
+struct Launch<'a> {
+    owner: Option<&'a str>,
+    cwd: Option<&'a str>,
+    detached: bool,
+    cols: u16,
+    rows: u16,
+    args: &'a [String],
+}
+
+fn launch_options(mut args: &[String], rpc: bool) -> Result<Launch<'_>> {
+    let mut owner = None;
+    let mut cwd = None;
     let mut detached = false;
     let (mut cols, mut rows) = (120, 36);
     while let Some(arg) = args.first() {
@@ -259,14 +267,15 @@ fn launch(db: &Connection, pty: bool, mut args: &[String]) -> Result<Value> {
                 args = &args[1..];
                 break;
             }
-            "--detach" => detached = true,
+            "--no-wake" => detached = true,
+            "--detach" if rpc => detached = true,
             "--cwd" | "--by" | "--cols" | "--rows" => {
                 let value = args
                     .get(1)
                     .ok_or_else(|| format!("missing value for {arg}"))?;
                 match arg.as_str() {
-                    "--cwd" => cwd = PathBuf::from(value),
-                    "--by" => requested_owner = Some(crate::agents::resolve(db, value)?),
+                    "--cwd" => cwd = Some(value.as_str()),
+                    "--by" => owner = Some(value.as_str()),
                     "--cols" => cols = size(value)?,
                     _ => rows = size(value)?,
                 }
@@ -279,9 +288,39 @@ fn launch(db: &Connection, pty: bool, mut args: &[String]) -> Result<Value> {
         }
         args = &args[1..];
     }
+    Ok(Launch {
+        owner,
+        cwd,
+        detached,
+        cols,
+        rows,
+        args,
+    })
+}
+
+pub(super) fn has_launch_command(args: &[String]) -> Result<bool> {
+    Ok(!launch_options(args, false)?.args.is_empty())
+}
+
+pub(super) fn start(pty: bool, args: &[String]) -> Result<Value> {
+    let options = launch_options(args, false)?;
+    launch(&db()?, pty, options)
+}
+
+fn launch(db: &Connection, pty: bool, options: Launch<'_>) -> Result<Value> {
+    let Launch {
+        owner,
+        cwd,
+        detached,
+        cols,
+        rows,
+        args,
+    } = options;
+    let creator = env::var("PLY_AGENT").ok().filter(|s| !s.is_empty());
+    let requested_owner = owner.map(|id| crate::agents::resolve(db, id)).transpose()?;
     let owner = requested_owner.as_deref().or(creator.as_deref());
     let creator = creator.as_deref().or(owner);
-    let cwd = fs::canonicalize(cwd)?;
+    let cwd = fs::canonicalize(cwd.unwrap_or("."))?;
     if !cwd.is_dir() {
         return Err("job cwd is not a directory".into());
     }
@@ -290,7 +329,8 @@ fn launch(db: &Connection, pty: bool, mut args: &[String]) -> Result<Value> {
         [] if pty => env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
         [] => {
             return Err(
-                "usage: job run [--by OWNER] [--cwd DIR] [--detach] [--] COMMAND [ARG...]".into(),
+                "usage: ply job run [--by OWNER] [--cwd DIR] [--no-wake] [--] COMMAND [ARG...]"
+                    .into(),
             );
         }
         [cmd] => cmd.clone(),
@@ -382,7 +422,7 @@ fn launch(db: &Connection, pty: bool, mut args: &[String]) -> Result<Value> {
 pub fn cli(args: &[String]) -> Result<Value> {
     let (op, rest) = args
         .split_first()
-        .ok_or("usage: job list|run|pty|status|read|input|resize|logs|attach|wait|stop|detach")?;
+        .ok_or("usage: ply job list|run|pty|status|read|input|resize|logs|attach|wait|stop|mute")?;
     if op == "__supervise" {
         let [id] = rest else {
             return Err("invalid supervisor invocation".into());
@@ -393,7 +433,7 @@ pub fn cli(args: &[String]) -> Result<Value> {
     let db = db()?;
     match op.as_str() {
         "list" => return list(&db, rest),
-        "run" | "pty" => return launch(&db, op == "pty", rest),
+        "run" | "pty" => return launch(&db, op == "pty", launch_options(rest, true)?),
         _ => (),
     }
     let (prefix, args) = rest.split_first().ok_or("expected job ID")?;
@@ -407,7 +447,7 @@ pub fn cli(args: &[String]) -> Result<Value> {
         }
         ("wait",[]) => reconcile(&db,&id,true)?,
         ("status",[]) => reconcile(&db,&id,false)?,
-        ("detach",[]) => {
+        ("mute"|"detach",[]) => {
             if db.execute("UPDATE jobs SET detached=1,notified=1 WHERE id=? AND ended IS NULL AND stop_requested=0",[&id])?==0 {
                 return Err("job already stopping or finished".into());
             }

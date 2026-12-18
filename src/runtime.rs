@@ -253,7 +253,7 @@ fn infer_with_recovery(
         "Context full; retrying without older tool exchanges",
         None,
     )?;
-    let notice = "Earlier tool exchanges omitted to fit the context window. Use context list/read for original evidence before repeating work.";
+    let notice = "Earlier tool exchanges omitted to fit the context window. Use ply context list/read for original evidence before repeating work.";
     req["system"] = format!("{}\n{notice}", prompt.current()?).into();
     let answer = infer(db, agent, req, acp, history, cancel, turn_cost)?;
 

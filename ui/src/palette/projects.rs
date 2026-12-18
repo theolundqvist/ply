@@ -464,7 +464,7 @@ impl Preferences {
         let mut matches = self.projects.iter().filter(|(_, p)| p.name == key);
         let (path, _) = matches
             .next()
-            .ok_or("unknown project; see ply project list")?;
+            .ok_or("unknown project; see ply ui project list")?;
         if matches.next().is_some() {
             return Err("ambiguous project name; use its absolute path");
         }

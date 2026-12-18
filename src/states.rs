@@ -9,6 +9,7 @@ fn monitor(command: &str) -> bool {
         let mut words = segment.split_whitespace();
         let name = words.next().unwrap_or_default().rsplit('/').next().unwrap();
         match (name, words.next()) {
+            ("ply", Some("agent" | "job")) => words.next() == Some("wait"),
             ("sleep" | "wait" | "watch", _)
             | ("ply" | "job", Some("wait"))
             | ("pr-cockpit", Some("listen"))
@@ -297,7 +298,7 @@ pub fn run(args: &[String]) -> Result<Value> {
             .collect::<Vec<_>>(),
     )?;
     if args.words.len() > 1 || args.flags.keys().any(|k| k != "limit") {
-        return Err("states [ID] [--limit N] [--local]".into());
+        return Err("ply agent states [ID] [--limit N] [--local]".into());
     }
     let limit = args.get("limit").unwrap_or("50").parse::<u32>()?;
     let db = Connection::open_with_flags(
@@ -360,9 +361,10 @@ mod tests {
         event(&c, "activity", "Codex busy", json!({"retryAt":700_000}));
         assert_eq!(state(600_000), "erroring");
         assert_eq!(state(700_001), "working");
-        assert!(monitor("job wait id; tail -10 file"));
+        assert!(monitor("ply job wait id; tail -10 file"));
+        assert!(monitor("ply agent wait id"));
         assert!(monitor("sleep 300"));
-        assert!(!monitor("job run 'sleep 300'"));
+        assert!(!monitor("ply job run 'sleep 300'"));
     }
 
     #[test]

@@ -202,11 +202,14 @@ fn completion_index(rows: &[Entry], selected: usize) -> Option<usize> {
     }
 }
 fn host_entry(input: &str) -> Option<Entry> {
-    let cmd = registry::HOST.iter().find(|c| {
-        input
-            .strip_prefix(c.name)
-            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
-    })?;
+    let cmd = registry::HOST
+        .iter()
+        .filter(|c| {
+            input
+                .strip_prefix(c.name)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+        })
+        .max_by_key(|c| c.name.len())?;
     let Some(argv) = shlex::split(input) else {
         return Some(Entry::new(
             "Finish quoting the arguments",
@@ -2499,17 +2502,19 @@ mod host_tests {
             assert_eq!(cmd.name, command.name);
             assert_eq!(args.join(" "), command.name);
         }
-        let Pick::Host(_, args) = host_entry("ply send abc 'one | two; $HOME'").unwrap().pick
+        let Pick::Host(_, args) = host_entry("ply agent send abc 'one | two; $HOME'")
+            .unwrap()
+            .pick
         else {
             panic!()
         };
-        assert_eq!(args, ["ply", "send", "abc", "one | two; $HOME"]);
+        assert_eq!(args, ["ply", "agent", "send", "abc", "one | two; $HOME"]);
         for query in ["", "ply", "ply sp", "job", "pane", "ply sender"] {
             assert!(host_entry(query).is_none(), "{query}");
         }
         assert!(host_entry("bash -c anything").is_none());
         assert!(matches!(
-            host_entry("ply send 'unfinished").unwrap().pick,
+            host_entry("ply agent send 'unfinished").unwrap().pick,
             Pick::Info
         ));
     }

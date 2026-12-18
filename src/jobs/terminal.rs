@@ -88,7 +88,7 @@ pub(super) fn logs(db: &Connection, id: &str, mut args: &[String]) -> Result<Val
                 cursor = args[0].parse()?;
                 args = &args[1..];
             }
-            _ => return Err("usage: job logs ID [--cursor N] [--follow]".into()),
+            _ => return Err("usage: ply job logs ID [--cursor N] [--follow]".into()),
         }
     }
     if live {

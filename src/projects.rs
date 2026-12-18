@@ -2,14 +2,14 @@ use crate::{Connection, Result, Value, agents, commands, json};
 use std::path::Path;
 
 pub const HELP: &str = "Manage shortcuts on the connected desktop:
-  ply project list
-  ply project create DIR [NAME]    Save a shortcut without switching tabs
-  ply project rename PROJECT NAME
-  ply project icon PROJECT SYMBOL  Symbol, PNG data URL (64x64 max, 24 KiB) or '' for the initial
-  ply project forget PROJECT       Keep files and sessions
-  ply project current [--agent ID]
-  ply project select PROJECT [--agent ID]
-  ply project clear [--agent ID]   Keep the tab directory
+  ply ui project list
+  ply ui project create DIR [NAME]    Save a shortcut without switching tabs
+  ply ui project rename PROJECT NAME
+  ply ui project icon PROJECT SYMBOL  Symbol, PNG data URL (64x64 max, 24 KiB) or '' for the initial
+  ply ui project forget PROJECT       Keep files and sessions
+  ply ui project current [--agent ID]
+  ply ui project select PROJECT [--agent ID]
+  ply ui project clear [--agent ID]   Keep the tab directory
 PROJECT is an absolute host path or unique name. Tab commands default to the caller's tab
 or the focused tab outside an agent. Existing agents keep their working directories.";
 

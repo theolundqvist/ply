@@ -166,6 +166,7 @@ pub(crate) fn row_value(r: &rusqlite::Row<'_>) -> Result<Value> {
                 .into_owned()
                 .into(),
             V::Text(t) => std::str::from_utf8(t)?.into(),
+            V::Null if name == "published_revision" => continue,
             V::Null => Value::Null,
             V::Blob(_) => return Err("unexpected binary column".into()),
         };
@@ -464,7 +465,9 @@ fn transcript(c: &Connection, id: &str, a: &Args) -> Result<Value> {
     let mut log = rows(
         c,
         &format!(
-            "SELECT e.seq,e.kind,e.body,e.data,e.time,i.state delivery FROM events e LEFT JOIN inbox i ON e.seq=i.seq WHERE e.agent=? AND e.seq>? AND e.seq<? ORDER BY e.seq {order} LIMIT ?"
+            "SELECT e.seq,e.kind,e.body,e.data,e.time,i.state delivery,
+             CASE WHEN e.kind='assistant' THEN (SELECT max(revision) FROM revisions WHERE seq=e.seq) END published_revision
+             FROM events e LEFT JOIN inbox i ON e.seq=i.seq WHERE e.agent=? AND e.seq>? AND e.seq<? ORDER BY e.seq {order} LIMIT ?"
         ),
         params![
             id,
@@ -584,9 +587,10 @@ pub fn handle(
                 _ => false,
             };
             if !valid {
-                return Err(
-                    format!("--{flag} is not valid for ply {op}; see ply {op} --help").into(),
-                );
+                return Err(format!(
+                    "--{flag} is not valid for ply agent {op}; see ply agent {op} --help"
+                )
+                .into());
             }
         }
         if ["queue", "steer", "interrupt"]
@@ -599,11 +603,11 @@ pub fn handle(
         }
     }
     if a.has("root") && op != "spawn" {
-        return Err("--root requires ply spawn".into());
+        return Err("--root requires ply agent spawn".into());
     }
     let layout = a.get("layout");
     if layout.is_some() && op != "tab" {
-        return Err("--layout requires ply tab".into());
+        return Err("--layout requires ply ui tab".into());
     }
     let mut directions = ["right", "down", "left", "up"]
         .into_iter()
@@ -613,7 +617,7 @@ pub fn handle(
         return Err("choose one split direction".into());
     }
     if (direction.is_some() || a.has("from") || a.has("pane")) && !matches!(op, "spawn" | "pane") {
-        return Err("pane placement requires ply spawn or ply pane".into());
+        return Err("pane placement requires ply agent spawn or ply ui open".into());
     }
     if a.has("pane") && (direction.is_some() || op == "pane") {
         return Err("use --pane alone or choose a split direction".into());
@@ -714,7 +718,7 @@ pub fn handle(
         "models" => models(c, &a)?,
         "dashboard" => {
             if a.words.len() != 1 || a.flags.keys().any(|k| k != "key") {
-                return Err("expected ply dashboard /absolute/path.json".into());
+                return Err("expected ply ui dashboard /absolute/path.json".into());
             }
             let path = desktop::dashboard::path(a.first()?)?;
             let data = json!({"caller":caller,"cwd":cwd,"dashboard":path,"direction":"right"});
@@ -729,7 +733,9 @@ pub fn handle(
                     "key" | "right" | "down" | "left" | "up" | "from"
                 ) && !(op == "tab" && matches!(k.as_str(), "title" | "layout"))
             }) {
-                return Err("expected ply pane ID... or ply tab [--title TITLE] [ID...]".into());
+                return Err(
+                    "expected ply ui open ID... or ply ui tab [--title TITLE] [ID...]".into(),
+                );
             }
             let mut ids = Vec::new();
             for name in &a.words {
@@ -742,12 +748,12 @@ pub fn handle(
                 && (ids.is_empty() || !matches!(style, "grid" | "stack" | "row"))
             {
                 return Err(
-                    "expected --layout grid|stack|row ID...; use join-pane for individual splits"
+                    "expected --layout grid|stack|row ID...; use ply ui split for individual splits"
                         .into(),
                 );
             }
             if tab.is_none() && direction.is_none() && ids.is_empty() {
-                return Err("expected ply pane ID...".into());
+                return Err("expected ply ui open ID...".into());
             }
             if direction.is_some() && ids.iter().any(|id| Some(id.as_str()) == anchor) {
                 return Err("cannot split a pane with itself".into());
@@ -825,7 +831,7 @@ pub fn handle(
             let id = target()?;
             let method = a.words.get(1).map_or("manual", String::as_str);
             if a.words.len() > 2 || !matches!(method, "manual" | "soft") {
-                return Err("usage: ply compact ID [manual|soft]".into());
+                return Err("usage: ply context compact ID [manual|soft]".into());
             }
             let command = if method == "soft" {
                 "/compact soft"
@@ -848,7 +854,7 @@ pub fn handle(
             // after receipt lookup and in the same transaction as delivery.
             if let Some(sender) = caller {
                 if lifetime::dormant_root(c, &id, sender)? {
-                    return Err("Cannot message a dormant session. Read its history with ply logs or ask the user to reopen it.".into());
+                    return Err("Cannot message a dormant session. Read its history with ply agent logs or ask the user to reopen it.".into());
                 }
             } else {
                 resume(c, &id)?;
@@ -910,7 +916,7 @@ pub fn handle(
         }
         "model" => change_model(c, &target()?, &a, req)?,
         "cwd" => {
-            let agent = caller.ok_or("ply cwd must run inside an agent")?;
+            let agent = caller.ok_or("ply agent cwd must run inside an agent")?;
             match a.words.as_slice() {
                 [] => Value::String(c.query_row(
                     "SELECT cwd FROM agents WHERE id=?",
@@ -926,7 +932,7 @@ pub fn handle(
                     c.execute("UPDATE agents SET cwd=? WHERE id=?", (path, agent))?;
                     path.into()
                 }
-                _ => return Err("usage: ply cwd [DIR]".into()),
+                _ => return Err("usage: ply agent cwd [DIR]".into()),
             }
         }
         "title" | "status" => {

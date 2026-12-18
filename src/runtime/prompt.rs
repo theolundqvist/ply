@@ -12,13 +12,13 @@ use std::{
     process::Command,
 };
 
-const COMMANDS: &str = "Shell: Bash, separate stdout/stderr. Persistent jobs: job. Host: ply --help, ply commands QUERY. ply spawn runs a subagent in the background; --root creates an independent root. Session costs: ply usage [ID]. Desktop actions affect the user’s screen: ply ui --help. Model aliases: astra sol opus fable neon. Board: vb. MCP: mcp [SERVICE [TOOL --help]]. Show the user only: display FILE... or display --table JSON.\n\
+const COMMANDS: &str = "Bash, separate stdout/stderr. Local commands: ply --help [QUERY]. Background work: ply job run, ply agent spawn (-m astra|sol|opus|fable|neon -e EFFORT; --root for independence). Costs: ply agent usage. Board: vb. Live external tools: ply mcp search/describe/call. Show files or tables: ply file display.\n\
 Brief subagents in a sentence or two: goal, relevant context and essential constraints. Leave the approach to them.\n\
-Context: context meter/list/read/drop/replace/restore. Manage context for performance and cost.\n\
+Manage context for performance and cost. `ply context` edits private input; `ply agent logs` reads originals.\n\
 Plain text followed by <stop/> on its own line is your final reply. To finish silently, send <stop/> alone. To reply while continuing work, wrap the reply in <reply> and </reply>, each tag on its own line. Answer direct questions before the first tool call when you know the answer. During longer work, share brief progress in ordinary text alongside tool calls.\n\
-Only use `ply notify \"short reason\"` if the user requested a ping or must act urgently. Explain why in chat first. Use one lock-screen-safe line, max 100 characters. Never for routine questions, approvals, progress or completion. Do not retry.\n\
+Only use `ply ui notify \"short reason\"` if the user requested a ping or must act urgently. Explain why in chat first. Use one lock-screen-safe line, max 100 characters. Never for routine questions, approvals, progress or completion. Do not retry.\n\
 Lead with what changed or needs attention. Use **bold** for key results, `code` for commands and identifiers, and *italics* sparingly for emphasis.\n\
-Use `ply view` to see what's in the user's pane. Post corrections as new replies.\n\
+Use `ply reply read SEQ...` for published replies and `ply ui view` for the user’s current pane. Post corrections as new replies.\n\
 Enabled job and subagent completion notices arrive between tool batches while you work. Advance independent parts of the user's requests before waiting. End with <stop/> on its own line only when done or every remaining step needs user input or a confirmed wake-up.\n";
 
 fn describe(path: &Path) -> io::Result<String> {
@@ -85,7 +85,7 @@ fn parts(
     if let Some(parent) = parent {
         writeln!(
             text,
-            "You’re a subagent. Communicate with your parent via IPC (`ply send {parent} -- 'message'`) instead of user-facing chat."
+            "You’re a subagent. Communicate with your parent via IPC (`ply agent send {parent} -- 'message'`) instead of user-facing chat."
         )?;
     }
     if let Some(window) = meter.window {
@@ -97,7 +97,7 @@ fn parts(
     if crate::provider::acp_profile(model).is_some() {
         text.push_str("Read images with the native image reader. AGY terminal bridge: ply shell '{\"commands\":[{\"command\":\"pwd\",\"timeout\":0,\"limit\":null}],\"parallel\":false}'. Schema: ply shell --help. Context edits start a fresh AGY session next turn.\n");
     } else {
-        text.push_str("Read pixels privately: inspect IMAGE... (model only).\n");
+        text.push_str("Read pixels privately: ply file inspect IMAGE... (model only).\n");
     }
     writeln!(
         text,
@@ -201,10 +201,16 @@ fn marker(db: &Connection, agent: &str) -> Result<String> {
         .unwrap_or_else(crate::id))
 }
 
-fn patch(before: &Files, after: &Files, marker: &str, previous: Option<&str>) -> Result<String> {
+fn patch(
+    before: &Files,
+    after: &Files,
+    marker: &str,
+    previous: Option<&str>,
+    header: &str,
+) -> Result<String> {
     let mut body = format!("agents.md update: [{marker}]\n");
     if let Some(old) = previous {
-        append_diff(&mut body, "Ply built-in instructions", old, COMMANDS)?;
+        append_diff(&mut body, "Ply built-in instructions", old, header)?;
     }
     for (path, _) in before {
         if !after.iter().any(|(file, _)| file == path) {
@@ -319,11 +325,9 @@ pub(super) fn prepare(
         let restart = prior
             .as_ref()
             .is_some_and(|(_, _, _, original)| original.is_some() || history.session.is_some());
-        let (prefix, suffix) = header.split_once(COMMANDS).unwrap();
+        let (prefix, _) = header.split_once(COMMANDS).unwrap();
         if let Some((since, Some(old_header), saved, original)) = prior
-            && let Some(old) = old_header
-                .strip_prefix(prefix)
-                .and_then(|s| s.strip_suffix(suffix))
+            && old_header.starts_with(prefix)
             && !super::history::changed(db, agent, since)?
         {
             if history.session.is_some()
@@ -335,8 +339,8 @@ pub(super) fn prepare(
             {
                 history.restart(db, agent)?;
             }
-            if old != COMMANDS {
-                previous = Some(old.to_owned());
+            if old_header != header {
+                previous = Some(old_header.clone());
             }
             let mut prompt = Prompt {
                 header: old_header,
@@ -373,7 +377,13 @@ pub(super) fn prepare(
     if previous.is_none() && prompt.files == files {
         return Ok(false);
     }
-    let body = patch(&prompt.files, &files, &prompt.marker, previous.as_deref())?;
+    let body = patch(
+        &prompt.files,
+        &files,
+        &prompt.marker,
+        previous.as_deref(),
+        &prompt.header,
+    )?;
     let time = crate::now();
     let tx = db.transaction()?;
     tx.execute(

@@ -581,19 +581,26 @@ impl Preview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<&'static str, &'static str> {
-        let command = Command::find(live::s(&request["command"]))
-            .ok_or("update the desktop to use this command")?;
+        let name = live::s(&request["command"]);
+        let command = Command::find(name);
+        if name != "focus" && command.is_none() {
+            return Err("update the desktop to use this command");
+        }
         self.check_remote_ready()?;
         let previous = self.tabs[self.current].focus;
         let target = if let Some(agent) = request["target"].as_str() {
             self.panes
                 .iter()
                 .find_map(|(&id, p)| (p.agent == agent).then_some(id))
-                .ok_or("agent has no open pane; open it with ply tab ID first")?
+                .ok_or("agent has no open pane; open it with ply ui open ID first")?
         } else {
             previous
         };
         self.focus_existing(target);
+        let Some(command) = command else {
+            self.refocus(w, cx);
+            return Ok("focused");
+        };
         // Directional actions use the target tab's geometry, not the last rendered tab.
         self.rects.clear();
         self.handles.clear();

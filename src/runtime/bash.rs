@@ -278,19 +278,17 @@ impl Running {
         let start = Instant::now();
         let mut cmd = if let Some(seq) = batch.handoff {
             // An automatic switch authorizes context edits, not arbitrary shell effects.
-            let words = shlex::split(command).ok_or("Expected a context command")?;
-            let args = if words.first().is_some_and(|s| s == "ply") {
-                &words[1..]
-            } else {
-                &words
-            };
-            if args.first().is_none_or(|s| s != "context") {
+            let words = shlex::split(command).ok_or("Expected a ply context command")?;
+            if !matches!(words.as_slice(), [bin, group, op, ..] if bin == "ply"
+                && group == "context"
+                && matches!(op.as_str(), "list" | "read" | "meter" | "drop" | "replace" | "--help"))
+            {
                 return Err(
-                    "Only direct context commands are available during a model switch".into(),
+                    "Only direct ply context commands are available during a model switch".into(),
                 );
             }
             let mut cmd = Command::new(std::env::current_exe()?);
-            cmd.args(args).env("PLY_HANDOFF", seq.to_string());
+            cmd.args(&words[1..]).env("PLY_HANDOFF", seq.to_string());
             cmd
         } else {
             let mut cmd = Command::new("bash");
@@ -305,7 +303,7 @@ impl Running {
                 std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?,
             );
         }
-        // An earlier command, even in this same batch, may have run `ply cwd`.
+        // An earlier command, even in this same batch, may have run `ply agent cwd`.
         let cwd: String =
             batch
                 .db
