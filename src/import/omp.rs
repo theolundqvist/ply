@@ -734,8 +734,10 @@ fn blob(path: &Path, hash: &str) -> Option<PathBuf> {
     }
     let root = path
         .ancestors()
-        .find(|p| p.file_name().is_some_and(|x| x == "sessions"))?
-        .parent()?;
+        .find(|p| p.file_name().is_some_and(|x| x == "sessions"))
+        .and_then(Path::parent)
+        .map(Path::to_owned)
+        .or_else(|| env::home_dir().map(|home| home.join(".local/share/omp")))?;
     let file = root.join("blobs").join(hash);
     (file.is_file() && fs::File::open(&file).is_ok()).then_some(file)
 }

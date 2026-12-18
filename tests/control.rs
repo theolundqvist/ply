@@ -633,6 +633,40 @@ fn pane_requests_follow_spawns_and_survive_until_workspace_save() {
 }
 
 #[test]
+fn reimport_restores_omp_images_for_copied_journals() {
+    let host = Host::new("omp-image");
+    let hash = "a".repeat(64);
+    let file = host.dir.join("copy.jsonl");
+    let header = json!({"type":"session","id":"copy","cwd":host.dir});
+    let image = json!({"type":"image","data":format!("blob:sha256:{hash}"),"mimeType":"image/png"});
+    let prompt = json!({"type":"message","id":"m","message":{"role":"user","content":[image]}});
+    fs::write(&file, format!("{header}\n{prompt}\n")).unwrap();
+    let import = || host.call(&["import", "omp", file.to_str().unwrap()], None);
+    assert_eq!(
+        import()["omp"]["omissions"][0]["reason"],
+        "image blob not found"
+    );
+    let blobs = host
+        .dir
+        .canonicalize()
+        .unwrap()
+        .join(".local/share/omp/blobs");
+    fs::create_dir_all(&blobs).unwrap();
+    let blob = blobs.join(hash);
+    fs::write(&blob, b"image").unwrap();
+    assert_eq!(import()["omp"]["omissions"], json!([]));
+    let paths = host
+        .db()
+        .prepare("SELECT json_extract(data,'$.attachments[0].path') FROM events WHERE kind='user'")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(paths, [blob.to_str().unwrap()]);
+}
+
+#[test]
 fn exact_paseo_history_import_waits_and_links_a_closed_child_without_starting_it() {
     let host = Host::new("exact");
     let agents = host.dir.join("paseo-home/agents");

@@ -495,8 +495,9 @@ impl<'a> Session<'a> {
             db.prepare_cached(
                 "INSERT INTO events(agent,kind,body,data,time,key) VALUES(?,?,?,?,?,?)
                  ON CONFLICT(key) DO UPDATE SET body=excluded.body,data=excluded.data
-                 WHERE kind=excluded.kind AND kind IN ('compaction','import_usage','assistant')
-                 AND (body<>excluded.body OR data IS NOT excluded.data)",
+                 WHERE kind=excluded.kind AND (body<>excluded.body OR data IS NOT excluded.data)
+                 AND (kind IN ('compaction','import_usage','assistant') OR
+                      json_array_length(excluded.data,'$.attachments') > coalesce(json_array_length(data,'$.attachments'),0))",
             )?
             .execute(params![self.id, kind, body, data.to_string(), time, key])? as u64;
         Ok(())
