@@ -96,7 +96,17 @@ pub fn dormant_root(c: &Connection, agent: &str, sender: &str) -> Result<bool> {
         "SELECT 1 FROM agents WHERE id=?1 AND parent IS NULL
          AND state IN ('idle','interrupted','error')
          AND (source IS NOT NULL OR EXISTS (SELECT 1 FROM settings WHERE key='pane_lifetime'))
-         AND NOT EXISTS (SELECT 1 FROM background_roots WHERE agent=?1 AND agents.creator=?2)
+         AND NOT EXISTS (
+             SELECT 1 FROM background_roots WHERE agent=?1 AND (
+                 agents.creator=?2 OR (agents.state='idle' AND (
+                     EXISTS (SELECT 1 FROM agents child WHERE child.id=?2 AND child.parent=?1)
+                     OR EXISTS (SELECT 1 FROM subscriptions WHERE owner=?1 AND target=?2)
+                     OR EXISTS (SELECT 1 FROM inbox i JOIN events e ON e.seq=i.seq
+                         WHERE i.agent=?2 AND i.state IN ('running','done')
+                         AND json_extract(e.data,'$.sender')=?1)
+                 ))
+             )
+         )
          AND NOT EXISTS (SELECT 1 FROM agent_panes WHERE agent=?1 AND deadline IS NULL)
          AND NOT EXISTS (SELECT 1 FROM inbox WHERE agent=?1 AND state IN ('running','pending'))
          AND NOT EXISTS (SELECT 1 FROM placements p,json_each(p.data,'$.agents') j WHERE j.value=?1)"

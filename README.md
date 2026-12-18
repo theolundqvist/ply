@@ -25,6 +25,8 @@ Unless you supply `--title`, Ply names a session in the background. It sends up 
 
 `ply spawn` runs in the background. Add `--pane`, `--right` or `--down` to show the session. From an agent it starts a subagent that stops with its parent; `--notify` reports completion. A terminal launch or `--root` (formerly `--detach`) creates an independent session. It stays hidden until you open it. See `ply spawn --help`.
 
+`ply send` wakes an idle background parent with the full report. To take over a worker, send it instructions or use `ply watch ID` so it can report back while you’re idle.
+
 You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for the current batch of tools to finish and joins the next model request without interrupting those tools. If the agent finishes its reply first, the message starts a new turn. Scheduled prompts and compaction requests always get their own turn.
 
 Ply supports a subset of tmux pane commands. Use `ply` instead of `tmux` and agent IDs instead of pane numbers. `self` means the calling agent. Find sessions with `ply tree`, `ply list --all` or `ply search`.

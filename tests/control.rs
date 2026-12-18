@@ -820,6 +820,65 @@ fn typed_search_and_dedup_across_reconnect() {
 }
 
 #[test]
+fn idle_background_owner_receives_reports_without_a_pane() {
+    let h = Host::new("idle-owner");
+    let curl = h.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+case "$*" in */v1/pi/stream*) ;; *) exit 1 ;; esac
+cat > "$PLY_HOME/request"
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"}],"stopReason":"stop"}}'
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = h.root();
+    let other = h.root();
+    let spawn = |parent: &str| {
+        h.call(
+            &["spawn", "--notify", "-m", "astra", "-e", "high"],
+            Some(parent),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let child = spawn(&owner);
+    let worker = spawn(&other);
+    let watched = spawn(&other);
+    assert_eq!(
+        h.request(&json!({"op":"agent-panes","opened":[other]}))["ok"],
+        true
+    );
+    let rejected = h.request(
+        &json!({"op":"send","args":[owner,"unrelated"],"caller":worker,"key":"unrelated"}),
+    );
+    assert!(rejected["error"].as_str().unwrap().contains("dormant"));
+    h.call(&["send", &worker, "Report back to me"], Some(&owner));
+    h.call(&["wait", &worker], None);
+    h.call(&["wait", &other], None);
+    h.call(&["watch", &watched], Some(&owner));
+    for (sender, report) in [
+        (&child, "child result"),
+        (&worker, "handover result"),
+        (&watched, "watched result"),
+    ] {
+        assert_eq!(h.call(&["show", &owner], None)["state"], "idle");
+        h.call(&["send", &owner, report], Some(sender));
+        assert_eq!(h.call(&["wait", &owner], None)["state"], "idle");
+        assert!(
+            fs::read_to_string(h.dir.join("request"))
+                .unwrap()
+                .contains(report)
+        );
+    }
+    assert!(
+        !h.db()
+            .prepare("SELECT 1 FROM placements")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[test]
 fn peer_send_cannot_reactivate_dormant_history() {
     let h = Host::new("peer-history");
     let peer = h.root();
