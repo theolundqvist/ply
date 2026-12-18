@@ -180,7 +180,7 @@ struct Chat: View {
                     offline = nil
                     if page.events[agent]?.count == Transcript.pageSize { continue }
                 } catch { if Task.isCancelled { return }; offline = "\(error.localizedDescription) Retrying…" }
-                try? await Task.sleep(for: .milliseconds(offline != nil ? 4000 : running || current?.handoff != nil ? 600 : 2500))
+                try? await Task.sleep(for: .milliseconds(offline != nil ? 4000 : running || !queued.isEmpty || current?.handoff != nil ? 600 : 2500))
             }
         }
     }

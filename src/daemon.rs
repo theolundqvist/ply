@@ -52,6 +52,10 @@ fn prepare_update() -> Value {
     json!({"busy":busy, "parked":active.turns.len()-busy})
 }
 
+pub(crate) fn draining() -> bool {
+    ACTIVE.lock().unwrap().draining()
+}
+
 pub(crate) fn update_checkpoint(agent: &str) -> Result<()> {
     loop {
         let mut active = ACTIVE.lock().unwrap();

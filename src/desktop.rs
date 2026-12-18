@@ -398,11 +398,14 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
         }
         let mut pending=tx.prepare_cached("SELECT substr(m.body,1,160),q.state,q.seq,m.body<>'' FROM inbox q JOIN events m ON m.seq=q.seq
             WHERE q.agent=? AND q.state IN ('pending','held') AND json_extract(m.data,'$.sender') IS NULL ORDER BY q.seq")?;
+        let draining = crate::daemon::draining();
         let mut queue = pending.query([id])?;
         while let Some(row) = queue.next()? {
             let text = row.get_ref(0)?.as_str()?;
             let label = if row.get_ref(1)?.as_str()? == "held" {
                 "Paused"
+            } else if draining {
+                "Updating server"
             } else {
                 "Queued"
             };

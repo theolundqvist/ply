@@ -2814,6 +2814,11 @@ printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"
         0
     );
     host.call(&["agent", "send", &agent, "first message"], None);
+    assert_eq!(
+        host.request(&json!({"op":"desktop","opened":{&agent:0},"usage":false}))["ok"]["queued"]
+            [&agent],
+        json!(["Updating server · first message"])
+    );
     let db = host.db();
     let deadline = Instant::now() + Duration::from_secs(15);
     while !host.dir.join("requests").exists() {
