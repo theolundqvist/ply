@@ -93,6 +93,8 @@ Agents put `<reply>` and `</reply>` on their own lines around answers, drafts, r
 
 Enabled job and subagent completion notices arrive between tool batches. During a model switch, messages wait for the next working turn. Private preparation stays out of the conversation.
 
+**Settings → Show Latest ↓ button** controls the shortcut shown when you scroll up in a chat. It defaults to on. Hiding it leaves **⌘K → Jump to latest message** and app update notices available.
+
 **Settings → Show idle status** and **Show unread divider** default to off in sidebar mode and on in tabs. They control the idle footer and the red **New** line independently. Scheduled check times, unread tracking, badges and notifications are unaffected.
 
 **Settings → Show live activity** is on by default. Turn it off to hide the panel and both headings in all panes without stopping any work. The clickable subagent count in the status bar and `/subagents` still open the current chat’s agents. Turn it back on to restore your previous expand/collapse choices.

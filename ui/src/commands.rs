@@ -123,8 +123,10 @@ pub struct Preferences {
     collapse_updates: bool,
     #[serde(default)]
     pub(super) chat_visibility: BTreeMap<String, ToolView>,
-    #[serde(default = "default_show_live_activity")]
+    #[serde(default = "default_on")]
     pub(super) show_live_activity: bool,
+    #[serde(default = "default_on")]
+    pub(super) show_latest_button: bool,
     // Inherit the layout's defaults until the user chooses explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) show_idle_status: Option<bool>,
@@ -184,7 +186,7 @@ fn default_bar_scale() -> u16 {
 fn default_spacing() -> u16 {
     165
 }
-fn default_show_live_activity() -> bool {
+fn default_on() -> bool {
     true
 }
 fn default_sidebar() -> u16 {
@@ -273,7 +275,8 @@ impl Default for Preferences {
             tool_view: ToolView::Quiet,
             collapse_updates: true,
             chat_visibility: BTreeMap::new(),
-            show_live_activity: default_show_live_activity(),
+            show_live_activity: default_on(),
+            show_latest_button: default_on(),
             show_idle_status: None,
             show_unread_divider: None,
             collapsed_activity: Default::default(),

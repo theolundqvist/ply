@@ -309,6 +309,27 @@ mod tests {
     }
 
     #[test]
+    fn latest_button_defaults_on_and_can_be_hidden_independently() {
+        let mut stored = json!(Preferences::default());
+        stored.as_object_mut().unwrap().remove("show_latest_button");
+        let mut prefs: Preferences = serde_json::from_value(stored).unwrap();
+        assert!(prefs.show_latest_button);
+        prefs.sidebar_mode = true;
+        let before = json!(prefs);
+        prefs.show_latest_button = false;
+        let mut saved = json!(prefs);
+        assert_eq!(
+            super::changes(&before, &saved),
+            json!({"show_latest_button":false})
+        );
+        super::wire::validate(&saved).unwrap();
+        let restored: Preferences = serde_json::from_value(saved.clone()).unwrap();
+        assert!(!restored.show_latest_button);
+        saved["show_latest_button"] = json!(1);
+        assert!(super::wire::validate(&saved).is_err());
+    }
+
+    #[test]
     fn transcript_indicators_inherit_layout_until_individually_set() {
         let mut prefs = Preferences::default();
         assert!(prefs.show_idle_status() && prefs.show_unread_divider());

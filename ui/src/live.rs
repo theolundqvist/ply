@@ -1326,7 +1326,7 @@ impl Preview {
             .text_color(rgb(DIM));
         if p.history.loading.is_some() {
             details = details.child("Loading…");
-        } else if !p.at_bottom() && !(self.settings.sidebar_mode && self.update_available) {
+        } else if self.settings.show_latest_button && !p.at_bottom() {
             details = details.child(
                 div()
                     .id(("latest", id))

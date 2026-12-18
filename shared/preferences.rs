@@ -76,6 +76,7 @@ pub fn validate(data: &Value) -> Result<(), &'static str> {
         || [
             "title_case_chats",
             "show_live_activity",
+            "show_latest_button",
             "show_idle_status",
             "show_unread_divider",
             "context_ring",

@@ -129,6 +129,7 @@ enum Pick {
     InheritVisibility,
     ToggleFinalAnswers,
     ToggleTitleCase,
+    ToggleLatestButton,
     ToggleIdleStatus,
     ToggleUnreadDivider,
     SetActivity(activity::Group, bool),
@@ -666,6 +667,11 @@ impl Preview {
                         "Show idle status",
                         pref.show_idle_status(),
                         Pick::ToggleIdleStatus,
+                    ),
+                    (
+                        "Show Latest ↓ button",
+                        pref.show_latest_button,
+                        Pick::ToggleLatestButton,
                     ),
                     (
                         "Show unread divider",
@@ -1365,6 +1371,11 @@ impl Preview {
             }
             Pick::ToggleTitleCase => {
                 self.settings.title_case_chats = !self.settings.title_case_chats;
+                self.panel = Some(menu);
+                save = true;
+            }
+            Pick::ToggleLatestButton => {
+                self.settings.show_latest_button = !self.settings.show_latest_button;
                 self.panel = Some(menu);
                 save = true;
             }
