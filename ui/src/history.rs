@@ -50,6 +50,7 @@ pub(super) struct History {
     pub newer: bool,
     pub polled: i64,
     pub received: bool,
+    pub opening_fork: bool,
     result_seq: i64,
     pub unread: Unread,
     pub automated: bool,
@@ -59,6 +60,18 @@ pub(super) struct History {
     pub anchor: Cell<Option<(usize, Pixels)>>,
     edge_pending: Option<bool>,
     prefill: Cell<Option<bool>>,
+}
+
+impl History {
+    // Forking replays old replies with new sequence numbers. Wait for this
+    // pane's first actual transcript (a pre-fork poll may still be in flight)
+    // and don't let copied history anchor the view to the first unread row.
+    fn accept_fork(&mut self, agent: &str, head: i64, reads: &mut indicator::Reads) {
+        if std::mem::take(&mut self.opening_fork) {
+            reads.mark(agent, head);
+            self.unread = Unread::default();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -460,7 +473,13 @@ impl Pane {
         }
     }
 
-    pub(super) fn snapshot(&mut self, id: usize, data: &Value, cx: &mut Context<Preview>) {
+    pub(super) fn snapshot(
+        &mut self,
+        id: usize,
+        data: &Value,
+        reads: &mut indicator::Reads,
+        cx: &mut Context<Preview>,
+    ) {
         if self.cursor != self.history.polled {
             return;
         }
@@ -470,6 +489,7 @@ impl Pane {
         let Some(cursor) = data["head"][&self.agent].as_i64().or(last) else {
             return;
         };
+        self.history.accept_fork(&self.agent, cursor, reads);
         self.history.received = true; // An empty transcript can have a zero cursor.
         self.cursor = cursor;
         self.remember_reply(events);
@@ -980,5 +1000,34 @@ impl Preview {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{History, indicator::Reads};
+
+    #[test]
+    fn fork_opens_at_tail_without_consuming_parent_or_future_replies() {
+        let mut reads = Reads::default();
+        reads.baseline = Some(10);
+        let mut history = History {
+            opening_fork: true,
+            ..Default::default()
+        };
+        history.unread.after = reads.through("fork");
+        history.accept_fork("fork", 500, &mut reads);
+        history.unread.observe(420);
+        history.unread.observe(500);
+        assert_eq!(history.unread.first, None);
+        assert_eq!(history.unread.after, None); // no seek into older pages
+        assert!(!reads.unread("fork", 500));
+        assert!(reads.unread("parent", 100));
+
+        history.unread.after = reads.through("fork");
+        history.accept_fork("fork", 510, &mut reads);
+        history.unread.observe(510);
+        assert_eq!(history.unread.first, Some(510));
+        assert!(reads.unread("fork", 510));
     }
 }

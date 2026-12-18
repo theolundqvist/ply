@@ -920,7 +920,10 @@ impl Preview {
                         .unwrap_or(&self.tabs[self.current].cwd)
                         .to_owned();
                     let pane = self.new_tab("Fork", cwd, cx);
-                    self.panes.get_mut(&pane).unwrap().agent = s(&data["id"]).into();
+                    let fork = self.panes.get_mut(&pane).unwrap();
+                    fork.agent = s(&data["id"]).into();
+                    fork.history.opening_fork = true;
+                    fork.latest(pane, cx);
                     self.refocus_needed = true;
                     self.poll();
                     return;
@@ -1101,7 +1104,7 @@ impl Preview {
                         p.tool_view = self.settings.visibility_for(&p.agent);
                     }
                     p.track_unread(reading == Some(id), &self.workspace.reads);
-                    p.snapshot(id, data, cx);
+                    p.snapshot(id, data, &mut self.workspace.reads, cx);
                     p.apply_revisions(data, cx);
                 }
                 self.ping_inbox.refresh(data);
