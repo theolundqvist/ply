@@ -126,10 +126,18 @@ struct MarkdownBlock {
                 text[run.range].font = Font.system(.subheadline, design: .monospaced)
             }
             if let link = run.link {
-                if ["http", "https", "mailto"].contains(link.scheme?.lowercased() ?? "") || PullRequestView.key(from: link) != nil || PluginSource.link(link) != nil {
+                if ["http", "https", "mailto"].contains(link.scheme?.lowercased() ?? "") || PullRequestLink.key(from: link) != nil || PluginSource.link(link) != nil {
                     text[run.range].foregroundColor = Color.messageLink
                 } else {
                     text[run.range].link = nil
+                }
+            } else if run.imageURL == nil, run.inlinePresentationIntent?.contains(.inlineHTML) != true {
+                let raw = String(text[run.range].characters)
+                for (range, url) in PullRequestLink.bare(in: raw) {
+                    let start = text.utf8.index(run.range.lowerBound, offsetBy: range.lowerBound)
+                    let end = text.utf8.index(start, offsetBy: range.count)
+                    text[start..<end].link = url
+                    text[start..<end].foregroundColor = Color.messageLink
                 }
             }
             if run.inlinePresentationIntent?.contains(.inlineHTML) == true {

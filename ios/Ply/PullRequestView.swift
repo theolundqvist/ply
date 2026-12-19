@@ -121,23 +121,6 @@ struct PullRequestView: View {
     @State private var confirmingMerge = false
     @State private var confirmingClose = false
 
-    static func key(from url: URL) -> String? {
-        guard url.scheme?.lowercased() == "prcockpit", url.user == nil, url.password == nil, url.port == nil else { return nil }
-        let path = url.path(percentEncoded: true)
-        let pattern = #/^\/([a-zA-Z0-9_-]{1,39})\/([a-zA-Z0-9_.-]{1,100})\/([1-9][0-9]{0,9})\/?$/#
-        let target: String
-        switch url.host()?.lowercased() {
-        case "pr": target = path
-        case "github.com":
-            let parts = path.split(separator: "/")
-            guard parts.count >= 4, parts[2] == "pull" else { return nil }
-            target = "/\(parts[0])/\(parts[1])/\(parts[3])"
-        default: return nil
-        }
-        guard let match = target.wholeMatch(of: pattern), match.2 != ".", match.2 != ".." else { return nil }
-        return "\(match.1)/\(match.2)#\(match.3)"
-    }
-
     @ViewBuilder static func verdict(_ state: String?) -> some View {
         switch state {
         case "APPROVED": Cockpit.pill("Approved", Cockpit.green)

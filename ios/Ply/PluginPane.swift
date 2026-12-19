@@ -44,14 +44,6 @@ struct PluginPane: View {
                         Task { await refresh() }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                    .environment(\.openURL, OpenURLAction { url in
-                        guard url.host()?.lowercased() == "github.com", url.scheme == "https",
-                              url.user == nil, url.password == nil, url.port == nil,
-                              let link = URL(string: "prcockpit://github.com" + url.path(percentEncoded: true)),
-                              let key = PullRequestView.key(from: link) else { return .systemAction }
-                        workspace.openPR(key)
-                        return .handled
-                    })
                 }.disabled(!active || error != nil || pending != nil)
             } else if error == nil { ProgressView() }
         }

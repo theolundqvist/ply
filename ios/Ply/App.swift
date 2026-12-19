@@ -65,12 +65,13 @@ struct PlyApp: App {
                     workspace.path.append(.installed(name, resource))
                     return .handled
                 }
-                guard let key = PullRequestView.key(from: url) else { return .systemAction }
+                let cockpit = workspace.hello?.plugins?.contains("pr-cockpit") == true
+                guard let key = PullRequestLink.key(from: url, allowGitHub: cockpit) else { return .systemAction }
                 workspace.openPR(key)
                 return .handled
             })
             .onOpenURL { url in
-                if let key = PullRequestView.key(from: url) { workspace.openPR(key) }
+                if let key = PullRequestLink.key(from: url) { workspace.openPR(key) }
             }
             .preferredColorScheme(.dark)
             .tint(.ply)
