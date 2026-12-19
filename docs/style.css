@@ -26,6 +26,30 @@ header { text-align: center; min-height: clamp(548px, 44.6vw, 750px); position: 
 .sky img, .sky canvas { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated }
 .sky picture img, .sky canvas { height: 66% }
 @media (prefers-reduced-motion: no-preference) {
+  .lake::before, .valley::after {
+    content: '';
+    position: absolute;
+    animation: glow 5s ease-in-out infinite alternate;
+  }
+  .lake::before {
+    inset: 0 30% 65%;
+    background: repeating-linear-gradient(175deg, transparent 0 5px, #76fafa44 5px 7px, transparent 7px 12px);
+    mask-image: radial-gradient(ellipse, black, transparent 68%);
+    animation: reflection 7s ease-in-out infinite alternate;
+  }
+  .valley::after {
+    left: 7%;
+    top: 44%;
+    width: 10%;
+    height: 16%;
+    background: radial-gradient(ellipse, #ffae475c, transparent 62%);
+    transform: translate(calc(var(--near, 0%) * 10), calc(var(--rise, 0%) * 6.25));
+  }
+  @keyframes glow { from { opacity: .15 } to { opacity: 1 } }
+  @keyframes reflection {
+    from { transform: translate(-12%, -9%); opacity: .4 }
+    to { transform: translate(10%, 0); opacity: 1 }
+  }
   .sky::before {
     content: '';
     position: absolute;
@@ -142,7 +166,8 @@ figcaption { max-width: 660px; margin: 22px auto 28px; color: var(--muted); text
   @keyframes signal { from { background-position: -65% } to { background-position: 165% } }
 }
 .architecture p { max-width: 600px; margin: auto; text-wrap: balance }
-.architecture:has(#cloud:checked) .local, .architecture:has(#local:checked) .remote { display: none }
+#cloud:checked ~ .local, #cloud:checked ~ .network .local,
+#local:checked ~ .remote, #local:checked ~ .network .remote { display: none }
 #local:checked ~ .network { grid-template-columns: 36% 1fr 36%; max-width: 560px }
 .phone { grid-template-columns: 1fr 36%; gap: 10% }
 .phone .window { margin-top: 24px }
