@@ -228,7 +228,7 @@ extension ProtocolTests {
         transcript.apply(try JSONDecoder().decode(Snapshot.self, from: Data(initial.utf8)), for: "a")
         transcript.prepend(try JSONDecoder().decode(History.self, from: Data(older.utf8)))
         transcript.apply(try JSONDecoder().decode(Snapshot.self, from: Data(live.utf8)), for: "a")
-        let rows = transcript.rows(.grouped, running: false)
+        let rows = transcript.rows(.grouped)
         XCTAssertEqual(rows.map(\.id), [1, 3, 4, 5])
         XCTAssertEqual(rows.map { $0.work.map(\.seq) }, [[1, 2], [], [4, 6], []])
     }
