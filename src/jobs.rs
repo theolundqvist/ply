@@ -303,8 +303,19 @@ pub(super) fn has_launch_command(args: &[String]) -> Result<bool> {
 }
 
 pub(super) fn start(pty: bool, args: &[String]) -> Result<Value> {
+    #[derive(serde::Serialize)]
+    struct Receipt {
+        id: Value,
+        #[serde(flatten)]
+        fields: Value,
+    }
     let options = launch_options(args, false)?;
-    launch(&db()?, pty, options)
+    let mut fields = launch(&db()?, pty, options)?;
+    let id = fields.as_object_mut().unwrap().remove("id").unwrap();
+    Ok(Value::String(serde_json::to_string(&Receipt {
+        id,
+        fields,
+    })?))
 }
 
 fn launch(db: &Connection, pty: bool, options: Launch<'_>) -> Result<Value> {

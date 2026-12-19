@@ -11,7 +11,7 @@ enum ToolView: Int, CaseIterable, Identifiable {
         case .calls: "One row per tool call"
         case .grouped: "Group tool calls into one row"
         case .quiet: "Group calls, agent messages and job wakes together"
-        case .answers: "Show replies without progress updates"
+        case .answers: "Show replies and live progress"
         }
         return "\(rawValue). \(text)"
     }
@@ -90,6 +90,13 @@ extension Transcript {
                 count == 0 ? nil : "\(count) \(noun)\(count == 1 ? "" : "s")"
             }.joined(separator: " · ")
         }
+    }
+
+    func liveProgress(_ view: ToolView, session: Session?) -> Event? {
+        guard view == .answers, let session, session.running, let started = session.started else { return nil }
+        let latest = stream.last { !$0.silent } ?? events.last { $0.kind == "assistant" || $0.kind == "error" }
+        guard let latest, latest.progress, let time = latest.time, time >= started else { return nil }
+        return latest
     }
 
     func visibleStream(_ view: ToolView) -> [Event] {

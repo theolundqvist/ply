@@ -99,8 +99,8 @@ impl Drop for DisplayFile {
     }
 }
 
-const STOP_CHECK: &str = "Private check, not a request for an update. Continue unfinished work independent of pending results. Enabled notices arrive while you work. A scheduled check covers only what it checks. Wait directly for a required result without a wake-up. If done or waiting on user input or a confirmed wake-up, send <stop/> alone unless a user request still needs an answer.";
-const PROGRESS_CHECK: &str = "Your last message was progress, hidden in answers-only mode. If it contained an undelivered answer or question, send just that inside <reply> and </reply>, each tag on its own line. Do not repeat published replies or include work notes. ";
+const STOP_CHECK: &str = "Private check: what unfinished work can you advance now? A reply is not a stop. Continue independent work. Check that each dependency you need has a wake-up; wait directly for one that doesn't. When done or genuinely blocked, end with <stop/> on its own line, alone if already reported.";
+const PROGRESS_CHECK: &str = "Your last message was temporary progress. If it contained an undelivered answer or question, send just that inside <reply> and </reply>, each tag on its own line. Keep prior replies and work notes out. ";
 const SILENT_CHECK: &str = "Silence only controls what the user sees. ";
 const JOB_CHECK: &str = "You launched background work with completion notifications disabled. Those jobs will not wake you. ";
 
@@ -295,6 +295,7 @@ fn infer_with_recovery(
 enum Drain {
     Notifications,
     Steers,
+    DuringWait,
     AfterTools,
 }
 
@@ -313,16 +314,16 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, notification: &mut bool)
          FROM inbox i JOIN events e ON e.seq=i.seq
          WHERE i.agent=?1 AND i.state='pending' AND (
              (i.mode='steer' AND ?2) OR
-             (i.mode='queue' AND ?3 AND json_extract(e.data,'$.compact') IS NULL
-              AND coalesce(json_extract(e.data,'$.sender') NOT LIKE 'schedule:%',?4))
+             (i.mode='queue' AND json_extract(e.data,'$.compact') IS NULL
+              AND (?3 OR (?4 AND json_extract(e.data,'$.sender') IS NOT NULL)))
          ) ORDER BY i.seq",
         )?
         .query_map(
             (
                 agent,
                 when != Drain::Notifications,
-                when != Drain::Steers,
                 when == Drain::AfterTools,
+                when != Drain::Steers,
             ),
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
         )?
@@ -373,7 +374,7 @@ fn run_loop(
     let (soft, maintenance, started, mut notification):(bool,bool,i64,bool) = db.query_row(
         "SELECT json_extract(data,'$.compact') IS 'soft',json_extract(data,'$.compact') IS 'maintenance',time,
             json_extract(data,'$.mode')='queue' AND (json_extract(data,'$.compact') IS NULL OR json_extract(data,'$.compact')='maintenance')
-         AND coalesce(json_extract(data,'$.sender') NOT LIKE 'schedule:%',0)
+         AND json_extract(data,'$.sender') IS NOT NULL
          FROM events WHERE seq=?", [seq], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     req["tools"] = Value::Array(vec![bash::schema(true)]);
     let mut fresh = 1;
@@ -470,6 +471,7 @@ fn run_loop(
             return summarize(&mut db, agent, history, req, cancel);
         }
         history.refresh(&db, agent, false)?;
+        history.meter.begin_turn(fresh != 0);
         let updated = prompt::prepare(&mut db, agent, parent.as_deref(), &mut history, &mut req)?;
         req["stop_check"] = checking.into();
         req["new_messages"] =
@@ -520,14 +522,15 @@ fn run_loop(
             )?;
         }
         let completed = tools.collect(&db, answered)?;
-        // Deliver queued updates only between tool batches, never by cancelling a running command.
-        let when = if answered {
+        let when = if !tools.idle() {
+            Drain::DuringWait
+        } else if answered {
             Drain::Steers
         } else {
             Drain::AfterTools
         };
         fresh = drain(&mut db, agent, when, &mut notification)?;
-        if answered && !completed && fresh == 0 {
+        if answered && !completed && fresh == 0 && tools.idle() {
             if assistant["refused"] == true
                 || (maintenance && notification)
                 || (checking.is_some() && !observed)

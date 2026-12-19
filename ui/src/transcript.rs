@@ -35,11 +35,17 @@ impl Fragment {
 pub(super) struct Stream {
     earlier: Vec<Fragment>,
     current: Fragment,
+    time: Option<u64>,
     pub working: bool,
 }
 
+fn in_turn(started: Option<u64>, time: Option<u64>) -> bool {
+    started.zip(time).is_some_and(|(start, time)| time >= start)
+}
+
 impl Stream {
-    pub fn push(&mut self, seq: i64, reply: chat::Reply, text: &str) {
+    pub fn push(&mut self, seq: i64, time: Option<u64>, reply: chat::Reply, text: &str) {
+        self.time = time;
         if self.current.reply != reply && !self.current.text.is_empty() {
             self.earlier.push(std::mem::take(&mut self.current));
         }
@@ -58,6 +64,7 @@ impl Stream {
 
     pub fn clear(&mut self) {
         self.working = false;
+        self.time = None;
         self.earlier.clear();
         self.current.seq = 0;
         self.current.reply = chat::Reply::Plain;
@@ -69,12 +76,24 @@ impl Stream {
         self.earlier.get(i).unwrap_or(&self.current)
     }
 
-    fn rows(&self, automated: bool, view: ToolView) -> impl Iterator<Item = Row> + '_ {
-        (0..=self.earlier.len()).filter_map(move |i| {
+    fn rows(
+        &self,
+        automated: bool,
+        view: ToolView,
+        started: Option<u64>,
+    ) -> impl Iterator<Item = Row> + '_ {
+        let parts = 0..=self.earlier.len();
+        let latest = if view == ToolView::Answers && in_turn(started, self.time) {
+            parts.clone().rfind(|&i| self.part(i).visible(automated))
+        } else {
+            None
+        };
+        parts.filter_map(move |i| {
             let part = self.part(i);
-            (part.visible(automated)
-                && (view != ToolView::Answers || part.reply != chat::Reply::Progress))
-                .then_some(Row::Stream(i))
+            (latest == Some(i)
+                || (view != ToolView::Answers || part.reply != chat::Reply::Progress)
+                    && part.visible(automated))
+            .then_some(Row::Stream(i))
         })
     }
 }
@@ -193,9 +212,11 @@ fn transcript_rows<'a>(
     view: ToolView,
     expanded: &'a std::collections::BTreeSet<i64>,
     started: Option<u64>,
+    streaming: bool,
 ) -> impl Iterator<Item = Row> + 'a {
     let mut end = 0;
     let mut hidden = false;
+    let mut progress = None;
     blocks.iter().enumerate().flat_map(move |(i, block)| {
         let mut header = None;
         let folded = |b: &Block| view.folds(b);
@@ -218,7 +239,12 @@ fn transcript_rows<'a>(
                     work = true;
                     if b.is_tool() {
                         calls += 1;
-                        active |= started.is_some_and(|t| b.time.is_some_and(|time| time >= t));
+                        active |= in_turn(started, b.time);
+                    } else if !streaming
+                        && b.reply == chat::Reply::Progress
+                        && in_turn(started, b.time)
+                    {
+                        progress = Some(end);
                     }
                 } else if !output(b) {
                     break;
@@ -239,9 +265,10 @@ fn transcript_rows<'a>(
                 });
             }
         }
+        let live = end == blocks.len() && progress == Some(i);
         header
             .into_iter()
-            .chain((!hidden || !folded(block)).then_some(Row::Block(i)))
+            .chain((!hidden || !folded(block) || live).then_some(Row::Block(i)))
     })
 }
 
@@ -320,19 +347,25 @@ impl Pane {
     }
 
     pub(super) fn visible_rows(&self) -> impl Iterator<Item = Row> + '_ {
+        let started = self
+            .started
+            .filter(|_| self.state == "running" && !self.history.newer);
+        let mut stream = (!self.history.newer)
+            .then(|| {
+                self.stream
+                    .rows(self.history.automated, self.tool_view, started)
+            })
+            .into_iter()
+            .flatten()
+            .peekable();
         transcript_rows(
             &self.blocks,
             self.tool_view,
             &self.expanded,
-            self.started
-                .filter(|_| self.state == "running" && !self.history.newer),
+            started,
+            stream.peek().is_some(),
         )
-        .chain(
-            (!self.history.newer)
-                .then(|| self.stream.rows(self.history.automated, self.tool_view))
-                .into_iter()
-                .flatten(),
-        )
+        .chain(stream)
     }
 
     pub(super) fn unread_row(&self, mut rows: impl Iterator<Item = Row>) -> Option<usize> {
@@ -834,8 +867,9 @@ mod tests {
         blocks[4].reply = Reply::Progress;
         blocks[5].background = true;
         blocks[8].reply = Reply::Final;
-        let rows =
-            |view, expanded| transcript_rows(&blocks, view, &expanded, None).collect::<Vec<_>>();
+        let rows = |view, expanded| {
+            transcript_rows(&blocks, view, &expanded, None, false).collect::<Vec<_>>()
+        };
         let closed = rows(ToolView::Answers, Default::default());
         assert!(matches!(
             closed.as_slice(),
@@ -860,23 +894,67 @@ mod tests {
     }
 
     #[test]
-    fn answers_hide_even_the_latest_progress_while_streaming() {
+    fn latest_saved_note_survives_tools_until_replaced() {
+        let mut blocks = [
+            Block::new("assistant", "Checking"),
+            Block::new("assistant", "Testing. One case remains."),
+            Block::tool(&json!({"kind":"shell"}), "build"),
+            Block::new("assistant", "Done"),
+        ];
+        for (i, b) in blocks.iter_mut().enumerate() {
+            b.seq = i as i64 + 1;
+            b.time = Some(10 + i as u64);
+        }
+        blocks[0].reply = Reply::Progress;
+        blocks[1].reply = Reply::Progress;
+        blocks[3].reply = Reply::Explicit;
+        let notes = |n, start, streaming| {
+            transcript_rows(
+                &blocks[..n],
+                ToolView::Answers,
+                &Default::default(),
+                start,
+                streaming,
+            )
+            .filter_map(|row| match row {
+                Row::Block(i) => Some(i),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(notes(3, Some(10), false), [1]);
+        assert!(notes(3, Some(12), false).is_empty());
+        assert!(notes(3, Some(10), true).is_empty());
+        assert!(notes(3, None, false).is_empty());
+        assert_eq!(notes(4, Some(10), false), [3]);
+    }
+
+    #[test]
+    fn answers_keep_replies_and_only_the_current_live_note() {
         let mut stream = super::Stream::default();
-        stream.push(1, Reply::Progress, "Checking");
-        assert_eq!(stream.rows(false, ToolView::Answers).count(), 0);
-        stream.push(2, Reply::Explicit, "Online.");
-        stream.push(3, Reply::Progress, "Testing");
+        stream.push(1, Some(10), Reply::Progress, "Checking");
+        assert_eq!(stream.rows(false, ToolView::Answers, Some(10)).count(), 1);
+        assert_eq!(stream.rows(false, ToolView::Answers, Some(11)).count(), 0);
+        stream.push(2, Some(11), Reply::Explicit, "Online.");
+        stream.push(3, Some(12), Reply::Progress, "Testing");
         assert!(matches!(
             stream
-                .rows(false, ToolView::Answers)
+                .rows(false, ToolView::Answers, Some(10))
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [Row::Stream(1), Row::Stream(2)]
+        ));
+        assert!(matches!(
+            stream
+                .rows(false, ToolView::Answers, None)
                 .collect::<Vec<_>>()
                 .as_slice(),
             [Row::Stream(1)]
         ));
-        assert_eq!(stream.rows(false, ToolView::Quiet).count(), 3);
+        assert_eq!(stream.rows(false, ToolView::Quiet, None).count(), 3);
         stream.clear();
         stream.push_str("NO_RE");
-        assert_eq!(stream.rows(true, ToolView::Quiet).count(), 0);
+        assert_eq!(stream.rows(true, ToolView::Quiet, Some(10)).count(), 0);
     }
 
     #[test]
@@ -893,7 +971,8 @@ mod tests {
         }
         let expanded = Default::default();
         for view in [ToolView::Quiet, ToolView::Answers] {
-            let rows = |start| transcript_rows(&blocks, view, &expanded, start).collect::<Vec<_>>();
+            let rows =
+                |start| transcript_rows(&blocks, view, &expanded, start, false).collect::<Vec<_>>();
             assert!(matches!(
                 rows(Some(20)).as_slice(),
                 [Row::Work {

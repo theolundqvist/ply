@@ -20,6 +20,7 @@ struct Session: Codable, Identifiable, Hashable {
     let cwd: String
     let state: String
     let updated: Int64
+    let started: Int64?
     let model, effort, resolved_effort, activity, snippet, parent: String?
     let handoff, handoff_effort: String?
     let handoff_seq: Int64?
@@ -125,6 +126,7 @@ enum Media: Codable {
 
 struct Event: Codable, Identifiable {
     let seq: Int64
+    let time: Int64?
     let kind: String
     var body: String
     var revision: Int64?
@@ -141,7 +143,7 @@ struct Event: Codable, Identifiable {
     var tool: Bool { kind == "shell" || kind == "tool_call" }
     var hasText: Bool { !body.allSatisfy(\.isWhitespace) }
     var silent: Bool {
-        (kind == "assistant" || kind == "error") && (!hasText || (reply_phase != "reply" && body == "NO_REPLY"))
+        (kind == "assistant" || kind == "error" || kind == "delta") && (!hasText || (reply_phase != "reply" && body == "NO_REPLY"))
     }
 }
 

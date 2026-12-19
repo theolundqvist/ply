@@ -77,27 +77,62 @@ pub(super) fn resize(id: &str, cols: u16, rows: u16) -> Result<Value> {
     Ok(json!({"id":id,"cols":cols,"rows":rows}))
 }
 
+fn tail_start(file: &File, end: u64, mut lines: u64) -> io::Result<u64> {
+    if lines == 0 {
+        return Ok(end);
+    }
+    let mut buf = [0; 8192];
+    let mut pos = end;
+    while pos > 0 {
+        let n = pos.min(buf.len() as u64) as usize;
+        pos -= n as u64;
+        file.read_exact_at(&mut buf[..n], pos)?;
+        for i in (0..n).rev() {
+            if buf[i] == b'\n' && pos + i as u64 + 1 != end {
+                lines -= 1;
+                if lines == 0 {
+                    return Ok(pos + i as u64 + 1);
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
 pub(super) fn logs(db: &Connection, id: &str, mut args: &[String]) -> Result<Value> {
     let mut live = false;
-    let mut cursor = 0;
+    let mut cursor = None;
+    let mut tail = None;
     while let Some((arg, rest)) = args.split_first() {
         args = rest;
         match arg.as_str() {
             "--follow" | "-f" => live = true,
-            "--cursor" if !args.is_empty() => {
-                cursor = args[0].parse()?;
+            "--cursor" | "--tail" if !args.is_empty() && cursor.is_none() && tail.is_none() => {
+                let value = args[0].parse()?;
+                if arg == "--cursor" {
+                    cursor = Some(value);
+                } else {
+                    tail = Some(value);
+                }
                 args = &args[1..];
             }
-            _ => return Err("usage: ply job logs ID [--cursor N] [--follow]".into()),
+            _ => {
+                return Err(
+                    "usage: ply job logs ID [--cursor BYTES | --tail LINES] [--follow]".into(),
+                );
+            }
         }
     }
+    let mut file = File::open(log_path(id))?;
+    let end = file.metadata()?.len();
+    let cursor = match tail {
+        Some(lines) => tail_start(&file, end, lines)?,
+        None => cursor.unwrap_or_default(),
+    };
     if live {
         return follow(db, id, cursor, false);
     }
-    let mut file = File::open(log_path(id))?;
-    let n = file
-        .metadata()?
-        .len()
+    let n = end
         .checked_sub(cursor)
         .ok_or("job cursor past end of log")?;
     file.seek(SeekFrom::Start(cursor))?;

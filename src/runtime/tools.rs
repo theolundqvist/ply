@@ -82,6 +82,24 @@ impl<'s, 'env> Tools<'s, 'env> {
         Ok(pending)
     }
 
+    fn during_wait(&mut self, c: &Connection, checked: &mut Instant) -> Result<bool> {
+        if self.steering(c)? {
+            return Ok(true);
+        }
+        // Job supervisors commit notices in another process, outside work_version().
+        if self.handoff.is_some() || checked.elapsed() < Duration::from_secs(1) {
+            return Ok(false);
+        }
+        *checked = Instant::now();
+        Ok(c.prepare_cached(
+            "SELECT 1 FROM inbox i JOIN events e ON e.seq=i.seq
+             WHERE i.agent=?1 AND i.state='pending' AND i.mode='queue'
+             AND (e.key GLOB 'cron:*' OR e.key GLOB 'job:*:complete' OR e.key GLOB 'finish:*')
+             AND NOT EXISTS (SELECT 1 FROM model_handoffs WHERE agent=?1) LIMIT 1",
+        )?
+        .exists([self.agent])?)
+    }
+
     fn start(&self, id: String, args: Value, group: i64) -> Result<Pending> {
         let agent = self.agent;
         let cancel = self.shutdown;
@@ -138,6 +156,7 @@ impl<'s, 'env> Tools<'s, 'env> {
                 json!({"isError":true,"status":"skipped","reason":"A new user message arrived before this call started."})
             } else {
                 let worker = self.start(id, call["arguments"].take(), group)?;
+                let mut checked = Instant::now();
                 loop {
                     match worker.rx.recv_timeout(Duration::from_millis(30)) {
                         Ok(out) => {
@@ -153,7 +172,9 @@ impl<'s, 'env> Tools<'s, 'env> {
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             return Err("shell worker exited".into());
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) if self.steering(c)? => {
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                            if self.during_wait(c, &mut checked)? =>
+                        {
                             daemon::activity::background(self.agent, &worker.id, group);
                             self.pending.push(worker);
                             break json!({"isError":false,"status":"backgrounded","message":"Still running. The result will arrive separately."});
@@ -195,6 +216,7 @@ impl<'s, 'env> Tools<'s, 'env> {
 
     pub fn collect(&mut self, c: &Connection, wait: bool) -> Result<bool> {
         let mut completed = false;
+        let mut checked = Instant::now();
         if wait && !self.pending.is_empty() {
             emit(c, self.agent, "background", "", None)?;
         }
@@ -231,7 +253,7 @@ impl<'s, 'env> Tools<'s, 'env> {
                     }
                 }
             }
-            if completed || !wait || self.pending.is_empty() || self.steering(c)? {
+            if completed || !wait || self.pending.is_empty() || self.during_wait(c, &mut checked)? {
                 return Ok(completed);
             }
             thread::sleep(Duration::from_millis(30));

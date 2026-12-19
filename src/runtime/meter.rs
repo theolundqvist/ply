@@ -14,6 +14,8 @@ pub(super) struct Meter {
     cost: Option<f64>,
     started: i64,
     steps: usize,
+    active_turns: usize,
+    early_advice: bool,
 }
 
 const COUNTERS: [&str; 5] = ["input", "output", "cached", "cache_write", "reasoning"];
@@ -54,7 +56,11 @@ impl Meter {
         text
     }
 
-    pub(super) fn reminder(&self, usage: &Value) -> Option<String> {
+    pub(super) fn begin_turn(&mut self, fresh: bool) {
+        self.active_turns = if fresh { 1 } else { self.active_turns + 1 };
+    }
+
+    pub(super) fn reminder(&mut self, usage: &Value) -> Option<String> {
         let input = super::context_input(usage)?;
         if input >= self.hard {
             return Some(format!(
@@ -72,8 +78,29 @@ impl Meter {
             .threshold()
             .map_or(advisory, |limit| advisory.min(limit.min(250_000)));
         let crossed = |n| previous < n && input >= n;
-        (crossed(first) || (first < advisory && crossed(self.preferred)))
-            .then(|| "do what is long term cheapest and best: if many turns remain, drop stale tool results together at a natural pause. Keep working evidence.".to_owned())
+        if input < 200_000 {
+            self.early_advice = false;
+        }
+        let sustained = self.active_turns > 10
+            && self.threshold().is_some()
+            && (200_000..first).contains(&input)
+            && !self.early_advice;
+        if sustained
+            || (!self.early_advice && crossed(first))
+            || (first < advisory && crossed(self.preferred))
+        {
+            self.early_advice = input >= 200_000;
+            let mut advice = String::new();
+            if self.active_turns > 10 {
+                advice = format!(
+                    "{} consecutive turns. Sustained work often lasts longer than expected. ",
+                    self.active_turns
+                );
+            }
+            advice.push_str("At a natural pause, batch substantial cuts to stale tool output. Keep working evidence; small edits can cost more than cached reads.");
+            return Some(advice);
+        }
+        None
     }
     pub fn new(db: &rusqlite::Connection, model: &str) -> crate::Result<Self> {
         let rates = match fs::read(home().join("pricing.json")) {
@@ -116,6 +143,8 @@ impl Meter {
             cost: Some(0.0),
             started: now(),
             steps: 0,
+            active_turns: 0,
+            early_advice: false,
         })
     }
 

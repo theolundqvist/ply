@@ -46,6 +46,28 @@ final class ToolViewTests: XCTestCase {
         XCTAssertEqual(rows[4].summary, "1 tool call · 1 agent message")
     }
 
+    func testLiveNoteBelongsToCurrentRunAndClearsOnReply() throws {
+        func session(_ state: String, _ started: Int) throws -> Session {
+            let json = #"{"id":"a","title":"A","state":"\#(state)","cwd":"/","updated":20,"started":\#(started)}"#
+            return try JSONDecoder().decode(Session.self, from: Data(json.utf8))
+        }
+        let active = try session("running", 10)
+        var t = Transcript()
+        try apply([
+            #"{"seq":1,"kind":"assistant","time":10,"body":"Checking","reply_phase":"progress"}"#,
+            #"{"seq":2,"kind":"shell","time":11,"body":"test"}"#
+        ], to: &t)
+        XCTAssertEqual(t.liveProgress(.answers, session: active)?.body, "Checking")
+        XCTAssertNil(t.liveProgress(.quiet, session: active))
+        XCTAssertNil(t.liveProgress(.answers, session: try session("idle", 10)))
+        XCTAssertNil(t.liveProgress(.answers, session: try session("running", 12)))
+        try apply([#"{"seq":3,"time":12,"kind":"delta","body":"Testing","reply_phase":"progress"}"#], to: &t)
+        XCTAssertEqual(t.liveProgress(.answers, session: active)?.body, "Testing")
+        try apply([#"{"seq":4,"time":13,"kind":"delta","body":"Done","reply_phase":"reply"}"#], to: &t)
+        XCTAssertNil(t.liveProgress(.answers, session: active))
+        XCTAssertEqual(t.visibleStream(.answers).map(\.body), ["Done"])
+    }
+
     func testReplySurvivesContinuedWorkAndMixedStreaming() throws {
         var t = Transcript()
         try apply([

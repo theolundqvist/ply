@@ -31,7 +31,9 @@ Unless you supply `--title`, Ply names a session in the background. It sends up 
 
 `ply agent watch ID` asks for the next completion notice. Watching your own subagent does not duplicate its automatic notice. `ply agent wait ID` blocks until the agent finishes. `ply job run COMMAND` starts a persistent process and wakes its owner on completion. `--no-wake` suppresses that notice without changing ownership. Use `ply schedule add`, `list`, `pause`, `resume` or `remove` for timed prompts.
 
-You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued message waits for the current batch of tools to finish and joins the next model request without interrupting those tools. If the agent finishes its reply first, the message starts a new turn. Scheduled prompts and compaction requests always get their own turn.
+You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued user message waits for the current batch of tools to finish. Scheduled checks, job completions and subagent completions can reach a working agent while a long command continues in the background. Its result arrives separately. An idle agent wakes for the check. Compaction requests get their own turn.
+
+`ply job run` prints the job ID first so it stays visible even for long commands. `ply job logs ID --tail 20` reads the last 20 lines; add `--follow` for new output. `ply agent logs ID --tail 20` returns the last 20 events in chronological order.
 
 Ply supports a subset of tmux pane commands. Use `ply` instead of `tmux` and agent IDs instead of pane numbers. `self` means the calling agent. Find sessions with `ply agent tree`, `ply agent list --all` or `ply agent search`.
 
@@ -87,11 +89,11 @@ If the gateway refuses a connection or Codex is temporarily at capacity, Ply sho
 
 **Choose tool visibility** sets the default for all chats. Select **Override for this chat** to pin a different level. Click **Collapse 5** (or the chosen level) in the status bar to change it or select **Use default**.
 
-**Choose tool visibility → 6** (the default for new desktop setups) keeps replies, images, files and tables visible while the agent continues working. Progress stays hidden even while the agent works. Choose **5** to see progress, **4** for expandable tool groups or **1** for full inputs and outputs. The pane header shows context used by this agent and estimated API cost including subagents. Narrow panes omit the context limit. Click the numbers for session usage. With **Context** visible, enable **Settings → Status bar → Context ring** to replace the token counts with a ring. Hover for exact counts or click to open the same usage view.
+**Choose tool visibility → 6** (the default for new desktop setups) keeps replies, images, files and tables visible while the agent continues working. The latest work note appears while the agent works and clears on a reply or stop. Choose **5** to keep earlier notes, **4** for expandable tool groups or **1** for full inputs and outputs. The pane header shows context used by this agent and estimated API cost including subagents. Narrow panes omit the context limit. Click the numbers for session usage. With **Context** visible, enable **Settings → Status bar → Context ring** to replace the token counts with a ring. Hover for exact counts or click to open the same usage view.
 
-Agents wrap every answer in `<reply>` and `</reply>` on separate lines, including the final answer after tool calls. Mode 6 hides progress. Sending `<stop/>` later does not publish earlier text. For compatibility, Ply still accepts a single plain answer and `<stop/>` on separate lines **in the same message**. To show a tag literally, use inline code or a fenced code block. Existing and imported messages keep their original visibility rules.
+Agents wrap every answer in `<reply>` and `</reply>` on separate lines, including the final answer after tool calls. Sending `<stop/>` later does not publish earlier text. For compatibility, Ply still accepts a single plain answer and `<stop/>` on separate lines **in the same message**. To show a tag literally, use inline code or a fenced code block. Existing and imported messages keep their original visibility rules.
 
-Enabled job and subagent completion notices arrive between tool batches. During a model switch, messages wait for the next working turn. Private preparation stays out of the conversation.
+During a model switch, messages wait for the next working turn. Private preparation stays out of the conversation.
 
 **Settings → Mark chats read immediately** clears the unread dot as soon as the focused chat shows the latest reply, instead of waiting three seconds. It is off by default. Forks open at the bottom without treating copied history as new replies.
 
@@ -337,6 +339,8 @@ On the host, `ply import paseo --agent ID` copies one unarchived session by its 
 `/usage` shows how much you have left across accounts and when each limit resets.
 
 The pane price includes all nested subagents, even closed ones. `/session-usage` shows their combined cost separately. The context meter counts only the current agent’s input.
+
+In sustained work on models with a long-context price increase, Ply can suggest a cleanup from 200,000 tokens after ten consecutive turns. This is advice, not a limit. It replaces the regular early reminder rather than adding another one.
 
 The desktop prepares Analytics for the focused chat in the background. Recent reports open from memory and refresh every 30 seconds while visible. **Refresh** requests fresh data without clearing the charts.
 

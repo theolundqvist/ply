@@ -2267,7 +2267,7 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
             let check_text = last["content"][0]["text"].as_str().unwrap();
             assert!(check_text.contains("unfinished work"));
             assert_eq!(
-                check_text.contains("hidden in answers-only mode"),
+                check_text.contains("temporary progress"),
                 matches!(
                     scenario,
                     "native" | "work" | "check" | "unmarked" | "quiet" | "cancel"
@@ -2524,6 +2524,59 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"%s"}],
     }
     let requests = fs::read_to_string(host.dir.join("parent")).unwrap();
     assert!(requests.contains("first finding") && requests.contains("second finding"));
+}
+
+#[test]
+fn scheduled_check_and_job_notice_arrive_during_a_blocked_tool() {
+    let host = Host::new("notice-during-tool");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl,r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > request
+if [ ! -f first ]; then
+    touch first
+    echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo started >> effects; while [ ! -f release ]; do sleep .02; done; printf FINAL_%s OUTPUT","timeout":15}]}}]}}'
+else
+    if grep -q 'background_call' request; then
+        cp request final
+    elif grep -q 'scheduled lookup' request && grep -q 'Output: ply job logs' request; then
+        cp request notified
+    elif grep -q 'scheduled lookup' request; then
+        cp request checked
+    fi
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"}],"stopReason":"stop"}}'
+fi
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(&["agent", "send", &agent, "start"], None);
+    host.wait_for_file("effects");
+    host.call(
+        &[
+            "schedule",
+            "add",
+            "--agent",
+            &agent,
+            "--at",
+            "1",
+            "scheduled lookup",
+        ],
+        Some(&agent),
+    );
+    host.wait_for_file("checked");
+    host.call(&["job", "run", "true"], Some(&agent));
+    host.wait_for_file("notified");
+    fs::write(host.dir.join("release"), "").unwrap();
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+    let last = fs::read_to_string(host.dir.join("final")).unwrap();
+    for needle in ["scheduled lookup", "Output: ply job logs", "FINAL_OUTPUT"] {
+        assert_eq!(last.matches(needle).count(), 1, "{needle}");
+    }
+    assert_eq!(
+        fs::read_to_string(host.dir.join("effects")).unwrap(),
+        "started\n"
+    );
 }
 
 #[test]
@@ -4025,6 +4078,52 @@ fn desktop_preferences_migrate_once_and_survive_restarts_and_stale_clients() {
 }
 
 #[test]
+fn clipped_job_receipt_preserves_handle_and_tails_read_last_lines_or_events() {
+    let h = Host::new("log-tail");
+    let command = format!("printf 'skip\\n{}\\nlast'", "é".repeat(5000));
+    let out = h.cmd().args(["job", "run", &command]).output().unwrap();
+    let job: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = job["id"].as_str().unwrap();
+    assert!(std::str::from_utf8(&out.stdout[..41]).unwrap().contains(id));
+    assert_eq!(job["command"], command);
+    assert_eq!(h.call(&["job", "wait", id], None)["code"], 0);
+    let tail = |n: &str| {
+        String::from_utf8(
+            h.cmd()
+                .args(["job", "logs", id, "--tail", n])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+    };
+    assert_eq!(tail("1"), "last\n");
+    assert_eq!(tail("2"), format!("{}\nlast\n", "é".repeat(5000)));
+    assert_eq!(tail("0").trim(), "");
+    let agent = h.root();
+    let db = h.db();
+    for i in 1..=4 {
+        db.execute(
+            "INSERT INTO events(agent,kind,body,time) VALUES(?,'assistant',?,?)",
+            (&agent, i.to_string(), i),
+        )
+        .unwrap();
+    }
+    let log = h.call(
+        &["agent", "logs", &agent, "--after", "0", "--tail", "2"],
+        None,
+    );
+    assert_eq!(
+        log.as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["body"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["3", "4"]
+    );
+}
+
+#[test]
 fn job_help_never_launches_work_or_steals_the_childs_arguments() {
     let host = Host::new("job-help");
     let usage = host.call(&["job", "run", "--help"], None);
@@ -4675,6 +4774,33 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     assert_eq!(edits, ["context"]);
 }
 
+#[test]
+fn sustained_work_gets_one_earlier_context_suggestion() {
+    let h = Host::new("early-context");
+    let agent = h.root();
+    let curl = h.dir.join("curl");
+    fs::write(&curl,r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > request
+n=$(wc -l < steps 2>/dev/null || echo 0)
+echo yes >> steps
+if [ "$n" -lt 12 ]; then
+    input=201000
+    if [ "$n" = 11 ]; then input=251000; fi
+    printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"check%s","name":"shell","arguments":{"parallel":false,"commands":[{"command":"true","timeout":3}]}}],"usage":{"input":%s,"cacheRead":0,"cacheWrite":0,"output":1}}}\n' "$n" "$input"
+else
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"}],"stopReason":"stop"}}'
+fi
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(h.dir.join("steps"), "").unwrap();
+    h.call(&["agent", "send", &agent, "check"], None);
+    assert_eq!(h.call(&["agent", "wait", &agent], None)["state"], "idle");
+    let body = fs::read_to_string(h.dir.join("request")).unwrap();
+    assert_eq!(body.matches("context_reminder").count(), 1);
+    assert!(body.contains("11 consecutive turns"));
+}
 #[test]
 fn model_switch_refreshes_pricing_without_repeating_advice() {
     let host = Host::new("switch-rates");

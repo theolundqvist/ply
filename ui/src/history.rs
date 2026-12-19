@@ -375,7 +375,12 @@ impl Pane {
                     if self.stream.working && self.tool_view.grouped() {
                         self.reset_tools();
                     }
-                    self.stream.push(e["seq"].as_i64().unwrap(), phase(e), body);
+                    self.stream.push(
+                        e["seq"].as_i64().unwrap(),
+                        e["time"].as_u64(),
+                        phase(e),
+                        body,
+                    );
                 }
                 "end" if tail => self.stream.clear(),
                 "media" => self.blocks.push(Block::media(&e["data"], false)),

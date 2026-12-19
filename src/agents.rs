@@ -29,7 +29,7 @@ impl Args {
                 | "auto" | "left" | "up" | "right" | "down" | "pane" | "notify" | "mine"
                 | "unread" => String::new(),
                 "key" | "title" | "by" | "agent" | "cron" | "every" | "at" | "kind" | "model"
-                | "effort" | "cwd" | "after" | "before" | "limit" | "offset" | "image"
+                | "effort" | "cwd" | "after" | "before" | "limit" | "tail" | "offset" | "image"
                 | "enable" | "default" | "cursor" | "from" | "layout" => iter
                     .next()
                     .ok_or_else(|| format!("missing value for {s}"))?
@@ -467,7 +467,14 @@ fn send(
     Ok(json!({"id":target,"seq":seq,"key":key,"accepted":true}))
 }
 fn transcript(c: &Connection, id: &str, a: &Args) -> Result<Value> {
-    let order = if a.has("after") { "ASC" } else { "DESC" };
+    if a.has("tail") && a.has("limit") {
+        return Err("choose --tail for the last events or --limit for a page".into());
+    }
+    let order = if a.has("after") && !a.has("tail") {
+        "ASC"
+    } else {
+        "DESC"
+    };
     let mut log = rows(
         c,
         &format!(
@@ -479,7 +486,7 @@ fn transcript(c: &Connection, id: &str, a: &Args) -> Result<Value> {
             id,
             a.number("after", 0)?,
             a.number("before", i64::MAX)?,
-            a.number("limit", 100)?
+            a.number("tail", a.number("limit", 100)?)?
         ],
     )?;
     if order == "DESC" {
@@ -608,6 +615,9 @@ pub fn handle(
         {
             return Err("choose one of --queue, --steer or --interrupt".into());
         }
+    }
+    if a.has("tail") && op != "logs" {
+        return Err("--tail requires ply agent logs".into());
     }
     if a.has("root") && op != "spawn" {
         return Err("--root requires ply agent spawn".into());

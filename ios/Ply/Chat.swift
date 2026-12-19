@@ -266,6 +266,7 @@ struct Chat: View {
                 ForEach(transcript.visibleStream(level)) { part in
                     readingRow(part.id) { part.richText }
                 }
+                if let note = transcript.liveProgress(level, session: current) { note.richText }
                 if running || current?.handoff != nil {
                     HStack {
                         ProgressView().controlSize(.small)
