@@ -281,7 +281,17 @@ impl Imports {
         let sources = &self.status.sources;
         let total = self.sources().count();
         let paseo = self.sources().find(|s| s.id == "paseo");
-        let (overlap, imported) = if paseo.is_some() {
+        let (overlap, imported) = if !self.status.shared.is_empty() {
+            self.status.shared.iter().fold((0, 0), |(n, m), group| {
+                let extra = group
+                    .sources
+                    .iter()
+                    .filter(|id| self.sources().any(|s| &s.id == *id))
+                    .count()
+                    .saturating_sub(1);
+                (n + group.found * extra, m + group.matched * extra)
+            })
+        } else if paseo.is_some() {
             self.sources()
                 .fold((0, 0), |(n, m), s| (n + s.overlap, m + s.overlap_imported))
         } else {
@@ -416,30 +426,18 @@ impl Imports {
                 )
                 .child(rule().bg(rgb(0x303030)));
         }
-        if let Some(paseo) = paseo {
-            let mut note = String::new();
-            if overlap > 0 {
-                note = format!(
-                    "{} shared with other selected sources, counted once. ",
-                    number(overlap)
-                );
-            }
-            if paseo.missing > 0 {
-                note.push_str(&format!(
-                    "{} without a local transcript.",
-                    number(paseo.missing)
-                ));
-            }
-            if !note.is_empty() {
-                list = list.child(
-                    row()
-                        .min_h(unit(46.))
-                        .gap(unit(10.))
-                        .px(unit(12.))
-                        .child(small("Paseo", FG).font_weight(FontWeight::SEMIBOLD))
-                        .child(small(note, TEXT).flex_1()),
-                );
-            }
+        let mut note = String::new();
+        if overlap > 0 {
+            note.push_str("Sessions shared by selected sources count once. ");
+        }
+        if let Some(paseo) = paseo.filter(|p| p.missing > 0) {
+            note.push_str(&format!(
+                "Paseo: {} without a local transcript.",
+                number(paseo.missing)
+            ));
+        }
+        if !note.is_empty() {
+            list = list.child(small(note, TEXT).px(unit(12.)).py(unit(12.)));
         }
         let summary = format!(
             "{} new session{}",
@@ -938,7 +936,7 @@ impl Preview {
         let viewport = w.viewport_size();
         let width = (f32::from(viewport.width) / scale - 24.).min(1072.);
         let height = (f32::from(viewport.height) / scale - 24. - 2. / scale)
-            .min(if self.imports.live { 670. } else { 776. });
+            .min(if self.imports.live { 670. } else { 846. });
         let pad = if width < 540. { 12. } else { 22. };
         let inner = width - 2. * pad - 2. / scale;
         let i = &self.imports;

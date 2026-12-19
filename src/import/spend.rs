@@ -62,7 +62,7 @@ fn cache() -> Result<Connection> {
 
 #[derive(Default)]
 struct Totals {
-    days: BTreeMap<i64, [f64; 5]>,
+    days: BTreeMap<i64, [f64; PROVIDERS.len()]>,
     undated: f64,
     unpriced: u64,
 }

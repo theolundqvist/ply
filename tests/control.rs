@@ -5198,3 +5198,148 @@ esac
         assert!(req.get("tools").is_none());
     }
 }
+
+#[test]
+fn t3_history_counts_native_sessions_once_and_keeps_t3_only_threads() {
+    let host = Host::new("t3");
+    let home = host.dir.canonicalize().unwrap();
+    let sessions = home.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let journal = sessions.join("rollout-cx.jsonl");
+    let line = |kind: &str, payload: Value| {
+        format!("{}\n", json!({"timestamp":"2026-01-02T00:00:00Z","type":kind,"payload":payload}))
+    };
+    let message = |role: &str, text: &str| {
+        let part = if role == "user" { "input_text" } else { "output_text" };
+        line("response_item", json!({"type":"message","role":role,"content":[{"type":part,"text":text}]}))
+    };
+    fs::write(
+        &journal,
+        line("session_meta", json!({"id":"cx-1","cwd":home})) + &message("user", "native prompt"),
+    )
+    .unwrap();
+    fs::write(
+        sessions.join("rollout-cx2.jsonl"),
+        line("session_meta", json!({"id":"cx-2","cwd":home})) + &message("user", "shared origin"),
+    )
+    .unwrap();
+    let userdata = home.join(".t3/userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    let t3 = Connection::open(userdata.join("statev2.sqlite")).unwrap();
+    t3.execute_batch(
+        "CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY,title TEXT NOT NULL,workspace_root TEXT NOT NULL,deleted_at TEXT);
+         CREATE TABLE projection_threads(thread_id TEXT PRIMARY KEY,project_id TEXT NOT NULL,title TEXT NOT NULL,model_selection_json TEXT,worktree_path TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,archived_at TEXT,deleted_at TEXT);
+         CREATE TABLE projection_thread_messages(message_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,role TEXT NOT NULL,text TEXT NOT NULL,is_streaming INTEGER NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+         CREATE TABLE provider_session_runtime(thread_id TEXT PRIMARY KEY,provider_name TEXT NOT NULL,resume_cursor_json TEXT);
+         CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY,project_id TEXT NOT NULL,title TEXT NOT NULL,active_provider_thread_id TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,archived_at TEXT,deleted_at TEXT,payload_json TEXT NOT NULL);
+         CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT PRIMARY KEY,thread_id TEXT,owner_node_id TEXT,payload_json TEXT NOT NULL);
+         CREATE TABLE orchestration_v2_projection_messages(message_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,role TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,payload_json TEXT NOT NULL);
+         INSERT INTO projection_projects VALUES('p','Tiles','/work/tiles',NULL);",
+    )
+    .unwrap();
+    let thread = |id: &str, title: &str, lineage: Value| {
+        let payload = json!({"worktreePath":null,"modelSelection":{"model":"gpt-5.5"},"lineage":lineage});
+        t3.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES(?1,'p',?2,?1||'-pt','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,NULL,?3)",
+            [id, title, &payload.to_string()],
+        )
+        .unwrap();
+    };
+    let native = |id: &str, driver: &str, native: &str| {
+        let payload = json!({"nativeThreadRef":{"driver":driver,"nativeId":native,"strength":"strong"}});
+        t3.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES(?1||'-pt',?1,NULL,?2)",
+            [id, &payload.to_string()],
+        )
+        .unwrap();
+    };
+    let say = |thread: &str, id: &str, role: &str, text: &str| {
+        t3.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES(?2,?1,?3,'2026-01-01T00:00:0'||length(?2),'2026-01-01T00:00:00Z',json_object('text',?4))",
+            [thread, id, role, text],
+        )
+        .unwrap();
+    };
+    thread("wrapped", "Fix tiles", json!({}));
+    native("wrapped", "codex", "cx-1");
+    say("wrapped", "w1", "user", "t3 copy of native prompt");
+    t3.execute("INSERT INTO provider_session_runtime VALUES('wrapped','codex','{\"threadId\":\"cx-stale\"}')", [])
+        .unwrap();
+    for fork in ["fork-a", "fork-b"] {
+        thread(fork, "", json!({}));
+        native(fork, "codex", "cx-2");
+        say(fork, &format!("{fork}-1"), "user", fork);
+    }
+    thread("cursor", "Cursor work", json!({}));
+    native("cursor", "cursor", "cur-1");
+    say("cursor", "c1", "user", "plan the grid");
+    say("cursor", "c2", "assistant", "grid planned");
+    thread("child", "New thread", json!({"parentThreadId":"cursor","relationshipToParent":"subagent"}));
+    say("child", "k1", "user", "check the edges");
+    t3.execute_batch(
+        "INSERT INTO projection_threads VALUES('legacy','p','Old thread','{\"provider\":\"claudeAgent\",\"model\":\"claude-opus-4-7\"}',NULL,'2025-06-01T00:00:00Z','2025-06-01T00:00:00Z',NULL,NULL);
+         INSERT INTO projection_thread_messages VALUES('l1','legacy','user','legacy question',0,'2025-06-01T00:00:01Z','2025-06-01T00:00:01Z');
+         INSERT INTO provider_session_runtime VALUES('legacy','claudeAgent','{\"resume\":\"gone-session\"}');",
+    )
+    .unwrap();
+    drop(t3);
+    let agents = || {
+        let db = host.db();
+        let mut stmt = db
+            .prepare(
+                "SELECT a.source||':'||a.external_id,a.title,a.cwd,a.model,coalesce(p.external_id,''),
+                 (SELECT group_concat(body,'|') FROM events WHERE agent=a.id AND kind IN('user','assistant'))
+                 FROM agents a LEFT JOIN agents p ON p.id=a.parent ORDER BY 1",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok(json!([r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?]))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let report = host.call(&["import", "t3", home.join(".t3").to_str().unwrap()], None);
+    assert_eq!(report["t3"]["omissions"], json!([]));
+    let home = home.to_str().unwrap();
+    let expected = |native: &str, codex: bool| {
+        let mut rows = vec![
+            json!(["codex:cx-1", "Fix tiles", home, "astra", "", native]),
+            json!(["t3:child", "check the edges", "/work/tiles", "astra", "cursor", "check the edges"]),
+            json!(["t3:cursor", "Cursor work", "/work/tiles", "astra", "", "plan the grid|grid planned"]),
+            json!(["t3:fork-a", "fork-a", "/work/tiles", "astra", "", "fork-a"]),
+            json!(["t3:fork-b", "fork-b", "/work/tiles", "astra", "", "fork-b"]),
+            json!(["t3:legacy", "Old thread", "/work/tiles", "opus", "", "legacy question"]),
+        ];
+        if codex {
+            rows.insert(1, json!(["codex:cx-2", "shared origin", home, "astra", "", "shared origin"]));
+        }
+        rows
+    };
+    assert_eq!(agents(), expected("native prompt", false));
+    host.call(&["import", "codex"], None);
+    assert_eq!(agents(), expected("native prompt", true));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(message("assistant", "native reply").as_bytes())
+        .unwrap();
+    let again = host.call(&["import", "t3"], None);
+    assert_eq!(again["t3"]["sessions"], 1);
+    assert_eq!(again["t3"]["unchanged_sources"], 5);
+    assert_eq!(agents(), expected("native prompt|native reply", true));
+    host.call(&["import"], None);
+    assert_eq!(agents(), expected("native prompt|native reply", true));
+    let mut status = host.request(&json!({"op":"import","action":"scan"}))["ok"].clone();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while status["busy"] == true {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+        status = host.request(&json!({"op":"import","action":"status"}))["ok"].clone();
+    }
+    let t3 = status["sources"].as_array().unwrap().iter().find(|s| s["id"] == "t3").unwrap();
+    assert_eq!((&t3["found"], &t3["matched"]), (&json!(6), &json!(6)));
+    assert_eq!(status["shared"], json!([{"sources":["codex","t3"],"found":1,"matched":1}]));
+}

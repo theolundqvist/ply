@@ -6,6 +6,7 @@ mod native;
 mod omp;
 mod paseo;
 mod spend;
+mod t3;
 
 pub(crate) use control::{continue_children, request};
 
@@ -20,8 +21,8 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-const SOURCES: &[&str] = &["omp", "claude", "codex", "agy", "agy2", "paseo"];
-const PROVIDERS: &[&str] = &["omp", "claude", "codex", "agy", "paseo"];
+const SOURCES: &[&str] = &["omp", "claude", "codex", "agy", "agy2", "t3", "paseo"];
+const PROVIDERS: &[&str] = &["omp", "claude", "codex", "agy", "t3", "paseo"];
 
 pub(crate) fn roots(path: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME missing")?);
@@ -55,7 +56,7 @@ pub fn run(args: &[String]) -> Result<Value> {
         [p] if Path::new(p).exists() => ("all", Some(p)),
         [s, p] if known(s) => (s.as_str(), Some(p)),
         _ => {
-            return Err("usage: ply import [omp|claude|codex|agy|paseo|all] [PATH]".into());
+            return Err("usage: ply import [omp|claude|codex|agy|t3|paseo|all] [PATH]".into());
         }
     };
     let path = path.map(fs::canonicalize).transpose()?;
@@ -101,6 +102,7 @@ fn history(selected: &[&str], path: Option<&Path>, desktop: bool) -> Result<Valu
         match source {
             "omp" => omp::run(&mut store, &home, &paseo, path)?,
             "claude" | "codex" => native::run(&mut store, source, &home, path, explicit)?,
+            "t3" => t3::run(&mut store, &home, path, explicit, selected)?,
             "agy" => {
                 for mut account in agy::accounts(&mut store, &home, path, explicit)? {
                     if store.paseo_only {

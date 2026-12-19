@@ -273,6 +273,7 @@ pub(crate) fn request(db: &Connection, req: &Value) -> Result<Value> {
     drop(state);
     if let Some(index) = index {
         status["sources"] = Value::Array(index.sources.clone());
+        status["shared"] = Value::Array(index.shared.clone());
         status["sessions"] = Value::Array(index.sessions.clone());
     }
     Ok(status)

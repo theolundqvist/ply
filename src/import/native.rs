@@ -92,6 +92,15 @@ pub(super) fn run(
             identity(source, path).is_ok_and(|(id, _)| store.owner(source, &id, path).is_some())
         });
     }
+    import(store, source, files, explicit)
+}
+
+pub(super) fn import(
+    store: &mut Store,
+    source: &'static str,
+    files: BTreeSet<PathBuf>,
+    explicit: bool,
+) -> Result<()> {
     let total = files.len();
     if explicit && total == 0 {
         store.report.error(source, "No session journals found");

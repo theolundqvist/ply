@@ -416,7 +416,7 @@ host! {
     #[cfg(feature = "plugins")]
     "ply split-window" => "[-h|-v] [-b] [-t ID] [ID|--plugin NAME]  Open a pane beside another",
     "ply login" => "agy|claude|codex  Add an account",
-    "ply import" => "[all|omp|claude|codex|agy|paseo] [PATH] | paseo --agent ID",
+    "ply import" => "[all|omp|claude|codex|agy|t3|paseo] [PATH] | paseo --agent ID",
     "ply models" => "[--enable astra,opus,... --default astra]",
     "ply catalog" => "List available provider/model IDs",
     "ply costs" => "Auxiliary inference costs (24h, 7d, all recorded)",

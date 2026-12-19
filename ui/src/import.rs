@@ -31,6 +31,13 @@ impl Source {
 }
 
 #[derive(Deserialize)]
+struct Shared {
+    sources: Vec<String>,
+    found: usize,
+    matched: usize,
+}
+
+#[derive(Deserialize)]
 struct Session {
     id: String,
     title: String,
@@ -64,6 +71,8 @@ struct Status {
     busy: bool,
     progress: String,
     sources: Vec<Source>,
+    #[serde(default)]
+    shared: Vec<Shared>,
     sessions: Vec<Session>,
     moved: Vec<Moved>,
     errors: Vec<String>,

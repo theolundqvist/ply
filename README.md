@@ -324,7 +324,7 @@ To keep a subagent running after its parent closes, focus the subagent’s pane 
 
 Once the desktop manages agent lifetimes, a new top-level turn requested outside the desktop waits for its pane to open. Subagents can work without a pane.
 
-Use `/import` to bring over conversations from Paseo, OMP, Claude Code, Codex and Antigravity. Selecting Paseo alone imports its local transcripts with their titles and workspaces. Overlapping sources count once. Use **Live & recent** to move a running session instead.
+Use `/import` to bring over conversations from Paseo, T3 Code, OMP, Claude Code, Codex and Antigravity. Selecting Paseo or T3 Code alone imports their local transcripts with their titles and workspaces. Overlapping sources count once. T3 Code threads backed by a local Claude Code or Codex session import that session; other threads import their saved messages without tool calls or attachments. `ply import t3 [PATH]` also accepts a T3 Code home, its `userdata` folder or a database file. Use **Live & recent** to move a running session instead.
 
 **History** copies transcripts without sending messages. **Live & recent** moves main agents and their nested subagents. **⌘P** switches between a new tab and the current pane. Progress appears in the destination.
 

@@ -7,6 +7,7 @@ pub(super) fn name(source: &str) -> &'static str {
         "claude" => "Claude Code",
         "codex" => "Codex",
         "agy" | "agy2" => "Antigravity",
+        "t3" => "T3 Code",
         "paseo" => "Paseo",
         _ => unreachable!(),
     }
@@ -59,6 +60,7 @@ impl Item {
 pub(super) struct Index {
     pub sources: Vec<Value>,
     pub sessions: Vec<Value>,
+    pub shared: Vec<Value>,
     pub items: HashMap<String, Item>,
     pub children: HashMap<String, Vec<Item>>,
 }
@@ -167,6 +169,26 @@ pub(super) fn scan() -> Result<Index> {
             }
         }
     }
+    control::progress("Reading T3 Code…".into());
+    match t3::open(&home, None, false).and_then(|db| db.map(|t3| t3::threads(&t3.db)).transpose()) {
+        Ok(threads) => {
+            for thread in threads.into_iter().flatten() {
+                let own = format!("t3:{}", thread.id);
+                let key = match &thread.native {
+                    Some((source, id)) if !scan.existing.contains(&own) => {
+                        let key = format!("{source}:{id}");
+                        let found = scan.known.get(source).is_some_and(|ids| ids.contains(&key));
+                        (found || scan.existing.contains(&key)).then_some(key)
+                    }
+                    _ => None,
+                };
+                if let Some(key) = key.or_else(|| thread.messages.then_some(own)) {
+                    scan.known.entry("t3").or_default().insert(key);
+                }
+            }
+        }
+        Err(e) => store.report.error("T3 Code", e),
+    }
     let parents: HashMap<_, _> = store
         .meta
         .values()
@@ -225,6 +247,7 @@ pub(super) fn scan() -> Result<Index> {
             "claude" => "Local projects and subagents",
             "codex" => "Sessions and archives",
             "agy" => "Conversations across all accounts",
+            "t3" => "Threads and workspaces",
             _ => "Chats and workspaces",
         };
         let found = ids.map_or(0, HashSet::len);
@@ -244,6 +267,29 @@ pub(super) fn scan() -> Result<Index> {
         }
         scan.index.sources.push(row);
     }
+    let mut groups: HashMap<Vec<&str>, [usize; 2]> = HashMap::new();
+    let wrapped: HashSet<_> = ["t3", "paseo"]
+        .iter()
+        .filter_map(|s| scan.known.get(s))
+        .flatten()
+        .collect();
+    for key in wrapped {
+        let sources: Vec<_> = PROVIDERS
+            .iter()
+            .copied()
+            .filter(|s| scan.known.get(s).is_some_and(|ids| ids.contains(key)))
+            .collect();
+        if sources.len() < 2 {
+            continue;
+        }
+        let group = groups.entry(sources).or_default();
+        group[0] += 1;
+        group[1] += usize::from(scan.existing.contains(key));
+    }
+    scan.index.shared = groups
+        .into_iter()
+        .map(|(sources, [found, matched])| json!({"sources":sources,"found":found,"matched":matched}))
+        .collect();
     let mut sessions: Vec<_> = scan
         .index
         .items
