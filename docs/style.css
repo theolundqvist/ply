@@ -24,7 +24,8 @@ img { display: block; max-width: 100%; height: auto }
 header { text-align: center; min-height: clamp(548px, 44.6vw, 750px); position: relative; isolation: isolate }
 .sky { position: absolute; z-index: -1; inset: 0 0 auto; overflow: hidden; height: 134%; pointer-events: none }
 .sky img, .sky canvas { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated }
-.sky picture img, .sky canvas { height: 66% }
+.sky picture img, .sky canvas { height: 66%; transform: translateY(calc(var(--scroll, 0px) * .52)) }
+.valley > img:first-child, .lake { transform: translateY(calc(var(--scroll, 0px) * .22)) }
 @media (prefers-reduced-motion: no-preference) {
   .lake::before, .valley::after {
     content: '';
@@ -43,7 +44,26 @@ header { text-align: center; min-height: clamp(548px, 44.6vw, 750px); position: 
     width: 10%;
     height: 16%;
     background: radial-gradient(ellipse, #ffae475c, transparent 62%);
-    transform: translate(calc(var(--near, 0%) * 10), calc(var(--rise, 0%) * 6.25));
+  }
+  .fireflies i {
+    position: absolute;
+    z-index: 1;
+    left: 18%;
+    top: 65%;
+    width: 3px;
+    height: 3px;
+    color: #ffe493;
+    background: currentColor;
+    box-shadow: 0 0 7px 1px;
+    animation: drift 9s ease-in-out infinite alternate;
+  }
+  .fireflies i:nth-child(2) { top: 75%; left: 26%; animation-delay: -5s; color: var(--mint) }
+  .fireflies i:nth-child(3) { top: 70%; left: 84%; animation-delay: -12s }
+  .fireflies i:nth-child(4) { top: 59%; left: 91%; animation-delay: -3s; color: var(--mint) }
+  @keyframes drift {
+    0%, 62% { opacity: .14; transform: translate(0, 6px) }
+    33% { opacity: .85; transform: translate(13px, -5px) }
+    100% { opacity: .65; transform: translate(-11px, -8px) }
   }
   @keyframes glow { from { opacity: .15 } to { opacity: 1 } }
   @keyframes reflection {
@@ -73,8 +93,7 @@ header { text-align: center; min-height: clamp(548px, 44.6vw, 750px); position: 
   inset: 0;
   background: radial-gradient(ellipse 42% 26% at 50% 37%, #041731d9, transparent);
 }
-.valley { position: absolute; inset: 0 -3% 0; transform: translate(var(--far, 0), 0) }
-.pines { transform: translate(var(--near, 0), var(--rise, 0)) }
+.valley { position: absolute; inset: 0 -3% 0; transform: translateY(calc(var(--scroll, 0px) * .04)) }
 .lake { position: absolute; inset: 65.5% 0 0; overflow: hidden }
 .lake i {
   position: absolute;
@@ -97,7 +116,7 @@ h1, h2, h3 { font-weight: 640; letter-spacing: -.058em; line-height: 1.08; text-
 h1 { margin: 12px auto 0; font-size: min(5.3vw, 88px) }
 em { font-style: normal; color: #abffca }
 p { font-size: 18px; color: var(--muted); line-height: 1.6; text-wrap: pretty }
-header p { max-width: 565px; width: 85%; margin: 21px auto 0; color: white; font-size: 20px; line-height: 1.45; text-wrap: balance }
+header p { max-width: 535px; width: 85%; margin: 21px auto 0; color: white; font-size: 20px; line-height: 1.45; text-wrap: balance }
 .start {
   width: fit-content;
   margin: 28px auto;
@@ -122,10 +141,27 @@ h2 { font-size: clamp(42px, 3.65vw, 54px) }
 h3 { font-size: 25px; letter-spacing: -.04em; margin-top: 40px }
 h3 + p { margin-top: 15px }
 h2 + p { margin-top: 24px }
-main p a, figcaption a { color: var(--mint); text-decoration: underline; text-underline-offset: .22em; text-decoration-color: #a3ffbd70 }
-main p a:hover, figcaption a:hover { text-decoration-color: currentColor }
+main p a, dd a, figcaption a { color: var(--mint); text-decoration: underline; text-underline-offset: .22em; text-decoration-color: #a3ffbd70 }
+main p a:hover, dd a:hover, figcaption a:hover { text-decoration-color: currentColor }
 .cli, .phone { display: grid; align-items: center; grid-template-columns: 2fr 3fr; gap: 7% }
-.intro { text-align: center; max-width: 720px; margin: 32px auto 0; text-wrap: balance }
+.workspace {
+  position: relative;
+  text-align: center;
+  margin: 0;
+  background: #252525;
+  border-radius: 14px;
+  box-shadow: 0 20px 56px #0006;
+}
+.workspace label { font-size: 14px; padding: 11px 16px }
+.workspace figure > a { border-radius: 0 0 14px 14px }
+.workspace figcaption { margin: 0; padding: 20px 8px; max-width: none; background: var(--ink) }
+.benefits { max-width: 800px; margin: auto; padding-top: 54px }
+.benefits p { text-wrap: pretty; font-size: 20px }
+dl { margin: 24px 0 0; display: grid; grid-template-columns: 31% 1fr; line-height: 1.6; font-size: 17px }
+dt, dd { border-top: 1px solid var(--line); padding: 14px 0 }
+dt { font-weight: 580 }
+dd { margin: 0; color: var(--muted) }
+.cli p + p, #install p + p { margin-top: 16px }
 .terminal { background: #101b24; min-width: 0 }
 .terminal .chrome { background: #1d2b37 }
 code, samp, pre, .mux label { font: 0.9em/1.65 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; letter-spacing: -.025em }
@@ -201,7 +237,15 @@ footer { color: var(--muted) }
   main { width: 90% }
   .chrome { line-height: 27px; font-size: 11px }
   .chrome::before { width: 8px; height: 8px; top: 10px; left: 11px; box-shadow: 14px 0 #ffbd44, 28px 0 #29ca49 }
-  .window, figure > a { border-radius: 8px }
+  .window, figure > a, .workspace { border-radius: 8px }
+  .workspace label { font-size: 13px; padding: 10px 6px }
+  .workspace figure > a { border-radius: 0 0 8px 8px }
+  .workspace figcaption { padding: 16px 3px }
+  .benefits { padding-top: 40px }
+  .benefits p { font-size: 18px }
+  dl { display: block; font-size: 16px }
+  dt { padding-bottom: 4px }
+  dd { border: 0; padding-top: 0 }
   section { padding: 54px 0 }
   h2 { font-size: clamp(36px, 8.5vw, 48px) }
   h3 { font-size: 23px; margin-top: 32px }

@@ -1,6 +1,6 @@
 # Ply
 
-I got tired of bloated coding harnesses with a hundred features neither my agents nor I ever used. So I built Ply.
+I got tired of bloated coding harnesses with a hundred features neither my agents nor I ever used. So I built [Ply](https://theolundqvist.github.io/ply/).
 
 I borrowed the core idea from [Microsoft’s FreeHand](https://microsoft.github.io/FreeHand/): give the agent **one tool, Bash**, and let it decide how to work. Even managing its own context is just a shell command.
 

@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#050c13">
-  <title>Ply — A Rust harness and native workspace for coding agents</title>
-  <meta name="description" content="Run coding agents side by side. A Rust desktop, one Bash tool, and a Linux daemon that runs locally or in the cloud. Connect from Mac, Linux or iPhone.">
-  <meta property="og:title" content="Ply — A minimal Rust harness for coding agents">
+  <title>Ply — Build your own productivity OS</title>
+  <meta name="description" content="Run Claude, Codex and Gemini alongside your own tools. A native Rust workspace with always-on agents, custom panes and an iOS app.">
+  <meta property="og:title" content="Ply — Build your own productivity OS">
   <meta property="og:image" content="https://theolundqvist.github.io/ply/images/social.jpg">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="ply.svg">
@@ -26,6 +26,7 @@
         <img src="images/peaks.webp" alt="">
         <div class="lake"></div>
         <img class="pines" src="images/pines.webp" alt="">
+        <div class="fireflies"><i></i><i></i><i></i><i></i></div>
       </div>
     </div>
     <nav aria-label="Main">
@@ -33,20 +34,45 @@
       <a href="https://github.com/theolundqvist/ply#readme">Docs</a>
       <a href="https://github.com/theolundqvist/ply">GitHub <span aria-hidden="true">↗</span></a>
     </nav>
-    <h1>I got sick of bloated<br><em>coding harnesses.</em></h1>
-    <p>Too much UI for me. Too many tools for the agent. I looked for alternatives, then thought: why not build it myself in Rust, with just the parts I want?</p>
+    <h1>Build your own<br><em>productivity OS.</em></h1>
+    <p>Run Claude, Codex and Gemini side by side. Ask them to build the panes you’re missing.</p>
     <a class="start" href="#install">Install Ply <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v15m-6-6 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2"/></svg></a>
   </header>
   <main>
-    <a class="window" href="images/desktop.webp">
-      <div class="chrome" aria-hidden="true">Ply</div>
-      <img src="images/desktop.webp" width="1280" height="900" alt="Two agents in Ply: one plans offline maps while the other tests interrupted downloads. Open full size.">
-    </a>
-    <p class="intro">I wrote the harness and desktop in Rust. GPUI draws straight to the GPU. Loaded tabs switch without a network round trip. The harness <a href="https://github.com/theolundqvist/ply/blob/main/docs/build.md">rebuilds in 6 seconds</a> with dependencies cached.</p>
+    <fieldset class="workspace" id="panes">
+      <legend>Choose a Ply workspace</legend>
+      <input type="radio" name="layout" id="custom" checked>
+      <label for="custom">Custom panes</label>
+      <input type="radio" name="layout" id="agents">
+      <label for="agents">Side-by-side agents</label>
+      <figure>
+        <a href="images/workbench.webp"><img src="images/workbench.webp" width="1344" height="954" alt="A coding agent on the left, a pull request queue above a live release checklist on the right. Open full size."></a>
+        <figcaption>“Put my <a href="https://github.com/theolundqvist/ply/tree/main/plugins/pr-cockpit">PR queue</a> on the right. Keep a <a href="https://github.com/theolundqvist/ply#live-dashboards">live release checklist</a> underneath.”</figcaption>
+      </figure>
+      <figure>
+        <a href="images/desktop.webp"><img src="images/desktop.webp" width="1280" height="900" alt="Two agents in Ply: one plans offline maps while the other tests interrupted downloads. Open full size."></a>
+        <figcaption>Codex plans the offline cache while Claude tests interrupted downloads.</figcaption>
+      </figure>
+    </fieldset>
+    <section class="benefits" id="why-ply">
+      <h2>Why I built Ply</h2>
+      <p>I got sick of bloated coding harnesses. Too much UI for me, too many tools for the agent. I looked for alternatives, then thought: why not build it myself in Rust, with just the parts I want?</p>
+      <h3>Coming from Claude Code?</h3>
+      <dl>
+        <dt>Less overhead</dt><dd>A native Rust desktop for you. One tool for the agent: Bash.</dd>
+        <dt>Keep your chats</dt><dd>Import your Claude Code history, including subagents.</dd>
+        <dt>Mix models</dt><dd>Switch models mid-chat or have Claude review Codex’s work.</dd>
+        <dt>Route across accounts</dt><dd>Check quotas in <code>/usage</code>. New Gemini chats prefer accounts with at least 20% left.</dd>
+        <dt>Always-on agents</dt><dd>Leave agents on your server. Schedule a check for tomorrow or wake an agent when a build finishes.</dd>
+        <dt>Make your own panes</dt><dd>Ask an agent to build a dashboard or write a <a href="https://github.com/theolundqvist/ply/tree/main/plugin-sdk">Rust plugin</a>. Put it beside any chat or terminal.</dd>
+        <dt>Look under the hood</dt><dd>The <a href="https://github.com/theolundqvist/ply">source is public</a>. See how the desktop, server and plugins fit together.</dd>
+      </dl>
+    </section>
     <section class="cli">
       <div>
         <h2>One tool: <em>Bash</em></h2>
-        <p>The agent manages its own context with the Ply CLI. It can replace a long build log with a note and restore it later without changing your chat.</p>
+        <p>I think agents work best when I get out of the way. Give them Bash and let them figure it out.</p>
+        <p>The <a href="https://github.com/theolundqvist/ply/blob/main/src/runtime/prompt.rs#L15-L24">base system prompt</a> is just over 300 words. Agents use the CLI to trim their own context and bring back a log when they need it.</p>
       </div>
       <div class="terminal">
         <div class="chrome" aria-hidden="true">bash</div>
@@ -66,7 +92,7 @@ context ui    file       mcp
     </section>
     <section class="mux">
       <h2>The multiplexer</h2>
-      <p>Put Claude and Codex side by side, a terminal below them and subagents in their own tabs.</p>
+      <p>Split a tab into panes. Move a running agent between them. Switch loaded tabs without a network round trip.</p>
       <fieldset>
         <legend>Explore Ply commands</legend>
         <input type="radio" name="view" id="usage" checked>
@@ -125,7 +151,7 @@ context ui    file       mcp
         <h2>Ply on iOS</h2>
         <p>The <a href="https://github.com/theolundqvist/ply/tree/main/ios">iPhone and iPad app</a> connects over SSH using its own key. Pair it from the desktop with <code>/connect-phone</code>.</p>
         <h3>Rust plugins</h3>
-        <p>Each <a href="https://github.com/theolundqvist/ply/tree/main/plugins">plugin</a> runs on the host. Rust and GPUI render it on desktop, Swift and SwiftUI on iOS. This is PR Cockpit.</p>
+        <p>Each <a href="https://github.com/theolundqvist/ply/tree/main/plugins">plugin</a> runs on the host. Rust and GPUI render it on desktop, Swift and SwiftUI on iOS. Here’s PR Cockpit.</p>
         <a class="window" href="images/plugin.webp"><img loading="lazy" src="images/plugin.webp" width="824" height="702" alt="PR Cockpit plugin in a native Ply desktop pane. Open full size."></a>
       </div>
       <fieldset>
@@ -143,6 +169,7 @@ context ui    file       mcp
     </section>
     <section id="install">
       <h2>Install Ply</h2>
+      <p>The <a href="https://github.com/theolundqvist/ply/blob/main/src/runtime.rs">core harness</a> is 3,900 lines of Rust. The <a href="https://github.com/theolundqvist/ply/tree/main/ui/src">desktop app</a> is 34,000. With dependencies cached, the harness <a href="https://github.com/theolundqvist/ply/blob/main/docs/build.md">rebuilds in 6 seconds</a>.</p>
       <p>You’ll need <a href="https://rustup.rs/">Rust</a> and Git. Agents run with your host user’s permissions.</p>
       <fieldset>
         <legend>Installation platform</legend>
