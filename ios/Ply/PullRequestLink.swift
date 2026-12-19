@@ -3,6 +3,12 @@ import Foundation
 enum PullRequestLink {
     // Explicit Cockpit links work independently of the optional inbox plugin.
     static func key(from url: URL, allowGitHub: Bool = false) -> String? {
+        // Cockpit also accepts a complete GitHub URL behind its own scheme.
+        let wrapped = "prcockpit://https://github.com/"
+        if url.absoluteString.prefix(wrapped.count).lowercased() == wrapped,
+           let github = URL(string: String(url.absoluteString.dropFirst("prcockpit://".count))) {
+            return key(from: github, allowGitHub: true)
+        }
         guard url.user == nil, url.password == nil, url.port == nil,
               let scheme = url.scheme?.lowercased(), let host = url.host() else { return nil }
         let path = url.path(percentEncoded: true)
@@ -27,15 +33,14 @@ enum PullRequestLink {
         pattern: #"(?i)(?<![\w+./-])(?:prcockpit://|pr://|https?://github\.com/)[^\s<>"'`|\[\](){}\\]+"#
     )
 
-    static func bare(in text: String) -> [(Range<Int>, URL)] {
+    static func bare(in text: String) -> [(Range<String.Index>, URL)] {
         guard text.contains("://") else { return [] }
         return candidate.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
             guard let range = Range(match.range, in: text) else { return nil }
             var token = text[range]
             while let last = token.last, ".,:;!?*".contains(last) { token.removeLast() }
             guard let url = URL(string: String(token)), key(from: url, allowGitHub: true) != nil else { return nil }
-            let start = text.utf8.distance(from: text.startIndex, to: range.lowerBound)
-            return (start..<start + token.utf8.count, url)
+            return (token.startIndex..<token.endIndex, url)
         }
     }
 }

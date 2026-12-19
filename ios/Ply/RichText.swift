@@ -133,11 +133,14 @@ struct MarkdownBlock {
                 }
             } else if run.imageURL == nil, run.inlinePresentationIntent?.contains(.inlineHTML) != true {
                 let raw = String(text[run.range].characters)
+                var previous = raw.startIndex, cursor = run.range.lowerBound
                 for (range, url) in PullRequestLink.bare(in: raw) {
-                    let start = text.utf8.index(run.range.lowerBound, offsetBy: range.lowerBound)
-                    let end = text.utf8.index(start, offsetBy: range.count)
+                    let start = text.characters.index(cursor, offsetBy: raw[previous..<range.lowerBound].count)
+                    let end = text.characters.index(start, offsetBy: raw[range].count)
                     text[start..<end].link = url
                     text[start..<end].foregroundColor = Color.messageLink
+                    previous = range.upperBound
+                    cursor = end
                 }
             }
             if run.inlinePresentationIntent?.contains(.inlineHTML) == true {

@@ -3,7 +3,8 @@ import XCTest
 
 final class PullRequestLinkTests: XCTestCase {
     func testNativeLinksDoNotRequireInbox() throws {
-        for raw in ["prcockpit://pr/org/app/42?comment=7", "prcockpit://github.com/org/app/pull/42/files", "pr://org/app/42"] {
+        for raw in ["prcockpit://pr/org/app/42?comment=7", "prcockpit://github.com/org/app/pull/42/files", "pr://org/app/42",
+                    "prcockpit://https://github.com/org/app/pull/42/checks"] {
             XCTAssertEqual(PullRequestLink.key(from: try XCTUnwrap(URL(string: raw))), "org/app#42")
         }
     }
