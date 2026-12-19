@@ -1,4 +1,4 @@
-use super::{ACCENT, DIM, FG, Preview, RULE, cockpit::normalize, selection, unit, viewport};
+use super::{ACCENT, DIM, FG, Preview, RULE, cockpit, selection, unit, viewport};
 use gpui::{prelude::*, *};
 use markdown::{
     ParseOptions,
@@ -36,19 +36,25 @@ fn plugin_link(url: &str) -> bool {
     }
 }
 
+pub(super) fn bare_scheme(prefix: &str) -> Option<&'static str> {
+    let token = prefix
+        .rsplit(|c: char| !c.is_alphanumeric() && !"_+./-".contains(c))
+        .next()?;
+    ["prcockpit", "https", "http", "pr", "ply"]
+        .into_iter()
+        .find(|scheme| token.eq_ignore_ascii_case(scheme))
+}
+
 fn bare_prs(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
     text.match_indices("://").filter_map(move |(colon, _)| {
-        let scheme = ["prcockpit", "https", "http", "pr", "ply"]
-            .into_iter()
-            .find(|s| text[..colon].ends_with(s))?;
+        let scheme = bare_scheme(&text[..colon])?;
         let start = colon - scheme.len();
         let url = text[start..]
             .split(|c: char| c.is_whitespace() || "<>\"'`|[](){}\\".contains(c))
             .next()?
             .trim_end_matches(['.', ',', ':', ';', '!', '?', '*']);
-        normalize(url)
-            .or_else(|| plugin_link(url).then(|| url.to_owned()))
-            .map(|target| (start..start + url.len(), target))
+        (cockpit::is_pr(url) || plugin_link(url))
+            .then(|| (start..start + url.len(), url.to_owned()))
     })
 }
 
@@ -212,7 +218,7 @@ impl Rich {
                         view.update(cx, |v, cx| v.open_file(key[0], path, window, cx));
                     }
                 } else {
-                    cx.open_url(url);
+                    cockpit::open(url, window, cx);
                 }
             },
         );
@@ -444,9 +450,9 @@ impl<'a> Markdown<'a> {
             _ => None,
         };
         let target = url.filter(|url| {
-            ["https://", "http://", "prcockpit://", "pr://"]
-                .iter()
-                .any(|prefix| url.starts_with(prefix))
+            url.starts_with("https://")
+                || url.starts_with("http://")
+                || cockpit::is_pr(url)
                 || plugin_link(url)
                 || super::views::file_link(url).is_some()
         });
@@ -483,10 +489,9 @@ impl<'a> Markdown<'a> {
         if let Some(url) = target
             && start < self.draft.text.len()
         {
-            let target = normalize(url).unwrap_or_else(|| url.to_owned());
             self.draft
                 .links
-                .push((start..self.draft.text.len(), target));
+                .push((start..self.draft.text.len(), url.to_owned()));
         }
     }
 
@@ -1481,7 +1486,7 @@ impl Block {
                 Body::Media(..) => (),
                 Body::Tool(tool) => {
                     for (_, url) in bare_prs(&tool.body) {
-                        if url.starts_with("prcockpit://") && !prs.contains(&url) {
+                        if cockpit::is_pr(&url) && !prs.contains(&url) {
                             prs.push(url);
                         }
                     }
@@ -1490,7 +1495,7 @@ impl Block {
                     let mut collect = |rich: &Rich| {
                         if let Some(links) = &rich.links {
                             for (_, url) in links.iter() {
-                                if url.starts_with("prcockpit://") && !prs.contains(url) {
+                                if cockpit::is_pr(url) && !prs.contains(url) {
                                     prs.push(url.clone());
                                 }
                             }
@@ -1577,6 +1582,39 @@ pub(super) fn user_row() -> Div {
 #[cfg(test)]
 mod file_tests {
     use super::{Block, Body, Section};
+
+    #[test]
+    fn chat_keeps_original_pr_targets_for_click_time_routing_and_the_picker() {
+        let block = Block::new(
+            "assistant",
+            "👋 (prcockpit://pr/org/app/42), [PR](https://github.com/org/app/pull/43) and pr://org/app/44.",
+        );
+        assert_eq!(
+            block.pr_links(),
+            [
+                "prcockpit://pr/org/app/42",
+                "https://github.com/org/app/pull/43",
+                "pr://org/app/44"
+            ]
+        );
+        let Body::Message(sections) = &block.body else {
+            panic!()
+        };
+        let Section::Text(text) = &sections[0] else {
+            panic!()
+        };
+        let labels: Vec<_> = text
+            .links
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(range, _)| &text.text[range.clone()])
+            .collect();
+        assert_eq!(
+            labels,
+            ["prcockpit://pr/org/app/42", "PR", "pr://org/app/44"]
+        );
+    }
 
     #[test]
     fn markdown_links_keep_files_clickable_but_code_and_other_schemes_inert() {

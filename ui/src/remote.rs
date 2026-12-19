@@ -507,7 +507,11 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
         while !send.is_closed() {
             let result = (|| -> io::Result<()> {
                 let mut bridge = Bridge::connect()?;
-                let mut hello = bridge.call(&json!({"op":"hello","preferences":true}))?;
+                // Preferences can use 4 MiB. Leave room for models and installed plugin names.
+                let mut hello = bridge.call_bounded(
+                    &json!({"op":"hello","preferences":true,"plugins":cfg!(feature = "plugins")}),
+                    8 * 1024 * 1024,
+                )?;
                 if send
                     .send_blocking(Update::Connected(hello["ok"].take()))
                     .is_err()

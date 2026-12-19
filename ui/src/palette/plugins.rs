@@ -1,12 +1,41 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, io::Cursor, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Cursor,
+    sync::Arc,
+};
 
 #[derive(Default)]
 pub(crate) struct PluginCatalog {
     pub(super) entries: Option<Result<Vec<Arc<Listing>>, String>>,
     loading: Option<Task<()>>,
+    installed: HashSet<String>,
+}
+
+impl PluginCatalog {
+    // Routing must work before thumbnails load, and even for hosts with no gallery.
+    pub(crate) fn connected(names: &Value) -> Self {
+        Self {
+            installed: rows(names)
+                .iter()
+                .take(1024)
+                .filter_map(Value::as_str)
+                .filter(|name| ply_plugin::validate_name(name).is_ok())
+                .map(str::to_owned)
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn installed(&self, name: &str) -> bool {
+        self.entries
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|entries| entries.iter().find(|entry| entry.name == name))
+            .map_or_else(|| self.installed.contains(name), |entry| entry.installed)
+    }
 }
 
 struct Thumbnail {
@@ -142,4 +171,12 @@ impl Preview {
         });
         self.submit(cx);
     }
+}
+
+#[::core::prelude::v1::test]
+fn installed_plugins_do_not_require_a_gallery() {
+    let catalog = PluginCatalog::connected(&json!(["pr-cockpit", "../invalid", 7]));
+    assert!(catalog.installed("pr-cockpit"));
+    assert!(!catalog.installed("../invalid"));
+    assert!(!PluginCatalog::connected(&Value::Null).installed("pr-cockpit"));
 }

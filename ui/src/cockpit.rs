@@ -4,14 +4,19 @@ use std::{
     net::TcpStream,
     time::Duration,
 };
+
+fn strip_origin<'a>(url: &'a str, origin: &str) -> Option<&'a str> {
+    let (prefix, path) = url.split_at_checked(origin.len())?;
+    prefix.eq_ignore_ascii_case(origin).then_some(path)
+}
+
 fn parts(url: &str) -> Option<(&str, &str, &str, &str)> {
-    let native = url
-        .strip_prefix("prcockpit://pr/")
-        .or_else(|| url.strip_prefix("pr://"));
+    let native = strip_origin(url, "prcockpit://pr/").or_else(|| strip_origin(url, "pr://"));
     let path = native
-        .or_else(|| url.strip_prefix("https://github.com/"))
-        .or_else(|| url.strip_prefix("prcockpit://github.com/"))
-        .or_else(|| url.strip_prefix("http://github.com/"))?;
+        .or_else(|| strip_origin(url, "https://github.com/"))
+        .or_else(|| strip_origin(url, "prcockpit://github.com/"))
+        .or_else(|| strip_origin(url, "prcockpit://https://github.com/"))
+        .or_else(|| strip_origin(url, "http://github.com/"))?;
     let (owner, rest) = path.split_once('/')?;
     let (repo, rest) = rest.split_once('/')?;
     let rest = if native.is_none() {
@@ -39,7 +44,20 @@ fn parts(url: &str) -> Option<(&str, &str, &str, &str)> {
     }
     Some((owner, repo, number, suffix))
 }
-pub fn normalize(url: &str) -> Option<String> {
+
+pub(super) fn is_pr(url: &str) -> bool {
+    parts(url).is_some()
+}
+
+// Keep the original URL in chat and dashboard caches. Only intercept GitHub
+// when the connected host has Cockpit installed at the time of the click.
+fn target(url: &str, installed: bool) -> Option<String> {
+    if !installed
+        && strip_origin(url, "prcockpit://").is_none()
+        && strip_origin(url, "pr://").is_none()
+    {
+        return None;
+    }
     let (o, r, n, tail) = parts(url)?;
     // Cockpit parses GitHub subpages and fragments only on its GitHub URL route.
     if !tail.is_empty() && !tail.starts_with("?comment=") {
@@ -47,6 +65,18 @@ pub fn normalize(url: &str) -> Option<String> {
     }
     Some(format!("prcockpit://pr/{o}/{r}/{n}{tail}"))
 }
+
+pub(super) fn open(url: &str, _window: &mut Window, cx: &mut App) {
+    #[cfg(feature = "plugins")]
+    let installed = _window
+        .root::<Preview>()
+        .flatten()
+        .is_some_and(|view| view.read(cx).plugin_catalog.installed("pr-cockpit"));
+    #[cfg(not(feature = "plugins"))]
+    let installed = false;
+    cx.open_url(target(url, installed).as_deref().unwrap_or(url));
+}
+
 fn load(keys: Vec<String>) -> Value {
     let port = std::env::var("COCKPIT_PORT")
         .ok()
@@ -296,4 +326,26 @@ fn session_prs_prioritize_current_and_collapse_comment_links() {
         .map(|p| (p.key.as_str(), p.session.as_str()))
         .collect();
     assert_eq!(current, [("org/app#1", "Here"), ("org/app#3", "Here")]);
+}
+
+#[::core::prelude::v1::test]
+fn only_intercept_github_pull_links_when_installed() {
+    let github = "https://GitHub.com/Org/App/pull/42/files?x=1#discussion_r7";
+    let native = "prcockpit://github.com/Org/App/pull/42/files?x=1#discussion_r7";
+    assert_eq!(target(github, false), None);
+    assert_eq!(target(github, true).as_deref(), Some(native));
+    assert_eq!(target(native, false).as_deref(), Some(native));
+    assert_eq!(
+        target("pr://Org/App/42", false).as_deref(),
+        Some("prcockpit://pr/Org/App/42")
+    );
+    for link in [
+        "https://github.com/org/app/issues/1",
+        "https://github.com.example/org/app/pull/1",
+        "https://user@github.com/org/app/pull/1",
+        "https://github.com/org/app/pull/1.patch",
+        "https://github.com/org/app/pull/0",
+    ] {
+        assert_eq!(target(link, true), None, "{link}");
+    }
 }

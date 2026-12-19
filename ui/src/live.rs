@@ -778,7 +778,7 @@ impl Preview {
                 self.filter_models(cx);
                 #[cfg(feature = "plugins")]
                 {
-                    self.plugin_catalog = Default::default();
+                    self.plugin_catalog = palette::PluginCatalog::connected(&info["plugins"]);
                     self.load_plugins(cx);
                 }
                 if self.workspace.loaded {

@@ -387,13 +387,14 @@ fn styled(node: &Node, index: usize, id: usize, cx: &mut Context<Preview>) -> St
             d.bg(rgb(c))
         });
     if let Some(url) = node.link.as_deref().and_then(dashboard::link) {
-        element = element
-            .cursor_pointer()
-            .hover(|d| d.underline())
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                cx.open_url(&url);
-            });
+        element =
+            element
+                .cursor_pointer()
+                .hover(|d| d.underline())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    cockpit::open(&url, window, cx);
+                });
     } else if let Some(action) = node.action.clone() {
         element = element
             .cursor_pointer()

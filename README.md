@@ -125,7 +125,7 @@ With `scape-staging` configured in MCP, `[Review draft](ply://plugin/scape-draft
 
 On desktop, open `/prs` or click **PRs** in the status bar. The picker starts on **This session**. Pick **All sessions** to see other chats too, with the current chat first. Press **⌘S** (**Ctrl+S** on Linux) to switch without losing your search or status filter. Ply remembers the last scope you chose. Search by session title, PR title or `owner/repo#number`. Alongside links from open chats, the picker includes up to 500 PRs tracked by the daemon from recent sessions, even after you close their tabs. Update the daemon as well as the desktop for closed tabs.
 
-[Install PR Cockpit](plugins/README.md) on your Ply host to enable **Tabs → PR Cockpit** on iPhone and `ply ui plugin pr-cockpit` on desktop. It reads the local Cockpit inbox. Opening a PR is read-only; only a separate confirmation changes safe-merge approval.
+[Install PR Cockpit](plugins/README.md) on your Ply host to enable **Tabs → PR Cockpit** on iPhone and `ply ui plugin pr-cockpit` on desktop. Plain and Markdown `prcockpit://pr/owner/repo/42` links open in the native PR reader on iPhone and the PR Cockpit app on desktop. With the plugin installed, GitHub pull request links go there too. Otherwise they open normally. Opening a PR is read-only; only a separate confirmation changes safe-merge approval.
 
 `ply ui plugin pr-triage --right` opens an installed plugin beside the calling agent. `ply split-window -v -t ID --plugin pr-triage` puts it below another agent. Both the daemon and the desktop must support plugin panes. Older desktops leave these requests queued without blocking ordinary tabs or splits.
 
@@ -174,7 +174,7 @@ Run `ply ui dashboard /absolute/path.json` once from an agent to open a read-onl
 }
 ```
 
-Only `version`, `title` and `groups` are required at the top level. Each group needs `title` and `rows`; each row needs `title`. Text is plain and order is preserved. `tone` colours the status: `neutral`, `success`, `warning`, `danger` or `info`. Click a group to collapse it or a linked row to open its HTTP(S) URL. GitHub PR links open in PR Cockpit as they do in chat.
+Only `version`, `title` and `groups` are required at the top level. Each group needs `title` and `rows`; each row needs `title`. Text is plain and order is preserved. `tone` colours the status: `neutral`, `success`, `warning`, `danger` or `info`. Click a group to collapse it or a linked row to open its HTTP(S) URL. GitHub PR links follow the same plugin setting as chat.
 
 Replace the file atomically as the data changes. Use a regular `.json` file (no symlink), up to 512 KiB, 64 groups and 500 rows total. While visible, the pane checks roughly once a second. If a read fails, it marks the last good table stale and retries automatically. Closing the pane leaves the file and its producer alone.
 

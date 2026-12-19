@@ -6,16 +6,14 @@ use vt100::Color;
 fn urls(line: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
     let mut offset = 0;
     std::iter::from_fn(move || {
-        while let Some(at) = line[offset..].find("http") {
-            let start = offset + at;
-            offset = start + 4;
-            let rest = &line[start..];
-            let Some(tail) = rest
-                .strip_prefix("https://")
-                .or_else(|| rest.strip_prefix("http://"))
-            else {
+        while let Some(at) = line[offset..].find("://") {
+            let colon = offset + at;
+            offset = colon + 3;
+            let Some(scheme) = chat::bare_scheme(&line[..colon]) else {
                 continue;
             };
+            let start = colon - scheme.len();
+            let rest = &line[start..];
             let end = rest
                 .find(|c: char| {
                     c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '\\')
@@ -27,7 +25,7 @@ fn urls(line: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
                     url = &url[..url.len() - 1];
                 }
             }
-            if url.len() > rest.len() - tail.len() {
+            if url.len() > scheme.len() + 3 && (scheme.starts_with("http") || cockpit::is_pr(url)) {
                 offset = start + url.len();
                 return Some((start..offset, url));
             }
@@ -377,9 +375,9 @@ impl Terminal {
                 body.into_any_element()
             } else {
                 InteractiveText::new(("terminal-link", usize::from(row)), body)
-                    .on_click(spans, move |i, _, cx| {
+                    .on_click(spans, move |i, window, cx| {
                         cx.stop_propagation();
-                        cx.open_url(&targets[i]);
+                        cockpit::open(&targets[i], window, cx);
                     })
                     .into_any_element()
             };
@@ -480,4 +478,23 @@ impl Preview {
         p.term = Some(Terminal::new(None));
         let _ = self.tx.send((id, json!({"op":"job", "args":args})));
     }
+}
+
+#[::core::prelude::v1::test]
+fn terminal_recognizes_valid_cockpit_links_and_keeps_web_urls() {
+    let line = "see (prcockpit://pr/org/app/42), https://github.com/org/app/pull/1 and pr://org/app/2. prcockpit://bad notpr://org/app/3";
+    let links: Vec<_> = urls(line)
+        .map(|(range, url)| {
+            assert_eq!(&line[range], url);
+            url
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            "prcockpit://pr/org/app/42",
+            "https://github.com/org/app/pull/1",
+            "pr://org/app/2"
+        ]
+    );
 }

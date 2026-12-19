@@ -50,8 +50,7 @@ pub(super) fn link(url: &str) -> Option<String> {
     {
         return None;
     }
-    // Use the same PR Cockpit routing as a GitHub pull link in chat.
-    Some(cockpit::normalize(target.as_str()).unwrap_or_else(|| target.into()))
+    Some(target.into())
 }
 
 impl Document {
@@ -345,7 +344,7 @@ impl Row {
             row = row
                 .cursor_pointer()
                 .hover(|d| d.bg(rgba(0xffffff09)))
-                .on_click(move |_, _, cx| cx.open_url(&url));
+                .on_click(move |_, window, cx| cockpit::open(&url, window, cx));
         }
         row.into_any_element()
     }
@@ -356,10 +355,10 @@ mod tests {
     use super::{Dashboard, json, link};
 
     #[test]
-    fn links_follow_chat_routing_without_accepting_arbitrary_handlers() {
+    fn links_keep_web_targets_until_click_without_accepting_arbitrary_handlers() {
         assert_eq!(
             link("https://github.com/example/project/pull/42").as_deref(),
-            Some("prcockpit://pr/example/project/42")
+            Some("https://github.com/example/project/pull/42")
         );
         assert_eq!(
             link("https://example.org/report").as_deref(),
