@@ -69,23 +69,30 @@ pub(crate) fn advance(db: &mut Connection, agent: &str) -> Result<()> {
     result
 }
 
-fn reject(
+fn fallback(
     db: &mut Connection,
     agent: &str,
     seq: i64,
-    target: &str,
     error: &dyn std::fmt::Display,
 ) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.execute(
-        "DELETE FROM model_handoffs WHERE seq=? AND agent=?",
-        (seq, agent),
-    )? == 0
-    {
+    let switch = tx
+        .query_row(
+            "SELECT target,effort FROM model_handoffs WHERE seq=? AND agent=?",
+            (seq, agent),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((target, effort)) = switch else {
         return Ok(());
-    }
+    };
+    tx.execute("DELETE FROM model_handoffs WHERE seq=?", [seq])?;
+    tx.execute(
+        "UPDATE agents SET model=?,effort=?,resolved_effort=NULL WHERE id=?",
+        (&target, &effort, agent),
+    )?;
     let message =
-        format!("Could not prepare context for {target}. Kept the current model. {error}");
+        format!("Could not prepare context for {target}; switched without trimming. {error}");
     emit(&tx, agent, "error", &message, None)?;
     tx.commit()?;
     Ok(())
@@ -109,7 +116,7 @@ fn prepare(agent: &str, seq: i64, target: &str, cancel: &AtomicBool) -> Result<(
     if let Err(e) = result
         && !cancel.load(Ordering::Acquire)
     {
-        reject(&mut worker_db()?, agent, seq, target, &e)?;
+        fallback(&mut worker_db()?, agent, seq, &e)?;
     }
     Ok(())
 }
@@ -136,7 +143,7 @@ pub(super) fn start(
         .spawn(move || run(name, seq, destination, cancel))
     {
         ACTIVE.lock().unwrap().turns.remove(&agent);
-        reject(db, &agent, seq, &target, &e)?;
+        fallback(db, &agent, seq, &e)?;
         dispatch();
     }
     Ok(())

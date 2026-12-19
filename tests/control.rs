@@ -4378,8 +4378,57 @@ fn switching_now_skips_active_preparation_without_repeating_the_tool() {
 }
 
 #[test]
-fn failed_active_preparation_preserves_the_original_model_and_context() {
+fn failed_active_preparation_switches_without_trimming() {
     check_model_handoff("failure");
+}
+
+#[test]
+fn errored_chat_switches_model_immediately_without_preparation() {
+    let host = Host::new("model-handoff-errored");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > request
+if grep -q 'Private model handoff' request; then
+    touch prepared
+    exit 7
+fi
+if grep -q 'anthropic/claude-opus-5-5' request; then
+    printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply>\\nRecovered on opus.\\n</reply>\\n<stop/>"}],"usage":{"input":1000,"cacheRead":0,"cacheWrite":0,"output":20}}}\n'
+    exit 0
+fi
+if test -f fail_next; then
+    printf '{"error":"No confirmed Codex plan capacity or permitted credits. Check Usage."}\nply-http:429:0:\n'
+    exit 0
+fi
+printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply>\\nInitial turn.\\n</reply>\\n<stop/>"}],"usage":{"input":1000,"cacheRead":0,"cacheWrite":0,"output":20}}}\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(&["agent", "send", &agent, "First message."], None);
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+    fs::write(host.dir.join("fail_next"), "").unwrap();
+    host.call(&["agent", "send", &agent, "Second message."], None);
+    assert_eq!(
+        host.call(&["agent", "wait", &agent], None)["state"],
+        "error"
+    );
+    let switch = host.call(
+        &["agent", "model", &agent, "-m", "opus", "-e", "high"],
+        None,
+    );
+    assert_eq!(switch["model"], "opus", "{switch}");
+    assert!(switch["handoff"].is_null(), "{switch}");
+    assert!(!host.dir.join("prepared").exists());
+    host.call(&["agent", "send", &agent, "Continue."], None);
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+    let next: Value = serde_json::from_slice(&fs::read(host.dir.join("request")).unwrap()).unwrap();
+    assert_eq!(next["modelId"], "anthropic/claude-opus-5-5");
 }
 
 #[test]
@@ -4538,7 +4587,7 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     }
     assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     let next = read("request");
-    if matches!(mode, "cancel" | "failure") {
+    if mode == "cancel" {
         assert_eq!(next["modelId"], latest["modelId"]);
     } else {
         assert_eq!(next["modelId"], "anthropic/claude-opus-5-5");
@@ -4593,7 +4642,7 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         assert!(
             page["ok"]["events"]
                 .to_string()
-                .contains("Kept the current model")
+                .contains("switched without trimming")
         );
     }
     if skip {

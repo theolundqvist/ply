@@ -334,8 +334,9 @@ fn change_model(c: &Connection, id: &str, a: &Args, req: &Value) -> Result<Value
     }
     let (model, effort) = selection(c, a, true)?;
     let changing = registry::model_id(&current) != model;
-    let automatic =
-        changing && req["instant"] != true && !matches!(state.as_str(), "killed" | "killing");
+    let automatic = changing
+        && req["instant"] != true
+        && !matches!(state.as_str(), "killed" | "killing" | "error");
     if automatic && pending.as_deref() == Some(model.as_str()) {
         c.execute(
             "UPDATE model_handoffs SET effort=? WHERE agent=?",
