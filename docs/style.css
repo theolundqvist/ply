@@ -107,7 +107,7 @@ main p a:hover, figcaption a:hover { text-decoration-color: currentColor }
 code, samp, pre, .mux label { font: 0.9em/1.65 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; letter-spacing: -.025em }
 pre { text-align: left; padding: 26px; white-space: pre-wrap; overflow-wrap: anywhere; color: #b0c5d3 }
 samp, pre code { color: #f2f7fa; font: inherit }
-.mux, #install { text-align: center }
+.mux, .architecture, #install { text-align: center }
 .mux p, #install p { max-width: 610px; margin-inline: auto }
 fieldset { padding: 0; border: 0; margin-top: 34px; min-width: 0 }
 legend, input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
@@ -120,6 +120,30 @@ input:nth-of-type(1):checked ~ figure:nth-of-type(1),
 input:nth-of-type(2):checked ~ figure:nth-of-type(2),
 input:nth-of-type(3):checked ~ figure:nth-of-type(3) { display: block }
 figcaption { max-width: 660px; margin: 22px auto 28px; color: var(--muted); text-wrap: balance }
+.network {
+  display: grid;
+  grid-template-columns: 23% 1fr 23% 1fr 23%;
+  max-width: 860px;
+  margin: 40px auto 28px;
+  color: var(--muted);
+}
+.network img { width: 100%; max-width: 192px; margin: auto; image-rendering: pixelated }
+.network strong { display: block; font-size: 21px; color: white; letter-spacing: -.04em; font-weight: 580 }
+.network span { font: 14px/1.6 monospace; color: var(--mint); align-self: center; transform: translateY(-42px) }
+.network span::after {
+  content: '';
+  display: block;
+  height: 3px;
+  background: linear-gradient(90deg, transparent, var(--mint), transparent) 0 center / 40% 3px no-repeat, #225957;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .network span::after { animation: signal 2s linear infinite alternate }
+  .network span:last-of-type::after { animation-delay: -2s }
+  @keyframes signal { from { background-position: -65% } to { background-position: 165% } }
+}
+.architecture p { max-width: 600px; margin: auto; text-wrap: balance }
+.architecture:has(#cloud:checked) .local, .architecture:has(#local:checked) .remote { display: none }
+#local:checked ~ .network { grid-template-columns: 36% 1fr 36%; max-width: 560px }
 .phone { grid-template-columns: 1fr 36%; gap: 10% }
 .phone .window { margin-top: 24px }
 .phone fieldset { margin: 0; text-align: center }
@@ -160,6 +184,9 @@ footer { color: var(--muted) }
   pre { font-size: 13px; padding: 18px 14px }
   label, .mux label { padding: 9px 2vw }
   figcaption { font-size: 15px; margin: 18px auto }
+  .network { font-size: clamp(12px, 3.2vw, 16px); grid-template-columns: 27% 1fr 27% 1fr 27%; margin: 28px auto 20px }
+  .network span { font-size: 12px; transform: translateY(-31px) }
+  .network strong { font-size: clamp(13px, 4vw, 20px) }
   .phone { grid-template-columns: 1fr; gap: 38px }
   .phone fieldset { width: min(94%, 310px); margin: auto }
 }

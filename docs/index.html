@@ -89,10 +89,41 @@ context ui    file       mcp
         </figure>
       </fieldset>
     </section>
+    <section class="architecture" id="architecture">
+      <h2>Where the agents run</h2>
+      <fieldset>
+        <legend>Where to run the Linux daemon</legend>
+        <input type="radio" name="host" id="cloud" checked>
+        <label for="cloud">Cloud server</label>
+        <input type="radio" name="host" id="local">
+        <label for="local">Local Linux</label>
+        <div class="network">
+          <div>
+            <img loading="lazy" src="images/mac.png" width="96" height="84" alt="">
+            <div class="remote"><strong>Mac</strong>Rust · GPUI</div>
+            <div class="local"><strong>Linux desktop</strong>UI + daemon</div>
+          </div>
+          <span class="remote">SSH</span>
+          <div class="remote">
+            <img loading="lazy" src="images/host.png" width="96" height="84" alt="">
+            <strong>Linux server</strong>
+            Ply daemon
+          </div>
+          <span>SSH</span>
+          <div>
+            <img loading="lazy" src="images/phone.png" width="96" height="84" alt="">
+            <strong>iPhone</strong>
+            SwiftUI
+          </div>
+        </div>
+        <p class="remote">The server runs the agents and stores their sessions. I can close my Mac and pick up the same chat on my phone.</p>
+        <p class="local">The desktop runs both the UI and the agents. My phone can connect as long as that machine stays awake.</p>
+      </fieldset>
+    </section>
     <section class="phone">
       <div>
         <h2>Ply on iOS</h2>
-        <p>Run the Linux daemon locally or in the cloud. My <a href="https://github.com/theolundqvist/ply/tree/main/ios">iPhone</a> connects straight to the server over SSH, even with my laptop closed.</p>
+        <p>The <a href="https://github.com/theolundqvist/ply/tree/main/ios">iPhone and iPad app</a> connects over SSH using its own key. Pair it from the desktop with <code>/connect-phone</code>.</p>
         <h3>Rust plugins</h3>
         <p>Each <a href="https://github.com/theolundqvist/ply/tree/main/plugins">plugin</a> runs on the host. Rust and GPUI render it on desktop, Swift and SwiftUI on iOS. This is PR Cockpit.</p>
         <a class="window" href="images/plugin.webp"><img loading="lazy" src="images/plugin.webp" width="824" height="702" alt="PR Cockpit plugin in a native Ply desktop pane. Open full size."></a>
