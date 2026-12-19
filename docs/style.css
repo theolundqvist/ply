@@ -22,44 +22,58 @@ a:hover, em, samp span, code { color: var(--mint) }
 a:focus-visible, input:focus-visible + label { outline: 3px solid white; outline-offset: 4px }
 img { display: block; max-width: 100%; height: auto }
 header { text-align: center; min-height: clamp(548px, 44.6vw, 750px); position: relative; isolation: isolate }
-.sky { position: absolute; z-index: -1; inset: 0 0 auto; overflow: hidden; height: 134% }
-.sky img { width: 100%; height: 100%; image-rendering: pixelated }
-.sky::before, .sky::after, .sky i { content: ''; position: absolute; pointer-events: none }
-.sky::before {
-  inset: 0;
-  background: radial-gradient(ellipse 40% 22% at 50% 38%, #041731a3, transparent),
-              radial-gradient(ellipse 2.8% 4.5% at 11.9% 52%, #ff8a322e, transparent);
+.sky { position: absolute; z-index: -1; inset: 0 0 auto; overflow: hidden; height: 134%; pointer-events: none }
+.sky img, .sky canvas { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated }
+.sky picture img, .sky canvas { height: 66% }
+@media (prefers-reduced-motion: no-preference) {
+  .sky::before {
+    content: '';
+    position: absolute;
+    z-index: 1;
+    top: 4%;
+    left: 67%;
+    width: 72px;
+    height: 2px;
+    background: linear-gradient(90deg, #ddfff1, transparent);
+    animation: star 12s linear infinite;
+  }
+  @keyframes star {
+    0%, 80% { opacity: 0; transform: rotate(-20deg) }
+    83% { opacity: .9 }
+    88%, 100% { opacity: 0; transform: rotate(-20deg) translateX(-235px) }
+  }
 }
 .sky::after {
+  content: '';
+  position: absolute;
   inset: 0;
-  background: radial-gradient(ellipse 22% 12% at 8% 15%, #28ffbb42, transparent),
-              radial-gradient(ellipse 24% 18% at 92% 21%, #30ffb946, transparent);
-  animation: aurora 7s ease-in-out infinite alternate;
+  background: radial-gradient(ellipse 42% 26% at 50% 37%, #041731d9, transparent);
 }
-.sky i {
-  width: 72px;
-  height: 2px;
-  left: 67%;
-  top: 4%;
-  background: linear-gradient(90deg, #ddfff1, transparent);
-  animation: star 12s linear infinite;
+.valley { position: absolute; inset: 0 -3% 0; transform: translate(var(--far, 0), 0) }
+.pines { transform: translate(var(--near, 0), var(--rise, 0)) }
+.lake { position: absolute; inset: 65.5% 0 0; overflow: hidden }
+.lake i {
+  position: absolute;
+  width: 19%;
+  height: 14%;
+  border: 2px solid #9bfddd;
+  border-radius: 50%;
+  box-shadow: inset 0 2px 0 #235675, 0 3px 4px #83edff66;
+  animation: ripple 1.65s ease-out both;
 }
-@keyframes aurora { from { opacity: .16; transform: translateY(-4%) } to { transform: translateY(3%) } }
-@keyframes star {
-  0%, 80% { opacity: 0; transform: rotate(-20deg) }
-  83% { opacity: .9 }
-  88%, 100% { opacity: 0; transform: rotate(-20deg) translateX(-235px) }
+@keyframes ripple {
+  from { opacity: 1; transform: translate(-50%, -50%) scale(.02) }
+  to { opacity: 0; transform: translate(-50%, -50%) scale(1) }
 }
-@media (prefers-reduced-motion: reduce) { .sky::after, .sky i { display: none } }
 nav, footer, .brand, .start { display: flex; align-items: center }
 nav, footer { width: min(87%, 1440px); margin: auto; gap: 38px; font-weight: 550; padding: 32px 0 }
 .brand { margin-right: auto; gap: 9px; font-weight: 720; font-size: 31px; letter-spacing: -.055em }
 nav span { margin-left: 5px }
 h1, h2, h3 { font-weight: 640; letter-spacing: -.058em; line-height: 1.08; text-wrap: balance }
-h1 { margin: clamp(12px, 1.15vw, 22px) auto 0; font-size: clamp(44px, 5.6vw, 96px) }
+h1 { margin: 12px auto 0; font-size: min(5.3vw, 88px) }
 em { font-style: normal; color: #abffca }
 p { font-size: 18px; color: var(--muted); line-height: 1.6; text-wrap: pretty }
-header p { max-width: 580px; width: 85%; margin: 22px auto 0; color: white; font-size: 21px; line-height: 1.45; text-wrap: balance }
+header p { max-width: 565px; width: 85%; margin: 21px auto 0; color: white; font-size: 20px; line-height: 1.45; text-wrap: balance }
 .start {
   width: fit-content;
   margin: 28px auto;
@@ -79,16 +93,15 @@ main, footer { width: min(88%, 988px); margin: auto }
 .window, figure > a { cursor: zoom-in }
 .chrome { position: relative; background: #252525; text-align: center; font-size: 13px; font-weight: 550; color: #bfc0c1; line-height: 36px }
 .chrome::before { content: ''; position: absolute; width: 12px; height: 12px; left: 16px; top: 12px; background: #ff6059; border-radius: 50%; box-shadow: 20px 0 #ffbd44, 40px 0 #29ca49 }
-section { padding: 94px 0; border-bottom: 1px solid var(--line) }
-h2 { font-size: clamp(42px, 4.25vw, 62px) }
+section { padding: 72px 0; border-bottom: 1px solid var(--line) }
+h2 { font-size: clamp(42px, 3.65vw, 54px) }
 h3 { font-size: 25px; letter-spacing: -.04em; margin-top: 40px }
-strong { font-weight: 550; color: white }
-p + p, h3 + p { margin-top: 15px }
+h3 + p { margin-top: 15px }
 h2 + p { margin-top: 24px }
 main p a, figcaption a { color: var(--mint); text-decoration: underline; text-underline-offset: .22em; text-decoration-color: #a3ffbd70 }
 main p a:hover, figcaption a:hover { text-decoration-color: currentColor }
-.intro, .cli, .phone { display: grid; align-items: center; grid-template-columns: 2fr 3fr; gap: 7% }
-.intro { padding-top: 72px; padding-bottom: 72px }
+.cli, .phone { display: grid; align-items: center; grid-template-columns: 2fr 3fr; gap: 7% }
+.intro { text-align: center; max-width: 720px; margin: 32px auto 0; text-wrap: balance }
 .terminal { background: #101b24; min-width: 0 }
 .terminal .chrome { background: #1d2b37 }
 code, samp, pre, .mux label { font: 0.9em/1.65 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; letter-spacing: -.025em }
@@ -117,30 +130,30 @@ figcaption { max-width: 660px; margin: 22px auto 28px; color: var(--muted); text
 footer .brand { font-size: 24px }
 footer { color: var(--muted) }
 @media (max-width: 1000px) {
-  .intro, .cli { grid-template-columns: 1fr; gap: 28px }
+  .cli { grid-template-columns: 1fr; gap: 28px }
   section { padding: 66px 0 }
-  .cli br { display: none }
   .phone { gap: 6%; grid-template-columns: 1fr 39% }
   h1 { font-size: 6vw; margin-top: 30px }
   header p { font-size: 18px; max-width: 460px }
   nav { padding: 22px 0 }
 }
 @media (max-width: 700px) {
-  header { min-height: clamp(520px, 119vw, 660px) }
-  .sky { height: 119% }
-  .sky::before { background: radial-gradient(ellipse 75% 19% at 50% 38%, #04173180, transparent) }
-  .sky::after { top: 23% }
+  header { min-height: clamp(560px, 125vw, 690px) }
+  .sky { height: 114% }
+  .sky picture img, .sky canvas { height: 83% }
+  .valley { top: 48% }
+  .sky::after { background: radial-gradient(ellipse 78% 28% at 50% 42%, #041731b3, transparent) }
   nav, footer { width: 90%; font-size: 14px; gap: 20px; padding: 18px 0 }
   .brand { font-size: 24px; gap: 6px }
   .brand img { width: 30px }
-  h1 { margin-top: clamp(66px, 16vw, 90px); font-size: 8.45vw; line-height: 1.15 }
+  h1 { margin-top: clamp(58px, 15vw, 89px); font-size: 8.45vw; line-height: 1.15 }
   header p { font-size: clamp(16px, 3.5vw, 19px); margin-top: 22px; max-width: 435px }
   .start { padding: 12px 19px; font-size: 16px; margin-top: 24px }
   main { width: 90% }
   .chrome { line-height: 27px; font-size: 11px }
   .chrome::before { width: 8px; height: 8px; top: 10px; left: 11px; box-shadow: 14px 0 #ffbd44, 28px 0 #29ca49 }
   .window, figure > a { border-radius: 8px }
-  section, .intro { padding: 54px 0 }
+  section { padding: 54px 0 }
   h2 { font-size: clamp(36px, 8.5vw, 48px) }
   h3 { font-size: 23px; margin-top: 32px }
   p, .mux label { font-size: 16px }
