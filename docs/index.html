@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#050c13">
+  <title>Ply — A Rust harness and native workspace for coding agents</title>
+  <meta name="description" content="Run coding agents side by side. A Rust desktop, one Bash tool, and a Linux daemon that runs locally or in the cloud. Connect from Mac, Linux or iPhone.">
+  <meta property="og:title" content="Ply — Pure Rust for humans. One tool for agents.">
+  <meta property="og:image" content="https://theolundqvist.github.io/ply/images/social.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="ply.svg">
+  <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="top">
+    <div class="sky" aria-hidden="true">
+      <picture>
+        <source media="(max-width: 700px)" srcset="images/night-small.webp">
+        <img src="images/night.webp" alt="" fetchpriority="high">
+      </picture>
+      <i></i>
+    </div>
+    <nav aria-label="Main">
+      <a class="brand" href="#top"><img src="ply.svg" width="40" height="40" alt="">Ply</a>
+      <a href="https://github.com/theolundqvist/ply#readme">Docs</a>
+      <a href="https://github.com/theolundqvist/ply">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+    <h1>Pure Rust for humans.<br><em>One tool for agents.</em></h1>
+    <p>A minimal harness and native UI for coding agents. Run Ply’s Linux daemon locally or in the cloud.</p>
+    <a class="start" href="#install">Get started <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v15m-6-6 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2"/></svg></a>
+  </header>
+  <main>
+    <a class="window" href="images/desktop.webp">
+      <div class="chrome" aria-hidden="true">Ply</div>
+      <img src="images/desktop.webp" width="1280" height="900" alt="Two agents in Ply: one plans offline maps while the other tests interrupted downloads. Open full size.">
+    </a>
+    <section class="intro">
+      <h2>Native UI.<br><em>No Electron.</em></h2>
+      <div>
+        <p>The harness and desktop are written in Rust. GPUI draws the interface directly on the GPU, without a JavaScript runtime.</p>
+        <p>Switching between loaded tabs requires <strong>zero network round trips</strong>. The harness rebuilds in <a href="https://github.com/theolundqvist/ply/blob/main/docs/build.md">about 6 seconds</a> with dependencies cached.</p>
+      </div>
+    </section>
+    <section class="cli">
+      <div>
+        <h2>One tool. <br><em>Bash.</em></h2>
+        <p>Agents already know <code>git</code>, <code>rg</code> and <code>cargo</code>. For everything specific to Ply, there’s a small CLI.</p>
+        <p>Agents manage their own context window. They can find a huge build log, replace it with a note and restore the original later. Your chat stays intact.</p>
+      </div>
+      <div class="terminal">
+        <div class="chrome" aria-hidden="true">bash</div>
+        <pre><samp><span>$</span> ply --help</samp>   # command groups
+agent   job   schedule   reply
+context ui    file       mcp
+
+<samp><span>$</span> ply context list --largest 3
+<span>$</span> ply context replace 42 'Tests pass'
+<span>$</span> ply context drop 37..39
+<span>$</span> ply context restore 42</samp>
+
+<samp><span>$</span> ply job run 'cargo test'
+<span>$</span> ply agent spawn -m opus -e high 'Review the diff'
+<span>$</span> ply agent tree</samp></pre>
+      </div>
+    </section>
+    <section class="mux">
+      <h2>A multiplexer for agents.</h2>
+      <p>Split a tab into panes. Put Claude next to Codex, open a terminal below them, or pull a subagent into its own tab. Type <code>/</code> for the rest.</p>
+      <fieldset>
+        <legend>Explore Ply commands</legend>
+        <input type="radio" name="view" id="usage" checked>
+        <label for="usage">/usage</label>
+        <input type="radio" name="view" id="analytics">
+        <label for="analytics">/analytics</label>
+        <input type="radio" name="view" id="import">
+        <label for="import">/import</label>
+        <figure>
+          <figcaption>See remaining quota and reset times across accounts.</figcaption>
+          <a href="images/usage.webp"><img loading="lazy" src="images/usage.webp" width="1280" height="900" alt="Weekly quota graphs for Claude, Codex and Antigravity. Open full size."></a>
+        </figure>
+        <figure>
+          <figcaption>Trace context edits, cache hits and cost per request.</figcaption>
+          <a href="images/analytics.webp"><img loading="lazy" src="images/analytics.webp" width="1280" height="900" alt="Session timeline showing three context reductions and the tokens saved. Open full size."></a>
+        </figure>
+        <figure>
+          <figcaption>Bring your history from Claude Code, Codex, OMP, Antigravity and Paseo.</figcaption>
+          <a href="images/import.webp"><img loading="lazy" src="images/import.webp" width="1280" height="900" alt="Import preview with daily spend, matched sessions and new conversations. Open full size."></a>
+        </figure>
+      </fieldset>
+    </section>
+    <section class="phone">
+      <div>
+        <h2>Close your laptop.<br><em>Keep going.</em></h2>
+        <p>Leave your agents working on a Linux server. The <a href="https://github.com/theolundqvist/ply/tree/main/ios">iPhone and iPad app</a> connects directly over SSH. Steer an agent or review a change from your phone.</p>
+        <h3>Rust plugins, native on both.</h3>
+        <p>Write a <a href="https://github.com/theolundqvist/ply/tree/main/plugins">plugin</a> for the host. Ply renders its views in Rust with GPUI on desktop and in Swift with SwiftUI on iOS. PR Cockpit adds a dedicated review queue on iPhone.</p>
+        <a class="window" href="images/plugin.webp"><img loading="lazy" src="images/plugin.webp" width="824" height="702" alt="PR Cockpit plugin in a native Ply desktop pane. Open full size."></a>
+      </div>
+      <fieldset>
+        <legend>Explore Ply on iPhone</legend>
+        <input type="radio" name="ios" id="chat" checked>
+        <label for="chat">Chat</label>
+        <input type="radio" name="ios" id="queue">
+        <label for="queue">Queue</label>
+        <input type="radio" name="ios" id="pr">
+        <label for="pr">Review</label>
+        <figure><a href="images/chat.webp"><img loading="lazy" src="images/chat.webp" width="840" height="1826" alt="A chat about offline trail maps in Ply on iPhone. Open full size."></a></figure>
+        <figure><a href="images/queue.webp"><img loading="lazy" src="images/queue.webp" width="840" height="1826" alt="PR Cockpit review queue on iPhone. Open full size."></a></figure>
+        <figure><a href="images/pr.webp"><img loading="lazy" src="images/pr.webp" width="840" height="1826" alt="Reviewing the offline maps change on iPhone. Open full size."></a></figure>
+      </fieldset>
+    </section>
+    <section id="install">
+      <h2>Get started.</h2>
+      <p>Install <a href="https://rustup.rs/">Rust</a> and Git, then choose where to run Ply. Agents run shell commands with your host user’s permissions.</p>
+      <fieldset>
+        <legend>Installation platform</legend>
+        <input type="radio" name="platform" id="mac" checked>
+        <label for="mac">Mac + Linux host</label>
+        <input type="radio" name="platform" id="linux">
+        <label for="linux">Local Linux</label>
+        <figure>
+          <figcaption>On your Mac, replace <code>my-linux-host</code> with a trusted SSH alias for a Linux machine with Rust. This also enables automatic updates.</figcaption>
+          <pre><code>git clone https://github.com/theolundqvist/ply.git
+cd ply
+./deploy/install-updates.sh --host my-linux-host</code></pre>
+        </figure>
+        <figure>
+          <figcaption>On Debian or Ubuntu with systemd, install the <a href="https://github.com/theolundqvist/ply#running-it">host dependencies</a> first. The desktop uses X11.</figcaption>
+          <pre><code>git clone https://github.com/theolundqvist/ply.git
+cd ply
+sudo apt install libxcb1-dev libxkbcommon-x11-dev
+./deploy/install-linux.sh
+export PATH="$HOME/.local/bin:$PATH"
+cargo run --locked --manifest-path ui/Cargo.toml</code></pre>
+        </figure>
+      </fieldset>
+      <p>Next, <a href="https://github.com/theolundqvist/ply#running-it">connect a model provider</a> or <a href="https://github.com/theolundqvist/ply/tree/main/ios#build-and-pair">pair your phone</a>.</p>
+    </section>
+  </main>
+  <footer><a class="brand" href="#top"><img src="ply.svg" width="32" height="32" alt="">Ply</a><a href="https://github.com/theolundqvist/ply">Source on GitHub ↗</a></footer>
+</body>
+</html>
