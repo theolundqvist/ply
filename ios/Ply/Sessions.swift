@@ -85,6 +85,7 @@ struct Sessions: View {
         .listRowBackground(Color.canvas)
         .contextMenu {
             Button("Rename", systemImage: "pencil") { renaming = .session(id: entry.item.id, title: entry.item.title) }
+            Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.session(entry.item.id))) }
         }
     }
 

@@ -106,8 +106,9 @@ struct DesktopBrowser: View {
         .renamePrompt($renaming) { Task { await load() } }
         .toolbar {
             if tabID == nil {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     Button("Settings", systemImage: "gearshape") { workspace.settings = true }
+                    Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.all)) }
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -204,6 +205,7 @@ struct DesktopBrowser: View {
                         }
                         if let single {
                             Button("Rename", systemImage: "pencil") { renaming = .session(id: single.id, title: single.title) }
+                            Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.session(single.id))) }
                         } else if tab.focus >= 0 {
                             Button("Rename tab", systemImage: "pencil") { renaming = .tab(pane: tab.focus, name: tab.name) }
                         }
@@ -274,6 +276,7 @@ struct DesktopBrowser: View {
                     .contextMenu {
                         if let session {
                             Button("Rename session", systemImage: "pencil") { renaming = .session(id: session.id, title: session.title) }
+                            Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.session(session.id))) }
                         }
                     }
                 }

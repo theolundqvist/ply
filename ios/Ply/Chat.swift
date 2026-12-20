@@ -117,6 +117,7 @@ struct Chat: View {
                         }.pickerStyle(.menu)
                         Button("Subagents (\(children))", systemImage: "person.2") { workspace.path.append(.children(agent)) }
                         Button("Session usage", systemImage: "chart.bar") { commands.sheet = .sessionUsage(agent) }
+                        Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.session(agent))) }
                         Button("Copy session ID", systemImage: "doc.on.doc") { UIPasteboard.general.string = agent }
                         if current?.state == "interrupted" {
                             Button("Resume") { command("resume", [agent]) }

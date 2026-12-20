@@ -44,6 +44,7 @@ struct PlyApp: App {
                                 case .split(let target): Chat(session: nil, split: target)
                                 case .cleared(let target): Chat(session: nil, cleared: target).id(target)
                                 case .children(let id): Sessions(parent: id)
+                                case .analytics(let target): SessionAnalytics(target: target)
                                 }
                             }
                     }
@@ -97,6 +98,7 @@ enum Route: Hashable {
     case split(PaneSplit)
     case cleared(ClearedChat)
     case children(String)
+    case analytics(AnalyticsTarget)
 }
 
 @MainActor @Observable
@@ -108,6 +110,7 @@ final class Workspace {
     let tools = ToolVisibility()
     private(set) var tabsLoaded = false
     @ObservationIgnored var transcripts: TranscriptCache
+    @ObservationIgnored var analytics = AnalyticsCache()
     @ObservationIgnored private var launch: LaunchCache
     @ObservationIgnored private var replies: [String: Any] = [:]
     @ObservationIgnored private var staleHello = false
@@ -155,6 +158,7 @@ final class Workspace {
         refreshingHello = false
         launch = LaunchCache(server)
         transcripts = TranscriptCache(disk: launch.chats)
+        analytics = AnalyticsCache()
         replies = [:]
         adopt(info)
         settings = false

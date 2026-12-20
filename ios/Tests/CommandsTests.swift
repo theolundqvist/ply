@@ -35,6 +35,7 @@ final class CommandsTests: XCTestCase {
         XCTAssertEqual(run("/effort XHigh")?.1, "xhigh")
         XCTAssertEqual(run("/find needle in code")?.1, "needle in code")
         XCTAssertEqual(run("/help")?.0, .help)
+        XCTAssertEqual(run("/analytics")?.0, .analytics)
         for literal in ["//clear", "/tmp/log is empty", "please /clear", "/über"] {
             XCTAssertNil(SlashCommand.resolve(literal, in: context), literal)
         }
@@ -56,12 +57,12 @@ final class CommandsTests: XCTestCase {
 
     func testCommandsFollowSessionStateLikeTheDesktop() throws {
         let blank = SlashCommand.Context(hello: try hello())
-        XCTAssertEqual(names(blank), ["new", "sessions", "prs", "plugins", "collapse", "prompts", "model", "effort", "usage", "settings", "help"])
+        XCTAssertEqual(names(blank), ["new", "sessions", "prs", "plugins", "collapse", "prompts", "model", "effort", "usage", "analytics", "settings", "help"])
         XCTAssertFalse(names(SlashCommand.Context()).contains("prs"))
         XCTAssertFalse(names(SlashCommand.Context()).contains("plugins"))
 
         let idle = names(SlashCommand.Context(session: try session()))
-        XCTAssertTrue(idle.isSuperset(of: ["clear", "compact", "compact soft", "fork", "kill", "title", "find", "model", "subagents", "session-usage"]))
+        XCTAssertTrue(idle.isSuperset(of: ["clear", "compact", "compact soft", "fork", "kill", "title", "find", "model", "subagents", "session-usage", "analytics"]))
         XCTAssertTrue(idle.isDisjoint(with: ["stop", "resume", "promote", "copy", "split"]))
 
         let running = names(SlashCommand.Context(session: try session("running"), reply: true, split: true))
@@ -87,6 +88,7 @@ final class CommandsTests: XCTestCase {
         XCTAssertEqual(SlashCommand.suggestions("/", in: context)?.count, names(context).count)
         for text in ["", "hello", "//", "/title "] { XCTAssertNil(SlashCommand.suggestions(text, in: context), text) }
         XCTAssertTrue(SlashCommand.all.filter(\.takesText).map(\.name) == ["find", "title"])
+        XCTAssertEqual(SlashCommand.suggestions("/analy", in: SlashCommand.Context())?.map(\.name), ["analytics"])
     }
 
     func testSessionCommandsSendTheDesktopRequests() {

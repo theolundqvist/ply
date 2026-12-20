@@ -3,7 +3,7 @@ import SwiftUI
 struct SlashCommand: Identifiable, Equatable {
     enum Action {
         case clear, compact, compactSoft, fork, stop, kill, resume, title, promote
-        case model, effort, prompts, find, copy, bottom, collapse, collapseChat, sessionUsage, usage
+        case model, effort, prompts, find, copy, bottom, collapse, collapseChat, sessionUsage, usage, analytics
         case new, split, sessions, subagents, prs, plugins, settings, help
     }
 
@@ -29,6 +29,7 @@ struct SlashCommand: Identifiable, Equatable {
         SlashCommand(action: .subagents, name: "subagents", label: "Show current subagents"),
         SlashCommand(action: .usage, name: "usage", label: "Account usage"),
         SlashCommand(action: .sessionUsage, name: "session-usage", label: "Session context and cost"),
+        SlashCommand(action: .analytics, name: "analytics", label: "Session analytics"),
         SlashCommand(action: .settings, name: "settings", label: "Settings"),
         SlashCommand(action: .title, name: "title", label: "Rename session", argument: "title"),
         SlashCommand(action: .fork, name: "fork", label: "Fork session"),
@@ -67,7 +68,7 @@ struct SlashCommand: Identifiable, Equatable {
             case .split: return split
             case .prs: return hello?.plugins?.contains("pr-cockpit") == true
             case .plugins: return hello?.plugins != nil
-            case .prompts, .collapse, .usage, .new, .sessions, .settings, .help: return true
+            case .prompts, .collapse, .usage, .analytics, .new, .sessions, .settings, .help: return true
             }
         }
 
@@ -190,6 +191,7 @@ enum CommandSheet: Identifiable {
         case .collapse: sheet = .tools(nil)
         case .collapseChat: sheet = .tools(agent)
         case .sessionUsage: if let agent { sheet = .sessionUsage(agent) }
+        case .analytics: workspace.path.append(.analytics(agent.map(AnalyticsTarget.session) ?? .all))
         case .kill: killing = true
         case .title where argument.isEmpty:
             self.title = title ?? ""
