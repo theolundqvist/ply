@@ -538,6 +538,16 @@ impl Preview {
                     continue;
                 }
             }
+            if let Some(id) = data["mobile_tab"]["rename"].as_u64() {
+                let title = live::s(&data["title"]).trim();
+                if !title.is_empty()
+                    && let Some(tab) = self.tabs.iter_mut().find(|t| t.tree.contains(id as usize))
+                {
+                    tab.rename(title.to_owned().into());
+                }
+                self.workspace.placement = seq;
+                continue;
+            }
             if let Some(cleared) = data["mobile_tab"]["clear"].as_str()
                 && live::rows(&data["agents"]).is_empty()
             {

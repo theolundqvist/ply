@@ -397,6 +397,51 @@ fn phone_clear_frees_the_pane_for_the_next_chat_and_older_desktops_skip_it() {
 }
 
 #[test]
+fn phone_renames_a_desktop_tab_and_older_desktops_skip_it() {
+    let host = Host::new("phone-rename");
+    let (a, b) = (host.root(), host.root());
+    let saved = json!({"current":0,"tabs":[["Work",{"Split":{"horizontal":true,"ratio":0.5,
+        "first":{"Pane":1},"second":{"Pane":2}}},1,false],["Other",{"Pane":3},3,false]],"panes":{
+        "1":{"agent":a,"cwd":host.dir},"2":{"agent":b,"cwd":host.dir},"3":{"agent":"","cwd":host.dir}}});
+    host.request(&json!({"op":"workspace","state":saved.to_string()}));
+    for bad in [
+        json!({"pane":-1,"title":"X"}),
+        json!({"pane":2,"title":" "}),
+        json!({"pane":2,"title":"a\nb"}),
+    ] {
+        let mut request = bad;
+        request["op"] = "rename-tab".into();
+        assert!(host.request(&request)["error"].is_string());
+    }
+    let reply = host.request(&json!({"op":"rename-tab","pane":2,"title":"  Database  "}));
+    assert!(reply["ok"]["queued"].is_i64());
+    let phone = host.request(&json!({"op":"workspace","mobile":true}));
+    let layout: Value = serde_json::from_str(phone["ok"].as_str().unwrap()).unwrap();
+    assert_eq!(layout["tabs"][0][0], "Database");
+    assert_eq!(layout["tabs"][1][0], "Other");
+
+    let poll = |renames: bool| {
+        let mut request = json!({"op":"desktop","opened":{},"placement_after":0});
+        if renames {
+            request["rename_version"] = 1.into();
+        }
+        host.request(&request)["ok"]["placements"].take()
+    };
+    assert_eq!(poll(false), json!([]));
+    let newer = poll(true);
+    assert_eq!(
+        newer[0]["data"],
+        json!({"mobile_tab":{"rename":2},"title":"Database","agents":[]})
+    );
+    let mut renamed = saved.clone();
+    renamed["tabs"][0][0] = "Database".into();
+    host.request(
+        &json!({"op":"workspace","state":renamed.to_string(),"placement_ack":newer[0]["seq"]}),
+    );
+    assert_eq!(poll(true), json!([]));
+}
+
+#[test]
 fn tmux_commands_move_only_named_agents_in_order() {
     let host = Host::new("tmux-panes");
     let root = host.root();

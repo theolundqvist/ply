@@ -73,6 +73,7 @@ struct DesktopBrowser: View {
     @State private var request = UUID()
     @State private var anchor: Int?
     @State private var query = ""
+    @State private var renaming: RenameTarget?
     private var active: Bool {
         phase == .active && !workspace.settings && (tabID.map { workspace.path.last == .panes($0) } ?? workspace.path.isEmpty)
     }
@@ -101,6 +102,8 @@ struct DesktopBrowser: View {
         .navigationTitle(selected?.name ?? (tabID == nil ? "Tabs" : "Panes"))
         .navigationBarTitleDisplayMode(.inline)
         .modifier(TabSearch(enabled: tabID == nil, query: $query))
+        .modifier(TabTitleMenu(tab: tabID == nil ? nil : selected, renaming: $renaming))
+        .renamePrompt($renaming) { Task { await load() } }
         .toolbar {
             if tabID == nil {
                 ToolbarItem(placement: .topBarLeading) {
@@ -190,7 +193,7 @@ struct DesktopBrowser: View {
                             if let path = desktop.project(tab), let project = catalog[path] {
                                 ProjectTile(path: path, project: project).accessibilityLabel(project.name)
                             }
-                            Text(tab.name + (tab.zoom ? " · zoom" : "")).lineLimit(2)
+                            Text(name(tab, single) + (tab.zoom ? " · zoom" : "")).lineLimit(2)
                             Spacer(minLength: 4)
                             if tab.ids.count > 1 { Text("\(tab.ids.count) panes").font(.caption).foregroundStyle(Color.dim) }
                         }
@@ -198,6 +201,11 @@ struct DesktopBrowser: View {
                     .contextMenu {
                         Button("New pane in this tab", systemImage: "rectangle.split.2x1") {
                             workspace.path.append(.split(desktop.splitTarget(tab)))
+                        }
+                        if let single {
+                            Button("Rename", systemImage: "pencil") { renaming = .session(id: single.id, title: single.title) }
+                        } else if tab.focus >= 0 {
+                            Button("Rename tab", systemImage: "pencil") { renaming = .tab(pane: tab.focus, name: tab.name) }
                         }
                     }
                 }
@@ -208,6 +216,11 @@ struct DesktopBrowser: View {
                 }
             }
         }
+    }
+
+    /// Like the desktop, a single-chat tab shows its session's current title.
+    private func name(_ tab: Desktop.Tab, _ single: Session?) -> String {
+        single.map(\.title).flatMap { $0.isEmpty ? nil : $0 } ?? tab.name
     }
 
     /// Matches the tab name, its project and every pane's title, plugin or model.
@@ -258,6 +271,11 @@ struct DesktopBrowser: View {
                             Spacer()
                         }
                     }.buttonStyle(.plain).disabled(session == nil && plugin == nil && !blank)
+                    .contextMenu {
+                        if let session {
+                            Button("Rename session", systemImage: "pencil") { renaming = .session(id: session.id, title: session.title) }
+                        }
+                    }
                 }
             }
         }
@@ -273,6 +291,19 @@ struct DesktopBrowser: View {
         .foregroundStyle(focused ? Color.ply : .ink).padding(.horizontal, 16).padding(.vertical, 12)
         .frame(minHeight: 52).contentShape(Rectangle())
         .overlay(alignment: .bottom) { (focused ? Color.ply : .rule).frame(height: focused ? 1 : 0.5) }
+    }
+}
+
+/// Tap the title inside a split tab to rename it.
+private struct TabTitleMenu: ViewModifier {
+    let tab: Desktop.Tab?
+    @Binding var renaming: RenameTarget?
+    func body(content: Content) -> some View {
+        if let tab, tab.ids.count > 1, tab.focus >= 0 {
+            content.toolbarTitleMenu {
+                Button("Rename tab", systemImage: "pencil") { renaming = .tab(pane: tab.focus, name: tab.name) }
+            }
+        } else { content }
     }
 }
 

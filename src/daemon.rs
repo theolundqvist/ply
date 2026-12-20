@@ -524,6 +524,7 @@ fn request(
             Ok(value.into())
         }
         Some("agent-panes") => lifetime::sync(c, &q["opened"]),
+        Some("rename-tab") => panes::rename_tab(c, &q),
         Some("workspace") => {
             if let Some(state) = q.get("state") {
                 let text = state.as_str().ok_or("expected workspace snapshot")?;

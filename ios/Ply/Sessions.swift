@@ -11,6 +11,7 @@ struct Sessions: View {
     @State private var loading = true
     @State private var request = UUID()
     @State private var grouped = Grouping()
+    @State private var renaming: RenameTarget?
     private var active: Bool {
         phase == .active && !workspace.settings && (parent.map { workspace.path.last == .children($0) } ?? (workspace.path.last == .sessions))
     }
@@ -55,6 +56,7 @@ struct Sessions: View {
             }
         }
         .refreshable { await load() }
+        .renamePrompt($renaming) { Task { await load(refresh: true) } }
         .task(id: "\(active)-\(query)") {
             guard active else { return }
             if parent == nil, query.isEmpty, rows.isEmpty, let page: DirectoryPage = workspace.recall("sessions.json") {
@@ -81,6 +83,9 @@ struct Sessions: View {
             SessionRow(item: entry.item, signal: entry.signal, grouped: parent == nil)
         }
         .listRowBackground(Color.canvas)
+        .contextMenu {
+            Button("Rename", systemImage: "pencil") { renaming = .session(id: entry.item.id, title: entry.item.title) }
+        }
     }
 
     private func load(more: Bool = false, refresh: Bool = false) async {

@@ -231,6 +231,14 @@ pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
         }
         let state = layout.as_mut().unwrap();
         let data: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        if let Some(pane) = data["mobile_tab"]["rename"].as_i64() {
+            for tab in state["tabs"].as_array_mut().into_iter().flatten() {
+                if tab.get(1).is_some_and(|tree| contains(tree, pane)) {
+                    tab[0] = data["title"].clone();
+                }
+            }
+            continue;
+        }
         let agent = &data["agents"][0];
         let clear = &data["mobile_tab"]["clear"];
         if clear.is_string() {
@@ -297,6 +305,27 @@ pub fn workspace(c: &mut Connection, mobile: bool) -> Result<Value> {
         Some(state) => state.to_string().into(),
         None => saved.into(),
     })
+}
+
+fn contains(node: &Value, id: i64) -> bool {
+    match node.get("Split") {
+        Some(split) => contains(&split["first"], id) || contains(&split["second"], id),
+        None => node["Pane"].as_i64() == Some(id),
+    }
+}
+
+/// Queue a phone rename for the desktop tab holding `pane`. Solo chat tabs
+/// follow their session title, so the phone renames the session instead.
+pub fn rename_tab(c: &Connection, q: &Value) -> Result<Value> {
+    let pane = q["pane"].as_u64().ok_or("expected a saved desktop pane")?;
+    let title = q["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.chars().count() <= 200 && !t.chars().any(char::is_control))
+        .ok_or("invalid tab title")?;
+    let data = serde_json::json!({"mobile_tab":{"rename":pane},"title":title,"agents":[]});
+    let queued = agents::enqueue_placement(c, data)?;
+    Ok(serde_json::json!({"queued":queued}))
 }
 
 fn is_chat_pane(pane: &Value) -> bool {
@@ -367,6 +396,7 @@ pub(crate) struct Capabilities {
     dashboards: bool,
     plugins: bool,
     clears: bool,
+    renames: bool,
 }
 
 impl Capabilities {
@@ -375,6 +405,7 @@ impl Capabilities {
             dashboards: req["dashboard_version"] == 1,
             plugins: cfg!(feature = "plugins") && req["plugin_version"] == 1,
             clears: req["clear_version"] == 1,
+            renames: req["rename_version"] == 1,
         }
     }
 
@@ -385,8 +416,9 @@ impl Capabilities {
             db,
             "SELECT seq,data FROM placements WHERE seq>? AND (? OR json_type(data,'$.plugin') IS NULL)
              AND (? OR json_type(data,'$.mobile_tab.clear') IS NULL OR json_array_length(data,'$.agents')>0)
+             AND (? OR json_type(data,'$.mobile_tab.rename') IS NULL)
              ORDER BY seq LIMIT 64",
-            (after, self.plugins, self.clears),
+            (after, self.plugins, self.clears, self.renames),
         )?;
         if !self.dashboards
             && let Some(items) = pending.as_array_mut()
