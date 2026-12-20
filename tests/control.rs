@@ -397,6 +397,34 @@ fn phone_clear_frees_the_pane_for_the_next_chat_and_older_desktops_skip_it() {
 }
 
 #[test]
+fn phone_close_and_undo_target_the_same_session() {
+    let host = Host::new("phone-close");
+    let agent = host.root();
+    let token = "0123456789abcdef0123456789abcdef";
+    for op in ["close-chat", "undo-close-chat"] {
+        assert!(host.request(&json!({"op":op,"agent":agent,"token":""}))["error"].is_string());
+        let request = json!({"op":op,"agent":agent,"token":token});
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| host.request(&request));
+            let end = Instant::now() + Duration::from_secs(5);
+            let command = loop {
+                let mut reply = host.request(&json!({"op":"desktop","opened":{},"commands":true}));
+                if reply["ok"]["command"].is_object() {
+                    break reply["ok"]["command"].take();
+                }
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            host.request(&json!({"op":"command-result","id":command["id"],"status":"done"}));
+            assert_eq!(pending.join().unwrap()["ok"]["status"], "done");
+            assert_eq!(command["command"], op);
+            assert_eq!(command["target"], agent);
+            assert_eq!(command["token"], token);
+        });
+    }
+}
+
+#[test]
 fn phone_renames_a_desktop_tab_and_older_desktops_skip_it() {
     let host = Host::new("phone-rename");
     let (a, b) = (host.root(), host.root());

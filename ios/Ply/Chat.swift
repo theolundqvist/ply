@@ -119,6 +119,11 @@ struct Chat: View {
                         Button("Session usage", systemImage: "chart.bar") { commands.sheet = .sessionUsage(agent) }
                         Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.session(agent))) }
                         Button("Copy session ID", systemImage: "doc.on.doc") { UIPasteboard.general.string = agent }
+                        if tab != nil {
+                            Button("Close session", systemImage: "xmark", role: .destructive) {
+                                workspace.changeChat(.init(agent: agent), leaving: route)
+                            }.disabled(busy || upload.active || workspace.changingChat)
+                        }
                         if current?.state == "interrupted" {
                             Button("Resume") { command("resume", [agent]) }
                         }

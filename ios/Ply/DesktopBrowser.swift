@@ -206,6 +206,9 @@ struct DesktopBrowser: View {
                         if let single {
                             Button("Rename", systemImage: "pencil") { renaming = .session(id: single.id, title: single.title) }
                             Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.session(single.id))) }
+                            Button("Close session", systemImage: "xmark", role: .destructive) {
+                                workspace.changeChat(.init(agent: single.id))
+                            }.disabled(workspace.changingChat)
                         } else if tab.focus >= 0 {
                             Button("Rename tab", systemImage: "pencil") { renaming = .tab(pane: tab.focus, name: tab.name) }
                         }
@@ -277,6 +280,9 @@ struct DesktopBrowser: View {
                         if let session {
                             Button("Rename session", systemImage: "pencil") { renaming = .session(id: session.id, title: session.title) }
                             Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.session(session.id))) }
+                            Button("Close session", systemImage: "xmark", role: .destructive) {
+                                workspace.changeChat(.init(agent: session.id))
+                            }.disabled(workspace.changingChat)
                         }
                     }
                 }

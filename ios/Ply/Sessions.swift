@@ -86,6 +86,11 @@ struct Sessions: View {
         .contextMenu {
             Button("Rename", systemImage: "pencil") { renaming = .session(id: entry.item.id, title: entry.item.title) }
             Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.session(entry.item.id))) }
+            if workspace.desktop?.panes.values.contains(where: { $0.agent == entry.item.id }) == true {
+                Button("Close session", systemImage: "xmark", role: .destructive) {
+                    workspace.changeChat(.init(agent: entry.item.id))
+                }.disabled(workspace.changingChat)
+            }
         }
     }
 

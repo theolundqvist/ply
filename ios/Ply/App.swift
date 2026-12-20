@@ -48,6 +48,22 @@ struct PlyApp: App {
                                 }
                             }
                     }
+                    .safeAreaInset(edge: .bottom) {
+                        if let closed = workspace.closedChat {
+                            HStack {
+                                Text("Session closed").font(.subheadline)
+                                Spacer()
+                                Button("Undo") { workspace.changeChat(closed, undo: true) }
+                                Button("Dismiss", systemImage: "xmark") { workspace.closedChat = nil }
+                                    .labelStyle(.iconOnly).padding(.leading, 8)
+                            }
+                            .disabled(workspace.changingChat)
+                            .padding().background(.regularMaterial)
+                        }
+                    }
+                    .alert("Session action failed", isPresented: Binding(get: { workspace.chatError != nil }, set: { if !$0 { workspace.chatError = nil } })) {
+                        Button("OK", role: .cancel) {}
+                    } message: { Text(workspace.chatError ?? "") }
                     .sheet(isPresented: $workspace.settings) { Setup() }
                 } else {
                     Setup()
@@ -125,6 +141,31 @@ final class Workspace {
         path.append(.pullRequest(key))
     }
     var settings = false
+    struct ClosedChat {
+        let agent: String
+        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    }
+    var closedChat: ClosedChat?
+    var changingChat = false
+    var chatError: String?
+
+    func changeChat(_ chat: ClosedChat, undo: Bool = false, leaving: Route? = nil) {
+        guard !changingChat else { return }
+        changingChat = true
+        Task { [bridge] in
+            defer { if self.bridge === bridge { changingChat = false } }
+            do {
+                try await bridge.send(["op": undo ? "undo-close-chat" : "close-chat",
+                                       "agent": chat.agent, "token": chat.token])
+                guard self.bridge === bridge else { return }
+                closedChat = undo ? nil : chat
+                if let leaving, path.last == leaving { path.removeLast() }
+            } catch {
+                if self.bridge === bridge { chatError = error.localizedDescription }
+            }
+        }
+    }
+
     var desktop: Desktop?
     var projectFilter: String?
     var directories: [String] = []
@@ -149,6 +190,9 @@ final class Workspace {
         let info = try await candidate.hello()
         try Task.checkCancellation()
         bridge.disconnect()
+        closedChat = nil
+        changingChat = false
+        chatError = nil
         bridge = candidate
         path = []
         desktop = nil

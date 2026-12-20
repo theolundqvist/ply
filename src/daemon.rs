@@ -524,6 +524,19 @@ fn request(
             Ok(value.into())
         }
         Some("agent-panes") => lifetime::sync(c, &q["opened"]),
+        Some(op @ ("close-chat" | "undo-close-chat")) => {
+            let agent = q["agent"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("expected session ID")?;
+            let token = q["token"]
+                .as_str()
+                .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or("invalid close token")?;
+            crate::commands::dispatch(
+                json!({"command":op,"target":agents::resolve(c,agent)?,"token":token}),
+            )
+        }
         Some("rename-tab") => panes::rename_tab(c, &q),
         Some("workspace") => {
             if let Some(state) = q.get("state") {

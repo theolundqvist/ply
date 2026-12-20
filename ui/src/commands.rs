@@ -591,6 +591,17 @@ impl Preview {
         cx: &mut Context<Self>,
     ) -> Result<&'static str, &'static str> {
         let name = live::s(&request["command"]);
+        if matches!(name, "close-chat" | "undo-close-chat") {
+            self.check_remote_ready()?;
+            let agent = request["target"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("missing session")?;
+            let token = request["token"].as_str().ok_or("missing close token")?;
+            self.mobile_close(agent, token, name == "undo-close-chat", cx)?;
+            self.refocus(w, cx);
+            return Ok("done");
+        }
         let command = Command::find(name);
         if name != "focus" && command.is_none() {
             return Err("update the desktop to use this command");

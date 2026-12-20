@@ -148,6 +148,7 @@ struct View {
     page: Option<i64>,
 }
 pub struct Closed {
+    mobile_token: Option<String>,
     placeholder: Option<usize>,
     tab: Tab,
     index: usize,
@@ -310,6 +311,7 @@ impl Preview {
         }
         if p.import_source.is_none() && p.term.as_ref().is_none_or(|t| t.active()) {
             self.closed.push(Closed {
+                mobile_token: None,
                 placeholder: (replace || ids.len() == 1 && self.tabs.len() == 1)
                     .then_some(self.next),
                 tab: Tab {
@@ -358,12 +360,50 @@ impl Preview {
     pub(super) fn remove_from_tab(&mut self, index: usize, id: usize, ids: &[usize]) {
         remove_from_tab(&mut self.tabs, index, id, ids);
     }
+    // A phone undo must not pop a newer close from another window or device.
+    pub(super) fn mobile_close(
+        &mut self,
+        agent: &str,
+        token: &str,
+        undo: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if undo {
+            let index = self
+                .closed
+                .iter()
+                .rposition(|c| c.mobile_token.as_deref() == Some(token) && c.pane.agent == agent)
+                .ok_or("This close is no longer available to undo")?;
+            let closed = self.closed.remove(index);
+            self.closed.push(closed);
+            self.undo_close(cx);
+            if !self.panes.values().any(|p| p.agent == agent) {
+                return Err("Could not reopen the session");
+            }
+        } else {
+            let id = self
+                .panes
+                .iter()
+                .find_map(|(&id, p)| {
+                    (p.is_chat() && p.agent == agent && p.import_source.is_none()).then_some(id)
+                })
+                .ok_or("Session has no open chat pane")?;
+            let before = self.closed.len();
+            self.close_pane(id, false, cx);
+            if self.closed.len() == before {
+                return Err("Desktop could not close this session; check for pending changes");
+            }
+            self.closed[before].mobile_token = Some(token.to_owned());
+        }
+        Ok(())
+    }
     pub fn undo_close(&mut self, cx: &mut Context<Self>) {
         let Some(Closed {
             tab,
             index,
             pane,
             placeholder,
+            ..
         }) = self.closed.pop()
         else {
             return;
