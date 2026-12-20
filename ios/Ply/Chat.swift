@@ -108,6 +108,7 @@ struct Chat: View {
                         }
                     }
                     Button("Model and effort", systemImage: "slider.horizontal.3") { editing = true }
+                    Button("Account usage", systemImage: "gauge.with.dots.needle.33percent") { commands.sheet = .usage }
                     if let agent {
                         Picker("Tool visibility", systemImage: "eye", selection: Binding(
                             get: { workspace.tools.chats[agent] }, set: { workspace.tools.chats[agent] = $0 })) {
