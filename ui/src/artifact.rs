@@ -178,6 +178,7 @@ enum Download {
     #[default]
     Idle,
     Saving,
+    Saved(SharedString),
     Failed(SharedString),
 }
 
@@ -316,6 +317,7 @@ impl Artifact {
             &home
         };
         let prompt = cx.prompt_for_new_path(directory, Some(&self.name));
+        let name = self.name.to_string();
         let state = self.download.clone();
         *state.borrow_mut() = Download::Saving;
         cx.notify();
@@ -323,15 +325,27 @@ impl Artifact {
             let result = match prompt.await {
                 Ok(Ok(Some(path))) => {
                     cx.background_executor()
-                        .spawn(async move { source.save(&path) })
+                        .spawn(async move { source.save(&path).map(|_| Download::Idle) })
                         .await
                 }
-                Ok(Ok(None)) => Ok(()),
+                Ok(Ok(None)) => Ok(Download::Idle),
+                Ok(Err(err))
+                    if err.to_string() == "macOS could not create the save dialog"
+                        && downloads.is_absolute() =>
+                {
+                    cx.background_executor()
+                        .spawn(async move {
+                            source.save_download(&downloads, &name).map(|path| {
+                                Download::Saved(format!("Saved to {}", path.display()).into())
+                            })
+                        })
+                        .await
+                }
                 Ok(Err(err)) => Err(io::Error::other(err)),
                 Err(err) => Err(io::Error::other(err)),
             };
             *state.borrow_mut() = match result {
-                Ok(()) => Download::Idle,
+                Ok(status) => status,
                 Err(err) => Download::Failed(format!("Download failed: {err}").into()),
             };
             let _ = view.update(cx, |_, cx| cx.notify());
@@ -390,6 +404,9 @@ impl Artifact {
                 .child(error.clone())
         };
         let download = self.download.borrow();
+        if let Download::Saved(message) = &*download {
+            card = card.child(div().text_color(rgb(accent)).child(message.clone()));
+        }
         let Some(kind) = self.kind else {
             if matches!(*download, Download::Saving) {
                 return card.child(header.child("Downloading…"));
@@ -582,6 +599,30 @@ impl Artifact {
 }
 
 impl Source {
+    // A failed native panel gives no overwrite consent. Publish atomically under a free name.
+    fn save_download(&self, directory: &Path, name: &str) -> io::Result<std::path::PathBuf> {
+        let name = Path::new(name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.starts_with('.'))
+            .unwrap_or("download");
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        self.write_to(&mut file, FILE_LIMIT)?;
+        for i in 0..1000 {
+            let path = if i == 0 {
+                directory.join(name)
+            } else {
+                directory.join(format!("{i}-{name}"))
+            };
+            match file.persist_noclobber(&path) {
+                Ok(_) => return Ok(path),
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => file = e.file,
+                Err(e) => return Err(e.error),
+            }
+        }
+        Err(io::Error::other("No free filename in Downloads"))
+    }
+
     fn save(&self, path: &Path) -> io::Result<()> {
         let parent = path
             .parent()
@@ -825,6 +866,24 @@ mod tests {
             bytes
         );
         assert!(download.write_to(&mut io::sink(), 2).is_err());
+    }
+
+    #[test]
+    fn download_without_panel_stays_in_downloads_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("file.command");
+        std::fs::write(&original, "old").unwrap();
+        let source = Source::Inline("AP8B".into());
+        let saved = source.save_download(dir.path(), "../file.command").unwrap();
+        assert_eq!(saved, dir.path().join("1-file.command"));
+        assert_eq!(std::fs::read(saved).unwrap(), [0, 255, 1]);
+        assert_eq!(std::fs::read(original).unwrap(), b"old");
+        assert!(
+            Source::Inline("not base64".into())
+                .save_download(dir.path(), "bad")
+                .is_err()
+        );
+        assert!(!dir.path().join("bad").exists());
     }
 
     #[test]
