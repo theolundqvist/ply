@@ -72,6 +72,7 @@ struct DesktopBrowser: View {
     @State private var loading = true
     @State private var request = UUID()
     @State private var anchor: Int?
+    @State private var query = ""
     private var active: Bool {
         phase == .active && !workspace.settings && (tabID.map { workspace.path.last == .panes($0) } ?? workspace.path.isEmpty)
     }
@@ -99,6 +100,7 @@ struct DesktopBrowser: View {
         .background(Color.canvas).foregroundStyle(Color.ink)
         .navigationTitle(selected?.name ?? (tabID == nil ? "Tabs" : "Panes"))
         .navigationBarTitleDisplayMode(.inline)
+        .modifier(TabSearch(enabled: tabID == nil, query: $query))
         .toolbar {
             if tabID == nil {
                 ToolbarItem(placement: .topBarLeading) {
@@ -167,7 +169,11 @@ struct DesktopBrowser: View {
                 }.padding(.horizontal, 16)
             }.overlay(alignment: .bottom) { Color.rule.frame(height: 0.5) }
         }
-        let visible = desktop.tabs.indices.filter { workspace.projectFilter == nil || desktop.project(desktop.tabs[$0]) == workspace.projectFilter }
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = desktop.tabs.indices.filter {
+            (workspace.projectFilter == nil || desktop.project(desktop.tabs[$0]) == workspace.projectFilter)
+                && (needle.isEmpty || matches(desktop, desktop.tabs[$0], needle))
+        }
         ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(visible, id: \.self) { index in
@@ -195,11 +201,24 @@ struct DesktopBrowser: View {
                         }
                     }
                 }
-                if visible.isEmpty {
+                if visible.isEmpty && !needle.isEmpty {
+                    ContentUnavailableView.search(text: needle)
+                } else if visible.isEmpty {
                     ContentUnavailableView("No open tabs", systemImage: "rectangle.split.2x1", description: Text("Start a session with + or open a tab on your Mac."))
                 }
             }
         }
+    }
+
+    /// Matches the tab name, its project and every pane's title, plugin or model.
+    private func matches(_ desktop: Desktop, _ tab: Desktop.Tab, _ needle: String) -> Bool {
+        var haystack = [tab.name]
+        if let path = desktop.project(tab) { haystack += [path, desktop.catalog[path]?.name ?? ""] }
+        for id in tab.ids {
+            if let session = desktop.session(id) { haystack += [session.title, session.model ?? "", session.activity ?? ""] }
+            if let plugin = desktop.panes[id]?.source { haystack.append(plugin.name) }
+        }
+        return haystack.contains { $0.localizedCaseInsensitiveContains(needle) }
     }
 
     private func projectButton(_ path: String?, _ project: Desktop.Project?) -> some View {
@@ -254,5 +273,15 @@ struct DesktopBrowser: View {
         .foregroundStyle(focused ? Color.ply : .ink).padding(.horizontal, 16).padding(.vertical, 12)
         .frame(minHeight: 52).contentShape(Rectangle())
         .overlay(alignment: .bottom) { (focused ? Color.ply : .rule).frame(height: focused ? 1 : 0.5) }
+    }
+}
+
+private struct TabSearch: ViewModifier {
+    let enabled: Bool
+    @Binding var query: String
+    func body(content: Content) -> some View {
+        if enabled {
+            content.searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Filter tabs")
+        } else { content }
     }
 }
