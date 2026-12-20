@@ -14,19 +14,23 @@ beam.addColorStop(1, '#05bbff00')
 const stars = Array.from({ length: 68 }, () => [Math.random() * width | 0, Math.random() * height * .64 | 0])
 let frame, visible, last = 0, scroll = 0
 let x = .5, targetX = x, light = 0, touched = -Infinity
-let comet = { born: -Infinity }
+const dipper = [[.1, .41], [.145, .44], [.163, .32], [.104, .28], [.1, .41], [.072, .44], [.055, .5], [.025, .49]]
+const points = []
+let started, marked = -Infinity, pen
 
 function aurora(now) {
   const phase = now / 3200
+  const pulse = (now - marked) / 1600
   ctx.fillStyle = beam
   for (let i = 0; i < width; i++) {
     const u = i / width
     const glow = light * Math.exp(-52 * (u - x) ** 2)
     const crest = .36 + .17 * Math.sin(6 * u - 1.3 + .5 * Math.sin(phase)) + .07 * Math.cos(15 * u + phase)
-    const bend = crest + .035 * Math.sin(u * 35 - phase * 2) - .045 * glow
+    const wave = pulse < 1 ? (1 - pulse) * Math.sin(17 * pulse - 20 * Math.abs(u - points.at(-1)[0])) : 0
+    const bend = crest + .035 * Math.sin(u * 35 - phase * 2) - .045 * glow + .11 * wave
     const shimmer = .74 + .15 * Math.sin(97 * i) + .1 * Math.cos(73 * u + phase)
     const edge = (2 * u - 1) ** 2
-    ctx.globalAlpha = shimmer * (.11 + (.56 + .09 * Math.sin(phase * 2 + 5 * u)) * edge + .22 * glow)
+    ctx.globalAlpha = shimmer * (.11 + (.56 + .09 * Math.sin(phase * 2 + 5 * u)) * edge + .18 * glow + .22 * Math.abs(wave))
     ctx.setTransform(1, 0, 0, 1, i, Math.round(height * bend))
     ctx.fillRect(0, -110, 1, 128)
   }
@@ -39,18 +43,35 @@ function starlight(now) {
     ctx.globalAlpha = (.5 + .5 * Math.sin(i + now / 900)) ** 4
     ctx.fillRect(a, b, 1, 1)
   })
-  const t = (now - comet.born) / 1650
-  if (t >= 1) return
-  const direction = comet.x < .5 ? 1 : -1
-  for (let i = 0; i < 80; i++) {
-    const p = t - i / 440
-    if (p < 0) break
-    const a = Math.round(width * (comet.x + direction * .62 * p))
-    const b = Math.round(height * (comet.y * (1 - p) + .16 * p - .17 * Math.sin(Math.PI * p)))
-    ctx.globalAlpha = (1 - p) * (1 - i / 80)
-    ctx.fillStyle = i < 6 ? '#fffed7' : '#70ffd4'
-    ctx.fillRect(a, b, 3, i < 6 ? 2 : 1)
-  }
+  const demo = !points.length
+  const age = now - (demo ? started : marked)
+  const path = demo ? dipper : points
+  const fade = Math.min(1, ((demo ? 6200 : 9500) - age) / 1800)
+  if (fade <= 0 || (demo && innerWidth <= 700)) return
+  const end = demo ? age / 300 : path.length - 1
+  ctx.lineWidth = .55
+  ctx.strokeStyle = '#d7fffa'
+  ctx.shadowColor = '#89fff8'
+  ctx.shadowBlur = 4
+  ctx.beginPath()
+  path.forEach(([u, v], i) => {
+    if (i > end + 1) return
+    const a = u * width, b = v * height
+    if (i > end) {
+      const [fromX, fromY] = path[i - 1]
+      ctx.lineTo(a + (fromX * width - a) * (i - end), b + (fromY * height - b) * (i - end))
+      return
+    }
+    ctx.lineTo(a, b)
+    const flash = demo ? (end - i) * 300 : i === end ? age : 1000
+    ctx.globalAlpha = fade * .96
+    const size = flash < 500 ? 1 + 3 * (1 - flash / 500) : 1
+    ctx.fillRect(a - size, b - 1, size * 2, 2)
+    ctx.fillRect(a - 1, b - size, 2, size * 2)
+  })
+  ctx.globalAlpha = fade * (demo ? .48 : .86)
+  ctx.stroke()
+  ctx.shadowBlur = 0
 }
 
 function draw(now) {
@@ -60,8 +81,9 @@ function draw(now) {
     scroll = offset
     sky.style.setProperty('--scroll', `${scroll}px`)
   }
+  started ??= now
   const elapsed = now - last
-  if (elapsed < (now - comet.born < 1650 || now - touched < 900 ? 15 : 80)) return
+  if (elapsed < (now - marked < 1650 || now - touched < 900 ? 15 : 80)) return
   last = now
   const step = 1 - Math.exp(-elapsed / 360)
   x += (targetX - x) * step
@@ -81,13 +103,31 @@ function ripple(x, y, delay) {
 }
 
 header.addEventListener('pointermove', event => {
+  if (pen === event.pointerId && header.hasPointerCapture(pen)) {
+    plot(event, true)
+    return
+  }
   if (!frame || event.pointerType !== 'mouse' || (!event.movementX && !event.movementY)) return
   targetX = event.clientX / header.clientWidth
   touched = performance.now()
 })
 
-header.addEventListener('click', event => {
-  if (!frame || event.target.closest('a')) return
+function plot(event, dragging) {
+  const bounds = canvas.getBoundingClientRect()
+  const u = event.clientX / bounds.width, v = (event.clientY - bounds.top) / bounds.height
+  const now = performance.now()
+  if (now - marked >= 9500) points.length = 0
+  if (dragging && points.length) {
+    const [a, b] = points.at(-1)
+    if (Math.hypot((u - a) * bounds.width, (v - b) * bounds.height) < 44) return
+  }
+  if (points.length === 32) points.shift()
+  points.push([u, v])
+  marked = now
+}
+
+header.addEventListener('pointerdown', event => {
+  if (!frame || !event.isPrimary || event.button || event.target.closest('a')) return
   const water = lake.getBoundingClientRect()
   if (event.clientY >= water.top) {
     const across = (event.clientX - water.left) / water.width
@@ -97,8 +137,9 @@ header.addEventListener('click', event => {
     ripple(across, depth, 260)
     return
   }
-  const bounds = canvas.getBoundingClientRect()
-  comet = { born: performance.now(), x: event.clientX / bounds.width, y: (event.clientY - bounds.top) / bounds.height }
+  plot(event, false)
+  pen = event.pointerId
+  header.setPointerCapture(pen)
 })
 
 function update() {
@@ -106,7 +147,9 @@ function update() {
   if (visible && !reduced.matches) {
     frame = requestAnimationFrame(draw)
   } else {
-    touched = comet.born = -Infinity
+    touched = marked = -Infinity
+    pen = undefined
+    points.length = 0
     frame = null
     light = 0
     if (reduced.matches) {

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#050c13">
   <title>Ply — Build your own productivity OS</title>
-  <meta name="description" content="Run Claude, Codex and Gemini alongside your own tools. A native Rust workspace with always-on agents, custom panes and an iOS app.">
+  <meta name="description" content="An agent harness in under 4,000 lines of Rust. Run Claude, Codex and Gemini together and ask them to build your workspace.">
   <meta property="og:title" content="Ply — Build your own productivity OS">
   <meta property="og:image" content="https://theolundqvist.github.io/ply/images/social.jpg">
   <meta name="twitter:card" content="summary_large_image">
@@ -35,44 +35,52 @@
       <a href="https://github.com/theolundqvist/ply">GitHub <span aria-hidden="true">↗</span></a>
     </nav>
     <h1>Build your own<br><em>productivity OS.</em></h1>
-    <p>Run Claude, Codex and Gemini side by side. Ask them to build the panes you’re missing.</p>
-    <a class="start" href="#install">Install Ply <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v15m-6-6 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2"/></svg></a>
+    <p>An agent harness in under 4,000 lines of Rust.<br>Ask Claude, Codex or Gemini to build your workspace.</p>
+    <a class="start" href="#install">Install Ply</a>
   </header>
   <main>
     <fieldset class="workspace" id="panes">
       <legend>Choose a Ply workspace</legend>
-      <input type="radio" name="layout" id="custom" checked>
-      <label for="custom">Custom panes</label>
+      <input type="radio" name="layout" id="hike" checked>
+      <label for="hike"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 19 10 5l4 7 3-5 6 12ZM7 11l3 2 3-2"/></svg>Plan a hike</label>
+      <input type="radio" name="layout" id="custom">
+      <label for="custom"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 8v8m12 0V9q0-4-4-4h-3m3-3-3 3 3 3"/></svg>Ship an app</label>
       <input type="radio" name="layout" id="agents">
-      <label for="agents">Side-by-side agents</label>
+      <label for="agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M12 4v16M5 10l2 2-2 2m10-4 2 2-2 2"/></svg>Pair agents</label>
+      <figure>
+        <a href="images/trail.webp"><img src="images/trail.webp" width="1344" height="848" alt="A map of Pine Lake in Claude’s chat beside a custom trail planner with the forecast and walking times. Open full size."></a>
+        <figcaption>“Plan a loop from Pine Lake. Build me a pane with the hourly forecast and our stops.”</figcaption>
+      </figure>
       <figure>
         <a href="images/workbench.webp"><img src="images/workbench.webp" width="1344" height="954" alt="A coding agent on the left, a pull request queue above a live release checklist on the right. Open full size."></a>
         <figcaption>“Put my <a href="https://github.com/theolundqvist/ply/tree/main/plugins/pr-cockpit">PR queue</a> on the right. Keep a <a href="https://github.com/theolundqvist/ply#live-dashboards">live release checklist</a> underneath.”</figcaption>
       </figure>
       <figure>
         <a href="images/desktop.webp"><img src="images/desktop.webp" width="1280" height="900" alt="Two agents in Ply: one plans offline maps while the other tests interrupted downloads. Open full size."></a>
-        <figcaption>Codex plans the offline cache while Claude tests interrupted downloads.</figcaption>
+        <figcaption>“Have Codex plan the offline cache and Claude test interrupted downloads.”</figcaption>
       </figure>
     </fieldset>
     <section class="benefits" id="why-ply">
       <h2>Why I built Ply</h2>
       <p>I got sick of bloated coding harnesses. Too much UI for me, too many tools for the agent. I looked for alternatives, then thought: why not build it myself in Rust, with just the parts I want?</p>
+      <p>I wanted to ask for a tool once and keep it. Instead of asking for a forecast every Saturday, I can ask for a trail planner that shows it next to my route.</p>
+      <p>That’s a <a href="https://github.com/theolundqvist/ply#plugin-panes">plugin pane</a>. The agent writes it in Rust, installs it on my machine and opens it next to our chat. Next time I want a change, I just ask.</p>
       <h3>Coming from Claude Code?</h3>
       <dl>
         <dt>Less overhead</dt><dd>A native Rust desktop for you. One tool for the agent: Bash.</dd>
         <dt>Keep your chats</dt><dd>Import your Claude Code history, including subagents.</dd>
         <dt>Mix models</dt><dd>Switch models mid-chat or have Claude review Codex’s work.</dd>
-        <dt>Route across accounts</dt><dd>Check quotas in <code>/usage</code>. New Gemini chats prefer accounts with at least 20% left.</dd>
+        <dt>Smart account routing</dt><dd>Connect your accounts once. Ply picks an account for the model you’re using, so you don’t have to switch logins.</dd>
         <dt>Always-on agents</dt><dd>Leave agents on your server. Schedule a check for tomorrow or wake an agent when a build finishes.</dd>
-        <dt>Make your own panes</dt><dd>Ask an agent to build a dashboard or write a <a href="https://github.com/theolundqvist/ply/tree/main/plugin-sdk">Rust plugin</a>. Put it beside any chat or terminal.</dd>
-        <dt>Look under the hood</dt><dd>The <a href="https://github.com/theolundqvist/ply">source is public</a>. See how the desktop, server and plugins fit together.</dd>
+        <dt>Keep your layout</dt><dd>Put a terminal, chat or custom pane anywhere. Reconnect to the same tabs and drafts.</dd>
+        <dt>Look under the hood</dt><dd>Read the <a href="https://github.com/theolundqvist/ply/blob/main/src/runtime.rs">Rust harness</a> or build a pane with the <a href="https://github.com/theolundqvist/ply/tree/main/plugin-sdk">plugin SDK</a>.</dd>
       </dl>
     </section>
     <section class="cli">
       <div>
-        <h2>One tool: <em>Bash</em></h2>
-        <p>I think agents work best when I get out of the way. Give them Bash and let them figure it out.</p>
-        <p>The <a href="https://github.com/theolundqvist/ply/blob/main/src/runtime/prompt.rs#L15-L24">base system prompt</a> is just over 300 words. Agents use the CLI to trim their own context and bring back a log when they need it.</p>
+        <h2>Just give the agent <em>Bash.</em></h2>
+        <p>My agents work best when I get out of the way. They already know how to pipe a test run through <code>grep</code>. Why teach them a new tool for every job?</p>
+        <p>The <a href="https://github.com/theolundqvist/ply/blob/main/src/runtime/prompt.rs#L15-L24">base system prompt</a> is just over 300 words. A small CLI handles the rest.</p>
       </div>
       <div class="terminal">
         <div class="chrome" aria-hidden="true">bash</div>
@@ -80,15 +88,33 @@
 agent   job   schedule   reply
 context ui    file       mcp
 
-<samp><span>$</span> ply context list --largest 3
-<span>$</span> ply context replace 42 'Tests pass'
-<span>$</span> ply context drop 37..39
-<span>$</span> ply context restore 42</samp>
-
 <samp><span>$</span> ply job run 'cargo test'
-<span>$</span> ply agent spawn -m opus -e high 'Review the diff'
+<span>$</span> ply agent spawn -m opus 'Review the diff'
 <span>$</span> ply agent tree</samp></pre>
       </div>
+    </section>
+    <section class="context" id="context">
+      <h2>Let the agent decide <em>what to keep.</em></h2>
+      <p>A size limit from yesterday can matter more than a test log from five minutes ago. The agent can keep your instructions, replace the log with one line, then restore it if a test breaks again.</p>
+      <fieldset class="terminal">
+        <legend>Try editing the agent’s context</legend>
+        <input type="radio" name="memory" id="inspect" checked>
+        <label for="inspect">Inspect</label>
+        <input type="radio" name="memory" id="trim">
+        <label for="trim">Trim</label>
+        <input type="radio" name="memory" id="restore">
+        <label for="restore">Restore</label>
+        <figure><pre><samp><span>$</span> ply context list --largest 3</samp></pre></figure>
+        <figure><pre><samp><span>$</span> ply context replace 42 'All offline tests passed'</samp></pre></figure>
+        <figure><pre><samp><span>$</span> ply context restore 42</samp></pre></figure>
+        <div class="memory">
+          <div><samp>40</samp> Keep the map under 40 MB <small>6 tokens</small></div>
+          <div class="log"><samp>42</samp> 10,000 lines of test output <small>77,500 tokens</small></div>
+          <div class="summary"><samp>42</samp> All offline tests passed <small>6 tokens</small></div>
+          <div><samp>43</samp> Next: test the longest route <small>7 tokens</small></div>
+        </div>
+      </fieldset>
+      <p>Token estimates from a sample session. Editing context leaves your chat intact.</p>
     </section>
     <section class="mux">
       <h2>The multiplexer</h2>
@@ -102,12 +128,12 @@ context ui    file       mcp
         <input type="radio" name="view" id="import">
         <label for="import">/import</label>
         <figure>
-          <figcaption>Quota and resets by account.</figcaption>
+          <figcaption>Track quota and reset times across all your accounts.</figcaption>
           <a href="images/usage.webp"><img loading="lazy" src="images/usage.webp" width="1280" height="900" alt="Weekly quota graphs for Claude, Codex and Antigravity. Open full size."></a>
         </figure>
         <figure>
-          <figcaption>Context edits, cache hits and cost per request.</figcaption>
-          <a href="images/analytics.webp"><img loading="lazy" src="images/analytics.webp" width="1280" height="900" alt="Session timeline showing three context reductions and the tokens saved. Open full size."></a>
+          <figcaption>See what the agent kept, what it trimmed and how much each request cost.</figcaption>
+          <a href="images/analytics.webp"><img loading="lazy" src="images/analytics.webp" width="1280" height="900" alt="Session timeline showing five context reductions and the tokens saved. Open full size."></a>
         </figure>
         <figure>
           <figcaption>Import chats from T3 Code, Claude Code, Codex, OMP, Antigravity and Paseo.</figcaption>
@@ -169,7 +195,7 @@ context ui    file       mcp
     </section>
     <section id="install">
       <h2>Install Ply</h2>
-      <p>The <a href="https://github.com/theolundqvist/ply/blob/main/src/runtime.rs">core harness</a> is 3,900 lines of Rust. The <a href="https://github.com/theolundqvist/ply/tree/main/ui/src">desktop app</a> is 34,000. With dependencies cached, the harness <a href="https://github.com/theolundqvist/ply/blob/main/docs/build.md">rebuilds in 6 seconds</a>.</p>
+      <p>The core harness is about 3,900 lines of Rust and the <a href="https://github.com/theolundqvist/ply/tree/main/ui/src">desktop app</a> about 34,000. With dependencies cached, the harness <a href="https://github.com/theolundqvist/ply/blob/main/docs/build.md">rebuilds in 6 seconds</a>.</p>
       <p>You’ll need <a href="https://rustup.rs/">Rust</a> and Git. Agents run with your host user’s permissions.</p>
       <fieldset>
         <legend>Installation platform</legend>

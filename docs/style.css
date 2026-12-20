@@ -27,6 +27,7 @@ header { text-align: center; min-height: clamp(548px, 44.6vw, 750px); position: 
 .sky picture img, .sky canvas { height: 66%; transform: translateY(calc(var(--scroll, 0px) * .52)) }
 .valley > img:first-child, .lake { transform: translateY(calc(var(--scroll, 0px) * .22)) }
 @media (prefers-reduced-motion: no-preference) {
+  header { cursor: crosshair }
   .lake::before, .valley::after {
     content: '';
     position: absolute;
@@ -108,7 +109,8 @@ header { text-align: center; min-height: clamp(548px, 44.6vw, 750px); position: 
   from { opacity: 1; transform: translate(-50%, -50%) scale(.02) }
   to { opacity: 0; transform: translate(-50%, -50%) scale(1) }
 }
-nav, footer, .brand, .start { display: flex; align-items: center }
+nav, footer, .brand { display: flex; align-items: center }
+header, h2, h3, label { -webkit-user-select: none; user-select: none }
 nav, footer { width: min(87%, 1440px); margin: auto; gap: 38px; font-weight: 550; padding: 32px 0 }
 .brand { margin-right: auto; gap: 9px; font-weight: 720; font-size: 31px; letter-spacing: -.055em }
 nav span { margin-left: 5px }
@@ -118,16 +120,17 @@ em { font-style: normal; color: #abffca }
 p { font-size: 18px; color: var(--muted); line-height: 1.6; text-wrap: pretty }
 header p { max-width: 535px; width: 85%; margin: 21px auto 0; color: white; font-size: 20px; line-height: 1.45; text-wrap: balance }
 .start {
+  display: block;
   width: fit-content;
   margin: 28px auto;
-  padding: 15px 23px;
-  gap: 19px;
+  padding: 15px 34px;
   border-radius: 9px;
   background: var(--mint);
   color: #09271b;
   font-weight: 640;
   font-size: 17px;
 }
+.start:active { transform: translateY(2px) }
 .start:hover { background: #d3ffdf; color: var(--ink) }
 main, footer { width: min(88%, 988px); margin: auto }
 .window, .terminal, figure > a { display: block; overflow: hidden; border-radius: 14px }
@@ -148,15 +151,17 @@ main p a:hover, dd a:hover, figcaption a:hover { text-decoration-color: currentC
   position: relative;
   text-align: center;
   margin: 0;
-  background: #252525;
+  background: #101e28;
+  outline: 1px solid #aae4ed38;
   border-radius: 14px;
   box-shadow: 0 20px 56px #0006;
 }
-.workspace label { font-size: 14px; padding: 11px 16px }
+.workspace label { font-size: 15px; padding: 14px 20px; border-color: transparent }
+.workspace label svg { width: 18px; vertical-align: -.25em; margin-right: 9px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linejoin: round; stroke-linecap: round }
 .workspace figure > a { border-radius: 0 0 14px 14px }
 .workspace figcaption { margin: 0; padding: 20px 8px; max-width: none; background: var(--ink) }
 .benefits { max-width: 800px; margin: auto; padding-top: 54px }
-.benefits p { text-wrap: pretty; font-size: 20px }
+.benefits p { margin-top: 16px; max-width: 720px }
 dl { margin: 24px 0 0; display: grid; grid-template-columns: 31% 1fr; line-height: 1.6; font-size: 17px }
 dt, dd { border-top: 1px solid var(--line); padding: 14px 0 }
 dt { font-weight: 580 }
@@ -167,7 +172,35 @@ dd { margin: 0; color: var(--muted) }
 code, samp, pre, .mux label { font: 0.9em/1.65 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; letter-spacing: -.025em }
 pre { text-align: left; padding: 26px; white-space: pre-wrap; overflow-wrap: anywhere; color: #b0c5d3 }
 samp, pre code { color: #f2f7fa; font: inherit }
-.mux, .architecture, #install { text-align: center }
+.context, .mux, .architecture, #install { text-align: center }
+.context p { max-width: 650px; margin-inline: auto; text-wrap: balance }
+.context .terminal { max-width: 730px; margin-inline: auto; padding: 12px 26px 26px }
+.context pre { padding-inline: 0; min-height: 7em; display: flex; align-items: center }
+.context p:last-child { margin-top: 20px; font-size: 16px }
+.memory { display: grid; gap: 5px; font-size: 15px; text-align: left }
+.memory > div {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 12px;
+  background: #20394c;
+  color: #b6e1ff;
+  padding: 10px 14px;
+  border-radius: 5px;
+}
+.memory small, .memory samp { font: 13px monospace; color: inherit }
+.memory .log {
+  min-height: 128px;
+  color: #ffd1b3;
+  background: repeating-linear-gradient(#462e25 0 6px, #50342a 6px 8px);
+}
+.memory .summary, #trim:checked ~ .memory .log { display: none }
+#trim:checked ~ .memory .summary { display: grid; background: #164130; color: var(--mint) }
+@media (prefers-reduced-motion: no-preference) {
+  .memory .summary, #restore:checked ~ .memory .log { animation: reveal .32s ease-out }
+  .workspace figure { animation: reveal .32s ease-out }
+  @keyframes reveal { from { opacity: .45; transform: translateY(4px) } }
+}
 .mux p, #install p { max-width: 610px; margin-inline: auto }
 fieldset { padding: 0; border: 0; margin-top: 34px; min-width: 0 }
 legend, input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
@@ -233,12 +266,13 @@ footer { color: var(--muted) }
   .brand img { width: 30px }
   h1 { margin-top: clamp(58px, 15vw, 89px); font-size: 8.45vw; line-height: 1.15 }
   header p { font-size: clamp(16px, 3.5vw, 19px); margin-top: 22px; max-width: 435px }
-  .start { padding: 12px 19px; font-size: 16px; margin-top: 24px }
+  .start { padding: 12px 28px; font-size: 16px; margin-top: 24px }
   main { width: 90% }
   .chrome { line-height: 27px; font-size: 11px }
   .chrome::before { width: 8px; height: 8px; top: 10px; left: 11px; box-shadow: 14px 0 #ffbd44, 28px 0 #29ca49 }
   .window, figure > a, .workspace { border-radius: 8px }
-  .workspace label { font-size: 13px; padding: 10px 6px }
+  .workspace label { font-size: clamp(12px, 3.2vw, 14px); padding: 11px 1.5vw }
+  .workspace label svg { display: block; width: 17px; margin: 0 auto 5px }
   .workspace figure > a { border-radius: 0 0 8px 8px }
   .workspace figcaption { padding: 16px 3px }
   .benefits { padding-top: 40px }
@@ -250,6 +284,9 @@ footer { color: var(--muted) }
   h2 { font-size: clamp(36px, 8.5vw, 48px) }
   h3 { font-size: 23px; margin-top: 32px }
   p, .mux label { font-size: 16px }
+  .context .terminal { padding: 8px 14px 14px }
+  .memory > div { grid-template-columns: auto 1fr; gap: 2px 10px; padding: 10px; font-size: 14px }
+  .memory small { grid-column: 2 }
   pre { font-size: 13px; padding: 18px 14px }
   label, .mux label { padding: 9px 2vw }
   figcaption { font-size: 15px; margin: 18px auto }
