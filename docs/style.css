@@ -125,8 +125,8 @@ p { font-size: 21px; line-height: 1.58; color: #dce5eb; text-wrap: pretty }
 p + p, p + pre, pre + p { margin-top: 18px }
 main a, summary { color: var(--mint); text-decoration: underline; text-underline-offset: .17em; text-decoration-color: #a3ffbd70 }
 main a:hover, summary:hover { text-decoration-color: currentColor }
-.window, figure > a { display: block; overflow: hidden; border-radius: 9px; cursor: zoom-in }
-figure, fieldset, .phone { margin-block: 28px }
+figure > a, .phone a { display: block; overflow: hidden; border-radius: 9px; cursor: zoom-in }
+figure, fieldset { margin-block: 28px }
 figcaption, .note, .architecture fieldset p { font: 15px/1.6 Inter, sans-serif; color: var(--muted); text-wrap: pretty; letter-spacing: -.015em }
 figcaption { margin-top: 14px; max-width: 676px; margin-inline: auto }
 .note { margin-top: -14px }
@@ -199,10 +199,8 @@ input:nth-of-type(3):checked ~ figure:nth-of-type(3) { display: block }
 #cloud:checked ~ .local, #cloud:checked ~ .network .local,
 #local:checked ~ .remote, #local:checked ~ .network .remote { display: none }
 #local:checked ~ .network { grid-template-columns: 36% 1fr 36%; max-width: 560px }
-.phone { display: grid; align-items: center; grid-template-columns: 1fr 30%; gap: 6% }
-.phone fieldset { margin: 0 }
-.phone label { padding: 8px 6px; font-size: 14px }
-.phone figure a { margin: 12px auto 0; border-radius: 14% / 6.5%; outline: 4px solid #29343c }
+.phone { display: flex; gap: 3%; padding: 4px; overflow-x: auto; scroll-snap-type: x mandatory }
+.phone a { flex: 1; scroll-snap-align: center; border-radius: 14% / 6.5%; outline: 3px solid #29343c }
 aside { border-block: 1px solid var(--line); padding: 40px 0 22px }
 @media (max-width: 700px) {
   header { min-height: clamp(360px, 83vw, 460px) }
@@ -224,8 +222,7 @@ aside { border-block: 1px solid var(--line); padding: 40px 0 22px }
   pre { font-size: 13px; padding: 18px 14px }
   label, .mux label { font-size: 14px; padding: 9px 2vw }
   .network { font-size: clamp(12px, 3.2vw, 16px); grid-template-columns: 27% 1fr 27% 1fr 27% }
+  .phone a { flex: 0 0 min(86%, 304px) }
   .network span { font-size: 12px; transform: translateY(-26px) }
   .network strong { font-size: clamp(13px, 4vw, 18px) }
-  .phone { display: block }
-  .phone fieldset { width: min(94%, 310px); margin: 24px auto 30px }
 }

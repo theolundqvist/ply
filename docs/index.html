@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#050c13">
   <title>Why I built my own agent harness · Ply</title>
-  <meta name="description" content="Theodor Lundqvist on building Ply, what an agent should be allowed to forget, and what 3,895 lines of Rust leave out.">
+  <meta name="description" content="I built Ply in Rust to give my agents one tool, Bash, and let them manage their own context.">
   <meta property="og:title" content="Why I built my own agent harness · Ply">
   <meta property="og:image" content="https://theolundqvist.github.io/ply/images/social.jpg">
   <meta name="twitter:card" content="summary_large_image">
@@ -40,50 +40,13 @@
   </header>
   <main>
     <article id="why-ply">
-      <p>I got sick of how bloated coding agents had become. There was a lot of UI I wanted to hide. I felt much the same way about all the tools and instructions we were giving the model.</p>
-      <p>I started looking for a smaller harness. Then I thought, why don’t I just write exactly what I want in Rust?</p>
-      <p>A week after the first commit, the part of Ply that runs the agent is <a href="#lines">3,895 lines</a>. The desktop app is already at 34,171.</p>
-      <p>Where did all those lines go?</p>
-      <section>
-        <h2>Did that send?</h2>
-        <p>I run my agents on a Linux server so I can close my laptop and leave them working. But I don’t want to feel the distance to the server every time I hit Enter. So the Mac app shows my message immediately.</p>
-        <p>For a while the first message in a chat could appear, disappear, then come back. It’s a tiny flicker, just long enough to make you wonder whether to send it again.</p>
-        <p>The server took the message off the queue in one database transaction and added it to the conversation in another. If the desktop checked in between, the message was in neither place. <a href="https://github.com/theolundqvist/ply/commit/68b3a37">Moritz Kindler fixed it</a> by keeping the local copy on screen until the server’s copy arrived.</p>
-        <p>I’d rather have those extra lines of code than wonder if my message got through.</p>
-      </section>
-      <section id="panes">
-        <h2>The part that’s just for me</h2>
-        <p>I spend a lot of time reviewing pull requests. I want my review queue next to the agent that wrote the code. Sometimes I want to finish the review on my phone.</p>
-        <div class="phone">
-          <a class="window" href="images/plugin.webp"><img loading="lazy" src="images/plugin.webp" width="824" height="702" alt="PR Cockpit on the desktop, showing the review queue."></a>
-          <fieldset>
-            <legend>Explore Ply on iPhone</legend>
-            <input type="radio" name="ios" id="chat">
-            <label for="chat">Chat</label>
-            <input type="radio" name="ios" id="queue" checked>
-            <label for="queue">Queue</label>
-            <input type="radio" name="ios" id="pr">
-            <label for="pr">Review</label>
-            <figure><a href="images/chat.webp"><img loading="lazy" src="images/chat.webp" width="840" height="1826" alt="A chat about offline trail maps in Ply on iPhone. Open full size."></a></figure>
-            <figure><a href="images/queue.webp"><img loading="lazy" src="images/queue.webp" width="840" height="1826" alt="PR Cockpit review queue on iPhone. Open full size."></a></figure>
-            <figure><a href="images/pr.webp"><img loading="lazy" src="images/pr.webp" width="840" height="1826" alt="Reviewing the offline maps change on iPhone. Open full size."></a></figure>
-          </fieldset>
-        </div>
-        <p class="note"><a href="https://github.com/theolundqvist/ply/tree/main/plugins/pr-cockpit">PR Cockpit</a> with sample pull requests. The same Rust plugin runs on the server. GPUI draws the desktop view and SwiftUI draws the iPhone view.</p>
-        <p>Ludvig Svedberg made it possible to <a href="https://github.com/theolundqvist/ply/commit/cea7c3c">start a chat from the phone</a> even when the desktop is offline. My phone talks directly to the Linux server over SSH.</p>
-        <p>Yesterday the headline here was <a href="https://github.com/theolundqvist/ply/blob/76fe2ff/docs/index.html#L37">“Build your own productivity OS.”</a> What I meant was that I can ask an agent to write a <a href="https://github.com/theolundqvist/ply#plugin-panes">plugin</a>, compile it and open it next to our conversation. Even for something as specific as this:</p>
-        <figure>
-          <a href="images/trail.webp"><img loading="lazy" src="images/trail.webp" width="1344" height="848" alt="A map of Pine Lake beside a custom pane showing the forecast and walking times."></a>
-          <figcaption>A hiking planner running in Ply. The plugin is real. The route, weather and conversation are made up.</figcaption>
-        </figure>
-        <p>“Could we start an hour later?” is a good question for chat. By the third person suggesting a different time, I’d rather just see the whole morning’s forecast next to the route.</p>
-        <p>I want to be able to ask for a tool as casually as I’d ask a question, and still have it next Saturday. Your copy of Ply never has to know anything about hiking.</p>
-      </section>
+      <p>I got sick of the bloat in coding agent harnesses. I wanted less UI in front of me and fewer tools and instructions in front of the model.</p>
+      <p>I spent a while looking for an alternative. In the end I wrote exactly what I wanted in Rust. Ply’s harness is <a href="#lines">under 4,000 lines</a>.</p>
       <section id="context">
-        <h2>What should the agent forget?</h2>
-        <p>On the model side I borrowed an idea from <a href="https://microsoft.github.io/FreeHand/">Microsoft’s FreeHand</a>. Give the agent one tool, Bash. It already knows how to pipe a test run through <code>grep</code>. And when I don’t believe the answer I can run the exact same command myself.</p>
-        <p>My hunch is that agents work better when I get out of their way. So I gave them a command to edit their own context.</p>
-        <p>Suppose I tell it to keep an offline map under 40 MB. Hours later it gets 10,000 lines of test output. The oldest message in the conversation might still be the most important one.</p>
+        <h2>Bash and context management</h2>
+        <p>I borrowed an idea from <a href="https://microsoft.github.io/FreeHand/">Microsoft’s FreeHand</a> and gave the agent just Bash. It already knows how to pipe a test run through <code>grep</code>. If I’m skeptical about a result, I can run the exact same command myself.</p>
+        <p>I also wanted the agent to decide what stays in its context window. I might have mentioned a 40 MB limit for an offline map once, at the beginning of a long conversation. I’d rather lose the last 10,000 lines of test output than that first sentence.</p>
+        <p>So I added a few commands to the Ply CLI. The agent can find the biggest items in its context, replace a log with a short summary and restore the original later.</p>
         <fieldset class="terminal">
           <legend>Try editing the agent’s context</legend>
           <input type="radio" name="memory" id="inspect" checked>
@@ -103,20 +66,37 @@
           </div>
         </fieldset>
         <p class="note">A replay using a synthetic log. Ply estimates tokens as bytes divided by four. Replacing the log changes the model’s next input, not the transcript on disk.</p>
-        <p>The easy thing to measure here is how many tokens we saved. What I actually want to know is whether I’ll have to repeat myself.</p>
-        <p>What if I come back halfway through the job and say, “Sorry, I got that wrong. It has to fit in 20 MB”? The agent can restore anything it dropped. But how would it know to go looking for something it forgot?</p>
-        <p>I don’t know yet whether letting the agent choose what to keep works better than giving it a rolling summary. I’d compare the two by giving the same model the same task and correction, then checking the size of the file it actually ships.</p>
+        <p>I suspect agents work better with this much freedom. I haven’t tested that against a rolling summary yet. One test I’d like to run is to change the limit to 20 MB halfway through the job, then measure the file the agent actually ships.</p>
+      </section>
+      <section id="panes">
+        <h2>Custom panes</h2>
+        <p>There’s a lot of UI I want for a single project that I’d never want in every chat. For a hike, I’d like to see the route, the forecast and how much daylight I have left as I change the start time.</p>
+        <figure>
+          <a href="images/trail.webp"><img loading="lazy" src="images/trail.webp" width="1344" height="848" alt="A map of Pine Lake beside a custom pane showing the forecast and walking times."></a>
+          <figcaption>A hiking planner running in Ply. The route, weather and conversation are made up.</figcaption>
+        </figure>
+        <p>I can ask an agent to write a <a href="https://github.com/theolundqvist/ply#plugin-panes">Rust plugin</a>, compile it and open it in a pane next to our conversation. I can keep the planner without adding hiking features to anyone else’s copy of Ply.</p>
+      </section>
+      <section id="iphone">
+        <h2>Reviewing code from my phone</h2>
+        <p>I run my agents on a Linux server so I can close my laptop and leave them working. My iPhone connects directly to the server over SSH. I can <a href="https://github.com/theolundqvist/ply/commit/cea7c3c">start a chat</a> there and review the resulting pull request without reopening my laptop.</p>
+        <figure>
+          <div class="phone">
+            <a href="images/chat.webp"><img loading="lazy" src="images/chat.webp" width="840" height="1826" alt="A chat about offline trail maps in Ply on iPhone."></a>
+            <a href="images/queue.webp"><img loading="lazy" src="images/queue.webp" width="840" height="1826" alt="PR Cockpit review queue on iPhone."></a>
+            <a href="images/pr.webp"><img loading="lazy" src="images/pr.webp" width="840" height="1826" alt="Reviewing the offline maps change on iPhone."></a>
+          </div>
+          <figcaption>Ply on iPhone with a sample conversation and pull requests. The <a href="https://github.com/theolundqvist/ply/blob/main/ios/Ply/CockpitQueue.swift">PR Cockpit queue</a> and review screen are native SwiftUI views.</figcaption>
+        </figure>
       </section>
     </article>
     <aside>
       <h2>Implementation notes</h2>
       <details>
-        <summary>Line counts and build times</summary>
-        <p id="lines">At <a href="https://github.com/theolundqvist/ply/tree/1906be3f87f801463f3e167572c3077e9b523576">this revision</a>, I get 3,895 lines for the runtime, 27,980 for all of <code>src</code> (including the runtime) and 34,171 for the desktop. I included blank lines and comments. These counts exclude iOS, separate plugins, <code>shared/</code> and <code>tests/</code>.</p>
-        <pre>git ls-files src/runtime.rs 'src/runtime/*.rs' | xargs wc -l
-git ls-files 'src/*.rs' | xargs wc -l
-git ls-files 'ui/src/*.rs' | xargs wc -l</pre>
-        <p>With dependencies already compiled, rebuilding the development binary took <a href="https://github.com/theolundqvist/ply/blob/main/docs/build.md">5.90 seconds</a> (median of five runs). That excludes the desktop and isn’t a first install.</p>
+        <summary>Harness size and build time</summary>
+        <p id="lines">I counted <a href="https://github.com/theolundqvist/ply/blob/3dd3934c5a3ae5ab0ebb2e7e234b0ef3caf50c6e/src/runtime.rs">the agent runtime</a> and its modules: 3,898 nonblank lines of Rust, including comments.</p>
+        <pre>git grep -h '[^[:space:]]' 3dd3934 -- src/runtime.rs 'src/runtime/*.rs' | wc -l</pre>
+        <p>With dependencies already compiled, rebuilding the development binary took <a href="https://github.com/theolundqvist/ply/blob/main/docs/build.md">5.90 seconds</a> (median of five runs).</p>
       </details>
       <details>
         <summary>What the agent sees</summary>
@@ -140,15 +120,15 @@ context ui    file       mcp
           <input type="radio" name="view" id="import">
           <label for="import">/import</label>
           <figure>
-            <figcaption>When can I use this account again?</figcaption>
+            <figcaption>Account quotas and reset times.</figcaption>
             <a href="images/usage.webp"><img loading="lazy" src="images/usage.webp" width="1280" height="900" alt="Weekly quota graphs for Claude, Codex and Antigravity. Open full size."></a>
           </figure>
           <figure>
-            <figcaption>Where did the context shrink, and what did each request cost?</figcaption>
+            <figcaption>Context size and cost per request.</figcaption>
             <a href="images/analytics.webp"><img loading="lazy" src="images/analytics.webp" width="1280" height="900" alt="Session timeline showing five context reductions and the tokens saved. Open full size."></a>
           </figure>
           <figure>
-            <figcaption>Which chats can I bring over from Claude Code, Codex or T3 Code?</figcaption>
+            <figcaption>Importing chats from Claude Code, Codex and T3 Code.</figcaption>
             <a href="images/import.webp"><img loading="lazy" src="images/import.webp" width="1280" height="900" alt="Import preview with daily spend and 71 new T3 Code chats. Open full size."></a>
           </figure>
         </fieldset>
