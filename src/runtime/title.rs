@@ -61,7 +61,7 @@ fn parse(choice: &Value) -> Option<String> {
     let title = text.to_uppercase();
     (choice["finish_reason"] == "stop"
         && title.chars().count() <= 32
-        && title.split_whitespace().count() <= 2
+        && title.split_whitespace().count() <= 3
         && title.chars().any(char::is_alphanumeric)
         && title
             .chars()

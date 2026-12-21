@@ -5211,7 +5211,7 @@ case "$*" in
     cat >> "$PLY_HOME/titles"
     echo >> "$PLY_HOME/titles"
     while [ ! -f "$PLY_HOME/release" ]; do sleep 0.01; done
-    echo '{"choices":[{"finish_reason":"stop","message":{"content":"iCleanGreen setup"}}]}' ;;
+    echo '{"choices":[{"finish_reason":"stop","message":{"content":"iCleanGreen project setup"}}]}' ;;
   */v1/pi/stream*)
     cat > "$PLY_HOME/main"
     echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"ok [STOP]"}],"stopReason":"stop"}}' ;;
@@ -5251,7 +5251,7 @@ esac
     }
     host.call(&["agent", "title", "--agent", &b, "MY NAME"], None);
     fs::write(host.dir.join("release"), "").unwrap();
-    while title(&a) != "ICLEANGREEN SETUP" {
+    while title(&a) != "ICLEANGREEN PROJECT SETUP" {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(10));
     }
