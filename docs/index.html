@@ -40,19 +40,19 @@
   </header>
   <main>
     <article id="why-ply">
-      <p>I got sick of the bloat in coding agent harnesses. I wanted less UI in front of me and fewer tools and instructions in front of the model.</p>
-      <p>I spent a while looking for an alternative. In the end I wrote exactly what I wanted in Rust. Ply’s harness is <a href="#lines">under 4,000 lines</a>.</p>
+      <p>I was looking for something like Claude Code with less stuff in it. I was pretty sick of the bloat, both in the UI and in all the instructions the model had to read before it got to mine.</p>
+      <p>After a while I figured I might as well write exactly what I wanted in Rust. A week after the first commit, the Ply harness was <a href="#lines">under 4,000 lines</a>.</p>
       <section id="context">
-        <h2>Bash and context management</h2>
-        <p>I borrowed an idea from <a href="https://microsoft.github.io/FreeHand/">Microsoft’s FreeHand</a> and gave the agent just Bash. It already knows how to pipe a test run through <code>grep</code>. If I’m skeptical about a result, I can run the exact same command myself.</p>
-        <p>I also wanted the agent to decide what stays in its context window. I might have mentioned a 40 MB limit for an offline map once, at the beginning of a long conversation. I’d rather lose the last 10,000 lines of test output than that first sentence.</p>
-        <p>So I added a few commands to the Ply CLI. The agent can find the biggest items in its context, replace a log with a short summary and restore the original later.</p>
+        <h2>Giving the agent Bash</h2>
+        <p>The model gets one tool, Bash. I got the idea from <a href="https://microsoft.github.io/FreeHand/">Microsoft’s FreeHand</a>. It means that when I write a command line tool for myself, I’ve also written one for the agent. I can give it the name and let it figure out the rest from <code>--help</code>.</p>
+        <p>Ply itself is one of those tools. The agent can run <code>ply context list</code> to see what’s taking up space in its own context window.</p>
+        <p>If I’ve asked for an offline map to fit in 40 MB, I’d rather the agent forget the last 10,000 lines of test output than the first sentence of our conversation. So I let it choose what to keep.</p>
         <fieldset class="terminal">
           <legend>Try editing the agent’s context</legend>
           <input type="radio" name="memory" id="inspect" checked>
           <label for="inspect">Inspect</label>
           <input type="radio" name="memory" id="trim">
-          <label for="trim">Trim</label>
+          <label for="trim">Replace</label>
           <input type="radio" name="memory" id="restore">
           <label for="restore">Restore</label>
           <figure><pre><samp><span>$</span> ply context list --largest 3</samp></pre></figure>
@@ -65,28 +65,30 @@
             <div><samp>43</samp> Next: test the longest route <small>7 tokens</small></div>
           </div>
         </fieldset>
-        <p class="note">A replay using a synthetic log. Ply estimates tokens as bytes divided by four. Replacing the log changes the model’s next input, not the transcript on disk.</p>
-        <p>I suspect agents work better with this much freedom. I haven’t tested that against a rolling summary yet. One test I’d like to run is to change the limit to 20 MB halfway through the job, then measure the file the agent actually ships.</p>
+        <p class="note">In this example the agent replaces a test log with six tokens. The full log stays on disk. Token counts are estimates.</p>
+        <p>On Tuesday I added <a href="https://github.com/theolundqvist/ply/blob/7be1ad47f5dd7407fc639a63cc54c752a49a66b3/src/runtime/prompt.rs#L134-L139">one line to the prompt</a> asking the agent to get back below a third of its token budget when it cleaned up. I <a href="https://github.com/theolundqvist/ply/commit/a451c9a">removed it 22 minutes later</a>.</p>
+        <p>The provider may already have the whole conversation cached. Edit a message near the top and you can lose the cache for everything after it. Sometimes it’s cheaper to leave the 10,000 lines in.</p>
+        <p>I haven’t compared this with keeping a rolling summary yet. I’d like to give both versions the same job, change my mind halfway through and ask for 20 MB instead. Then just measure the two files.</p>
       </section>
       <section id="panes">
-        <h2>Custom panes</h2>
-        <p>There’s a lot of UI I want for a single project that I’d never want in every chat. For a hike, I’d like to see the route, the forecast and how much daylight I have left as I change the start time.</p>
+        <h2>A hiking planner</h2>
+        <p>I do want quite a lot of UI for some things. Here I’m trying to work out if I can sleep an hour longer on Saturday and still get back before it rains.</p>
         <figure>
           <a href="images/trail.webp"><img loading="lazy" src="images/trail.webp" width="1344" height="848" alt="A map of Pine Lake beside a custom pane showing the forecast and walking times."></a>
-          <figcaption>A hiking planner running in Ply. The route, weather and conversation are made up.</figcaption>
+          <figcaption>The pane on the right is a <a href="https://github.com/theolundqvist/ply#plugin-panes">Rust plugin</a> running in Ply. The hike, forecast and chat are made up.</figcaption>
         </figure>
-        <p>I can ask an agent to write a <a href="https://github.com/theolundqvist/ply#plugin-panes">Rust plugin</a>, compile it and open it in a pane next to our conversation. I can keep the planner without adding hiking features to anyone else’s copy of Ply.</p>
+        <p>I can ask the agent to build that view next to our chat and keep it for next weekend. Your copy of Ply knows nothing about hiking.</p>
       </section>
       <section id="iphone">
-        <h2>Reviewing code from my phone</h2>
-        <p>I run my agents on a Linux server so I can close my laptop and leave them working. My iPhone connects directly to the server over SSH. I can <a href="https://github.com/theolundqvist/ply/commit/cea7c3c">start a chat</a> there and review the resulting pull request without reopening my laptop.</p>
+        <h2>On my phone</h2>
+        <p>I run Ply on a Linux server and connect to it over SSH from my Mac or my iPhone. I can close my laptop halfway through a job. When the agent finishes I can review the pull request on my phone.</p>
         <figure>
           <div class="phone">
             <a href="images/chat.webp"><img loading="lazy" src="images/chat.webp" width="840" height="1826" alt="A chat about offline trail maps in Ply on iPhone."></a>
             <a href="images/queue.webp"><img loading="lazy" src="images/queue.webp" width="840" height="1826" alt="PR Cockpit review queue on iPhone."></a>
             <a href="images/pr.webp"><img loading="lazy" src="images/pr.webp" width="840" height="1826" alt="Reviewing the offline maps change on iPhone."></a>
           </div>
-          <figcaption>Ply on iPhone with a sample conversation and pull requests. The <a href="https://github.com/theolundqvist/ply/blob/main/ios/Ply/CockpitQueue.swift">PR Cockpit queue</a> and review screen are native SwiftUI views.</figcaption>
+          <figcaption>A sample chat on iPhone and the resulting pull request in <a href="https://github.com/theolundqvist/ply/blob/main/ios/Ply/CockpitQueue.swift">PR Cockpit</a>.</figcaption>
         </figure>
       </section>
     </article>
@@ -100,7 +102,7 @@
       </details>
       <details>
         <summary>What the agent sees</summary>
-        <p>The <a href="https://github.com/theolundqvist/ply/blob/1906be3f87f801463f3e167572c3077e9b523576/src/runtime/prompt.rs#L15-L24">core prompt</a> is about 370 words, before skills, local instructions and provider-specific context. Ply exposes its own commands through Bash. An agent can start a second agent to review a diff like this:</p>
+        <p>The <a href="https://github.com/theolundqvist/ply/blob/3dd3934c5a3ae5ab0ebb2e7e234b0ef3caf50c6e/src/runtime/prompt.rs#L15-L25">core prompt</a> is about 380 words, before skills, local instructions and provider-specific context. Ply exposes its own commands through Bash. An agent can start a second agent to review a diff like this:</p>
         <pre><samp><span>$</span> ply --help</samp>   # command groups
 agent   job   schedule   reply
 context ui    file       mcp
