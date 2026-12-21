@@ -88,7 +88,7 @@ fn parts(
     if let Some(parent) = parent {
         writeln!(
             text,
-            "You’re a subagent. Communicate with your parent via IPC (`ply agent send {parent} -- 'message'`) instead of user-facing chat."
+            "You’re a subagent. Coordinate internally on [From ...] messages via IPC (`ply agent send {parent} -- 'message'`). When the user messages you directly, answer here in <reply>. Sending to your parent does not answer the user."
         )?;
     }
     if let Some(window) = meter.window {

@@ -109,12 +109,18 @@ impl Parser {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Published {
+    pub group: Option<i64>,
+    pub replied: bool,
+}
+
 pub(super) fn publish(
     db: &Connection,
     agent: &str,
     body: &str,
     data: &mut Value,
-) -> Result<Option<i64>> {
+) -> Result<Published> {
     let mut parser = Parser::default();
     let mut parts = Vec::new();
     parser.feed(body, true, |phase, text| {
@@ -130,7 +136,7 @@ pub(super) fn publish(
     if parts.is_empty() && no_calls {
         data["quiet"] = true.into();
         if parser.stopped {
-            return Ok(None);
+            return Ok(Published::default());
         }
     }
     // Only classify a plain final message. Explicit replies keep surrounding progress separate.
@@ -142,8 +148,13 @@ pub(super) fn publish(
         phase
     }
     .into();
+    let replied = (data["reply_phase"] == "reply" && !text.is_empty())
+        || parts.iter().any(|(phase, _)| *phase == "reply");
     if parts.is_empty() {
-        return emit(db, agent, "assistant", text, Some(data)).map(Some);
+        return Ok(Published {
+            group: Some(emit(db, agent, "assistant", text, Some(data))?),
+            replied,
+        });
     }
     // One provider message owns the tool calls, signed history and usage, even with several visible rows.
     let tx = db.unchecked_transaction()?;
@@ -160,7 +171,10 @@ pub(super) fn publish(
     let seq = emit(&tx, agent, "assistant", text, Some(data))?;
     tx.commit()?;
     crate::daemon::wake();
-    Ok(Some(seq))
+    Ok(Published {
+        group: Some(seq),
+        replied,
+    })
 }
 
 pub(crate) fn saved_reply(body: &str) -> &str {

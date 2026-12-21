@@ -101,6 +101,7 @@ impl Drop for DisplayFile {
 
 const STOP_CHECK: &str = "Private check: what unfinished work can you advance now? A reply is not a stop. Continue independent work. Check that each dependency you need has a wake-up; wait directly for one that doesn't. When done or genuinely blocked, end with <stop/> on its own line, alone if already reported.";
 const PROGRESS_CHECK: &str = "Your last message was temporary progress. If it contained an undelivered answer or question, send just that inside <reply> and </reply>, each tag on its own line. Keep prior replies and work notes out. ";
+const DIRECT_CHECK: &str = "The user messaged you directly in this chat and you haven't published a reply here. Parent IPC is internal. Answer the user here inside <reply> and </reply> unless they requested silence. ";
 const SILENT_CHECK: &str = "Silence only controls what the user sees. ";
 const JOB_CHECK: &str = "You launched background work with completion notifications disabled. Those jobs will not wake you. ";
 
@@ -299,7 +300,13 @@ enum Drain {
     AfterTools,
 }
 
-fn drain(db: &mut Connection, agent: &str, when: Drain, notification: &mut bool) -> Result<usize> {
+struct TurnInputs {
+    notification: bool,
+    // One reminder per unanswered batch, even if the check itself runs tools.
+    check_direct: bool,
+}
+
+fn drain(db: &mut Connection, agent: &str, when: Drain, turn: &mut TurnInputs) -> Result<usize> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Reserve queued inputs for the next working inference, not private preparation.
     if tx
@@ -310,7 +317,7 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, notification: &mut bool)
     }
     let inputs = tx
         .prepare_cached(
-            "SELECT i.seq, i.mode='steer' OR json_extract(e.data,'$.sender') IS NULL
+            "SELECT i.seq, i.mode='steer', json_extract(e.data,'$.sender') IS NULL
          FROM inbox i JOIN events e ON e.seq=i.seq
          WHERE i.agent=?1 AND i.state='pending' AND (
              (i.mode='steer' AND ?2) OR
@@ -325,14 +332,21 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, notification: &mut bool)
                 when == Drain::AfterTools,
                 when != Drain::Steers,
             ),
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for &(seq, needs_reply) in &inputs {
+    for &(seq, steer, human) in &inputs {
         tx.prepare_cached("UPDATE inbox SET state='done' WHERE seq=?")?
             .execute([seq])?;
         emit(&tx, agent, "delivery", "", Some(&json!({"seq":seq})))?;
-        *notification &= !needs_reply;
+        turn.notification &= !steer && !human;
+        turn.check_direct |= human;
     }
     tx.commit()?;
     Ok(inputs.len())
@@ -371,22 +385,31 @@ fn run_loop(
     } else {
         crate::catalog::thinking(&db, &history.model)?
     };
-    let (soft, maintenance, started, mut notification):(bool,bool,i64,bool) = db.query_row(
+    let (soft, maintenance, started, mut turn) = db.query_row(
         "SELECT json_extract(data,'$.compact') IS 'soft',json_extract(data,'$.compact') IS 'maintenance',time,
             json_extract(data,'$.mode')='queue' AND (json_extract(data,'$.compact') IS NULL OR json_extract(data,'$.compact')='maintenance')
-         AND json_extract(data,'$.sender') IS NOT NULL
-         FROM events WHERE seq=?", [seq], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+         AND json_extract(data,'$.sender') IS NOT NULL,
+         json_extract(data,'$.sender') IS NULL AND json_extract(data,'$.compact') IS NULL
+         FROM events WHERE seq=?",
+        [seq],
+        |r| Ok((
+            r.get::<_, bool>(0)?,
+            r.get::<_, bool>(1)?,
+            r.get::<_, i64>(2)?,
+            TurnInputs { notification: r.get(3)?, check_direct: r.get(4)? },
+        )),
+    )?;
     req["tools"] = Value::Array(vec![bash::schema(true)]);
     let mut fresh = 1;
-    let mut checking: Option<&str> = None;
+    let mut checking: Option<String> = None;
     let mut worked = false;
     let mut checked_job = 0_i64;
     let mut checked_work = false;
-    if notification {
-        fresh += drain(&mut db, agent, Drain::Notifications, &mut notification)?;
+    if turn.notification {
+        fresh += drain(&mut db, agent, Drain::Notifications, &mut turn)?;
     }
     if acp && !soft {
-        fresh += drain(&mut db, agent, Drain::Steers, &mut notification)?;
+        fresh += drain(&mut db, agent, Drain::Steers, &mut turn)?;
     }
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -414,7 +437,7 @@ fn run_loop(
         }
         if switching {
             crate::daemon::handoff::advance(&mut db, agent)?;
-            let delivered = drain(&mut db, agent, Drain::AfterTools, &mut notification)?;
+            let delivered = drain(&mut db, agent, Drain::AfterTools, &mut turn)?;
             if delivered != 0 {
                 checking = None;
                 checked_work = false;
@@ -473,7 +496,7 @@ fn run_loop(
         history.refresh(&db, agent, false)?;
         history.meter.begin_turn(fresh != 0);
         let updated = prompt::prepare(&mut db, agent, parent.as_deref(), &mut history, &mut req)?;
-        req["stop_check"] = checking.into();
+        req["stop_check"] = checking.as_deref().into();
         req["new_messages"] =
             (fresh + usize::from(updated) + usize::from(checking.is_some())).into();
         let display = if acp {
@@ -506,12 +529,15 @@ fn run_loop(
         data.remove("role");
         data.remove("content");
         data.insert("model".into(), history.model.as_str().into());
-        if let Some(group) = reply::publish(
+        let published = reply::publish(
             &db,
             agent,
             body.as_str().unwrap_or_default(),
             &mut assistant,
-        )? && !answered
+        )?;
+        turn.check_direct &= !published.replied;
+        if let Some(group) = published.group
+            && !answered
         {
             history.refresh(&db, agent, false)?;
             tools.execute(
@@ -529,10 +555,10 @@ fn run_loop(
         } else {
             Drain::AfterTools
         };
-        fresh = drain(&mut db, agent, when, &mut notification)?;
+        fresh = drain(&mut db, agent, when, &mut turn)?;
         if answered && !completed && fresh == 0 && tools.idle() {
             if assistant["refused"] == true
-                || (maintenance && notification)
+                || (maintenance && turn.notification)
                 || (checking.is_some() && !observed)
             {
                 return Ok(());
@@ -546,13 +572,14 @@ fn run_loop(
             } else {
                 0
             };
-            checking = Some(if job != 0 {
+            let direct = parent.is_some() && std::mem::take(&mut turn.check_direct);
+            let check = if job != 0 {
                 checked_job = job;
                 JOB_CHECK
             } else if assistant["quiet"] == true && worked && !checked_work {
                 SILENT_CHECK
             } else {
-                if assistant["explicit_stop"] == true
+                if !direct && assistant["explicit_stop"] == true
                     && (!worked || checked_work || !db.prepare_cached(
                         "SELECT 1 FROM jobs INDEXED BY pending_job_notices WHERE owner=?1 AND notified=0 AND ended IS NULL
                          UNION ALL SELECT 1 FROM subscriptions WHERE owner=?1
@@ -571,6 +598,11 @@ fn run_loop(
                 } else {
                     ""
                 }
+            };
+            checking = Some(if direct {
+                format!("{DIRECT_CHECK}{check}")
+            } else {
+                check.to_owned()
             });
             checked_work |= assistant["quiet"] == true || assistant["explicit_stop"] == true;
             worked = false;

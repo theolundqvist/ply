@@ -2560,6 +2560,92 @@ fi
 }
 
 #[test]
+fn subagent_checks_for_missing_local_replies_only_after_direct_messages() {
+    let host = Host::new("direct-child");
+    let parent = host.root();
+    let child = host.call(
+        &[
+            "agent", "spawn", "--title", "SCOUT", "-m", "astra", "-e", "high",
+        ],
+        Some(&parent),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+input=$(cat)
+text='<stop/>'
+case "$input" in
+  *'finished: idle.'*) ;;
+  *'Parent IPC is internal.'*)
+    echo checked >> checks
+    case "$input" in
+      *'stay silent'*) ;;
+      *) text='<reply>\nStill building.\n</reply>\n<stop/>' ;;
+    esac ;;
+  *'stay silent'*) ;;
+  *'publish once'*) text='<reply>\nAlready answered.\n</reply>\nWorking\n<stop/>' ;;
+  *'start work'*)
+    if [ ! -e started ]; then
+      printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"<reply>\nStarted.\n</reply>\nWorking"},{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"touch started; while [ ! -f release ]; do sleep .02; done","timeout":10}]}}]}}'
+      exit
+    fi ;;
+esac
+printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"%s"}],"stopReason":"stop"}}\n' "$text"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let wait = || {
+        for id in [&child, &parent] {
+            assert_eq!(host.call(&["agent", "wait", id], None)["state"], "idle");
+        }
+    };
+    host.call(&["agent", "send", &child, "Is the worker active?"], None);
+    wait();
+    host.call(&["agent", "send", &child, "internal update"], Some(&parent));
+    wait();
+    host.call(&["agent", "send", &child, "start work"], None);
+    host.wait_for_file("started");
+    host.call(
+        &["agent", "send", &child, "How far along is the build?"],
+        None,
+    );
+    host.call(&["agent", "send", &child, "internal update"], Some(&parent));
+    fs::write(host.dir.join("release"), "").unwrap();
+    wait();
+    host.call(&["agent", "send", &child, "publish once"], None);
+    wait();
+    host.call(&["agent", "send", &child, "stay silent"], None);
+    wait();
+    let page = host.request(&json!({"op":"transcript","agent":child}));
+    let replies: Vec<_> = page["ok"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["reply_phase"] == "reply")
+        .map(|row| row["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        replies,
+        [
+            "Still building.",
+            "Started.",
+            "Still building.",
+            "Already answered."
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(host.dir.join("checks"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+}
+
+#[test]
 fn subagent_completion_wakes_parent_each_time_without_replaying_old_replies() {
     let host = Host::new("parent-completion");
     let parent = host.root();
@@ -4475,7 +4561,14 @@ fn idle_cleanup_finishes_on_the_edit_and_yields_to_new_work() {
     fs::write(&curl, r#"#!/bin/sh
 set -eu
 cd "$PLY_HOME"
-cat > request
+# Parent completion notices are separate turns, not child cleanup calls.
+input=$(cat)
+case "$input" in
+  *'finished: idle.'*)
+    echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"}],"stopReason":"stop"}}'
+    exit ;;
+esac
+printf '%s' "$input" > request
 echo request >> calls
 if grep -q 'Private idle cleanup' request; then
     grep -q '50,000' request
