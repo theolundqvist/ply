@@ -59,7 +59,7 @@ fn now() -> i64 {
 }
 fn db() -> Result<Connection> {
     let c = Connection::open(home().join("sessions.db"))?;
-    c.busy_timeout(Duration::from_secs(10))?;
+    c.busy_handler(Some(daemon::wait_for_writer))?;
     c.execute_batch("PRAGMA foreign_keys=ON;PRAGMA synchronous=FULL;PRAGMA temp_store=MEMORY;")?;
     Ok(c)
 }

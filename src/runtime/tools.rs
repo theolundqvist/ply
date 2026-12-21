@@ -114,7 +114,7 @@ impl<'s, 'env> Tools<'s, 'env> {
                 let partial = |result, media| {
                     let _ = tx.send(Output { result, media });
                 };
-                let mut result = daemon::worker_db()
+                let mut result = crate::db()
                     .and_then(|db| {
                         Batch {
                             db: &db,

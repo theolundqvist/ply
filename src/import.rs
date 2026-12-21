@@ -18,7 +18,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::UNIX_EPOCH,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const SOURCES: &[&str] = &["omp", "claude", "codex", "agy", "agy2", "t3", "paseo"];
@@ -288,6 +288,7 @@ struct Store {
     report: Report,
     desktop: bool,
     readers: agy::Readers,
+    last_yield: Instant,
 }
 impl Store {
     fn open() -> Result<Self> {
@@ -307,6 +308,7 @@ impl Store {
             report: Report::default(),
             desktop: false,
             readers: agy::Readers::default(),
+            last_yield: Instant::now(),
         })
     }
 
@@ -324,6 +326,11 @@ impl Store {
     }
 
     fn parse(&mut self, large: bool, load: impl FnOnce(&mut Store) -> Result<()>) -> Result<()> {
+        // Leave a full busy-handler interval between bursts of atomic journal commits.
+        if self.last_yield.elapsed() >= Duration::from_millis(200) {
+            std::thread::sleep(Duration::from_millis(20));
+            self.last_yield = Instant::now();
+        }
         if !large {
             return load(self);
         }

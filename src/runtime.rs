@@ -376,7 +376,7 @@ fn run_loop(
     cancel: &AtomicBool,
     tools: &mut tools::Tools<'_, '_>,
 ) -> Result<()> {
-    let mut db = crate::daemon::worker_db()?;
+    let mut db = db()?;
     let mut history = History::new(&db, agent)?;
     let mut acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"model":history.model});

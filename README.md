@@ -402,7 +402,7 @@ Ply supports stdio and Streamable HTTP. Other MCP clients can register just `ply
 
 With the default `~/.ply` home, reconnecting from the desktop asks systemd to start `ply.service` if its socket is missing or refuses connections. It uses the user service (system service for root), never restarts a running daemon, and leaves custom `PLY_HOME` instances alone. Close the desktop before stopping the service for maintenance.
 
-If an import holds SQLite’s write lock, running turns wait to save their results without rerunning tools. A staged session that takes over two minutes to publish rolls back so other writers can proceed. Retry the import when the host is less busy.
+Bulk imports yield between journals so messages and jobs can be saved while history loads. If a journal still holds the writer, Ply waits to save the original request rather than rerunning it. A staged session that takes over two minutes to publish rolls back. Retry that import when the host is less busy.
 
 For a local Linux desktop, run `cargo run --locked --manifest-path ui/Cargo.toml` in another shell with `ply` on `PATH`.
 

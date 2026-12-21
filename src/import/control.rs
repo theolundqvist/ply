@@ -892,7 +892,7 @@ fn publish_with(
     copy: impl FnOnce(&Connection) -> Result<u64>,
 ) -> Result<u64> {
     space()?;
-    stage.busy_timeout(Duration::from_secs(10))?;
+    stage.busy_handler(Some(crate::daemon::wait_for_writer))?;
     stage.execute(
         "ATTACH DATABASE ? AS ply",
         [crate::home().join("sessions.db").to_string_lossy()],

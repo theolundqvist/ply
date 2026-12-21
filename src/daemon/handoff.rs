@@ -103,7 +103,7 @@ fn prepare(agent: &str, seq: i64, target: &str, cancel: &AtomicBool) -> Result<(
         if cancel.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut db = worker_db()?;
+        let mut db = crate::db()?;
         let cursor = runtime::prepare_context(
             &mut db,
             agent,
@@ -116,7 +116,7 @@ fn prepare(agent: &str, seq: i64, target: &str, cancel: &AtomicBool) -> Result<(
     if let Err(e) = result
         && !cancel.load(Ordering::Acquire)
     {
-        fallback(&mut worker_db()?, agent, seq, &e)?;
+        fallback(&mut crate::db()?, agent, seq, &e)?;
     }
     Ok(())
 }

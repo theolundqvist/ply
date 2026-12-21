@@ -77,7 +77,7 @@ pub(super) fn start(tx: rusqlite::Transaction<'_>, agent: String) -> Result<()> 
     let name = agent.clone();
     if let Err(e) = thread::Builder::new().name(format!("compact-{end}")).spawn(move || {
         let result = std::panic::catch_unwind(|| -> Result<()> {
-            let mut db = worker_db()?;
+            let mut db = db()?;
             let preparation = runtime::Preparation::Idle { end, input, expires };
             let result = runtime::prepare_context(&mut db,&name,preparation,&cancel);
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

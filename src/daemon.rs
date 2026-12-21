@@ -86,22 +86,16 @@ fn fail(reason: String) {
     wake();
 }
 
-// An import can hold the WAL writer longer than an RPC's timeout. Wait for
-// SQLite to acquire the lock, not by replaying a turn or its tool calls.
-pub(crate) fn worker_db() -> Result<Connection> {
-    let c = db()?;
-    c.busy_handler(Some(|attempt| {
-        if attempt == 100 {
-            eprintln!("Waiting for the sessions database writer");
-        }
-        // Give concurrent finalizers a short grace period even during shutdown.
-        if attempt >= 50 && STOP.load(Ordering::Acquire) {
-            return false;
-        }
-        thread::sleep(Duration::from_millis((attempt as u64 + 1).min(100)));
-        true
-    }))?;
-    Ok(c)
+// Wait at SQLite's lock boundary, never by replaying requests or tool calls.
+pub(crate) fn wait_for_writer(attempt: i32) -> bool {
+    if attempt == 500 {
+        eprintln!("Waiting for the sessions database writer");
+    }
+    if attempt >= 125 && STOP.load(Ordering::Acquire) {
+        return false;
+    }
+    thread::sleep(Duration::from_millis((attempt as u64 + 1).min(10)));
+    true
 }
 
 pub fn wake() {
@@ -256,7 +250,7 @@ fn run_turn(agent: String, seq: i64, cancel: Arc<AtomicBool>) {
             Err(e) => ("error", e.to_string()),
         }
     };
-    if let Err(e) = worker_db().and_then(|mut c| finish(&mut c, &agent, seq, state, &detail)) {
+    if let Err(e) = db().and_then(|mut c| finish(&mut c, &agent, seq, state, &detail)) {
         fail(format!("finalizing {agent}: {e}"));
     }
     ACTIVE.lock().unwrap().turns.remove(&agent);
@@ -731,7 +725,7 @@ pub fn serve() -> Result<()> {
     let lock = fs::File::create(home().join("instance.lock"))?;
     lock.try_lock()
         .map_err(|_| "another Ply daemon owns this home")?;
-    let mut c = worker_db()?;
+    let mut c = db()?;
     let upgrade = !c
         .prepare("SELECT 1 FROM sqlite_schema WHERE name='idle_edits'")?
         .exists([])?;

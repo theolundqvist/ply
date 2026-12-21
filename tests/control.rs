@@ -1343,15 +1343,34 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
     fs::write(host.dir.join("release"), "").unwrap();
     host.wait_for_file("sent");
-    // Exceed the RPC busy timeout while the provider response is being persisted.
+    let args = ["agent", "send", id, "--key", "during-import", "--", "steer"];
+    let mut send = host.cmd().args(args).stdout(Stdio::piped()).spawn().unwrap();
+    let mut job = host.cmd()
+        .args(["job", "run", "--", "printf once >> effect"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Hold the writer past the old RPC and job deadline.
     std::thread::sleep(Duration::from_secs(11));
     assert_eq!(host.call(&["agent", "show", id], None)["state"], "running");
+    assert!(send.try_wait().unwrap().is_none());
+    assert!(job.try_wait().unwrap().is_none());
     db.execute_batch("ROLLBACK").unwrap();
+    let sent = send.wait_with_output().unwrap();
+    assert!(sent.status.success());
+    let receipt: Value = serde_json::from_slice(&sent.stdout).unwrap();
+    assert_eq!(host.call(&args, None), receipt);
+    let launched = job.wait_with_output().unwrap();
+    assert!(launched.status.success());
+    let handle: Value = serde_json::from_slice(&launched.stdout).unwrap();
+    host.call(&["job", "wait", handle["id"].as_str().unwrap()], None);
+    assert_eq!(fs::read_to_string(host.dir.join("effect")).unwrap(), "once");
     assert_eq!(host.call(&["agent", "wait", id], None)["state"], "idle");
     assert_eq!(
         fs::read_to_string(host.dir.join("requests")).unwrap(),
-        "request\n"
+        "request\nrequest\n"
     );
+    assert_eq!(db.query_row("SELECT count(*) FROM events WHERE key='during-import' AND body='steer'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     let log = host.call(&["agent", "logs", id], None);
     assert!(
         log.as_array()

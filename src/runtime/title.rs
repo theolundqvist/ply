@@ -38,7 +38,7 @@ pub(super) fn start(db: &Connection, agent: &str, seq: i64) {
 
 fn generate(agent: &str, model: &str, prompt: &str) -> Result<()> {
     let response = provider::session_title(model, prompt);
-    let db = daemon::worker_db()?;
+    let db = crate::db()?;
     let reply = response.as_ref().unwrap_or(&Value::Null);
     let usage = json!({"input":reply["usage"]["prompt_tokens"],"output":reply["usage"]["completion_tokens"]});
     let title = parse(&reply["choices"][0]);
