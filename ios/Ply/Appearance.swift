@@ -27,8 +27,10 @@ final class Appearance {
 }
 
 enum AppIcon: String, CaseIterable, Identifiable {
-    // Desktop artwork choices, followed by the existing iOS color variants.
+    // Retain bundled legacy identities so an already-selected icon survives an update.
+    // Only the curated choices below appear in the picker.
     case original, puffin, terminal, liquidSilver, blade, orbit, drop, webbing, webbingPlain, blue, white
+    static let choices: [AppIcon] = [.original, .puffin, .blade]
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -172,7 +174,7 @@ struct AppIconPicker: View {
     var body: some View {
         List {
             Section {
-                ForEach(AppIcon.allCases) { icon in
+                ForEach(AppIcon.choices) { icon in
                     Button {
                         Task { await icons.select(icon) }
                     } label: {

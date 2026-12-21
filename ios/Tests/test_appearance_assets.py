@@ -79,6 +79,13 @@ def png(path, decode=False):
 
 
 class AppearanceAssetsTests(unittest.TestCase):
+    def test_picker_uses_only_the_three_curated_choices(self):
+        source = (IOS / "Ply/Appearance.swift").read_text()
+        choices = re.search(r"static let choices: \[AppIcon\] = \[(.*?)\]", source).group(1)
+        self.assertEqual(choices, ".original, .puffin, .blade")
+        self.assertIn("ForEach(AppIcon.choices)", source)
+        self.assertNotIn("ForEach(AppIcon.allCases)", source)
+
     def test_puffin_sky_reaches_edges_without_a_flattened_macos_border(self):
         # The old image was a rounded 824px macOS face on a #1c1c1c canvas.
         # Its top and right edges were uniformly (28, 28, 28), including previews.

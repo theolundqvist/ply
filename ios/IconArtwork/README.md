@@ -1,7 +1,9 @@
 # iOS icon artwork
 
 `manifest.json` maps the desktop choices to stable iOS app-icon and picker asset
-names. `masters/` contains the **opaque, full-bleed** 1024px RGB source artwork.
+names. The picker offers only **Original, Puffin and Blade**; the other bundled
+identities are retained for compatibility with icons selected in older builds.
+`masters/` contains the **opaque, full-bleed** 1024px RGB source artwork.
 Do not export iOS icons by flattening the desktop ICNS: those images already have
 an inset face, a macOS corner mask and a shadow. iOS supplies its own outer mask.
 

@@ -73,7 +73,15 @@ final class AppearanceTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: AppIconStore.iconKey), "original")
     }
 
-    @MainActor func testEveryDesktopIconRoundTripsThroughSystemSelection() async {
+    func testIconPickerOnlyOffersOriginalPuffinAndBlade() {
+        XCTAssertEqual(AppIcon.choices, [.original, .puffin, .blade])
+        XCTAssertEqual(AppIcon.choices.map(\.title), ["Original", "Puffin", "Blade"])
+        // Hidden old choices remain recognizable if selected before updating.
+        XCTAssertEqual(AppIcon.matching("PlyTerminal"), .terminal)
+        XCTAssertEqual(AppIcon.matching("PlyWhite"), .white)
+    }
+
+    @MainActor func testBundledIconIdentitiesRoundTripThroughSystemSelection() async {
         let defaults = defaults()
         let driver = IconDriver()
         let store = AppIconStore(defaults: defaults, driver: driver)
