@@ -16,6 +16,7 @@ struct MarkdownBlock {
     var quoted = false
     var depth = 0
     var marker: String?
+    var checked: Bool?
 
     final class Parsed {
         let blocks: [MarkdownBlock]
@@ -66,6 +67,12 @@ struct MarkdownBlock {
                 }
             }
             if let item, !marked.insert(item).inserted { block.marker = nil }
+            let directListItem = intent?.components.first.map { first in
+                if case .listItem = first.kind { return true }
+                if case .paragraph = first.kind, let second = intent?.components.dropFirst().first,
+                   case .listItem = second.kind { return true }
+                return false
+            } ?? false
             if let table {
                 guard let row, let column, columns.indices.contains(column) else { continue }
                 if table != tableID {
@@ -90,11 +97,43 @@ struct MarkdownBlock {
             } else {
                 if intent == nil && markdown[range].characters.allSatisfy(\.isWhitespace) { continue }
                 tableID = nil
-                block.text = styled(markdown[range])
+                var slice = markdown[range]
+                if directListItem, block.marker != nil, let parsed = task(slice) {
+                    block.checked = parsed.checked
+                    block.marker = nil
+                    slice = parsed.rest
+                }
+                block.text = styled(slice)
                 blocks.append(block)
             }
         }
         return blocks.isEmpty ? [Self(text: AttributedString(source))] : blocks
+    }
+
+    private static func task(_ value: AttributedSubstring) -> (checked: Bool, rest: AttributedSubstring)? {
+        guard let first = value.runs.first,
+              (first.inlinePresentationIntent ?? []).isEmpty,
+              first.link == nil,
+              first.imageURL == nil else { return nil }
+        let chars = value.characters
+        let end = first.range.upperBound
+        var cursor = value.startIndex
+        guard cursor < end, chars[cursor] == "[" else { return nil }
+        cursor = chars.index(after: cursor)
+        guard cursor < end else { return nil }
+        let state = chars[cursor]
+        guard state == " " || state == "x" || state == "X" else { return nil }
+        cursor = chars.index(after: cursor)
+        guard cursor < end, chars[cursor] == "]" else { return nil }
+        cursor = chars.index(after: cursor)
+        if cursor == value.endIndex {
+            return (state != " ", value[cursor..<value.endIndex])
+        }
+        guard cursor < end, chars[cursor] == " " || chars[cursor] == "\t" || chars[cursor] == "\n" else { return nil }
+        repeat {
+            cursor = chars.index(after: cursor)
+        } while cursor < end && (chars[cursor] == " " || chars[cursor] == "\t")
+        return (state != " ", value[cursor..<value.endIndex])
     }
 
     // GFM splits on pipes before it recognizes inline code, including in a table header.
@@ -163,8 +202,15 @@ struct RichText: View, Equatable {
                 let block = blocks[index]
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                     if block.depth > 0 {
-                        Text(verbatim: block.marker ?? "").monospacedDigit().foregroundStyle(Color.ply)
-                            .frame(minWidth: 16, alignment: .trailing)
+                        if let checked = block.checked {
+                            Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                .foregroundStyle(checked ? Color.ply : Color.dim)
+                                .frame(minWidth: 16, alignment: .center)
+                                .accessibilityLabel(checked ? "Checked" : "Unchecked")
+                        } else {
+                            Text(verbatim: block.marker ?? "").monospacedDigit().foregroundStyle(Color.ply)
+                                .frame(minWidth: 16, alignment: .trailing)
+                        }
                     }
                     content(block)
                 }

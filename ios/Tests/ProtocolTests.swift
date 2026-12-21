@@ -284,4 +284,86 @@ extension ProtocolTests {
             return false
         })
     }
+
+    func testMarkdownTaskListCheckboxes() throws {
+        let body = """
+        <details>
+        <summary>Low risk (2)</summary>
+
+        - [ ] **[FEAT]** #24080 (@moritzcodes), adds `one-time-code-actions`
+        - [x] **[FEAT]** #24056 (@moritzcodes)
+        - [X]   Uppercase checked
+          - [ ] Nested unchecked
+          - [x] Nested checked
+        - Regular bullet
+        - [ ]
+        - [x] Multi-paragraph
+
+          [ ] Continuation paragraph
+        - [ ]no space
+        - `[ ]` inline code
+        - **[ ]** bold
+        - [[x]](https://example.com) linked
+        - > [ ] Quoted inside list
+
+        > - [ ] Task inside quote
+
+        1. [x] Ordered task
+
+        [ ] Plain paragraph
+        </details>
+        """
+        let blocks = MarkdownBlock.parse(CockpitMedia.markdown(body))
+        func find(_ substring: String) throws -> MarkdownBlock {
+            try XCTUnwrap(blocks.first { String($0.text.characters).contains(substring) }, "Missing \(substring)")
+        }
+
+        let feat1 = try find("#24080")
+        XCTAssertEqual(feat1.checked, false)
+        XCTAssertNil(feat1.marker)
+        XCTAssertEqual(feat1.depth, 1)
+        XCTAssertTrue(String(feat1.text.characters).hasPrefix("[FEAT] #24080"))
+        XCTAssertEqual(feat1.text.runs.first?.inlinePresentationIntent?.contains(.stronglyEmphasized), true)
+
+        let feat2 = try find("#24056")
+        XCTAssertEqual(feat2.checked, true)
+        XCTAssertNil(feat2.marker)
+
+        let upper = try find("Uppercase checked")
+        XCTAssertEqual(upper.checked, true)
+        XCTAssertEqual(String(upper.text.characters), "Uppercase checked")
+
+        let nestedUnchecked = try find("Nested unchecked")
+        XCTAssertEqual(nestedUnchecked.checked, false)
+        XCTAssertEqual(nestedUnchecked.depth, 2)
+
+        let nestedChecked = try find("Nested checked")
+        XCTAssertEqual(nestedChecked.checked, true)
+        XCTAssertEqual(nestedChecked.depth, 2)
+
+        let bullet = try find("Regular bullet")
+        XCTAssertNil(bullet.checked)
+        XCTAssertEqual(bullet.marker, "•")
+
+        XCTAssertTrue(blocks.contains { $0.depth == 1 && $0.checked == false && $0.text.characters.isEmpty })
+
+        let continuation = try find("Continuation paragraph")
+        XCTAssertNil(continuation.checked)
+        XCTAssertNil(continuation.marker)
+        XCTAssertTrue(String(continuation.text.characters).hasPrefix("[ ] "))
+
+        for literal in ["[ ]no space", "inline code", "bold", "linked", "Quoted inside list", "Plain paragraph"] {
+            let block = try find(literal)
+            XCTAssertNil(block.checked, literal)
+        }
+
+        let quotedTask = try find("Task inside quote")
+        XCTAssertEqual(quotedTask.checked, false)
+        XCTAssertTrue(quotedTask.quoted)
+        XCTAssertEqual(String(quotedTask.text.characters), "Task inside quote")
+
+        let orderedTask = try find("Ordered task")
+        XCTAssertEqual(orderedTask.checked, true)
+        XCTAssertNil(orderedTask.marker)
+    }
 }
