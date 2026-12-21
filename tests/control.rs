@@ -1202,8 +1202,9 @@ fn only_a_new_user_send_resumes_a_killed_session() {
     assert_eq!(h.call(&["agent", "show", child], None)["state"], "killed");
     let log = h.call(&["agent", "logs", &root], None);
     assert_eq!(log[0]["delivery"], "cancelled");
-    assert_eq!(log[1]["delivery"], "pending");
-    assert_eq!(log[1]["body"], "new task");
+    assert_eq!(log[1]["kind"], "killed");
+    assert_eq!(log[2]["delivery"], "pending");
+    assert_eq!(log[2]["body"], "new task");
 
     // A lost receipt retried after another kill must not undo that kill.
     h.call(&["agent", "kill", &root], None);
@@ -1214,7 +1215,7 @@ fn only_a_new_user_send_resumes_a_killed_session() {
             .as_array()
             .unwrap()
             .len(),
-        2
+        4
     );
 }
 
@@ -4312,6 +4313,136 @@ fn pane_lifetime_is_durable_and_only_the_root_owns_the_tree() {
     }
     assert_eq!(h.call(&["job", "status", term], None)["state"], "stopped");
     assert_eq!(h.call(&["agent", "show", &other], None)["state"], "idle");
+}
+
+#[test]
+fn killed_tree_reports_the_cause_to_its_live_creator_only() {
+    let h = Host::new("kill-report");
+    let creator = h.root();
+    let bystander = h.root();
+    let spawn = |owner: &str, extra: &[&str]| {
+        let mut args = vec!["agent", "spawn", "-m", "astra", "-e", "high"];
+        args.extend(extra);
+        h.call(&args, Some(owner))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let sync = |ids: &[&str]| {
+        let reply = h.request(&json!({"op":"agent-panes","opened":ids}));
+        assert_eq!(reply, json!({"ok":true}));
+    };
+    let close = |id: &str| {
+        let due = "UPDATE agent_panes SET deadline=0 WHERE agent=? AND deadline IS NOT NULL";
+        assert_eq!(h.db().execute(due, [id]).unwrap(), 1);
+        let until = Instant::now() + Duration::from_secs(5);
+        while h.call(&["agent", "show", id], None)["state"] != "killed" {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let events = |id: &str, kind: &str| -> Vec<Value> {
+        let log = h.call(&["agent", "logs", id], None);
+        let log = log.as_array().unwrap().iter();
+        log.filter(|e| e["kind"] == kind).cloned().collect()
+    };
+
+    // Theo closes a pane-owned root that another live agent created.
+    let tree = spawn(&creator, &["--root"]);
+    let helper = spawn(&tree, &[]);
+    let leaf = spawn(&helper, &[]);
+    let gone = spawn(&tree, &[]);
+    h.call(&["agent", "kill", &gone], Some(&tree));
+    assert!(
+        events(&tree, "user").is_empty(),
+        "the killer needs no notice"
+    );
+    sync(&[&creator, &bystander, &tree]);
+    sync(&[&creator, &bystander]);
+    close(&tree);
+    let told = events(&creator, "user");
+    assert_eq!(told.len(), 1, "{told:?}");
+    let body = told[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains(&tree) && body.contains("with 2 helpers"),
+        "{body}"
+    );
+    assert!(body.contains("desktop tab was closed"), "{body}");
+    assert!(events(&bystander, "user").is_empty());
+    for id in [&tree, &helper, &leaf] {
+        let cause = events(id, "killed");
+        assert_eq!(cause.len(), 1);
+        assert!(cause[0]["body"].as_str().unwrap().contains("desktop tab"));
+    }
+    let cause = events(&gone, "killed");
+    assert_eq!(cause.len(), 1, "an earlier cause must survive");
+    assert!(cause[0]["body"].as_str().unwrap().contains(&tree));
+
+    // A peer cannot reopen it, and must not be told that it did.
+    let resume = json!({"op":"resume","args":[tree],"caller":creator});
+    let error = h.request(&resume)["error"].take();
+    assert!(error.as_str().unwrap().contains("Cannot resume"), "{error}");
+    assert_eq!(h.call(&["agent", "show", &tree], None)["state"], "killed");
+    assert_eq!(h.call(&["agent", "resume", &tree], None)["id"], tree);
+
+    // Roots that never had a pane stay under their creator's control.
+    let hidden = spawn(&creator, &["--root"]);
+    h.call(&["agent", "kill", &hidden], None);
+    let told = events(&creator, "user");
+    assert_eq!(told.len(), 2);
+    assert!(
+        told[1]["body"]
+            .as_str()
+            .unwrap()
+            .contains("the user killed it")
+    );
+    h.call(&["agent", "resume", &hidden], Some(&creator));
+    h.call(&["agent", "send", &hidden, "again"], Some(&creator));
+
+    // Reporting must not reopen a creator whose own pane is closed.
+    let orphan = spawn(&bystander, &["--root"]);
+    sync(&[&creator, &bystander, &orphan]);
+    sync(&[&creator]);
+    close(&orphan);
+    assert!(events(&bystander, "user").is_empty());
+}
+
+#[test]
+fn killing_a_running_subagent_reports_once_to_its_parent() {
+    let h = Host::new("kill-running");
+    let curl = h.dir.join("curl");
+    fs::write(
+        &curl,
+        "#!/bin/sh\ncat >/dev/null\ntouch \"$PLY_HOME/busy\"\nexec sleep 60\n",
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let parent = h.root();
+    let spawn = ["agent", "spawn", "-m", "astra", "-e", "high", "work"];
+    let child = h.call(&spawn, Some(&parent));
+    let child = child["id"].as_str().unwrap();
+    h.wait_for_file("busy");
+    h.call(&["agent", "kill", child], None);
+    let until = Instant::now() + Duration::from_secs(5);
+    let ended = "SELECT 1 FROM events WHERE agent=? AND kind='end'";
+    while !h.db().prepare(ended).unwrap().exists([child]).unwrap() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let log = h.call(&["agent", "logs", &parent], None);
+    let told: Vec<_> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "user")
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("1 mid-turn: the user killed it")
+    );
 }
 
 #[test]

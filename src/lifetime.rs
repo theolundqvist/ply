@@ -9,7 +9,7 @@ const SUBAGENT_IDLE_MS: i64 = 3 * 60 * 60 * 1000;
 pub(super) fn close_idle_subagents(c: &mut Connection) -> Result<()> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Close only this session: a nested worker may still have its own pane or schedule.
-    let closed = tx.execute(
+    let closed = tx.prepare(
         "UPDATE agents AS a SET state='killed'
          WHERE a.parent IS NOT NULL AND a.state IN ('idle','interrupted','error') AND a.updated<=?1
            AND NOT EXISTS (SELECT 1 FROM agent_panes WHERE agent=a.id)
@@ -20,14 +20,23 @@ pub(super) fn close_idle_subagents(c: &mut Connection) -> Result<()> {
            AND NOT EXISTS (SELECT 1 FROM agents child WHERE child.parent=a.id AND child.state='running')
            AND NOT EXISTS (SELECT 1 FROM subscriptions s JOIN agents t ON t.id=s.target WHERE s.owner=a.id AND t.state='running')
            AND NOT EXISTS (SELECT 1 FROM import_moves WHERE agent=a.id AND acked=0)
-           AND NOT EXISTS (SELECT 1 FROM import_continuations WHERE agent=a.id)",
-        [now() - SUBAGENT_IDLE_MS],
-    )?;
-    if closed > 0 {
+           AND NOT EXISTS (SELECT 1 FROM import_continuations WHERE agent=a.id)
+         RETURNING id",
+    )?
+    .query_map([now() - SUBAGENT_IDLE_MS], |r| r.get::<_, String>(0))?
+    .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in &closed {
+        // Keep `updated`: a cleanup is not activity.
+        tx.execute(
+            "INSERT INTO events(agent,kind,body,time) VALUES(?,'killed','idle for three hours without an open pane',?)",
+            (id, now()),
+        )?;
+    }
+    if !closed.is_empty() {
         tx.execute("DELETE FROM subscriptions WHERE EXISTS (SELECT 1 FROM agents WHERE id=owner AND state='killed')", [])?;
     }
     tx.commit()?;
-    if closed > 0 {
+    if !closed.is_empty() {
         daemon::wake();
     }
     Ok(())
@@ -154,7 +163,12 @@ pub fn expire(c: &mut Connection) -> Result<()> {
     let mut killed = vec![];
     for id in expired {
         if tx.prepare_cached("SELECT 1 FROM agents WHERE id=? AND parent IS NULL AND state NOT IN ('killing','killed')")?.exists([&id])? {
-            killed.extend(agents::kill(&tx, &id)?);
+            killed.extend(agents::kill(
+                &tx,
+                &id,
+                "its desktop tab was closed and not reopened within 30 seconds",
+                None,
+            )?);
         }
     }
     tx.commit()?;

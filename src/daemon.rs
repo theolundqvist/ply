@@ -185,7 +185,8 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
     drop(s);
     let (title, parent): (String, Option<String>) = tx.query_row(
         "SELECT a.title,p.id FROM agents a LEFT JOIN agents p
-         ON p.id=a.parent AND p.state NOT IN ('killing','killed') WHERE a.id=?",
+         ON p.id=a.parent AND p.state NOT IN ('killing','killed')
+         AND a.state NOT IN ('killing','killed') WHERE a.id=?",
         [agent],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;

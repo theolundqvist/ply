@@ -354,7 +354,7 @@ host! {
     "ply agent wait" => "ID  Block until the agent is idle",
     "ply agent watch" => "ID  Subscribe to the next completion without blocking. Parents already receive every subagent completion.",
     "ply agent stop" => "ID  Interrupt the current turn",
-    "ply agent resume" => "ID  Resume a stopped agent",
+    "ply agent resume" => "ID  Resume a stopped agent. Only the user can resume a session they closed",
     "ply agent kill" => "ID  Stop the whole agent tree and its jobs",
     "ply agent promote" => "ID  Make a subagent an independent root",
     "ply agent fork" => "ID [--title TITLE]  Copy context into a new agent",

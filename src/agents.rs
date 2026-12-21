@@ -503,16 +503,20 @@ fn tree(c: &Connection, root: &str) -> Result<Value> {
         [root],
     )
 }
-pub fn kill(c: &Connection, id: &str) -> Result<Vec<String>> {
-    let mut stmt=c.prepare("WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT a.id FROM agents a JOIN family ON a.parent=family.id) SELECT id FROM family")?;
-    let ids = stmt
-        .query_map([id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for target in &ids {
-        c.execute(
-            "UPDATE agents SET state='killing',updated=? WHERE id=?",
-            (now(), target),
-        )?;
+pub fn kill(c: &Connection, id: &str, why: &str, by: Option<&str>) -> Result<Vec<String>> {
+    let mut stmt=c.prepare("WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT a.id FROM agents a JOIN family ON a.parent=family.id) SELECT id,state FROM family JOIN agents USING(id)")?;
+    let family = stmt
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    let (mut helpers, mut working, mut record) = (0, 0, None);
+    for (target, state) in &family {
+        if !matches!(state.as_str(), "killing" | "killed") {
+            helpers += usize::from(target != id);
+            working += usize::from(state == "running");
+            c.execute("UPDATE agents SET state='killing' WHERE id=?", [target])?;
+            let data = json!({"root":id,"by":by,"state":state});
+            record = Some(emit(c, target, "killed", why, Some(&data))?);
+        }
         c.execute("DELETE FROM model_handoffs WHERE agent=?", [target])?;
         c.execute("DELETE FROM context_wakes WHERE agent=?", [target])?;
         c.execute(
@@ -523,8 +527,47 @@ pub fn kill(c: &Connection, id: &str) -> Result<Vec<String>> {
             "UPDATE automations SET enabled=0 WHERE owner=? OR target=?",
             (target, target),
         )?;
-        c.execute("DELETE FROM subscriptions WHERE owner=?", [target])?;
     }
+    let ids: Vec<String> = family.into_iter().map(|(id, _)| id).collect();
+    let members = serde_json::to_string(&ids)?;
+    if let Some(record) = record {
+        let title: String =
+            c.query_row("SELECT title FROM agents WHERE id=?", [id], |r| r.get(0))?;
+        let address = address(c, id)?;
+        let mut notice = format!("{title} ({address}) was killed");
+        if helpers > 0 {
+            let plural = if helpers == 1 { "" } else { "s" };
+            notice.push_str(&format!(" with {helpers} helper{plural}"));
+        }
+        notice.push_str(&format!(
+            ", {working} mid-turn: {why}. Its unfinished work has stopped. Read with ply agent logs {address}"
+        ));
+        let mut stmt = c.prepare(
+            "SELECT id FROM agents WHERE state NOT IN ('killing','killed') AND id IS NOT ?2 AND id IN (
+                 SELECT parent FROM agents WHERE id=?1 UNION SELECT creator FROM agents WHERE id=?1
+                 UNION SELECT owner FROM subscriptions WHERE target IN (SELECT value FROM json_each(?3)))",
+        )?;
+        let owners = stmt
+            .query_map((id, by, &members), |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for owner in owners {
+            // A creator the user already closed must not reopen just to hear this.
+            if !lifetime::dormant_root(c, &owner, id)? {
+                enqueue(
+                    c,
+                    &owner,
+                    &notice,
+                    "queue",
+                    &format!("killed:{record}:{owner}"),
+                    Some(id),
+                )?;
+            }
+        }
+    }
+    c.execute(
+        "DELETE FROM subscriptions WHERE owner IN (SELECT value FROM json_each(?1)) OR target IN (SELECT value FROM json_each(?1))",
+        [members],
+    )?;
     Ok(ids)
 }
 pub fn finish_kill(c: &Connection, targets: &[String]) -> Result<()> {
@@ -921,13 +964,22 @@ pub fn handle(
             json!({"stopping":id})
         }
         "kill" => {
-            killed = kill(c, &target()?)?;
+            let why = match caller {
+                Some(by) => format!("agent {} ran ply agent kill", address(c, by)?),
+                None => "the user killed it".into(),
+            };
+            killed = kill(c, &target()?, &why, caller)?;
             json!({"killed":killed})
         }
         "resume" => {
             let id = target()?;
             if !resume(c, &id)? {
                 return Err("not stopped or cleanup still running".into());
+            }
+            if let Some(sender) = caller
+                && lifetime::dormant_root(c, &id, sender)?
+            {
+                return Err("Cannot resume a session without an open pane. Read its history with ply agent logs, ask the user to reopen it, or continue the work in a new agent.".into());
             }
             c.execute(
                 "UPDATE inbox SET state='pending' WHERE agent=? AND state='held'",
