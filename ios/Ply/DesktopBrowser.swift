@@ -26,7 +26,7 @@ extension Desktop.Signal {
 
     @MainActor var dot: some View {
         Circle().fill(color).frame(width: 9, height: 9)
-            .overlay { if unread && kind != .done { Circle().strokeBorder(.white, lineWidth: 1) } }
+            .shadow(color: unread && kind != .done ? color.opacity(0.7) : .clear, radius: 4)
             .accessibilityLabel(unread ? "\(label) · Unread" : label)
     }
 }
