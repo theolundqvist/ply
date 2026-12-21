@@ -300,7 +300,7 @@ extension SSHBridge {
     func desktop(previous: Desktop?) async throws -> Desktop? {
         var fields: [String: Any] = ["op": "desktop", "mobile_workspace": true, "mobile_children": true, "usage": false,
                                      "opened": [String: Int64](),
-                                     "children": Array(previous?.opened.keys ?? []),
+                                     "children": Array((previous?.opened ?? [:]).keys),
                                      "indicators": previous?.runningChildren ?? []]
         fields["workspace_hash"] = previous?.hash
         let reply = try await request(Self.line(fields), retryStale: true, fastResume: true)
