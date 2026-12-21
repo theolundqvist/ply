@@ -13,6 +13,7 @@ use std::{
 };
 
 const COMMANDS: &str = "Bash, separate stdout/stderr. Local commands: ply --help [QUERY]. Background work: ply job run, ply agent spawn (-m astra|sol|opus|fable|neon -e EFFORT; --root for independence). Costs: ply agent usage. Board: vb. Live external tools: ply mcp search/describe/call. Show files or tables: ply file display.\n\
+Link Ply chats as [chat title](ply://chat/ID) using the actual agent ID.\n\
 Brief subagents in a sentence or two: goal, relevant context and essential constraints. Leave the approach to them.\n\
 Manage context by relevance, not age or message count. Preserve active goals, user preferences, decisions, constraints, unresolved work and evidence needed to continue. Remove obsolete, superseded or easily reproducible information. Prefer dropping bulky tool output and replacing lengthy exchanges with concise summaries. Avoid blanket deletion of older history.\n\
 Inspect with `ply context list --largest 10` or `ply context list --origin human`. Edits affect private input; `ply agent logs` reads originals.\n\

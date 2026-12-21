@@ -1493,6 +1493,26 @@ impl Preview {
             }
         }
     }
+    pub(super) fn open_chat_link(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let id = id.to_ascii_lowercase();
+        if self.panes.values().any(|p| p.agent == id) || self.session_row(&id).is_some() {
+            self.open(&id, w, cx);
+            return;
+        }
+        // A pasted link need not belong to this host. Resolve short addresses
+        // and reject missing targets before adding a pane to the workspace.
+        cx.spawn_in(w, async move |view, cx| {
+            let result = remote::metadata(json!({"op":"show", "args":[id]})).await;
+            let _ = view.update_in(cx, |v, w, cx| match result {
+                Ok(row) if s(&row["id"]).starts_with(&id) => v.open(s(&row["id"]), w, cx),
+                _ => {
+                    v.error = Some(format!("Could not open chat {id} on this host").into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
     pub fn open(&mut self, agent: &str, w: &mut Window, cx: &mut Context<Self>) {
         if let Some((&id, _)) = self.panes.iter().find(|(_, p)| p.agent == agent) {
             self.focus_existing(id);

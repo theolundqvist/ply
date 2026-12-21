@@ -44,14 +44,34 @@ const OPEN_CHILD: &str = "a.source IS NULL AND a.state NOT IN ('killed','killing
 
 pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     let query = req["query"].as_str().unwrap_or("").trim();
-    let title = query.strip_prefix("title:").map(str::trim);
-    let term = title.unwrap_or(query);
+    let (title, messages) = if req["messages_only"] == true {
+        (None, Some(query))
+    } else {
+        (
+            query.strip_prefix("title:"),
+            query.strip_prefix("messages:"),
+        )
+    };
+    let term = title.or(messages).unwrap_or(query).trim();
+    let rank_titles = messages.is_none() && !term.is_empty();
     // Older clients expect the whole list. New pickers seek by the last visible
     // sort key so activity above the cursor doesn't shift the next page.
     let limit = req["limit"].as_i64().map(|n| n.clamp(1, 500));
     let after = &req["after"];
     let updated = after["updated"].as_i64().unwrap_or(i64::MAX);
     let id = after["id"].as_str().unwrap_or("");
+    // Older pickers (including iOS) only echo updated and id. Recover the
+    // cursor's title group in that case; new cursors survive a rename.
+    let include_exact = rank_titles
+        && match after["exact"].as_bool() {
+            Some(exact) => exact,
+            None if id.is_empty() => true,
+            None => db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND title=? COLLATE NOCASE)",
+                (id, term),
+                |r| r.get(0),
+            )?,
+        };
     let fetch = limit.map_or(-1, |n| n + 1);
     let mut args = rusqlite::named_params! {
         ":term": term, ":updated": updated, ":id": id, ":limit": fetch,
@@ -91,53 +111,91 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
             [&phrase],
             |r| r.get::<_, bool>(0),
         )?;
-    let mut sql = String::new();
-    if term.is_empty() || title.is_some() {
-        // In particular, opening the picker uses by_parent in activity order,
-        // without grouping the entire directory or reading message bodies.
-        sql.push_str("WITH page AS (SELECT a.*, NULL seq FROM agents a WHERE ");
-        sql.push_str(scope);
-        if !term.is_empty() {
-            sql.push_str(" AND instr(lower(a.title),lower(:term))>0");
-        }
+    let mut sql = String::from("WITH ");
+    let (seq, join, filter) = if term.is_empty() || title.is_some() {
+        // Opening the picker uses by_parent in activity order, without
+        // grouping the entire directory or reading message bodies.
+        let filter = if term.is_empty() {
+            ""
+        } else {
+            " AND instr(lower(a.title),lower(:term))>0"
+        };
+        ("NULL", "", filter)
     } else if broad {
         // Walk recent roots until the page fills. Unary + keeps SQLite from
         // doing a separate (agent,seq) seek for *every* hit for every root;
         // instead test membership while walking its activity index backwards.
-        sql.push_str(
-            "WITH page AS (SELECT a.*, (
-            SELECT e.seq FROM events e INDEXED BY activity
+        let seq = "(SELECT e.seq FROM events e INDEXED BY activity
             WHERE e.agent=a.id AND e.kind IN ('user','assistant','shell','tool_call','error')
             AND +e.seq IN (SELECT rowid FROM search WHERE search MATCH :phrase)
             AND ((e.kind='user' AND json_extract(e.data,'$.sender') IS NULL)
                 OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*'))
-            ORDER BY e.seq DESC LIMIT 1) seq FROM agents a
-            WHERE a.parent IS NULL AND (instr(lower(a.title),lower(:term))>0 OR seq IS NOT NULL)",
-        );
+            ORDER BY e.seq DESC LIMIT 1)";
         args.push((":phrase", &phrase));
+        let filter = if messages.is_some() {
+            " AND seq IS NOT NULL"
+        } else {
+            " AND (instr(lower(a.title),lower(:term))>0 OR seq IS NOT NULL)"
+        };
+        (seq, "", filter)
     } else {
-        sql.push_str("WITH hits AS (SELECT a.id, NULL seq FROM agents a WHERE ");
-        sql.push_str(scope);
-        sql.push_str(
-            " AND instr(lower(a.title),lower(:term))>0
-            UNION ALL SELECT e.agent, max(e.seq) FROM events e ",
-        );
+        sql.push_str("hits AS (");
+        if messages.is_none() {
+            sql.push_str("SELECT a.id, NULL seq FROM agents a WHERE ");
+            sql.push_str(scope);
+            sql.push_str(" AND instr(lower(a.title),lower(:term))>0 UNION ALL ");
+        }
+        sql.push_str("SELECT e.agent id, max(e.seq) seq FROM events e ");
         if indexed {
             sql.push_str("JOIN search ON search.rowid=e.seq WHERE search MATCH :phrase");
             args.push((":phrase", &phrase));
         } else {
             sql.push_str("WHERE instr(lower(e.body),lower(:term))>0");
         }
-        sql.push_str(" AND ((e.kind='user' AND json_extract(e.data,'$.sender') IS NULL) OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*')) GROUP BY e.agent),
-            matches AS (SELECT id,max(seq) seq FROM hits GROUP BY id),
-            page AS (SELECT a.*,m.seq FROM matches m JOIN agents a ON a.id=m.id
-            WHERE ");
-        sql.push_str(scope);
+        sql.push_str(" AND ((e.kind='user' AND json_extract(e.data,'$.sender') IS NULL) OR (e.kind IN ('assistant','shell','tool_call') AND e.key GLOB 'i:*')) GROUP BY e.agent), ");
+        let join = if messages.is_some() {
+            "JOIN hits m ON a.id=m.id"
+        } else {
+            sql.push_str(
+                "matches AS MATERIALIZED (SELECT id,max(seq) seq FROM hits GROUP BY id), ",
+            );
+            "JOIN matches m ON a.id=m.id"
+        };
+        ("m.seq", join, "")
+    };
+    // Bound each group before merging: sorting every root by a title
+    // expression would force broad searches to inspect every transcript.
+    // After an exact hit, the remaining group starts at its newest row.
+    let seek = " AND a.updated<=:updated AND (a.updated<:updated OR a.id>:id)";
+    let order = " ORDER BY a.updated DESC,a.id LIMIT :limit";
+    let others = if include_exact {
+        sql.push_str(&format!(
+            "exact_hits AS (SELECT a.*, {seq} seq, 1 exact FROM agents a INDEXED BY agent_title {join}
+             WHERE {scope} AND a.title=:term COLLATE NOCASE{seek}{order}), "
+        ));
+        "other_hits"
+    } else {
+        "page"
+    };
+    sql.push_str(&format!(
+        "{others} AS (SELECT a.*, {seq} seq, 0 exact FROM agents a {join} WHERE {scope}"
+    ));
+    if !include_exact {
+        sql.push_str(seek);
+    }
+    if rank_titles {
+        sql.push_str(" AND a.title<>:term COLLATE NOCASE");
+    }
+    sql.push_str(filter);
+    sql.push_str(order);
+    if include_exact {
+        sql.push_str(
+            "), page AS (SELECT * FROM exact_hits UNION ALL SELECT * FROM other_hits
+             ORDER BY exact DESC,updated DESC,id LIMIT :limit",
+        );
     }
     sql.push_str(
-        " AND a.updated<=:updated AND (a.updated<:updated OR a.id>:id)
-        ORDER BY a.updated DESC,a.id LIMIT :limit)
-        SELECT a.id,a.title,a.cwd,a.state,a.updated,a.model,a.effort,a.resolved_effort,
+        ") SELECT a.id,a.title,a.cwd,a.state,a.updated,a.model,a.effort,a.resolved_effort,a.exact,
             h.target handoff,h.effort handoff_effort,h.seq handoff_seq,",
     );
     if req["steps"] != false {
@@ -146,15 +204,21 @@ pub fn sessions(db: &Connection, req: &Value) -> Result<Value> {
     sql.push_str(
         "substr(e.body,max(1,instr(lower(e.body),lower(:term))-44),140) snippet
         FROM page a LEFT JOIN model_handoffs h ON h.agent=a.id
-        LEFT JOIN events e ON e.seq=a.seq ORDER BY a.updated DESC,a.id",
+        LEFT JOIN events e ON e.seq=a.seq ORDER BY a.exact DESC,a.updated DESC,a.id",
     );
     let mut result = rows(db, &sql, args.as_slice())?;
     let items = result.as_array_mut().unwrap();
+    for item in items.iter_mut() {
+        item["exact"] = (item["exact"] == 1).into();
+    }
     let mut next = Value::Null;
     if limit.is_some_and(|n| items.len() > n as usize) {
         items.pop();
         let last = items.last().unwrap();
         next = json!({"updated":last["updated"],"id":last["id"]});
+        if rank_titles {
+            next["exact"] = last["exact"].clone();
+        }
     }
     if grouped || (parent.is_some() && limit.is_some()) {
         crate::states::session_labels(db, items);
@@ -463,7 +527,11 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     if let Some(visible) = req["indicators"].as_array() {
         let mut visible = visible.clone();
         if req["mobile_children"] == true {
-            for group in reply["children"].as_object().into_iter().flat_map(|m| m.values()) {
+            for group in reply["children"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+            {
                 visible.extend(group["running"].as_array().into_iter().flatten().cloned());
             }
         }
@@ -657,32 +725,68 @@ mod tests {
         db.execute_batch(include_str!("schema.sql")).unwrap();
         db.execute_batch(
             r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated,parent) VALUES
-            ('a','','','','',1,5,NULL),('b','needle','','','',1,5,NULL),
-            ('c','','','','',1,3,NULL),('child','','','','',1,8,'a'),
+            ('a','','','','',1,5,NULL),('b','NEEDLE','','','',1,2,NULL),
+            ('c','','','','',1,3,NULL),('child','needle','','','',1,8,'a'),
+            ('d','Needle','','','',1,2,NULL),('e','Needlework','','','',1,5,NULL),
             ('excluded','','','','',1,9,NULL);
             INSERT INTO events(agent,kind,body,time,key,data) VALUES
             ('a','user','needle old',1,NULL,NULL),('a','user','needle latest',2,NULL,NULL),
             ('a','user','needle hidden',3,NULL,'{"sender":"server"}'),
             ('excluded','assistant','needle native',1,NULL,NULL),
+            ('d','user','needle too',1,NULL,NULL),
             ('c','assistant','needle imported',1,'i:1',NULL);"#,
         )
         .unwrap();
-        let req = json!({"query":"needle","limit":2,"grouped":true});
-        let first = super::sessions(&db, &req).unwrap();
-        let next = json!({"query":"needle","limit":2,"grouped":true,"after":first["next"]});
-        let second = super::sessions(&db, &next).unwrap();
-        assert_eq!(first["rows"][0]["snippet"], "needle latest");
-        assert_eq!(first["rows"][1]["id"], "b");
-        assert_eq!(second["rows"][0]["snippet"], "needle imported");
+        let pages = |query: &str, limit: usize| {
+            let mut req = json!({"query":query,"limit":limit,"grouped":true});
+            let mut rows = vec![];
+            loop {
+                let mut page = super::sessions(&db, &req).unwrap();
+                rows.append(page["rows"].as_array_mut().unwrap());
+                if page["next"].is_null() {
+                    return rows;
+                }
+                assert!(rows.len() < 5);
+                req["after"] = page["next"].take();
+            }
+        };
+        let all = pages("needle", 1);
+        assert_eq!(
+            all.iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["b", "d", "a", "e", "c"]
+        );
+        assert_eq!(all[0]["exact"], true);
+        assert_eq!(all[1]["exact"], true);
+        assert_eq!(all[1]["snippet"], "needle too");
+        assert_eq!(all[2]["exact"], false);
+        assert_eq!(all[2]["snippet"], "needle latest");
+        assert_eq!(all[4]["snippet"], "needle imported");
+        let messages = pages("messages: needle", 2);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["a", "c", "d"]
+        );
+        assert!(messages.iter().all(|r| r["exact"] == false));
+        assert_eq!(pages("messages:NE", 1), messages);
+        let wire = super::sessions(
+            &db,
+            &json!({"query":"needle","messages_only":true,"limit":100,"grouped":true}),
+        )
+        .unwrap();
+        assert_eq!(wire["rows"], json!(messages));
         db.execute_batch(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1030)
             INSERT INTO events(agent,kind,body,time) SELECT 'child','user','needle',i FROM n;",
         )
         .unwrap();
-        for (request, expected) in [(req, first), (next, second)] {
-            let actual = super::sessions(&db, &request).unwrap();
-            assert_eq!(actual["rows"], expected["rows"]);
-            assert_eq!(actual["next"], expected["next"]);
+        for limit in [1, 2, 3] {
+            assert_eq!(pages("needle", limit), all);
+            assert_eq!(pages("messages:needle", limit), messages);
         }
     }
 

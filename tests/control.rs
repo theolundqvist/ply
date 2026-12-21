@@ -2829,6 +2829,31 @@ fn sessions_page_by_activity_then_id() {
             }
         }
     }
+
+    db.execute(
+        "UPDATE agents SET title='Needlework',updated=11 WHERE id='b'",
+        [],
+    )
+    .unwrap();
+    for query in ["title: NEEDLE", "NEEDLE"] {
+        let first = page(query, Value::Null);
+        assert_eq!(first["rows"][0]["id"], "a");
+        assert_eq!(first["rows"][0]["exact"], true);
+        assert_eq!(first["next"]["exact"], true);
+        let second = page(query, first["next"].clone());
+        assert_eq!(second["rows"][0]["id"], "b");
+        assert_eq!(second["rows"][0]["exact"], false);
+        let legacy = page(query, json!({"updated":10,"id":"a"}));
+        assert_eq!(legacy["rows"], second["rows"]);
+        if query.starts_with("title:") {
+            assert!(second["next"].is_null());
+        } else {
+            assert_eq!(second["next"]["exact"], false);
+            let third = page(query, second["next"].clone());
+            assert_eq!(third["rows"][0]["id"], "c");
+            assert!(third["next"].is_null());
+        }
+    }
 }
 
 #[test]

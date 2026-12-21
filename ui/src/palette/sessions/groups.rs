@@ -187,7 +187,12 @@ impl List {
             list.counts[Filter::All as usize] += 1;
             list.counts[tab as usize] += 1;
             if state.filter() == Filter::All || state.filter() == tab {
-                buckets[Group::for_state(indicator.state, unread) as usize].push(line);
+                // Exact title hits precede every status group, including Waiting.
+                if row["exact"] == true {
+                    list.lines.push(line);
+                } else {
+                    buckets[Group::for_state(indicator.state, unread) as usize].push(line);
+                }
             }
         }
         if let Some(prefs) = prefs {
@@ -290,6 +295,24 @@ mod tests {
             [Working, Other, Waiting, Done, Errored, Idle]
         );
         assert!(!prefs.closed.contains(&Idle));
+    }
+
+    #[test]
+    fn exact_title_beats_newer_waiting_sessions_unless_filtered_or_navigated() {
+        let (mut rows, reads) = fixture();
+        rows[4]["exact"] = true.into();
+        let mut state = SessionState::default();
+        state.edit(true);
+        let prefs = SessionGroups::default();
+        let build = |state: &SessionState| List::build(&rows, &reads, state, Some(&prefs));
+        let list = build(&state);
+        assert_eq!(agents(&list), [4, 3, 2, 0, 5, 1]);
+        assert_eq!(list.active, Some(0));
+        assert_eq!(list.counts, [6, 3, 3]);
+        state.selected = Some("d".into());
+        assert_eq!(build(&state).active, list.step(false));
+        state.set_filter(Filter::Unread);
+        assert_eq!(agents(&build(&state)), [3, 2, 0]);
     }
 
     #[test]

@@ -474,11 +474,24 @@ fn search_worker(updates: async_channel::Sender<Update>) -> mpsc::Sender<Value> 
             for newer in rx.try_iter() {
                 request = newer;
             }
+            // Older hosts ignore messages_only and return combined hits. Send
+            // the plain term so the picker can still select rows with snippets.
+            let message_query = request["query"]
+                .as_str()
+                .and_then(|q| q.strip_prefix("messages:"))
+                .map(str::to_owned);
+            if let Some(term) = &message_query {
+                request["query"] = term.as_str().into();
+                request["messages_only"] = true.into();
+            }
             let mut reply = Bridge::read(&mut bridge, &request)
                 .unwrap_or_else(|e| json!({"error":e.to_string()}));
             if !reply["error"].is_null() {
                 reply["ok"] = request.clone();
                 reply["ok"]["error"] = reply["error"].take();
+            }
+            if let Some(term) = message_query {
+                reply["ok"]["query"] = format!("messages:{term}").into();
             }
             if let Some(q) = request["preview_for"].as_str() {
                 reply["ok"]["query"] = q.into();

@@ -223,7 +223,11 @@ ply ui filter delete urgent
 
 An idle agent with an enabled wake targeting it shows **Waiting on something else** until the schedule finishes or is disabled. A question for you or an error takes precedence.
 
-Searching starts on **All** with the groups expanded. Clear the query to restore your previous filter and collapsed groups. History-only imports are searchable but stay out of the default list. Use `title:` to browse all top-level history. The Subagents picker and count exclude killed children by default. Search to include them, or enter `title:` to browse all direct children.
+In **⌘S → Sessions**, choose **All**, **Titles**, or **Messages** next to the search field. Switching keeps your search text. Exact chat titles come first in All and Titles. Messages requires three characters; All searches just titles until then. You can also type `title:` or `messages:` before a term.
+
+To share a chat on the same host, hover over a Sessions result and click **Copy link**, or use **⌘K → Copy chat link** (`/copy-chat-link`) in the active chat. Paste `ply://chat/abcd1234` or `[Chat title](ply://chat/abcd1234)` in a Ply chat. Clicking the link in Ply desktop focuses the existing pane or opens the chat in a new tab. These are local references, not public sharing links.
+
+Searching starts on the **All** read filter with the groups expanded. Clear the query to restore your previous filter and collapsed groups. History-only imports are searchable but stay out of the default list. Use `title:` to browse all top-level history. The Subagents picker and count exclude killed children by default. Search to include them, or enter `title:` to browse all direct children.
 
 By default, the Sessions picker and each pane’s status bar use the same dot: blue for working, gray for done or stopped, amber for waiting for you, purple for other waits, and red for errors. A green dot means done with an unread reply. A matching glow marks unread replies in other states. Hover for the label. The picker loads local and cached labels for each page. A background observer refreshes open panes, visible results and running agents in the picker, filling the same cache as the CLI. The desktop never waits for Jev. Older daemons show only runtime state.
 

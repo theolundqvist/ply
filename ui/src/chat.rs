@@ -24,6 +24,29 @@ pub(super) const LINK: u32 = 0x09b3ff;
 
 pub(super) type Links = Vec<(Range<usize>, String)>;
 
+const CHAT_PREFIX: &str = "ply://chat/";
+
+pub(super) fn copy_link(agent: &str, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(format!("{CHAT_PREFIX}{agent}")));
+}
+
+pub(super) fn chat_target(url: &str) -> Option<&str> {
+    let id = url.strip_prefix(CHAT_PREFIX)?;
+    // New chats have eight hex digits. Older and imported chats can have
+    // longer IDs; agents also refer to them by unambiguous short addresses.
+    ((8..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+}
+
+pub(super) fn open_link(url: &str, window: &mut Window, cx: &mut App) {
+    if let Some(id) = chat_target(url) {
+        if let Some(view) = window.root::<Preview>().flatten() {
+            view.update(cx, |v, cx| v.open_chat_link(id, window, cx));
+        }
+    } else {
+        cockpit::open(url, window, cx);
+    }
+}
+
 fn plugin_link(url: &str) -> bool {
     #[cfg(feature = "plugins")]
     {
@@ -45,7 +68,7 @@ pub(super) fn bare_scheme(prefix: &str) -> Option<&'static str> {
         .find(|scheme| token.eq_ignore_ascii_case(scheme))
 }
 
-fn bare_prs(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
+fn bare_links(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
     text.match_indices("://").filter_map(move |(colon, _)| {
         let scheme = bare_scheme(&text[..colon])?;
         let start = colon - scheme.len();
@@ -53,7 +76,7 @@ fn bare_prs(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
             .split(|c: char| c.is_whitespace() || "<>\"'`|[](){}\\".contains(c))
             .next()?
             .trim_end_matches(['.', ',', ':', ';', '!', '?', '*']);
-        (cockpit::is_pr(url) || plugin_link(url))
+        (cockpit::is_pr(url) || chat_target(url).is_some() || plugin_link(url))
             .then(|| (start..start + url.len(), url.to_owned()))
     })
 }
@@ -85,7 +108,7 @@ impl Draft {
 
     fn literal(&mut self, text: &str, run: &TextRun) {
         let mut from = 0;
-        for (range, url) in bare_prs(text) {
+        for (range, url) in bare_links(text) {
             if range.start < from {
                 continue;
             }
@@ -218,7 +241,7 @@ impl Rich {
                         view.update(cx, |v, cx| v.open_file(key[0], path, window, cx));
                     }
                 } else {
-                    cockpit::open(url, window, cx);
+                    open_link(url, window, cx);
                 }
             },
         );
@@ -453,6 +476,7 @@ impl<'a> Markdown<'a> {
             url.starts_with("https://")
                 || url.starts_with("http://")
                 || cockpit::is_pr(url)
+                || chat_target(url).is_some()
                 || plugin_link(url)
                 || super::views::file_link(url).is_some()
         });
@@ -1485,7 +1509,7 @@ impl Block {
             match &self.body {
                 Body::Media(..) => (),
                 Body::Tool(tool) => {
-                    for (_, url) in bare_prs(&tool.body) {
+                    for (_, url) in bare_links(&tool.body) {
                         if cockpit::is_pr(&url) && !prs.contains(&url) {
                             prs.push(url);
                         }
@@ -1582,6 +1606,48 @@ pub(super) fn user_row() -> Div {
 #[cfg(test)]
 mod file_tests {
     use super::{Block, Body, Section};
+
+    #[test]
+    fn chat_links_work_in_bare_text_and_markdown_but_reject_arbitrary_routes() {
+        let block = Block::new(
+            "assistant",
+            "(ply://chat/d2800a6f), [Ply Icon](ply://chat/0123456789abcdef0123456789abcdef). `ply://chat/aabbccdd` [bad](ply://chat/d2800a6f/kill)",
+        );
+        assert!(block.pr_links().is_empty());
+        let Body::Message(sections) = &block.body else {
+            panic!()
+        };
+        let Section::Text(text) = &sections[0] else {
+            panic!()
+        };
+        let links: Vec<_> = text
+            .links
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(range, url)| (&text.text[range.clone()], super::chat_target(url).unwrap()))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("ply://chat/d2800a6f", "d2800a6f"),
+                ("Ply Icon", "0123456789abcdef0123456789abcdef"),
+                ("ply://chat/aabbccdd", "aabbccdd")
+            ]
+        );
+        for invalid in [
+            "",
+            "foo",
+            "../abcdef12",
+            "1234567z",
+            "abcdefgh",
+            "d2800a6f?x",
+            "d2800a6f#x",
+            "0123456789abcdef0123456789abcdef0",
+        ] {
+            assert!(super::chat_target(&format!("ply://chat/{invalid}")).is_none());
+        }
+    }
 
     #[test]
     fn chat_keeps_original_pr_targets_for_click_time_routing_and_the_picker() {

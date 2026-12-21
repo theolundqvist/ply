@@ -19,6 +19,64 @@ impl Render for Group {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) enum Scope {
+    #[default]
+    All,
+    Titles,
+    Messages,
+}
+
+impl Scope {
+    fn parse(self, input: &str) -> (Self, &str) {
+        let input = input.trim();
+        if let Some(term) = input.strip_prefix("title:") {
+            (Self::Titles, term.trim())
+        } else if let Some(term) = input.strip_prefix("messages:") {
+            (Self::Messages, term.trim())
+        } else {
+            (self, input)
+        }
+    }
+
+    fn query(self, input: &str) -> String {
+        if input.trim().is_empty() {
+            return String::new();
+        }
+        let (scope, term) = self.parse(input);
+        match scope {
+            Self::All => query(term),
+            Self::Titles => format!("title:{term}"),
+            Self::Messages => format!("messages:{term}"),
+        }
+    }
+}
+
+impl Palette {
+    fn session_query(&self, cx: &App) -> String {
+        self.session_scope.query(self.input.read(cx).value())
+    }
+
+    pub(super) fn session_hint(&self, cx: &App) -> &'static str {
+        match self.session_scope.parse(self.input.read(cx).value()).0 {
+            Scope::All => "Search titles and messages…",
+            Scope::Titles => "Search chat titles…",
+            Scope::Messages => "Search messages (3+ characters)…",
+        }
+    }
+
+    pub(crate) fn first_session_page(&self, cx: &App) -> Option<Value> {
+        let q = self.session_query(cx);
+        (!short_message_search(&q))
+            .then(|| session_request(&q, Value::Null, self.session_parent.as_deref()))
+    }
+}
+
+fn short_message_search(q: &str) -> bool {
+    q.strip_prefix("messages:")
+        .is_some_and(|term| term.chars().nth(2).is_none())
+}
+
 // Trigram search cannot index shorter strings. Don't queue a scan of every
 // message while the user is still typing.
 fn query(input: &str) -> String {
@@ -40,26 +98,132 @@ fn needs_directory(parent: Option<&str>, data: &Value) -> bool {
     parent.is_some() && data.get("parent").is_none()
 }
 
+// Desktop and daemon update separately. On older hosts the title can
+// still be pinned within loaded pages, and only message hits have snippets.
+fn normalize_hits(data: &mut Value, q: &str) {
+    let (scope, term) = Scope::All.parse(q);
+    if term.is_empty() {
+        return;
+    }
+    let subagents = !data["parent"].is_null();
+    let Some(hits) = data["rows"].as_array_mut() else {
+        return;
+    };
+    if scope == Scope::Messages {
+        hits.retain(|row| row["snippet"].is_string());
+    } else {
+        for row in hits.iter_mut() {
+            if s(&row["title"]).eq_ignore_ascii_case(term) {
+                row["exact"] = true.into();
+            }
+        }
+        // Subagent results have no status groups to promote exact hits.
+        if subagents {
+            hits.sort_by_key(|row| row["exact"] != true);
+        }
+    }
+}
+
 // Render the last unfiltered first page synchronously on every keystroke.
 // A filtered page is never used as the cache: backspace must widen the results.
 pub(super) fn recent_matches(recent: &Value, request: &Value) -> Value {
     let q = s(&request["query"]);
-    let term = q
-        .strip_prefix("title:")
-        .unwrap_or(q)
-        .trim()
-        .to_ascii_lowercase();
+    let (scope, term) = Scope::All.parse(q);
+    let term = term.to_ascii_lowercase();
     let hits: Vec<_> = rows(&recent["rows"])
         .iter()
         .filter(|r| {
-            recent["parent"] == request["parent"]
+            scope != Scope::Messages
+                && recent["parent"] == request["parent"]
                 && s(&r["title"]).to_ascii_lowercase().contains(&term)
         })
         .collect();
-    json!({"query":q,"parent":request["parent"],"rows":hits,"now":recent["now"],"partial":!q.is_empty()})
+    let mut result = json!({"query":q,"parent":request["parent"],"rows":hits,"now":recent["now"],"partial":!q.is_empty()});
+    normalize_hits(&mut result, q);
+    result
 }
 
 impl Preview {
+    pub(super) fn search_sessions(&mut self, cx: &mut Context<Self>) {
+        let menu = self.panel.as_mut().unwrap();
+        menu.session
+            .edit(!menu.input.read(cx).value().trim().is_empty());
+        menu.session_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.visible_sessions.clear();
+        cx.notify();
+        let Some(request) = menu.first_session_page(cx) else {
+            menu.search = None;
+            self.session_results = Value::Null;
+            return;
+        };
+        self.session_results = recent_matches(&self.recent_sessions, &request);
+        let tx = self.tx.clone();
+        let executor = cx.background_executor().clone();
+        menu.search = Some(cx.background_executor().spawn(async move {
+            executor.timer(std::time::Duration::from_millis(100)).await;
+            let q = s(&request["query"]);
+            if !q.is_empty() && Scope::All.parse(q).0 == Scope::All {
+                let mut preview = request.clone();
+                preview["query"] = format!("title:{q}").into();
+                preview["preview_for"] = q.into();
+                let _ = tx.send((live::SESSIONS, preview));
+                executor.timer(std::time::Duration::from_millis(250)).await;
+            }
+            let _ = tx.send((live::SESSIONS, request));
+        }));
+    }
+
+    pub(super) fn session_scopes(&self, menu: &Palette, cx: &mut Context<Self>) -> Div {
+        let selected = menu.session_scope.parse(menu.input.read(cx).value()).0;
+        let accent = crate::Theme::current(cx).accent();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .p(unit(2.))
+            .rounded(unit(7.))
+            .bg(rgb(RULE))
+            .text_size(unit(12.))
+            .children(
+                [
+                    (Scope::All, "All"),
+                    (Scope::Titles, "Titles"),
+                    (Scope::Messages, "Messages"),
+                ]
+                .map(|(scope, name)| {
+                    div()
+                        .id(("session-scope", scope as usize))
+                        .px(unit(9.))
+                        .py(unit(3.))
+                        .rounded(unit(5.))
+                        .cursor_pointer()
+                        .text_color(rgb(DIM))
+                        .when(scope == selected, |d| {
+                            d.bg(rgb(0x414141)).text_color(rgb(accent))
+                        })
+                        .when(scope != selected, |d| d.hover(|d| d.text_color(rgb(FG))))
+                        .child(name)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            let menu = v.panel.as_mut().unwrap();
+                            menu.session_scope = scope;
+                            let input = menu.input.read(cx).value();
+                            let (_, term) = scope.parse(input);
+                            if term != input.trim() {
+                                // Strip a manually typed prefix when switching via the buttons.
+                                // The input observer will issue the new search.
+                                let term = term.to_owned();
+                                let len = input.len();
+                                menu.input
+                                    .update(cx, |field, cx| field.complete(0..len, &term, w, cx));
+                            } else {
+                                v.search_sessions(cx);
+                            }
+                            v.refocus(w, cx);
+                        }))
+                }),
+            )
+    }
+
     pub(crate) fn session_reply(&mut self, data: &mut Value, cx: &App) {
         let Some(menu) = self
             .panel
@@ -78,7 +242,7 @@ impl Preview {
         if data["parent"].as_str() != menu.session_parent.as_deref() {
             return;
         }
-        let q = query(menu.input.read(cx).value());
+        let q = menu.session_query(cx);
         if data["query"] == "" && data["after"].is_null() && data["rows"].is_array() {
             self.recent_sessions = data.clone();
             // Typing can beat the initial page back from the host.
@@ -105,13 +269,17 @@ impl Preview {
             self.session_results["error"] = data["error"].take();
             return;
         }
+        normalize_hits(data, &q);
         if data["after"].is_null() {
             // Keep Enter on the same agent when snippets or groups change.
             let prefs = menu
                 .session_parent
                 .is_none()
                 .then_some(&self.settings.session_groups);
-            if self.session_results["partial"] == true && menu.session.selected.is_none() {
+            if self.session_results["partial"] == true
+                && menu.session.selected.is_none()
+                && !rows(&data["rows"]).iter().any(|r| r["exact"] == true)
+            {
                 let old = rows(&self.session_results["rows"]);
                 let list = List::build(old, &self.workspace.reads, &menu.session, prefs);
                 if let Some(i) = list.active.and_then(|pos| list.lines[pos].index()) {
@@ -131,16 +299,13 @@ impl Preview {
             }
         } else if self.session_results["parent"] == data["parent"]
             && self.session_results["query"] == data["query"]
-            && rows(&self.session_results["rows"])
-                .last()
-                .is_some_and(|last| {
-                    last["id"] == data["after"]["id"] && last["updated"] == data["after"]["updated"]
-                })
+            && self.session_results["loading_after"] == data["after"]
         {
             self.session_results["rows"]
                 .as_array_mut()
                 .unwrap()
                 .append(data["rows"].as_array_mut().unwrap());
+            self.session_results["loading_after"] = Value::Null;
             self.session_results["next"] = data["next"].take();
         } else {
             return;
@@ -156,6 +321,7 @@ impl Preview {
     fn more_sessions(&mut self) {
         if self.session_results["next"].is_object() {
             let after = self.session_results["next"].take();
+            self.session_results["loading_after"] = after.clone();
             let request = session_request(
                 s(&self.session_results["query"]),
                 after,
@@ -167,7 +333,7 @@ impl Preview {
 
     fn session_view(&self, menu: &Palette, cx: &App) -> List {
         let rows = if self.session_results["parent"].as_str() == menu.session_parent.as_deref()
-            && self.session_results["query"] == query(menu.input.read(cx).value())
+            && self.session_results["query"] == menu.session_query(cx)
         {
             rows(&self.session_results["rows"])
         } else {
@@ -327,7 +493,7 @@ impl Preview {
     }
 
     pub(super) fn session_list(&self, menu: &Palette, max_h: f32, cx: &mut Context<Self>) -> Div {
-        let q = query(menu.input.read(cx).value());
+        let q = menu.session_query(cx);
         let list = self.session_view(menu, cx);
         let count = list.lines.len();
         let grouped = menu.session_parent.is_none();
@@ -337,7 +503,9 @@ impl Preview {
         });
         if count == 0 {
             return body.child(div().py(unit(12.)).px(unit(12.)).child(
-                if self.session_results["partial"] == true
+                if short_message_search(&q) {
+                    "Type at least 3 characters to search messages"
+                } else if self.session_results["partial"] == true
                     || self.session_results["parent"].as_str() != menu.session_parent.as_deref()
                     || self.session_results["query"] != q
                 {
@@ -364,11 +532,7 @@ impl Preview {
         } else {
             50.
         };
-        let needle = q
-            .strip_prefix("title:")
-            .unwrap_or(&q)
-            .trim()
-            .to_ascii_lowercase();
+        let needle = Scope::All.parse(&q).1.to_ascii_lowercase();
         body.child(
             uniform_list(
                 "session-results",
@@ -416,7 +580,9 @@ impl Preview {
                                         .child(highlight(detail, &needle, accent)),
                                 );
                             }
+                            let copy_id = id.clone();
                             let row = div()
+                                .group("session-row")
                                 .w_full()
                                 .h(unit(height))
                                 .flex()
@@ -439,6 +605,23 @@ impl Preview {
                                 cx,
                             )
                             .id(("option", i))
+                            .child(
+                                div()
+                                    .id(("copy-chat-link", i))
+                                    .text_size(unit(12.))
+                                    .text_color(rgb(accent))
+                                    .invisible()
+                                    .group_hover("session-row", |d| d.visible())
+                                    .px(unit(5.))
+                                    .py(unit(2.))
+                                    .rounded(unit(4.))
+                                    .hover(|d| d.bg(rgb(RULE)))
+                                    .child("Copy link")
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        chat::copy_link(&copy_id, cx);
+                                    }),
+                            )
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.pick(Pick::Session(id.clone()), w, cx)
                             }))
@@ -477,6 +660,35 @@ fn highlight(value: String, needle: &str, accent: u32) -> StyledText {
 #[cfg(test)]
 mod tests {
     use super::{json, needs_directory, query, session_request};
+
+    #[test]
+    fn scope_keeps_terms_and_honors_typed_prefixes() {
+        use super::{Scope::*, short_message_search};
+        assert_eq!(All.query(" ply icon "), "ply icon");
+        assert_eq!(Titles.query(" ply icon "), "title:ply icon");
+        assert_eq!(Messages.query(" ply icon "), "messages:ply icon");
+        assert_eq!(Messages.query(" title:  icon "), "title:icon");
+        assert_eq!(Titles.query("messages: icon"), "messages:icon");
+        assert_eq!(Titles.query(""), "");
+        assert_eq!(All.query("title:"), "title:");
+        assert_eq!(All.query("CI"), "title:CI");
+        assert!(short_message_search(&Messages.query("åä")));
+        assert!(!short_message_search(&Messages.query("åäö")));
+    }
+
+    #[test]
+    fn cached_titles_and_legacy_pages_respect_scope_and_exact_rank() {
+        let mut page = json!({"rows":[{"title":"PLY ICON FORK"},{"title":"PLY ICON"},{"title":"Other","snippet":"ply icon"}]});
+        let recent =
+            |q| super::recent_matches(&page, &session_request(q, serde_json::Value::Null, None));
+        assert_eq!(recent("title:ply icon")["rows"][1]["exact"], true);
+        assert_eq!(recent("messages:ply icon")["rows"], json!([]));
+        super::normalize_hits(&mut page, "messages:ply icon");
+        assert_eq!(
+            page["rows"],
+            json!([{"title":"Other","snippet":"ply icon"}])
+        );
+    }
 
     #[test]
     fn only_legacy_scoped_replies_need_the_directory() {

@@ -416,12 +416,11 @@ impl Preview {
                 self.imports.selected = vec![source];
                 self.imports.moving = self.import_request("move");
             }
-            if was_busy && let Some(p) = self.panel.as_ref().filter(|m| m.page == Page::Sessions) {
-                let query = p.input.read(cx).value().trim();
-                let _ = self.tx.send((
-                    live::SESSIONS,
-                    palette::session_request(query, Value::Null, p.session_parent.as_deref()),
-                ));
+            if was_busy
+                && let Some(p) = self.panel.as_ref().filter(|m| m.page == Page::Sessions)
+                && let Some(request) = p.first_session_page(cx)
+            {
+                let _ = self.tx.send((live::SESSIONS, request));
             }
         }
         self.refresh_filter(cx);

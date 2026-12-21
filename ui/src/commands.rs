@@ -325,6 +325,7 @@ impl Preview {
             Stop => p.state == "running",
             Resume => matches!(p.state.as_str(), "killed" | "error" | "interrupted"),
             Copy => p.last_reply.is_some(),
+            CopyChatLink => p.is_chat() && !p.agent.is_empty(),
             Send => p.is_chat() && !p.input.read(cx).value().trim().is_empty(),
             Balance | Stack | Columns | Swap(_) | Zoom | Show(Panes) => split,
             Show(MoveTab) => split || self.tabs.len() > 1,
@@ -445,6 +446,7 @@ impl Preview {
             }
             Jump(next) => self.panes.get_mut(&focus).unwrap().jump(focus, next, cx),
             Bottom => self.panes.get_mut(&focus).unwrap().latest(focus, cx),
+            CopyChatLink => chat::copy_link(&self.panes[&focus].agent, cx),
             Copy => {
                 if let Some(text) = &self.panes[&focus].last_reply {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));

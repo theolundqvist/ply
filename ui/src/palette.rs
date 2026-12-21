@@ -68,6 +68,7 @@ pub struct Palette {
     scroll: ScrollHandle,
     session_scroll: UniformListScrollHandle,
     session: sessions::SessionState,
+    session_scope: sessions::Scope,
     pub(super) session_parent: Option<String>,
     models: Option<models::List>,
     fonts: Vec<String>,
@@ -291,8 +292,8 @@ impl Preview {
                         return;
                     }
                     last_session_query = query.to_owned();
-                    menu.session.edit(!query.is_empty());
-                    v.visible_sessions.clear();
+                    v.search_sessions(cx);
+                    return;
                 }
                 menu.index = 0;
                 if let Some(list) = &mut menu.models {
@@ -304,32 +305,6 @@ impl Preview {
                     v.find_page(None, cx);
                 } else {
                     menu.scroll.scroll_to_item(0);
-                    if menu.page == Sessions {
-                        menu.session_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                        let request = session_request(
-                            menu.input.read(cx).value(),
-                            Value::Null,
-                            menu.session_parent.as_deref(),
-                        );
-                        v.session_results = sessions::recent_matches(&v.recent_sessions, &request);
-                        let tx = v.tx.clone();
-                        let executor = cx.background_executor().clone();
-                        let wait = cx
-                            .background_executor()
-                            .timer(std::time::Duration::from_millis(100));
-                        menu.search = Some(cx.background_executor().spawn(async move {
-                            wait.await;
-                            let q = s(&request["query"]);
-                            if !q.is_empty() && !q.starts_with("title:") {
-                                let mut preview = request.clone();
-                                preview["query"] = format!("title:{q}").into();
-                                preview["preview_for"] = q.into();
-                                let _ = tx.send((live::SESSIONS, preview));
-                                executor.timer(std::time::Duration::from_millis(250)).await;
-                            }
-                            let _ = tx.send((live::SESSIONS, request));
-                        }));
-                    }
                 }
                 cx.notify();
             }
@@ -344,6 +319,7 @@ impl Preview {
             scroll: ScrollHandle::new(),
             session_scroll: Default::default(),
             session: Default::default(),
+            session_scope: Default::default(),
             session_parent: session_parent.clone(),
             models: matches!(page, Model | DefaultModel).then(models::List::default),
             #[cfg(target_os = "macos")]
@@ -2286,7 +2262,7 @@ impl Preview {
                                 } else if page == ProjectIcon {
                                     "Paste an image or type a symbol…"
                                 } else if page == Sessions {
-                                    "Search titles and messages (3+ chars), or title:…"
+                                    menu.session_hint(cx)
                                 } else if menu.models.is_some() {
                                     "Search provider/model/version…"
                                 } else {
@@ -2297,6 +2273,7 @@ impl Preview {
                     )
                     .child(menu.input.clone()),
             )
+            .when(page == Sessions, |d| d.child(self.session_scopes(menu, cx)))
             .child(
                 div()
                     .id("dismiss")
@@ -2305,7 +2282,7 @@ impl Preview {
                     .text_size(unit(12.))
                     .child(
                         if page == Sessions && self.session_results["partial"] == true {
-                            "Run in background  Esc"
+                            "Background  Esc"
                         } else if nested_mcp {
                             "Back  Esc"
                         } else {

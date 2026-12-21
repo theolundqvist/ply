@@ -25,7 +25,11 @@ fn urls(line: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
                     url = &url[..url.len() - 1];
                 }
             }
-            if url.len() > scheme.len() + 3 && (scheme.starts_with("http") || cockpit::is_pr(url)) {
+            if url.len() > scheme.len() + 3
+                && (scheme.starts_with("http")
+                    || cockpit::is_pr(url)
+                    || chat::chat_target(url).is_some())
+            {
                 offset = start + url.len();
                 return Some((start..offset, url));
             }
@@ -377,7 +381,7 @@ impl Terminal {
                 InteractiveText::new(("terminal-link", usize::from(row)), body)
                     .on_click(spans, move |i, window, cx| {
                         cx.stop_propagation();
-                        cockpit::open(&targets[i], window, cx);
+                        chat::open_link(&targets[i], window, cx);
                     })
                     .into_any_element()
             };
@@ -482,7 +486,7 @@ impl Preview {
 
 #[::core::prelude::v1::test]
 fn terminal_recognizes_valid_cockpit_links_and_keeps_web_urls() {
-    let line = "see (prcockpit://pr/org/app/42), https://github.com/org/app/pull/1 and pr://org/app/2. prcockpit://bad notpr://org/app/3";
+    let line = "see (prcockpit://pr/org/app/42), https://github.com/org/app/pull/1 and pr://org/app/2. prcockpit://bad notpr://org/app/3 (ply://chat/d2800a6f).";
     let links: Vec<_> = urls(line)
         .map(|(range, url)| {
             assert_eq!(&line[range], url);
@@ -494,7 +498,8 @@ fn terminal_recognizes_valid_cockpit_links_and_keeps_web_urls() {
         [
             "prcockpit://pr/org/app/42",
             "https://github.com/org/app/pull/1",
-            "pr://org/app/2"
+            "pr://org/app/2",
+            "ply://chat/d2800a6f"
         ]
     );
 }
