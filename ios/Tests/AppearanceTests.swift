@@ -154,9 +154,14 @@ final class AppearanceTests: XCTestCase {
     }
 
     @MainActor func testCompiledAlternateIconsAndPickerPreviewsExist() throws {
-        // Verify actool's actual merged plist, not a separately maintained mock.
-        for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
-            let icons = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: key) as? [String: Any], key)
+        // actool may thin an iPhone destination's bundle without the optional iPad override.
+        // Verify the universal icon dictionary and every device-specific override it emits.
+        let primary = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "CFBundleIcons") as? [String: Any])
+        var dictionaries = [("CFBundleIcons", primary)]
+        if let ipad = Bundle.main.object(forInfoDictionaryKey: "CFBundleIcons~ipad") {
+            dictionaries.append(("CFBundleIcons~ipad", try XCTUnwrap(ipad as? [String: Any])))
+        }
+        for (key, icons) in dictionaries {
             let alternates = try XCTUnwrap(icons["CFBundleAlternateIcons"] as? [String: Any], key)
             for icon in AppIcon.allCases {
                 if let name = icon.alternateName {
