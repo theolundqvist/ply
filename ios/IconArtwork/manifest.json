@@ -1,0 +1,121 @@
+[
+  {
+    "key": "Original",
+    "title": "Original",
+    "asset": "AppIcon",
+    "preview": "IconPreviewOriginal",
+    "source": "Original.png",
+    "provenance": "Existing iOS full-bleed Original artwork; preserve its intentional dark background and mark",
+    "source_sha256": "01bd287310e7ff9a645a1117a4df466ab0c9a77dacb3c3635ac22b5408fa037c",
+    "desktop_icns_sha256": "afceb89c1ce976260eaf084b328a7206602fd0aefe6f6df4a9cf052bc471cde3",
+    "preview_sha256": "fc37fa74f6887e36445e32ff4ee30839db627b7304b1e7b106ef86d2ec100db3"
+  },
+  {
+    "key": "Puffin",
+    "title": "Puffin",
+    "asset": "PlyPuffin",
+    "preview": "IconPreviewPuffin",
+    "source": "Puffin.png",
+    "provenance": "Puffin/AppIcon.png (original full-bleed master, before macOS masking/export)",
+    "source_sha256": "f036e788cd7509cca5a2c48c354b7a496c7888c54c791bcb651314395c6ce874",
+    "desktop_icns_sha256": "666a13691ebc0035772b82ef09dbc6664852b2f7cbd5aed76c4cae90564e514a",
+    "preview_sha256": "b74e1227a70db3222c67977415fd3e3b2ab7506bb66bf44c6c87a428eea4d636"
+  },
+  {
+    "key": "Terminal",
+    "title": "Terminal",
+    "asset": "PlyTerminal",
+    "preview": "IconPreviewTerminal",
+    "source": "Terminal.png",
+    "provenance": "Ply-Terminal/AppIcon.png (original full-bleed master, before macOS masking/export)",
+    "source_sha256": "b162fe5daea714fe7b345549750c6168a43c0277f098c0f789956c821decc8cf",
+    "desktop_icns_sha256": "35cfc11c1c3fc2804bcd79189f46d03802affc36fdfb0fda3f33d6cedf20e41a",
+    "preview_sha256": "6028b63329d391905d8e400935bef5fabdb016f9348a873759030d820f2f388b"
+  },
+  {
+    "key": "LiquidSilver",
+    "title": "Liquid Silver",
+    "asset": "PlyLiquidSilver",
+    "preview": "IconPreviewLiquidSilver",
+    "source": "LiquidSilver.png",
+    "provenance": "Silver/AppIcon.png (original full-bleed master, before macOS masking/export)",
+    "source_sha256": "20c87c2186466c337837faa6c43a791cdb51267785fa03c607d19255b9b7680d",
+    "desktop_icns_sha256": "72bd2f2e0e755803a264c1f2286832879bc974d52d07dc39d310a9c2c304f649",
+    "preview_sha256": "1514926c8687ddf1e25eb857f6fc2673cb9e1b7e4999f59cf597fe2a5148a3ca"
+  },
+  {
+    "key": "Blade",
+    "title": "Blade",
+    "asset": "PlyBlade",
+    "preview": "IconPreviewBlade",
+    "source": "Blade.png",
+    "provenance": "Mercury/Blade/AppIcon.png (original full-bleed master, before macOS masking/export)",
+    "source_sha256": "9c9f9c22398fe267ae5fcd84aba7d852a151433b106e0a7a54cdde6ad7b42646",
+    "desktop_icns_sha256": "f20498d31c7057102a79ccaeac01684ceeda9e03ef0332b0bd4fd8852d7ea6c3",
+    "preview_sha256": "9eb8dde38cbd821ec1613a4fefb615cf99e0fa86e28c17507ef5527c32f5e3a4"
+  },
+  {
+    "key": "Orbit",
+    "title": "Orbit",
+    "asset": "PlyOrbit",
+    "preview": "IconPreviewOrbit",
+    "source": "Orbit.png",
+    "provenance": "Mercury/Orbit/AppIcon.png (original full-bleed master, before macOS masking/export)",
+    "source_sha256": "cdc53481e77aac5368d98700c8ef618c1f91df0cdd278c81e8e1349249dbd046",
+    "desktop_icns_sha256": "a3faedcfbab14a3cf74ac574ce8754a2fb718bd08707580c7666140c512badc3",
+    "preview_sha256": "3a11c47cbb1807a1af0335975eaaca83beeddce50cc06a74db18d887e1211c22"
+  },
+  {
+    "key": "Drop",
+    "title": "Drop",
+    "asset": "PlyDrop",
+    "preview": "IconPreviewDrop",
+    "source": "Drop.png",
+    "provenance": "Mercury/Drop/AppIcon.png (original full-bleed master, before macOS masking/export)",
+    "source_sha256": "585bbf3e52f5c4965a610ad7914e39568e87262f7b30dbf95c473d02fa8337e9",
+    "desktop_icns_sha256": "0b4e049c10c89399013eb4f876335be656e6d08d1dfb65a3c0c100c9f48ba802",
+    "preview_sha256": "52353d7d5974b94f621f4d0d3f28d234a2de127646f4c97756c20f9ce652f9cc"
+  },
+  {
+    "key": "Webbing",
+    "title": "Webbing",
+    "asset": "PlyWebbing",
+    "preview": "IconPreviewWebbing",
+    "source": "Webbing.png",
+    "provenance": "Workshop/Webbing.icns; render_webbing.py retains its procedural artwork without the macOS face mask/outer rim/inset/shadow",
+    "source_sha256": "426dc721a02843dc72221e25f91640569297a51a195b113dfca8d5cef333db50",
+    "desktop_icns_sha256": "06cecb7a0726c5c5a238cdea8e1e60d3003bf85dacd5dd4fca7592ec8fb0724f",
+    "preview_sha256": "8560c0ac97e8b433cccc3d307011f6ae65cd2546b0df6777832d11daa4663a5c"
+  },
+  {
+    "key": "WebbingPlain",
+    "title": "Webbing Plain",
+    "asset": "PlyWebbingPlain",
+    "preview": "IconPreviewWebbingPlain",
+    "source": "WebbingPlain.png",
+    "provenance": "Workshop/WebbingPlain.icns; render_webbing.py retains its procedural artwork without the macOS face mask/outer rim/inset/shadow",
+    "source_sha256": "6165a54887ada9baf0a7cd12f750c3a5670ada25a08aef2235192b3a0f7ea0b1",
+    "desktop_icns_sha256": "3c015f88593f908290940b6f776d9c0e39556f9bb300ae4b733e37428e181f0a",
+    "preview_sha256": "15bc4e042c93c10c9643c6f3600d611419f574c0da5fbc0299c3004ab5cee9f2"
+  },
+  {
+    "key": "Blue",
+    "title": "Blue",
+    "asset": "PlyBlue",
+    "preview": "IconPreviewBlue",
+    "source": "Blue.png",
+    "provenance": "Existing iOS full-bleed Blue artwork; preserve its intentional dark background and mark",
+    "source_sha256": "ed9d5c14c7d32865180b4e2b24db54893feab394cd4076a600a3d6384398c4cb",
+    "preview_sha256": "18178aa17c3da611d0aedf4a0c7c4e4ea6121469a1850c885e480a0d4eaccc59"
+  },
+  {
+    "key": "White",
+    "title": "White",
+    "asset": "PlyWhite",
+    "preview": "IconPreviewWhite",
+    "source": "White.png",
+    "provenance": "Existing iOS full-bleed White artwork; preserve its intentional dark background and mark",
+    "source_sha256": "231554673e05dd117728bcb099ecdd9beacff7c8d517eeef03caa01e34b159cb",
+    "preview_sha256": "f1fd01ff6ae2c4acc9e049fc767138df5cad4dc27b9b74b7d3b502f540ac1be7"
+  }
+]

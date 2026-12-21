@@ -19,6 +19,7 @@ jobs:
           persist-credentials: false
       - working-directory: ios
         run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s Tests -p test_appearance_assets.py -v
           brew install xcodegen
           python3 configure.py
           phone=$(xcrun simctl list devices available -j | jq -er '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')

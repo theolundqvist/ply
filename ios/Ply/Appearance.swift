@@ -5,10 +5,10 @@ import UIKit
 @Observable
 final class Appearance {
     enum Accent: String, CaseIterable, Identifiable {
-        case blue, white
+        case green, white
         var id: String { rawValue }
         var title: String { rawValue.capitalized }
-        var rgb: Int { self == .blue ? 0x79b8ff : 0xffffff }
+        var rgb: Int { self == .green ? 0x95dc99 : 0xffffff }
         var color: Color { Color(rgb: rgb) }
     }
 
@@ -21,20 +21,35 @@ final class Appearance {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        accent = defaults.string(forKey: Self.accentKey).flatMap(Accent.init(rawValue:)) ?? .blue
+        // Removed blue preferences return to the original green; explicit white stays white.
+        accent = defaults.string(forKey: Self.accentKey).flatMap(Accent.init(rawValue:)) ?? .green
     }
 }
 
 enum AppIcon: String, CaseIterable, Identifiable {
-    case original, puffin, blue, white
+    // Desktop artwork choices, followed by the existing iOS color variants.
+    case original, puffin, terminal, liquidSilver, blade, orbit, drop, webbing, webbingPlain, blue, white
     var id: String { rawValue }
-    var title: String { rawValue.capitalized }
-    var preview: String { "IconPreview" + title }
+    var title: String {
+        switch self {
+        case .liquidSilver: "Liquid Silver"
+        case .webbingPlain: "Webbing Plain"
+        default: rawValue.capitalized
+        }
+    }
+    var preview: String { "IconPreview" + title.replacingOccurrences(of: " ", with: "") }
     // These are asset catalog names, also listed in project.yml's alternate icons.
     var alternateName: String? {
         switch self {
         case .original: nil
         case .puffin: "PlyPuffin"
+        case .terminal: "PlyTerminal"
+        case .liquidSilver: "PlyLiquidSilver"
+        case .blade: "PlyBlade"
+        case .orbit: "PlyOrbit"
+        case .drop: "PlyDrop"
+        case .webbing: "PlyWebbing"
+        case .webbingPlain: "PlyWebbingPlain"
         case .blue: "PlyBlue"
         case .white: "PlyWhite"
         }

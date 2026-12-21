@@ -12,11 +12,22 @@ final class AppearanceTests: XCTestCase {
         return defaults
     }
 
-    func testBlueDefaultAndInvalidPreferenceRecovery() {
+    func testGreenDefaultAndInvalidPreferenceRecovery() {
         let defaults = defaults()
-        XCTAssertEqual(Appearance(defaults: defaults).accent, .blue)
+        XCTAssertEqual(Appearance(defaults: defaults).accent, .green)
         defaults.set("unknown", forKey: Appearance.accentKey)
-        XCTAssertEqual(Appearance(defaults: defaults).accent, .blue)
+        XCTAssertEqual(Appearance(defaults: defaults).accent, .green)
+    }
+
+    func testLegacyBlueAccentReturnsToOriginalGreenButWhiteIsPreserved() {
+        let defaults = defaults()
+        defaults.set("blue", forKey: Appearance.accentKey)
+        XCTAssertEqual(Appearance(defaults: defaults).accent, .green)
+        defaults.set("white", forKey: Appearance.accentKey)
+        XCTAssertEqual(Appearance(defaults: defaults).accent, .white)
+        XCTAssertEqual(Appearance.Accent.allCases, [.green, .white])
+        XCTAssertEqual(Appearance.Accent.green.rgb, 0x95dc99)
+        XCTAssertEqual(Appearance.Accent.white.rgb, 0xffffff)
     }
 
     func testAccentPersistsLocallyAcrossInstances() {
@@ -25,17 +36,18 @@ final class AppearanceTests: XCTestCase {
         appearance.accent = .white
         XCTAssertEqual(defaults.string(forKey: Appearance.accentKey), "white")
         XCTAssertEqual(Appearance(defaults: defaults).accent, .white)
-        appearance.accent = .blue
-        XCTAssertEqual(Appearance(defaults: defaults).accent, .blue)
+        appearance.accent = .green
+        XCTAssertEqual(defaults.string(forKey: Appearance.accentKey), "green")
+        XCTAssertEqual(Appearance(defaults: defaults).accent, .green)
     }
 
     @MainActor func testExplicitBrandColorsObserveAccentChangesImmediately() {
         let previous = Appearance.shared.accent
         defer { Appearance.shared.accent = previous }
-        Appearance.shared.accent = .blue
+        Appearance.shared.accent = .green
         let updated = expectation(description: "Existing Color.ply readers invalidate")
         withObservationTracking {
-            XCTAssertEqual(Color.ply, Appearance.Accent.blue.color)
+            XCTAssertEqual(Color.ply, Appearance.Accent.green.color)
         } onChange: {
             updated.fulfill()
         }
@@ -59,6 +71,25 @@ final class AppearanceTests: XCTestCase {
         store.refresh()
         XCTAssertEqual(store.selected, .original)
         XCTAssertEqual(defaults.string(forKey: AppIconStore.iconKey), "original")
+    }
+
+    @MainActor func testEveryDesktopIconRoundTripsThroughSystemSelection() async {
+        let defaults = defaults()
+        let driver = IconDriver()
+        let store = AppIconStore(defaults: defaults, driver: driver)
+        XCTAssertEqual(AppIcon.allCases.map(\.title), [
+            "Original", "Puffin", "Terminal", "Liquid Silver", "Blade", "Orbit", "Drop",
+            "Webbing", "Webbing Plain", "Blue", "White"
+        ])
+        XCTAssertEqual(Set(AppIcon.allCases.map(\.preview)).count, AppIcon.allCases.count)
+        for icon in AppIcon.allCases {
+            await store.select(icon)
+            XCTAssertEqual(store.selected, icon)
+            XCTAssertEqual(AppIcon.matching(icon.alternateName), icon)
+            XCTAssertEqual(defaults.string(forKey: AppIconStore.iconKey), icon.alternateName ?? "original")
+            XCTAssertNil(store.error)
+        }
+        XCTAssertEqual(Appearance(defaults: defaults).accent, .green)
     }
 
     @MainActor func testUnknownIconIsNotMisrepresentedAsOriginal() {
@@ -151,6 +182,32 @@ final class AppearanceTests: XCTestCase {
         await task.value
         XCTAssertEqual(store.selected, .blue)
         XCTAssertFalse(store.isChanging)
+    }
+
+    @MainActor func testCompiledPuffinPreviewHasArtworkAtTheEdges() throws {
+        // Catch the former rounded Mac icon flattened onto a dark iOS canvas,
+        // using the actual asset compiled into the app rather than source PNGs.
+        let image = try XCTUnwrap(UIImage(named: AppIcon.puffin.preview)?.cgImage)
+        let width = image.width
+        let height = image.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        try pixels.withUnsafeMutableBytes { buffer in
+            let context = try XCTUnwrap(CGContext(
+                data: buffer.baseAddress, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+        }
+        // Sampling both orientations avoids relying on Core Graphics' row origin.
+        let edgeMidpoints = [(width / 2, 0), (width / 2, height - 1),
+                             (0, height / 2), (width - 1, height / 2)]
+        let skyTouchesEdge = edgeMidpoints.contains { x, y in
+            let offset = (y * width + x) * 4
+            return pixels[offset + 1] > 100 && pixels[offset + 2] > 180
+        }
+        XCTAssertTrue(skyTouchesEdge, "Puffin sky must reach the iOS edge, without the dark Mac padding")
     }
 
     @MainActor func testCompiledAlternateIconsAndPickerPreviewsExist() throws {
