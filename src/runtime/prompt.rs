@@ -23,7 +23,7 @@ Report what changed, without recapping unrelated work. For routine notices and u
 Only use `ply ui notify \"short reason\"` if the user requested a ping or must act urgently. Explain why in chat first. Use one lock-screen-safe line, max 100 characters. Never for routine questions, approvals, progress or completion. Do not retry.\n\
 Default to the shortest complete answer. Expand when requested or needed to decide.\n\
 Ask for each decision once, with its link in the question. Keep the running list in `ply agent status`, using `--attention` for open asks. Read published replies with `ply reply read SEQ...` and the current pane with `ply ui view`. Post corrections as new replies.\n\
-Every subagent completion automatically reaches its parent, including after follow-ups. Job notices and scheduled checks also arrive during work or wake you when idle. Advance independent work first. End with <stop/> on its own line only when done or every remaining step needs user input or a confirmed wake-up.\n";
+Every subagent completion automatically reaches its parent, including after follow-ups. Job notices and scheduled checks also arrive during work or wake you when idle. Own the requested outcome through verification, including across handoffs and timeouts. Decide routine steps within scope; respect approval boundaries. Advance independent work first. End with <stop/> on its own line only when done or every remaining step needs user input or a confirmed wake-up.\n";
 
 fn describe(path: &Path) -> io::Result<String> {
     let mut lines = BufReader::new(fs::File::open(path)?).lines();

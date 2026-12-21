@@ -2209,6 +2209,7 @@ case "$(cat scenario)" in
             echo 'data: {"type":"text_delta","delta":"replacement"}'
             echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"replacement"},{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo once >> performed","timeout":2}]}}]}}'
             exit ;;
+          4) echo 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"text","text":"<stop/>"}]}}'; exit ;;
           *) printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply>\ncomplete\n</reply>\n<stop/>"}]}}'; exit ;;
         esac
     fi
@@ -2281,7 +2282,7 @@ esac
     for (scenario, attempts, success) in [
         ("whitespace", 2, true),
         ("whitespace_reset", 1, true),
-        ("whitespace_partial", 3, true),
+        ("whitespace_partial", 4, true),
         ("whitespace_stuck", 3, false),
     ] {
         let agent = submit(scenario);
@@ -2394,7 +2395,7 @@ case "$(cat scenario):$(wc -l < requests)" in
     exit ;;
   work:3) text="Completed the work" ;;
   native:2|work:4) text='<reply>\nReady for review.\n</reply>\n<stop/>' ;;
-  check:2) text="<stop/>" ;;
+  check:2|quiet:4) text="<stop/>" ;;
   cancel:2) touch confirming; exec sleep 15 ;;
   unmarked:1|unmarked:2) text="Unmarked" ;;
   silent:1) text="<stop/>" ;;
@@ -2425,7 +2426,7 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
         ("unmarked", 2),
         ("work", 4),
         ("silent", 1),
-        ("quiet", 3),
+        ("quiet", 4),
         ("background", 4),
         ("visible", 4),
         ("notifying", 4),
@@ -2471,6 +2472,9 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
                 .unwrap();
             let check_text = last["content"][0]["text"].as_str().unwrap();
             assert!(check_text.contains("unfinished work"));
+            if scenario == "notifying" {
+                assert!(!check_text.contains("No active wake"));
+            }
             assert_eq!(
                 check_text.contains("temporary progress"),
                 matches!(
@@ -2559,6 +2563,66 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
 }
 
 #[test]
+fn expired_job_cannot_skip_the_goal_check_with_a_visible_update() {
+    let host = Host::new("expired-wake");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > input
+case "$(cat input)" in
+  *'Private check:'*)
+    test ! -e check
+    cp input check
+    echo 'data: {"type":"done","message":{"stopReason":"toolUse","content":[{"type":"toolCall","id":"resume","name":"shell","arguments":{"parallel":false,"commands":[{"command":"ply schedule add --agent $PLY_AGENT --at 4102444800000 recheck","timeout":2}]}}]}}'
+    exit ;;
+  *'code 124'*)
+    if [ ! -e inspected ]; then
+        echo 'data: {"type":"done","message":{"stopReason":"toolUse","content":[{"type":"toolCall","id":"inspect","name":"shell","arguments":{"parallel":false,"commands":[{"command":"touch inspected","timeout":2}]}}]}}'
+        exit
+    elif [ ! -e check ]; then
+        text='<reply>\nPreparation passed. Still waiting on a peer.\n</reply>\n<stop/>'
+    else
+        text='<stop/>'
+    fi ;;
+  *) text='<stop/>' ;;
+esac
+printf 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$text"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(
+        &["agent", "send", &agent, "Prepare and deliver the package"],
+        None,
+    );
+    host.call(&["agent", "wait", &agent], None);
+    host.call(&["job", "run", "sh", "-c", "exit 124"], Some(&agent));
+    host.wait_for_file("inspected");
+    let state = host.call(&["agent", "wait", &agent], None);
+    assert_eq!(state["state"], "idle");
+    assert!(
+        host.dir.join("check").exists(),
+        "stopped without checking the outstanding goal"
+    );
+    let check = fs::read_to_string(host.dir.join("check")).unwrap();
+    assert!(check.contains("Prepare and deliver the package"));
+    assert!(check.contains("No active wake"));
+    let schedules = host.call(&["schedule", "list"], Some(&agent));
+    assert_eq!(schedules.as_array().unwrap().len(), 1);
+    assert_eq!(schedules[0]["target"], agent);
+    assert_eq!(schedules[0]["enabled"], true);
+    let log = host.call(&["agent", "logs", &agent], None);
+    assert_eq!(
+        log.as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["data"]["reply_phase"] == "reply" && e["kind"] == "assistant")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn replies_remain_visible_through_tools_and_replay_once() {
     let host = Host::new("xml-reply");
     let agent = host.root();
@@ -2572,6 +2636,8 @@ if [ ! -e request ]; then
 elif [ ! -e replay ]; then
     cat > replay
     printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<reply>\nComplete.\n</reply>Finishing\n<stop/>"}]}}'
+elif grep -q 'Private check:'; then
+    echo 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"text","text":"<stop/>"}]}}'
 else
     exit 1
 fi
@@ -2658,6 +2724,7 @@ case $(wc -l < requests) in
   1) echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"batch","name":"shell","arguments":{"parallel":true,"commands":[{"command":"while [ ! -f last ]; do sleep .01; done; printf THIRD","timeout":4},{"command":"printf FIRST; exit 7","timeout":4},{"command":"while [ ! -f next ]; do sleep .01; done; printf SECOND","timeout":4}]}}]}}' ;;
   2) touch next ;;
   3) touch last ;;
+  5) echo 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"text","text":"<stop/>"}]}}'; exit ;;
 esac
 if [ "$(wc -l < requests)" -gt 1 ]; then
     printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<reply>\nReceived\n</reply>\n<stop/>"}]}}'
@@ -2690,6 +2757,7 @@ fi
             assert_eq!(result["background_call"], "batch");
         }
     }
+    assert!(turns.next().unwrap().contains("Private check:"));
     assert!(turns.next().is_none());
 }
 
@@ -3002,6 +3070,8 @@ if [ ! -f first ]; then
     echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"one","name":"shell","arguments":{"parallel":false,"commands":[{"command":"touch running; while [ ! -f release ]; do sleep .01; done; echo completed","timeout":8}]}}]}}'
 elif tee incoming | grep -q 'worker task'; then
     printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<reply>\nprobe result\n</reply>\n<stop/>"}]}}'
+elif grep -q 'Private check:' incoming; then
+    echo 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"text","text":"<stop/>"}]}}'
 else
     cat incoming >> later
     echo >> later

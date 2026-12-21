@@ -99,7 +99,9 @@ impl Drop for DisplayFile {
     }
 }
 
-const STOP_CHECK: &str = "Private check: what unfinished work can you advance now? A reply is not a stop. Continue independent work. Check that each dependency you need has a wake-up; wait directly for one that doesn't. When done or genuinely blocked, end with <stop/> on its own line, alone if already reported.";
+const STOP_CHECK: &str = "Private check: compare each outstanding user goal with the actual result, including after a wake. A progress report or handoff doesn't finish the goal. Continue unfinished work now, choosing safe next steps within your authority. Never bypass approvals. If only the user can unblock you, make the exact decision visible here once. For external waits, verify what will wake this chat for that dependency or arrange a wake before stopping. End with <stop/> on its own line, alone if already reported.";
+const NO_WAKE_CHECK: &str =
+    "No active wake from a job, agent watch, running child or schedule targets this chat. ";
 const PROGRESS_CHECK: &str = "Your last message was temporary progress. If it contained an undelivered answer or question, send just that inside <reply> and </reply>, each tag on its own line. Keep prior replies and work notes out. ";
 const DIRECT_CHECK: &str = "The user messaged you directly in this chat and you haven't published a reply here. Parent IPC is internal. Answer the user here inside <reply> and </reply> unless they requested silence. ";
 const SILENT_CHECK: &str = "Silence only controls what the user sees. ";
@@ -589,13 +591,9 @@ fn run_loop(
             } else if assistant["quiet"] == true && worked && !checked_work {
                 SILENT_CHECK
             } else {
-                if !direct && assistant["explicit_stop"] == true
-                    && (!worked || checked_work || !db.prepare_cached(
-                        "SELECT 1 FROM jobs INDEXED BY pending_job_notices WHERE owner=?1 AND notified=0 AND ended IS NULL
-                         UNION ALL SELECT 1 FROM subscriptions WHERE owner=?1
-                         UNION ALL SELECT 1 FROM agents WHERE parent=?1 AND state='running' LIMIT 1",
-                    )?.exists([agent])?)
-                {
+                // A visible update can mask unfinished work, especially after
+                // the last wake expired. Check once even with nothing pending.
+                if !direct && assistant["explicit_stop"] == true && (!worked || checked_work) {
                     return Ok(());
                 }
                 // A separate stop cannot publish the previous message. Mixed
@@ -609,11 +607,20 @@ fn run_loop(
                     ""
                 }
             };
-            checking = Some(if direct {
-                format!("{DIRECT_CHECK}{check}")
-            } else {
-                check.to_owned()
-            });
+            let mut prefix = String::new();
+            if direct {
+                prefix.push_str(DIRECT_CHECK);
+            }
+            prefix.push_str(check);
+            if worked && !db.prepare_cached(
+                "SELECT 1 FROM jobs INDEXED BY pending_job_notices WHERE owner=?1 AND notified=0 AND ended IS NULL
+                 UNION ALL SELECT 1 FROM subscriptions WHERE owner=?1
+                 UNION ALL SELECT 1 FROM agents WHERE parent=?1 AND state='running'
+                 UNION ALL SELECT 1 FROM automations WHERE target=?1 AND enabled=1 AND next IS NOT NULL LIMIT 1",
+            )?.exists([agent])? {
+                prefix.push_str(NO_WAKE_CHECK);
+            }
+            checking = Some(prefix);
             checked_work |= assistant["quiet"] == true || assistant["explicit_stop"] == true;
             worked = false;
         } else {
