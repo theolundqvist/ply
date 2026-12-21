@@ -111,6 +111,41 @@ exec "$REAL_GIT" "$@"
         self.refused('Origin must be the fixed scape-app/scape')
         self.assertEqual(self.git('rev-parse', 'HEAD'), self.base)
 
+    def test_credentialed_https_origin_is_accepted_without_disclosure(self):
+        token = 'fixture-token-not-a-real-credential'
+        origins = [
+            f'https://{token}@github.com/scape-app/scape.git',
+            f'https://user:{token}@github.com/scape-app/scape.git',
+            f'https://user:{token}@github.com:443/scape-app/scape',
+        ]
+        for origin in origins:
+            with self.subTest(origin_format=origins.index(origin)):
+                self.git('remote', 'set-url', 'origin', origin)
+                result = self.refused('Provisioned SQLite dependencies are missing')
+                self.assertNotIn(token, result.stdout + result.stderr)
+                self.assertEqual(self.git('remote', 'get-url', 'origin'), origin)
+                self.assertEqual(self.git('rev-parse', 'HEAD'), self.base)
+
+    def test_origin_identity_validation_rejects_other_destinations(self):
+        token = 'fixture-private-value'
+        origins = [
+            f'https://{token}@github.com.example.invalid/scape-app/scape.git',
+            f'https://github.com@evil.invalid/scape-app/scape.git',
+            f'https://{token}@github.com/other/scape.git',
+            f'https://{token}@github.com:8443/scape-app/scape.git',
+            f'http://{token}@github.com/scape-app/scape.git',
+            f'https://{token}@github.com/scape-app/scape.git?other=1',
+            f'https://{token}@github.com/scape-app/scape.git#other',
+            f'https://{token}@github.com/scape-app/scape.git/extra',
+            f'https://{token}@github.com:notaport/scape-app/scape.git',
+        ]
+        for origin in origins:
+            with self.subTest(origin_format=origins.index(origin)):
+                self.git('remote', 'set-url', 'origin', origin)
+                result = self.refused('Origin must be the fixed scape-app/scape')
+                self.assertNotIn(token, result.stdout + result.stderr)
+                self.assertEqual(self.git('remote', 'get-url', 'origin'), origin)
+
     def test_branch_changed_during_fetch_is_not_merged(self):
         self.git('checkout', '-b', 'requested')
         (self.repo / 'tracked').write_text('requested\n')

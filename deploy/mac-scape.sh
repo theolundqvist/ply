@@ -25,10 +25,28 @@ done
 [[ $(node -p 'process.versions.node.split(".")[0]') == 22 ]] || fail 'Configure Node.js 22 locally before retrying.'
 repo=$(pwd -P)
 [[ $(git rev-parse --show-toplevel) == "$repo" ]] || fail 'Enroll the Scape checkout root, not a subdirectory.'
-case "$(git remote get-url origin)" in
-  git@github.com:scape-app/scape.git|git@github.com:scape-app/scape|https://github.com/scape-app/scape.git|https://github.com/scape-app/scape|ssh://git@github.com/scape-app/scape.git) ;;
-  *) fail 'Origin must be the fixed scape-app/scape GitHub repository; review it locally.' ;;
-esac
+python3 - <<'PY_ORIGIN' || fail 'Origin must be the fixed scape-app/scape GitHub repository; review it locally.'
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+try:
+    origin = subprocess.check_output(['git', 'remote', 'get-url', 'origin'], stderr=subprocess.DEVNULL).decode().strip()
+    if origin.startswith('git@github.com:'):
+        valid = origin[len('git@github.com:'):] in ('scape-app/scape', 'scape-app/scape.git')
+    else:
+        parsed = urlsplit(origin)
+        valid = (not any(c.isspace() or ord(c) < 32 for c in origin)
+                 and parsed.hostname == 'github.com'
+                 and parsed.path in ('/scape-app/scape', '/scape-app/scape.git')
+                 and not parsed.query and not parsed.fragment
+                 and ((parsed.scheme == 'https' and parsed.port in (None, 443))
+                      or (parsed.scheme == 'ssh' and parsed.username == 'git'
+                          and parsed.password is None and parsed.port in (None, 22))))
+except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+    valid = False
+sys.exit(0 if valid else 1)
+PY_ORIGIN
 branch=$(git branch --show-current)
 initial_head=$(git rev-parse HEAD)
 [[ -n $branch ]] || fail 'Checkout is detached; select the approved development branch locally.'

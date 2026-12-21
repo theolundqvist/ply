@@ -214,7 +214,9 @@ ply-mac run scape build --sha FULL_40_CHARACTER_COMMIT_SHA
 ply-mac run scape install --sha FULL_40_CHARACTER_COMMIT_SHA
 ```
 
-The adapter requires an exact SHA and the expected Scape upstream. It preserves
+The adapter requires an exact SHA and the expected Scape upstream. HTTPS remotes
+with embedded credentials are accepted only for the exact GitHub host/repository;
+validation neither prints the URL nor changes Git credentials or configuration. It preserves
 local edits: only a clean checkout that can fast-forward to the requested commit
 is eligible. It does not reset, stash, clean or switch your branch. A different
 branch or older commit requires a separately prepared checkout and local
