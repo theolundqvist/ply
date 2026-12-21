@@ -57,14 +57,61 @@ fn generate(agent: &str, model: &str, prompt: &str) -> Result<()> {
 }
 
 fn parse(choice: &Value) -> Option<String> {
-    let text = choice["message"]["content"].as_str()?.trim();
-    let title = text.to_uppercase();
-    (choice["finish_reason"] == "stop"
-        && title.chars().count() <= 32
-        && title.split_whitespace().count() <= 3
-        && title.chars().any(char::is_alphanumeric)
-        && title
+    let text = choice["message"]["content"].as_str()?.trim().to_uppercase();
+    if choice["finish_reason"] != "stop"
+        || !text
             .chars()
-            .all(|c| c.is_alphanumeric() || " -_+#.&".contains(c)))
-    .then_some(title)
+            .all(|c| c.is_alphanumeric() || " -_+#.&".contains(c))
+    {
+        return None;
+    }
+
+    // Models sometimes overshoot. Keep whole words within both sidebar limits.
+    let mut title = text
+        .split_whitespace()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    while title.chars().count() > 32 {
+        title.truncate(title.rfind(' ')?);
+    }
+    title.chars().any(char::is_alphanumeric).then_some(title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn title(text: &str) -> Option<String> {
+        parse(&json!({"finish_reason":"stop","message":{"content":text}}))
+    }
+
+    #[test]
+    fn shortens_generated_titles_at_word_boundaries() {
+        assert_eq!(
+            title("Mobile link click issue").as_deref(),
+            Some("MOBILE LINK CLICK")
+        );
+        assert_eq!(
+            title("Fullscreen focus theft investigation").as_deref(),
+            Some("FULLSCREEN FOCUS THEFT")
+        );
+        assert_eq!(
+            title("Internationalization accessibility").as_deref(),
+            Some("INTERNATIONALIZATION")
+        );
+        assert_eq!(title(&"a".repeat(33)), None);
+    }
+
+    #[test]
+    fn rejects_invalid_responses_even_after_three_words() {
+        assert_eq!(title("One two three\nmore"), None);
+        assert_eq!(title("---"), None);
+        assert_eq!(
+            parse(
+                &json!({"finish_reason":"length","message":{"content":"Mobile link click issue"}})
+            ),
+            None
+        );
+    }
 }
