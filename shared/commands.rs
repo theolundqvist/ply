@@ -146,7 +146,7 @@ commands![
     (New, "New session in a tab", "new", "⌘T"),
     (Show(Projects), "Change project", "project", ""),
     (Show(Inbox), "Inbox", "inbox", ""),
-    (Show(Sessions), "Open session", "sessions", ""),
+    (Show(Sessions), "Open session", "sessions", "⌘S"),
     (Terminal, "Open terminal", "terminal", "⌘⇧T"),
     (DetachTerminal, "Detach terminal", "detach-terminal", ""),
     (Show(Terminals), "Reattach terminal", "terminals", ""),

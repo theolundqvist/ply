@@ -27,6 +27,7 @@ impl Command {
         }
         match self.keys {
             "⌘K" if !cfg!(target_os = "macos") => "Ctrl+Shift+P",
+            "⌘S" if !cfg!(target_os = "macos") => "Ctrl+S",
             "Settings" | "Update now" | "Restart and resume agents" | "" => "None",
             keys => keys,
         }
@@ -215,6 +216,7 @@ fn default_action(sidebar_mode: bool, prefix: Option<&Keystroke>, s: &Keystroke)
         "p" if m.control && m.shift => Show(Page::Commands),
         "," if plain_cmd => Show(Page::Settings),
         "f" if plain_cmd => Show(Page::Find),
+        "s" if plain_cmd => Show(Page::Sessions),
         "q" if plain_cmd => Quit,
         "+" | "=" | "plus" | "add" if cmd => ZoomIn,
         "-" | "_" | "minus" | "subtract" if cmd => ZoomOut,
@@ -386,6 +388,29 @@ mod tests {
         assert_eq!(super::tab_number(&key("cmd-alt-0")), None);
         assert_eq!(super::tab_number(&key("cmd-shift-0")), None);
         assert!(p.binding(None, &key("cmd-shift-0")) == Some(ResetZoom));
+    }
+
+    #[test]
+    fn sessions_shortcut_opens_the_picker_in_both_layouts_and_can_be_rebound() {
+        let sessions = Show(super::Page::Sessions);
+        let mut p = prefs();
+        let hint = if cfg!(target_os = "macos") {
+            "⌘S"
+        } else {
+            "Ctrl+S"
+        };
+        let (_, stroke) = super::query(hint).unwrap();
+        for sidebar in [false, true] {
+            p.sidebar_mode = sidebar;
+            assert_eq!(command(sessions).hint(&p), hint);
+            assert!(p.binding(None, &stroke) == Some(sessions));
+            assert!(p.binding(None, &key("s")).is_none());
+            assert!(p.binding(None, &key("cmd-shift-s")).is_none());
+            assert!(p.rebind(command(Fork), None, &stroke).is_err());
+        }
+        p.rebind(command(sessions), None, &key("f8")).unwrap();
+        assert!(p.binding(None, &stroke).is_none());
+        assert!(p.binding(None, &key("f8")) == Some(sessions));
     }
 
     #[test]
