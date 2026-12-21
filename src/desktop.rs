@@ -876,6 +876,30 @@ mod tests {
     }
 
     #[test]
+    fn private_spend_survives_silent_cleanup_and_split_polls() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','neon','',1,1);
+        INSERT INTO events(agent,kind,body,time,data) VALUES
+          ('a','usage','',1,'{"model":"neon","context_used":311603,"agy_turn_ms":2,"input":1243455,"usd":1}');"#).unwrap();
+        let mut client = Client::default();
+        let req = json!({"opened":{"a":0}});
+        let initial = snapshot(&db, &req, &mut client).unwrap();
+        assert_eq!(initial["usage"][0]["tokens"], 311603);
+        db.execute_batch(
+            r#"INSERT INTO events(agent,kind,body,time,data) VALUES
+          ('a','assistant','ok',2,'{"usage":{"usd":1,"context_used":311603,"agy_turn_ms":2}}'),
+          ('a','end','',3,'{}'),
+          ('a','usage','',4,'{"agy_turn_ms":1,"usd":0.41,"context_used":135187}'),
+          ('a','usage','',5,'{"handoff":-3,"usd":0.10,"context_used":135200,"agy_turn_ms":1}');"#,
+        )
+        .unwrap();
+        let next = snapshot(&db, &json!({"opened":{"a":3}}), &mut client).unwrap();
+        assert_eq!(next["usage"][0]["tokens"], 311603);
+        assert!((next["usage"][0]["priced_usd"].as_f64().unwrap() - 1.51).abs() < 1e-8);
+    }
+
+    #[test]
     fn restore_defers_usage_without_losing_replies_or_totals() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("schema.sql")).unwrap();

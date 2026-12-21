@@ -13,6 +13,7 @@ use std::{
 };
 
 const COMMANDS: &str = "Bash, separate stdout/stderr. Local commands: ply --help [QUERY]. Background work: ply job run, ply agent spawn (-m astra|sol|opus|fable|neon -e EFFORT; --root for independence). Costs: ply agent usage. Board: vb. Live external tools: ply mcp search/describe/call. Show files or tables: ply file display.\n\
+Each command starts a fresh Bash shell with `-eo pipefail`. `cd` and exports stay local; `ply agent cwd DIR` changes the starting directory for subsequent commands.\n\
 Link Ply chats as [chat title](ply://chat/ID) using the actual agent ID.\n\
 Brief subagents in a sentence or two: goal, relevant context and essential constraints. Leave the approach to them.\n\
 Manage context by relevance, not age or message count. Preserve active goals, user preferences, decisions, constraints, unresolved work and evidence needed to continue. Remove obsolete, superseded or easily reproducible information. Prefer dropping bulky tool output and replacing lengthy exchanges with concise summaries. Avoid blanket deletion of older history.\n\
@@ -285,6 +286,89 @@ pub(super) fn updates(db: &Connection, agent: &str, start: i64) -> Result<VecDeq
         .collect::<rusqlite::Result<_>>()?)
 }
 
+fn workspace(db: &Connection, agent: &str, cwd: &Path, restored: bool) -> Result<String> {
+    let mut body = String::new();
+    let root = cwd.ancestors().find(|p| p.join(".git").exists());
+    let mut running = db.prepare_cached(
+        "SELECT id,title,cwd,parent FROM agents WHERE source IS NULL AND state='running' AND id<>? ORDER BY id",
+    )?;
+    let mut rows = running.query([agent])?;
+    while let Some(row) = rows.next()? {
+        let path = Path::new(row.get_ref(2)?.as_str()?);
+        let child = row.get_ref(3)?.as_str_or_null()? == Some(agent);
+        let shared = path == cwd
+            || root.is_some_and(|r| {
+                path.starts_with(r) && path.ancestors().find(|p| p.join(".git").exists()) == Some(r)
+            });
+        if shared || (restored && child) {
+            let id = crate::agents::address(db, row.get_ref(0)?.as_str()?)?;
+            let relation = if child {
+                "Running child"
+            } else {
+                "Active peer"
+            };
+            let place = if shared {
+                "shared files"
+            } else {
+                "different directory"
+            };
+            writeln!(
+                body,
+                "{relation} {id} ({place}): {}",
+                row.get_ref(1)?.as_str()?
+            )?;
+        }
+    }
+    if restored {
+        let (status, attention): (String, bool) = db.query_row(
+            "SELECT status,attention FROM agents WHERE id=?",
+            [agent],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if !status.is_empty() {
+            let label = if attention {
+                "Open decision"
+            } else {
+                "Last saved status"
+            };
+            writeln!(body, "{label}: {status}")?;
+        }
+        let mut jobs = db.prepare_cached(
+            "SELECT id,detached FROM jobs WHERE owner=? AND state IN ('starting','running')
+             AND ended IS NULL AND stop_requested=0 ORDER BY created",
+        )?;
+        let mut rows = jobs.query([agent])?;
+        while let Some(row) = rows.next()? {
+            let wake = if row.get::<_, bool>(1)? {
+                "no wake"
+            } else {
+                "completion notice"
+            };
+            writeln!(body, "Running job {} ({wake})", row.get_ref(0)?.as_str()?)?;
+        }
+        let mut wakes = db.prepare_cached(
+            "SELECT id,next FROM automations WHERE target=? AND enabled=1 AND next IS NOT NULL ORDER BY next",
+        )?;
+        let mut rows = wakes.query([agent])?;
+        while let Some(row) = rows.next()? {
+            let at = jiff::Timestamp::from_millisecond(row.get(1)?)?.in_tz("Europe/Stockholm")?;
+            writeln!(
+                body,
+                "Scheduled {} at {} Stockholm",
+                row.get_ref(0)?.as_str()?,
+                at.strftime("%F %T")
+            )?;
+        }
+        body.push_str(
+            "Earlier decisions: ply context list --origin human; originals: ply agent logs.\n",
+        );
+    }
+    if !body.is_empty() {
+        body.insert_str(0, "[Ply workspace snapshot]\n");
+    }
+    Ok(body)
+}
+
 pub(super) fn prepare(
     db: &mut Connection,
     agent: &str,
@@ -299,6 +383,7 @@ pub(super) fn prepare(
         files.push((path, text));
     }
     let mut previous = None;
+    let mut snapshot = String::new();
     if history.prompt.is_none() {
         let marker = marker(db, agent)?;
         let (header, tail) = parts(
@@ -325,12 +410,19 @@ pub(super) fn prepare(
                 },
             )
             .optional()?;
-        let restart = prior
-            .as_ref()
-            .is_some_and(|(_, _, _, original)| original.is_some() || history.session.is_some());
-        let (prefix, _) = header.split_once(COMMANDS).unwrap();
+        let restored = prior.is_some();
+        let restart = restored
+            && (history.session.is_some()
+                || db
+                    .prepare_cached("SELECT 1 FROM prompt_updates WHERE agent=? LIMIT 1")?
+                    .exists([agent])?);
+        let prefix = format!(
+            "Ply agent {} · {} · ",
+            crate::agents::address(db, agent)?,
+            history.meter.model_context()
+        );
         if let Some((since, Some(old_header), saved, original)) = prior
-            && old_header.starts_with(prefix)
+            && old_header.starts_with(&prefix)
             && !super::history::changed(db, agent, since)?
         {
             if history.session.is_some()
@@ -343,6 +435,9 @@ pub(super) fn prepare(
                 history.restart(db, agent)?;
             }
             if old_header != header {
+                if old_header.lines().next() != header.lines().next() {
+                    snapshot = workspace(db, agent, cwd, false)?;
+                }
                 previous = Some(old_header.clone());
             }
             let mut prompt = Prompt {
@@ -358,12 +453,24 @@ pub(super) fn prepare(
             prompt.header = header;
             history.prompt = Some(prompt);
         } else {
-            db.execute(
+            let snapshot = workspace(db, agent, cwd, restored)?;
+            let time = crate::now();
+            let tx = db.transaction()?;
+            tx.execute(
                 "INSERT OR REPLACE INTO agent_prompts(agent,since,marker,header,tail,files) VALUES(?,?,?,?,?,?)",
                 params![agent, history.cursor, marker, header, tail, serde_json::to_string(&files)?],
             )?;
+            if !snapshot.is_empty() {
+                tx.execute(
+                    "INSERT INTO prompt_updates(agent,after_seq,time,body) VALUES(?,?,?,?)",
+                    (agent, history.cursor, time, &snapshot),
+                )?;
+            }
+            tx.commit()?;
             if restart {
                 history.restart(db, agent)?;
+            } else if !snapshot.is_empty() {
+                history.messages.push(update(snapshot, time));
             }
             let prompt = Prompt {
                 header,
@@ -377,16 +484,21 @@ pub(super) fn prepare(
         }
     }
     let prompt = history.prompt.as_mut().unwrap();
-    if previous.is_none() && prompt.files == files {
+    let mut body = if previous.is_some() || prompt.files != files {
+        patch(
+            &prompt.files,
+            &files,
+            &prompt.marker,
+            previous.as_deref(),
+            &prompt.header,
+        )?
+    } else {
+        String::new()
+    };
+    body.push_str(&snapshot);
+    if body.is_empty() {
         return Ok(false);
     }
-    let body = patch(
-        &prompt.files,
-        &files,
-        &prompt.marker,
-        previous.as_deref(),
-        &prompt.header,
-    )?;
     let time = crate::now();
     let tx = db.transaction()?;
     tx.execute(

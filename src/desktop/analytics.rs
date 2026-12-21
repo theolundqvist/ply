@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 // inline media and signed provider messages before deserializing each row.
 const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind),
     coalesce(u.body,CASE WHEN e.kind='assistant' THEN json_extract(e.data,'$.source_text') END,e.body),
-    CASE WHEN e.kind IN ('shell','end','error','import_cost') THEN NULL
+    CASE WHEN e.kind IN ('shell','end','error') THEN NULL
          WHEN e.kind='delivery' THEN json_remove(u.data,'$.attachments','$.message.content')
          WHEN e.kind IN ('user','tool','tool_result','assistant') THEN
             json_remove(e.data,'$.attachments','$.media','$.content','$.rawOutput','$.native.content','$.calls','$.source_text')
@@ -22,7 +22,8 @@ const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind)
     CASE WHEN e.kind IN ('delivery','user') THEN json_type(coalesce(u.data,e.data),'$.attachments[0]') IS NOT NULL END
     FROM events e LEFT JOIN events u ON u.seq=CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.seq') END AND u.agent=e.agent
     WHERE e.agent=?1 AND e.kind IN ('delivery','user','assistant','usage','import_usage','import_cost','context',
-        'shell','tool','tool_call','tool_result','message','branch_summary','custom_message','compaction','reset_boundary','end','error')
+        'shell','tool','tool_call','tool_result','message','branch_summary','custom_message','compaction','reset_boundary','session','end','error')
+    AND (e.kind!='session' OR e.key IS NULL)
     AND (e.kind!='assistant' OR json_extract(e.data,'$.fragment') IS NOT 1)
     AND (e.kind!='user' OR NOT EXISTS (SELECT 1 FROM inbox WHERE seq=e.seq)) ORDER BY e.seq";
 
@@ -146,8 +147,7 @@ impl Replay {
         }
     }
 
-    fn boundary(&mut self, through: i64) -> Mix {
-        let old = self.visible;
+    fn boundary(&mut self, through: i64) {
         if let Some(seq) = self.summary.take()
             && let Some(entry) = self.entries.remove(&seq)
         {
@@ -164,7 +164,6 @@ impl Replay {
                 .1
                 .remove(&mut self.visible);
         }
-        std::array::from_fn(|i| old[i] - self.visible[i])
     }
 }
 
@@ -218,11 +217,33 @@ struct Point {
     seq: i64,
     time: i64,
     kind: &'static str,
+    aggregate: bool,
     model: String,
     capacity: Option<u64>,
     context: Option<Context>,
     #[serde(flatten)]
     spend: Spend,
+}
+
+impl Point {
+    fn main(&self) -> bool {
+        matches!(self.kind, "inference" | "turn")
+    }
+
+    fn occupancy(&self) -> Option<u64> {
+        let c = self.context.as_ref()?;
+        Some(c.system + c.user + c.assistant + c.calls + c.outputs + c.total_only)
+    }
+}
+
+#[derive(Serialize)]
+struct Reset {
+    seq: i64,
+    time: i64,
+    kind: &'static str,
+    before: Option<u64>,
+    after: Option<u64>,
+    after_point: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -255,7 +276,13 @@ struct Timeline {
     points: Vec<Point>,
     tools: Vec<Tool>,
     compactions: Vec<Episode>,
+    resets: Vec<Reset>,
+    imported_usd: Option<f64>,
     gaps: BTreeSet<&'static str>,
+    #[serde(skip)]
+    session: String,
+    #[serde(skip)]
+    private: bool,
     #[serde(skip)]
     turn_start: usize,
     #[serde(skip)]
@@ -267,7 +294,29 @@ struct Timeline {
 }
 
 impl Timeline {
+    fn reset(&mut self, seq: i64, time: i64) {
+        self.resets.push(Reset {
+            seq,
+            time,
+            kind: "reset",
+            before: self.last.take().and_then(|i| self.points[i].occupancy()),
+            after: None,
+            after_point: None,
+        });
+    }
+
+    fn session(&mut self, seq: i64, time: i64, id: &str) {
+        if id.is_empty() || self.session == id {
+            return;
+        }
+        if !self.session.is_empty() {
+            self.reset(seq, time);
+        }
+        id.clone_into(&mut self.session);
+    }
+
     fn end(&mut self) {
+        self.private = false;
         if let Some(mut episode) = self.active.take() {
             if episode.kind == "soft" && episode.after_point.is_none() {
                 self.gaps
@@ -282,8 +331,11 @@ impl Timeline {
                 .reduce(Spend::add)
                 .unwrap_or_default();
             if episode.kind == "manual" || episode.kind == "maintenance" {
-                episode.point = turn.first().map(|_| self.turn_start);
-                episode.before = turn.first().and_then(|p| p.spend.input);
+                episode.point = turn
+                    .iter()
+                    .position(Point::main)
+                    .map(|i| self.turn_start + i);
+                episode.before = episode.point.and_then(|i| self.points[i].occupancy());
             }
             self.compactions.push(episode);
         }
@@ -296,7 +348,7 @@ impl Timeline {
             time,
             kind,
             point: self.last,
-            before: self.last.and_then(|i| self.points[i].spend.input),
+            before: self.last.and_then(|i| self.points[i].occupancy()),
             ..Episode::default()
         }
     }
@@ -305,7 +357,11 @@ impl Timeline {
         self.tools.push(Tool {
             seq,
             time,
-            point: self.last,
+            point: if self.private {
+                self.points.len().checked_sub(1)
+            } else {
+                self.last
+            },
             op,
             count: Some(count),
         });
@@ -325,7 +381,7 @@ impl Timeline {
         mix: Option<Mix>,
         media: bool,
         replace: Option<usize>,
-    ) -> Option<usize> {
+    ) -> usize {
         let Call {
             seq,
             time,
@@ -333,20 +389,21 @@ impl Timeline {
             model,
             usage: u,
         } = call;
-        let spend = Spend::new(pricing, &model, u);
-        if spend.input.is_none() && spend.output.is_none() && spend.usd.is_none() {
-            self.gaps.insert("Some requests have no usage record.");
-            return None;
+        let private = matches!(kind, "idle" | "handoff");
+        if self.private != private {
+            self.end();
+            self.private = private;
         }
-        let context = spend.input.and_then(|input| {
-            if kind == "auxiliary" {
-                return None;
-            }
-            let budget = if kind == "turn" {
-                runtime::context_input(u)?
-            } else {
-                u["contextTokens"].as_u64().unwrap_or(input)
-            };
+        let spend = Spend::new(pricing, &model, u);
+        let budget = match kind {
+            "turn" => runtime::context_input(u).or_else(|| u["contextTokens"].as_u64()),
+            "inference" => u["contextTokens"]
+                .as_u64()
+                .or_else(|| u["context_used"].as_u64())
+                .or(spend.input),
+            _ => None,
+        };
+        let context = budget.map(|budget| {
             let mut overhead = 0;
             if let Some(mix) = mix
                 && kind == "inference"
@@ -359,7 +416,7 @@ impl Timeline {
                     self.overhead.insert(key.to_owned(), overhead);
                 }
             }
-            Some(estimate(mix.unwrap_or_default(), budget, overhead))
+            estimate(mix.unwrap_or_default(), budget, overhead)
         });
         let capacity = u["context_window"]
             .as_u64()
@@ -368,6 +425,7 @@ impl Timeline {
             seq,
             time,
             kind,
+            aggregate: u["agy_turn_ms"].is_number(),
             model,
             capacity,
             context,
@@ -375,18 +433,24 @@ impl Timeline {
         };
         if let Some(i) = replace {
             self.points[i] = point;
-            return Some(i);
+            return i;
         }
         let i = self.points.len();
-        if kind == "inference" {
+        if point.main() {
             self.last = Some(i);
+            if let Some(reset) = self.resets.last_mut()
+                && reset.after_point.is_none()
+            {
+                reset.after_point = Some(i);
+                reset.after = point.occupancy();
+            }
         } else if kind == "soft"
             && let Some(episode) = &mut self.active
         {
             episode.point = Some(i);
         }
         self.points.push(point);
-        Some(i)
+        i
     }
 
     fn finish(mut self) -> Result<Value> {
@@ -395,7 +459,7 @@ impl Timeline {
             .points
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.kind == "inference")
+            .filter(|(_, p)| p.main())
             .peekable();
         for episode in &mut self.compactions {
             let Some(start) = episode.after_point else {
@@ -406,28 +470,20 @@ impl Timeline {
             }
             episode.after_point = next.peek().map(|(i, _)| *i);
             if let Some(i) = episode.after_point {
-                episode.after = episode.after.or(self.points[i].spend.input);
+                episode.after = episode.after.or_else(|| self.points[i].occupancy());
             }
         }
         for p in &self.points {
+            if p.main() && p.context.is_none() {
+                self.gaps.insert("Some context readings are unavailable.");
+            }
             if p.spend.input.is_none() || p.spend.output.is_none() || p.spend.cached.is_none() {
-                self.gaps
-                    .insert("Some requests lack token or cache measurements.");
+                self.gaps.insert("Some token or cache counts are missing.");
             }
             if p.spend.usd.is_none() {
-                self.gaps
-                    .insert("Some requests have no recorded cost or known price.");
+                self.gaps.insert("Some costs are unknown.");
             } else if p.spend.uncached_usd.is_none() {
-                self.gaps
-                    .insert("Some recorded costs have no input, cache and output split.");
-            }
-            if p.kind == "turn" {
-                self.gaps.insert(
-                    "Antigravity usage is per turn; only reported window readings are plotted as context.",
-                );
-            } else if p.kind == "auxiliary" {
-                self.gaps
-                    .insert("Auxiliary requests have no recorded conversation context.");
+                self.gaps.insert("Some costs have no breakdown.");
             }
         }
         // Backfilled usage can be appended at a later sequence number than its reply.
@@ -440,6 +496,9 @@ impl Timeline {
             }
             for tool in &mut self.tools {
                 tool.point = tool.point.map(|i| position[i]);
+            }
+            for reset in &mut self.resets {
+                reset.after_point = reset.after_point.map(|i| position[i]);
             }
             for episode in &mut self.compactions {
                 episode.point = episode.point.map(|i| position[i]);
@@ -489,6 +548,16 @@ struct Call<'a> {
 
 fn text<'a>(data: &'a Value, key: &str) -> &'a str {
     data[key].as_str().unwrap_or_default()
+}
+
+fn call_kind(u: &Value, handoff: Option<i64>, soft: bool) -> &'static str {
+    match handoff.or_else(|| u["handoff"].as_i64()) {
+        Some(n) if n < 0 => "idle",
+        Some(n) if n > 0 => "handoff",
+        _ if soft => "soft",
+        _ if u["agy_turn_ms"].is_number() => "turn",
+        _ => "inference",
+    }
 }
 
 fn op(name: &str) -> Option<&'static str> {
@@ -592,7 +661,8 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
     let mut timeline = Timeline::default();
     let mut claude: HashMap<String, (usize, Option<Mix>)> = HashMap::new();
     let mut pending = None;
-    let mut summary = None;
+    let mut ended = false;
+    let mut summary = false;
     let mut codex_prompt = None;
     let mut compact_call: Option<usize> = None;
     let mut imported_calls = 0;
@@ -608,17 +678,14 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
         // Live success stores usage twice. Keep failed/interrupted requests that
         // have a usage event but no assistant message.
         if kind != "assistant"
-            && let Some((seq, time, u)) = pending.take()
+            && let Some((seq, time, u, after_end)) = pending.take()
         {
             let model = text(&u, "model").to_owned();
-            let kind = if summary.is_some() {
-                "soft"
-            } else if u["agy_turn_ms"].is_number() {
-                "turn"
-            } else {
-                "inference"
-            };
-            let mix = summary.take().unwrap_or(replay.visible);
+            let mut kind = call_kind(&u, None, std::mem::take(&mut summary));
+            // Old Neon idle checks could stop without writing an assistant or a handoff tag.
+            if after_end && kind == "turn" {
+                kind = "idle";
+            }
             let call = Call {
                 seq,
                 time,
@@ -626,13 +693,14 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                 model,
                 usage: &u,
             };
-            timeline.record(&pricing, call, Some(mix), replay.media, None);
+            timeline.record(&pricing, call, Some(replay.visible), replay.media, None);
         }
         let Some(row) = row else { break };
         let cursor = row.get(0)?;
         let seq = row.get(1)?;
         let time = row.get(5)?;
         let imported = row.get::<_, bool>(7)?;
+        let after_end = std::mem::replace(&mut ended, kind == "end" && !imported);
         let body = row.get_ref(3)?.as_bytes()?;
         let mut data = row
             .get_ref(4)?
@@ -654,16 +722,23 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                 continue;
             }
             "usage" => {
-                pending = Some((cursor, time, data));
+                pending = Some((cursor, time, data, after_end && !imported));
+                continue;
+            }
+            "session" => {
+                if !inactive && !data["handoff"].is_i64() {
+                    timeline.session(seq, time, std::str::from_utf8(body)?);
+                }
                 continue;
             }
             "import_cost" => {
-                timeline
-                    .gaps
-                    .insert("Paseo session totals cannot be assigned to individual requests.");
+                timeline.imported_usd = data["usd"].as_f64();
                 continue;
             }
             "shell" | "tool_call" => {
+                if !imported && (timeline.private || data["handoff"].is_i64()) {
+                    continue;
+                }
                 let mut emit = |op: &'static str| {
                     // Live writes are recorded by `context` with the actual expanded IDs.
                     if imported || matches!(op, "meter" | "list" | "read") {
@@ -704,20 +779,19 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                 continue;
             }
             "compaction" | "reset_boundary" => {
-                let prefix = if inactive {
-                    None
-                } else {
+                if !inactive {
                     codex_prompt = None;
-                    Some(replay.boundary(runtime::replay_start(db, id, row)?))
-                };
+                    replay.boundary(runtime::replay_start(db, id, row)?);
+                }
+                if kind == "reset_boundary" && source != "claude" {
+                    if !inactive {
+                        timeline.reset(seq, time);
+                    }
+                    compact_call = None;
+                    continue;
+                }
                 let soft = !imported && data["keep_from"].is_number();
-                let label = if soft {
-                    "soft"
-                } else if kind == "reset_boundary" && source != "claude" {
-                    "reset"
-                } else {
-                    "imported"
-                };
+                let label = if soft { "soft" } else { "imported" };
                 let mut episode = timeline.episode(seq, time, label);
                 if inactive {
                     episode.before = None;
@@ -725,7 +799,7 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                     episode.after_point = Some(timeline.points.len());
                 }
                 if soft {
-                    summary = prefix;
+                    summary = true;
                     timeline.active = Some(episode);
                 } else {
                     episode.before = data["tokensBefore"]
@@ -752,19 +826,18 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                             model: model.into_owned(),
                             usage: u,
                         };
-                        if let Some(i) = timeline.record(&pricing, call, None, false, None) {
-                            imported_calls += 1;
-                            timeline.turn_start = timeline.points.len();
-                            let spend = timeline.points[i].spend;
-                            episode.spend = if episode.calls == 0 {
-                                spend
-                            } else {
-                                episode.spend.add(spend)
-                            };
-                            episode.point = Some(i);
-                            episode.calls += 1;
-                            episode.requests.push(i);
-                        }
+                        let i = timeline.record(&pricing, call, None, false, None);
+                        imported_calls += 1;
+                        timeline.turn_start = timeline.points.len();
+                        let spend = timeline.points[i].spend;
+                        episode.spend = if episode.calls == 0 {
+                            spend
+                        } else {
+                            episode.spend.add(spend)
+                        };
+                        episode.point = Some(i);
+                        episode.calls += 1;
+                        episode.requests.push(i);
                     }
                     timeline.compactions.push(episode);
                 }
@@ -778,11 +851,12 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                 SYSTEM
             }
             "user" => {
-                if timeline.turn_start == timeline.points.len()
-                    && timeline
-                        .active
-                        .as_ref()
-                        .is_some_and(|e| e.kind == "selective")
+                if timeline.private
+                    || (timeline.turn_start == timeline.points.len()
+                        && timeline
+                            .active
+                            .as_ref()
+                            .is_some_and(|e| e.kind == "selective"))
                 {
                     timeline.end();
                 }
@@ -813,6 +887,16 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
             "assistant" | "import_usage" => {
                 imported_replies |= imported;
                 if row.get::<_, bool>(8)? {
+                    if imported_calls == 0 && timeline.imported_usd.is_none() {
+                        let usage = &data["usage"];
+                        let models = usage["by_model"]
+                            .as_array()
+                            .map(Vec::as_slice)
+                            .unwrap_or_else(|| std::slice::from_ref(usage));
+                        timeline.imported_usd = models.iter().try_fold(0., |total, u| {
+                            Some(total + Spend::new(&pricing, text(u, "model"), u).usd?)
+                        });
+                    }
                     continue;
                 }
                 let codex_item = imported && codex_usage && kind == "assistant";
@@ -820,10 +904,12 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                     codex_prompt.get_or_insert(replay.visible);
                 }
                 let mut u = data["usage"].take();
-                if let Some((_, _, metered)) = pending.take()
-                    && u.is_null()
-                {
-                    u = metered;
+                let mut handoff = data["handoff"].as_i64();
+                if let Some((_, _, metered, _)) = pending.take() {
+                    handoff = handoff.or_else(|| metered["handoff"].as_i64());
+                    if u.is_null() {
+                        u = metered;
+                    }
                 }
                 if u.is_null() && !imported {
                     u = data["native"]["usage"].take();
@@ -841,8 +927,14 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                 if model == "<synthetic>" {
                     continue;
                 }
-                let soft = data["compact"] == "soft";
-                if !codex_item && u.is_object() {
+                let soft = data["compact"] == "soft" || summary;
+                summary = false;
+                let mut call_kind = call_kind(&u, handoff, soft);
+                let private = matches!(call_kind, "idle" | "handoff");
+                if !imported && !inactive && !private && !soft {
+                    timeline.session(seq, time, text(&data, "session"));
+                }
+                if !codex_item && (u.is_object() || private) {
                     let provider = data["provider"]
                         .as_str()
                         .unwrap_or_else(|| text(&data["native"], "provider"));
@@ -852,18 +944,19 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                         usage::qualified_model(if imported { &source } else { "" }, provider, model)
                             .into_owned()
                     };
-                    let call_kind = if soft {
-                        "soft"
+                    if inactive {
+                        call_kind = "inactive";
                     } else if data["auxiliary"] == true {
-                        "auxiliary"
-                    } else if u["agy_turn_ms"].is_number() {
-                        "turn"
-                    } else {
-                        "inference"
-                    };
-                    let mix = if soft {
-                        summary.take()
-                    } else if inactive || (imported && source == "agy") {
+                        call_kind = "auxiliary";
+                    } else if imported
+                        && source == "agy"
+                        && call_kind == "inference"
+                        && !u["contextTokens"].is_number()
+                        && !u["context_used"].is_number()
+                    {
+                        call_kind = "step";
+                    }
+                    let mix = if inactive || (imported && source == "agy") {
                         None
                     } else if imported && codex_usage {
                         Some(codex_prompt.take().unwrap_or(replay.visible))
@@ -892,7 +985,7 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                         replay.media,
                         previous.map(|(i, _)| i),
                     );
-                    if imported && let Some(i) = i {
+                    if imported {
                         imported_calls += 1;
                         timeline.turn_start = timeline.points.len();
                         if let Some(message) = message
@@ -913,14 +1006,14 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                             } else {
                                 compact_call = Some(i);
                             }
-                        } else if call_kind == "inference" {
+                        } else if timeline.points[i].main() {
                             compact_call = None;
                         }
                     }
                 } else if !codex_item && !(imported && source == "agy") {
                     timeline.gaps.insert("Some replies have no usage record.");
                 }
-                if kind == "import_usage" || soft || data["quiet"] == true {
+                if kind == "import_usage" || private || soft || data["quiet"] == true {
                     continue;
                 }
                 calls = row
@@ -928,6 +1021,11 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
                     .filter(|&n| n > 2)
                     .unwrap_or_default();
                 ASSISTANT
+            }
+            "tool" | "tool_result"
+                if data["handoff"].is_i64() || (!imported && timeline.private) =>
+            {
+                continue;
             }
             "tool" | "tool_result" => OUTPUTS,
             "message" if matches!(text(&data, "role"), "system" | "developer") => SYSTEM,
@@ -955,7 +1053,7 @@ pub(crate) fn session(db: &Connection, id: &str) -> Result<Value> {
     if source == "agy" && imported_calls > 0 {
         timeline
             .gaps
-            .insert("Antigravity steps cannot be matched to individual transcript messages.");
+            .insert("Imported Antigravity steps do not identify the main conversation window.");
     }
     timeline.finish()
 }

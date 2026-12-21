@@ -225,7 +225,7 @@ struct AnalyticsTimelineView: View {
             AnalyticsLegend(series: timeline.context.legend)
             zoomControls
             AnalyticsChartView(chart: timeline.context, focus: timeline.focus, inspection: $inspection)
-            Text("Measured total, estimated shares · White: context command · Gold: compaction · Press and drag to inspect")
+            Text("Measured total, estimated shares · White: context command · Gold: compaction · Purple: session reset · Press and drag to inspect")
                 .font(.caption2).foregroundStyle(Color.dim)
         }
     }
@@ -256,6 +256,9 @@ struct AnalyticsTimelineView: View {
     private var usageSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(timeline.usageTitle).font(.headline)
+            if timeline.unitTitle != "Per request" {
+                Text("Turns can include multiple calls and exceed the context window.").font(.caption2).foregroundStyle(Color.dim)
+            }
             Picker("Unit", selection: $timeline.mode) {
                 Text("Tokens").tag(0)
                 Text("USD").tag(1)
@@ -323,7 +326,7 @@ struct AnalyticsCompactions: View {
 }
 
 private struct AnalyticsRequestTable: View {
-    static let header = ["Time", "Request / resulting action", "Cached", "Uncached", "Output", "Cache hit", "Cost"]
+    static let header = ["Time", "Activity", "Cached", "Uncached", "Output", "Cache hit", "Cost"]
     static let widths: [CGFloat] = [64, 240, 64, 70, 60, 70, 70]
     static let spacing: CGFloat = 8
     static let rowHeight: CGFloat = 22

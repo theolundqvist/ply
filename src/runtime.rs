@@ -213,6 +213,9 @@ fn infer(
     stream.flush(response.is_ok())?;
     let mut usage = stream.usage.unwrap_or_else(|| json!({}));
     usage["model"] = req["model"].clone();
+    if let Some(generation) = history.handoff {
+        usage["handoff"] = generation.into();
+    }
     history.meter.hard = hard_limit(db, history.meter.window)?;
     history.meter.preferred =
         (u64::from(preferred_context(db)?) * 1000).min(history.meter.window.unwrap_or(u64::MAX));
@@ -317,7 +320,7 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, turn: &mut TurnInputs) -
     }
     let inputs = tx
         .prepare_cached(
-            "SELECT i.seq, i.mode='steer', json_extract(e.data,'$.sender') IS NULL
+            "SELECT i.seq, i.mode='steer', json_extract(e.data,'$.sender') IS NULL, e.time
          FROM inbox i JOIN events e ON e.seq=i.seq
          WHERE i.agent=?1 AND i.state='pending' AND (
              (i.mode='steer' AND ?2) OR
@@ -337,14 +340,21 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, turn: &mut TurnInputs) -
                     r.get::<_, i64>(0)?,
                     r.get::<_, bool>(1)?,
                     r.get::<_, bool>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for &(seq, steer, human) in &inputs {
+    for &(seq, steer, human, sent) in &inputs {
         tx.prepare_cached("UPDATE inbox SET state='done' WHERE seq=?")?
             .execute([seq])?;
-        emit(&tx, agent, "delivery", "", Some(&json!({"seq":seq})))?;
+        emit(
+            &tx,
+            agent,
+            "delivery",
+            "",
+            Some(&json!({"seq":seq,"sent":sent})),
+        )?;
         turn.notification &= !steer && !human;
         turn.check_direct |= human;
     }
@@ -368,14 +378,6 @@ fn run_loop(
 ) -> Result<()> {
     let mut db = crate::daemon::worker_db()?;
     let mut history = History::new(&db, agent)?;
-    emit(
-        &db,
-        agent,
-        "delivery",
-        "",
-        Some(&json!({"seq":seq,"model":history.model})),
-    )?;
-    title::start(&db, agent, seq);
     let mut acp = provider::acp_profile(&history.model).is_some();
     let mut req = json!({"agent":agent,"model":history.model});
     let mut automatic: Option<(Value, &str)> = None;
@@ -399,6 +401,14 @@ fn run_loop(
             TurnInputs { notification: r.get(3)?, check_direct: r.get(4)? },
         )),
     )?;
+    emit(
+        &db,
+        agent,
+        "delivery",
+        "",
+        Some(&json!({"seq":seq,"model":history.model,"sent":started})),
+    )?;
+    title::start(&db, agent, seq);
     req["tools"] = Value::Array(vec![bash::schema(true)]);
     let mut fresh = 1;
     let mut checking: Option<String> = None;

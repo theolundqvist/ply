@@ -26,7 +26,7 @@ pub(super) fn schema(streaming: bool) -> Value {
                 "commands":{"type":"array","minItems":1,"items":{
                     "type":"object","additionalProperties":false,"required":["command","timeout","limit"],
                     "properties":{"command":{"type":"string"},"timeout":{"type":"number","minimum":0},
-                        "limit":{"type":["integer","null"],"minimum":0,"description":format!("Characters per stdout/stderr preview. null: {PREVIEW}; 0: unlimited. Truncated streams include the full file path.")}}
+                        "limit":{"type":["integer","null"],"minimum":0,"description":format!("Characters per stdout/stderr preview. null: {PREVIEW}; 0: unlimited. Truncated streams show the first and last halves, omitted character count and full file path.")}}
                 }},
                 "parallel":{"type":"boolean"}
             }
@@ -42,7 +42,7 @@ pub(super) struct Batch<'a> {
     pub handoff: Option<i64>,
 }
 
-pub(super) const PREVIEW: usize = 16 * 1024;
+const PREVIEW: usize = 10_000;
 
 fn notice(count: usize, path: &Path) -> String {
     format!("\n[… {count} more chars in {}]\n", path.display())
@@ -57,7 +57,8 @@ fn output_file(path: &Path) -> io::Result<std::fs::File> {
 }
 
 pub(super) fn shorten_recorded(body: &mut String) -> Result<()> {
-    if body.len() <= PREVIEW * 2 {
+    const RECORDED_BYTES: usize = 16 * 1024;
+    if body.len() <= RECORDED_BYTES * 2 {
         return Ok(());
     }
     use sha2::{Digest, Sha256};
@@ -67,7 +68,7 @@ pub(super) fn shorten_recorded(body: &mut String) -> Result<()> {
         output_file(&temp)?.write_all(body.as_bytes())?;
         std::fs::rename(temp, &path)?;
     }
-    let cut = body.floor_char_boundary(PREVIEW);
+    let cut = body.floor_char_boundary(RECORDED_BYTES);
     let omitted = body[cut..].chars().count();
     body.truncate(cut);
     body.push_str(&notice(omitted, &path));
@@ -103,7 +104,10 @@ struct Stream {
     pipe: Option<std::fs::File>,
     bytes: Vec<u8>,
     sent: usize,
-    remaining: usize,
+    processed: usize,
+    head_left: usize,
+    tail_limit: usize,
+    tail_chars: usize,
     spill: Option<(std::fs::File, PathBuf, usize)>,
 }
 
@@ -120,7 +124,14 @@ impl Stream {
             pipe: Some(file),
             bytes: Vec::new(),
             sent: 0,
-            remaining: if limit == 0 { usize::MAX } else { limit },
+            processed: 0,
+            head_left: if limit == 0 {
+                usize::MAX
+            } else {
+                limit.div_ceil(2)
+            },
+            tail_limit: limit / 2,
+            tail_chars: 0,
             spill: None,
         })
     }
@@ -148,7 +159,7 @@ impl Stream {
         stream: &str,
         final_chunk: bool,
     ) -> Result<()> {
-        let pending = &self.bytes[self.sent..];
+        let pending = &self.bytes[self.processed..];
         let mut complete = pending.len();
         if !final_chunk {
             for (i, &byte) in pending.iter().enumerate().rev().take(3) {
@@ -172,39 +183,47 @@ impl Stream {
                 Some(&json!({"id":batch.id,"index":index,"stream":stream})),
             )
         };
-        let end = self.sent + complete;
-        let cut = if self.remaining == usize::MAX {
+        let end = self.processed + complete;
+        let cut = if self.head_left == usize::MAX {
             end
-        } else if self.remaining == 0 {
+        } else if self.head_left == 0 {
             self.sent
         } else {
-            self.sent + preview_bytes(&pending[..complete], &mut self.remaining)
+            self.sent + preview_bytes(&pending[..complete], &mut self.head_left)
         };
-        if cut < end && self.spill.is_none() {
-            let path = home().join(format!("output-{}-{stream}.log", crate::id()));
-            let mut file = output_file(&path)?;
-            file.write_all(&self.bytes[..cut])?;
-            self.spill = Some((file, path, 0));
-        }
         if cut > self.sent {
             send(&String::from_utf8_lossy(&self.bytes[self.sent..cut]))?;
             self.sent = cut;
         }
+        self.tail_chars += self.bytes[self.processed.max(cut)..end]
+            .utf8_chunks()
+            .map(|chunk| chunk.valid().chars().count() + usize::from(!chunk.invalid().is_empty()))
+            .sum::<usize>();
+        let mut start = self.processed;
+        self.processed = end;
+        if self.tail_chars > self.tail_limit && self.spill.is_none() {
+            let path = home().join(format!("output-{}-{stream}.log", crate::id()));
+            self.spill = Some((output_file(&path)?, path, 0));
+            start = 0;
+        }
         if let Some((file, path, omitted)) = &mut self.spill {
-            let tail = &self.bytes[cut..end];
-            file.write_all(tail)?;
-            *omitted += tail
-                .utf8_chunks()
-                .map(|chunk| {
-                    chunk.valid().chars().count() + usize::from(!chunk.invalid().is_empty())
-                })
-                .sum::<usize>();
-            self.bytes.drain(cut..end);
+            file.write_all(&self.bytes[start..end])?;
+            // Discard in batches so a large tail isn't moved on every read.
+            if final_chunk || self.tail_chars > self.tail_limit * 2 {
+                let mut discard = self.tail_chars - self.tail_limit;
+                *omitted += discard;
+                let len = preview_bytes(&self.bytes[self.sent..end], &mut discard);
+                self.bytes.drain(self.sent..self.sent + len);
+                self.processed -= len;
+                self.tail_chars = self.tail_limit;
+            }
             if final_chunk {
                 let note = notice(*omitted, path);
-                send(&note)?;
-                self.bytes.extend_from_slice(note.as_bytes());
+                self.bytes.splice(self.sent..self.sent, note.bytes());
             }
+        }
+        if final_chunk && self.sent < self.bytes.len() {
+            send(&String::from_utf8_lossy(&self.bytes[self.sent..]))?;
         }
         Ok(())
     }
@@ -382,7 +401,7 @@ impl Running {
                     break;
                 }
             }
-            if flush || stream.bytes.len() - stream.sent >= buf.len() {
+            if flush || stream.bytes.len() - stream.processed >= buf.len() {
                 stream.flush(batch, self.index, name, reason.is_some())?;
             }
         }
@@ -435,6 +454,17 @@ fn failed_command(result: &Value) -> bool {
     result["exit"] != 0 || result["status"] != "exited"
 }
 
+fn skip_reason(index: usize, result: &Value) -> String {
+    let outcome = match result["status"].as_str() {
+        Some("timed_out") => "timed out".to_string(),
+        Some("interrupted") => "was interrupted".to_string(),
+        Some("spawn_error") => "failed to start".to_string(),
+        _ if !result["exit"].is_null() => format!("exited with code {}", result["exit"]),
+        _ => format!("was terminated by signal {}", result["signal"]),
+    };
+    format!("Sequential batch stopped: command at index {index} {outcome}.")
+}
+
 impl Batch<'_> {
     fn finished(&self, index: usize, elapsed: &Value) -> Result<()> {
         emit(
@@ -471,17 +501,28 @@ impl Batch<'_> {
         let partial = partial.filter(|_| parallel && specs.len() > 1);
         let mut remaining = specs.len();
         let mut results = vec![Value::Null; if partial.is_some() { 1 } else { remaining }];
-        let mut finish = |index: usize, result: Value, media: &mut Vec<Value>| {
+        let mut stopped = None;
+        let mut finish = |index: usize, mut result: Value, media: &mut Vec<Value>| {
             remaining -= 1;
+            let error = failed_command(&result);
+            if result["status"] == "skipped" {
+                result["reason"] = stopped
+                    .as_deref()
+                    .unwrap_or("Batch interrupted before this command started.")
+                    .into();
+            } else if error && !parallel && remaining > 0 {
+                stopped = Some(skip_reason(index, &result));
+            }
             if let Some(send) = partial
                 && remaining > 0
             {
-                let mut value = json!({"isError":failed_command(&result),"remaining":remaining});
+                let mut value = json!({"isError":error,"remaining":remaining});
                 value["results"] = Value::Array(vec![result]);
                 send(value, std::mem::take(media));
             } else {
                 results[if partial.is_some() { 0 } else { index }] = result;
             }
+            error
         };
         let mut running = Vec::new();
         let mut fds = Vec::new();
@@ -489,12 +530,11 @@ impl Batch<'_> {
         let mut failed = false;
         for (index, (command, timeout, limit)) in specs.into_iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) || (failed && !parallel) {
-                finish(
+                failed |= finish(
                     index,
                     json!({"index":index,"status":"skipped","exit":null,"signal":null,"stderr":"","stdout":""}),
                     media,
                 );
-                failed = true;
             } else {
                 let seq = emit(
                     self.db,
@@ -510,9 +550,8 @@ impl Batch<'_> {
                         running.push(child);
                     }
                     Err(err) => {
-                        failed = true;
                         self.finished(index, &Value::Null)?;
-                        finish(
+                        failed |= finish(
                             index,
                             json!({"index":index,"status":"spawn_error","exit":null,"signal":null,"stderr":err.to_string(),"stdout":""}),
                             media,
@@ -558,10 +597,9 @@ impl Batch<'_> {
                 }
                 for pos in (0..running.len()).rev() {
                     if let Some(res) = running[pos].tick(self, &mut buf, media)? {
-                        failed |= failed_command(&res);
                         let index = running.swap_remove(pos).index;
                         self.finished(index, &res["elapsed_ms"])?;
-                        finish(index, res, media);
+                        failed |= finish(index, res, media);
                     }
                 }
             }

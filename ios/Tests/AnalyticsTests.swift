@@ -43,22 +43,42 @@ final class AnalyticsTests: XCTestCase {
         """
     }
 
+    func testPrivateTurnsCountTowardSpendWithoutMovingTheContextWindow() throws {
+        let json = """
+        {"points":[
+          {"time":1,"kind":"turn","aggregate":true,"model":"neon","input":1243455,"usd":0.2,
+           "context":{"system":0,"user":0,"assistant":0,"calls":0,"outputs":0,"total_only":311603}},
+          {"time":2,"kind":"idle","aggregate":true,"model":"neon","input":134482,"usd":0.41},
+          {"time":3,"kind":"turn","aggregate":true,"model":"neon","input":600000,"usd":0.12,
+           "context":{"system":0,"user":0,"assistant":0,"calls":0,"outputs":0,"total_only":153082}}],
+         "resets":[{"time":3,"after_point":2}],"tools":[],"compactions":[],"gaps":[]}
+        """
+        let t = SessionTimeline(try JSONDecoder().decode(AnalyticsTimeline.self, from: Data(json.utf8)))
+        XCTAssertEqual(t.usageTitle, "Per turn")
+        XCTAssertEqual(t.context.samples.map(\.total), [311603, 153082])
+        XCTAssertTrue(t.context.samples[1].reset)
+        XCTAssertTrue(t.episodes.isEmpty)
+        XCTAssertTrue(t.summary.contains("$0.73"))
+        XCTAssertTrue(t.summary.contains("Maintenance (1): $0.4100"))
+    }
+
     func testSessionTimelineMatchesDesktopSummaryAndCacheRate() throws {
         XCTAssertTrue(SessionTimeline(AnalyticsTimeline(points: [], tools: [], compactions: [], gaps: [])).isEmpty)
         let t = try timeline()
         XCTAssertFalse(t.isEmpty)
         XCTAssertEqual(t.cacheRate, "53.3%")
         XCTAssertTrue(t.cachePartial)
-        XCTAssertEqual(t.summary, "4 records · 2 context operations · ≥$0.06 API equivalent")
+        XCTAssertTrue(t.summary.hasPrefix("4 records · 2 context operations · ≥$0.06 API equivalent"))
         XCTAssertEqual(t.gaps, ["Some requests have no recorded cost or known price."])
         XCTAssertEqual(t.full, ChartSpan(start: t0, end: t0 + 400_000))
         XCTAssertEqual(t.context.legend.map(\.name), ["System", "User", "Assistant", "Calls", "Outputs"])
         XCTAssertEqual(t.context.latest, 1200)
         XCTAssertEqual(t.context.markers.map { t.context.samples[$0].time }, [t0 + 60_000, t0 + 180_000, t0 + 400_000])
         XCTAssertTrue(t.context.samples[1].note.hasPrefix("context drop ×3 · selective · 1.5k → 3.0k (+100.0%)"))
-        XCTAssertEqual(t.usage[0].legend.map(\.name), ["Cached", "Uncached", "Output", "Unsplit"])
+        XCTAssertEqual(t.usage[0].legend.map(\.name), ["Cached", "Uncached", "Output", "Unsplit", "Private maintenance"])
         XCTAssertEqual(t.usage[0].samples[1].note, "\(model) · $0.0200 · 83.3% cached · 100 written")
-        XCTAssertEqual(t.usage[0].samples[2].note, "\(model) · — · soft · 16.7% cached")
+        XCTAssertTrue(t.usage[0].samples[2].note.contains("soft · 16.7% cached"))
+        XCTAssertEqual(t.usage[0].samples[2].parts[4], 3400)
         XCTAssertTrue(t.usage[0].samples[3].missing)
         XCTAssertEqual(t.usage[1].samples[3].parts, [0, 0, 0, 0.03, 0, 0])
     }

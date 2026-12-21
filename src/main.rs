@@ -188,8 +188,8 @@ fn deliver(
     }
     let t = now();
     if c.execute(
-        "UPDATE agents SET updated=?,attention=0 WHERE id=? AND state NOT IN ('killed','killing')",
-        (t, agent),
+        "UPDATE agents SET updated=?,attention=attention AND ? WHERE id=? AND state NOT IN ('killed','killing')",
+        (t, !data["sender"].is_null() || !data["compact"].is_null(), agent),
     )? == 0
     {
         return Err("unknown or killed agent".into());

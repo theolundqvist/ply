@@ -24,6 +24,7 @@ struct Descendant {
 struct Ledger {
     model: String,
     last: i64,
+    metered: bool,
     groups: BTreeMap<Option<String>, Totals>,
     imported: Option<Imported>,
 }
@@ -235,8 +236,9 @@ pub(super) fn charge(
             Some((parts.iter().sum(), Some(parts)))
         })
         .or_else(|| {
-            u["gateway_estimate_usd"]
+            u["request_usd"]
                 .as_f64()
+                .or_else(|| u["gateway_estimate_usd"].as_f64())
                 .filter(|n| *n > 0.)
                 .map(|n| (n, None))
         })
@@ -249,7 +251,7 @@ pub(crate) fn estimate_call(pricing: &Value, model: &str, usage: &Value) -> Opti
 impl Totals {
     fn add(&mut self, seq: i64, model: &str, u: &Value, pricing: &Value) {
         let counts = counts(u);
-        if seq > self.last {
+        if seq > self.last && !u["handoff"].is_i64() {
             self.last = seq;
             self.tokens = if u["agy_turn_ms"].is_number() {
                 runtime::context_input(u)
@@ -423,6 +425,7 @@ impl Usage {
                    UNION SELECT t.root,a.id FROM tree t CROSS JOIN agents a ON a.parent=t.id)
                  SELECT t.root,t.id,a.model,max(
                     coalesce((SELECT max(seq) FROM events WHERE agent=t.id AND kind='assistant'),0),
+                    CASE WHEN a.state='idle' THEN coalesce((SELECT max(seq) FROM events WHERE agent=t.id),0) ELSE 0 END,
                     CASE WHEN a.source IS NULL THEN 0 ELSE coalesce((SELECT max(seq) FROM events WHERE agent=t.id AND kind='import_usage'),0) END)
                  FROM tree t CROSS JOIN agents a ON a.id=t.id WHERE t.root<>t.id ORDER BY t.root,t.id")?;
             let mut rows = query.query([ids])?;
@@ -510,6 +513,24 @@ impl Usage {
                 }
             }
         }
+        if !changed && let Some(ids) = opened {
+            let mut pending = db.prepare_cached(
+                "SELECT j.key,e.seq FROM json_each(?) j CROSS JOIN events e
+                 WHERE e.seq=(SELECT max(seq) FROM events WHERE agent=j.key) AND e.kind='usage'",
+            )?;
+            let mut rows = pending.query([ids])?;
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(1)?;
+                if self
+                    .agents
+                    .get(row.get_ref(0)?.as_str()?)
+                    .is_some_and(|l| l.last < seq)
+                {
+                    changed = true;
+                    break;
+                }
+            }
+        }
         if !changed {
             return Ok(None);
         }
@@ -520,6 +541,7 @@ impl Usage {
             self.version = row.get(0)?;
             for ledger in self.agents.values_mut() {
                 ledger.last = 0;
+                ledger.metered = false;
                 ledger.groups.clear();
             }
         }
@@ -528,17 +550,23 @@ impl Usage {
                 json_extract(e.data,'$.provider')||'/'||json_extract(e.data,'$.model'),
                 json_extract(e.data,'$.native.provider')||'/'||json_extract(e.data,'$.native.model'),
                 json_extract(e.data,'$.model')),
-                CASE WHEN json_type(e.data,'$.native.usage.cttl')='object' AND json_type(e.data,'$.usage')='object'
+                CASE WHEN e.kind='usage' THEN e.data
+                  WHEN json_type(e.data,'$.native.usage.cttl')='object' AND json_type(e.data,'$.usage')='object'
                   THEN json_set(json_extract(e.data,'$.usage'),'$.cttl',json_extract(e.data,'$.native.usage.cttl'))
                   ELSE coalesce(json_extract(e.data,'$.usage'),json_extract(e.data,'$.native.usage')) END,
                 (SELECT CASE WHEN json_extract(u.data,'$.sender') LIKE 'schedule:%'
                     THEN substr(json_extract(u.data,'$.sender'),10) END
                  FROM events d JOIN events u ON u.seq=json_extract(d.data,'$.seq')
-                 WHERE d.agent=e.agent AND d.kind='delivery' AND d.seq<e.seq ORDER BY d.seq DESC LIMIT 1)
-             FROM events e WHERE e.agent=?1 AND e.kind='assistant' AND e.seq>?2
+                 WHERE d.agent=e.agent AND d.kind='delivery' AND d.seq<e.seq ORDER BY d.seq DESC LIMIT 1),
+                e.kind,CASE WHEN e.kind='usage' AND json_type(e.data,'$.agy_turn_ms') IS NOT NULL
+                  AND json_type(e.data,'$.handoff') IS NULL THEN
+                  (SELECT p.kind='end' OR json_type(p.data,'$.handoff')='integer'
+                   FROM events p WHERE p.agent=e.agent AND p.seq<e.seq ORDER BY p.seq DESC LIMIT 1)
+                  ELSE 0 END
+             FROM events e WHERE e.agent=?1 AND e.seq>?2 AND e.kind IN ('usage','assistant')
                AND json_extract(e.data,'$.fragment') IS NOT 1
              UNION ALL
-             SELECT seq,json_extract(data,'$.usage.model'),json_extract(data,'$.usage'),NULL
+             SELECT seq,json_extract(data,'$.usage.model'),json_extract(data,'$.usage'),NULL,kind,0
              FROM events WHERE agent=?1 AND seq>?2 AND kind IN ('compaction','reset_boundary','context')
                  AND kind='context' AND json_extract(data,'$.reason')='model_switch' ORDER BY 1",
         )?;
@@ -555,24 +583,31 @@ impl Usage {
                     .groups
                     .insert(None, imported.totals(db, id, &self.pricing)?);
                 ledger.last = imported.version.through();
+                ledger.metered = false;
             }
             let mut rows = stmt.query((id, ledger.last))?;
             while let Some(row) = rows.next()? {
                 let seq = row.get(0)?;
+                ledger.last = seq;
+                let kind = row.get_ref(4)?.as_str()?;
+                // Live usage is authoritative even when no assistant follows or a poll splits the pair.
+                if std::mem::replace(&mut ledger.metered, kind == "usage") && kind == "assistant" {
+                    continue;
+                }
                 let route = row.get_ref(1)?.as_str_or_null()?.unwrap_or_default();
-                let usage = row
+                let usage: Value = row
                     .get_ref(2)?
                     .as_bytes_or_null()?
                     .map(serde_json::from_slice)
                     .transpose()?
                     .unwrap_or(Value::Null);
+                let legacy_cleanup = row.get::<_, Option<bool>>(5)? == Some(true);
                 ledger.groups.entry(row.get(3)?).or_insert(EMPTY).add(
-                    seq,
+                    if legacy_cleanup { 0 } else { seq },
                     route,
                     &usage,
                     &self.pricing,
                 );
-                ledger.last = seq;
             }
         }
         let mut spend = HashMap::new();

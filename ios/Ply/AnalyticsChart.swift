@@ -142,7 +142,7 @@ private struct ChartPlot: View, Equatable {
                 high = next.map { x($0.time, plot) } ?? ChartLayout.left + plot
             } else if chart.style == .bars || visible.count == 1 {
                 (low, high) = (center - bar / 2, center + bar / 2)
-            } else if let next, !next.missing {
+            } else if let next {
                 high = max(x(next.time, plot), center + pixel)
             }
             var bottom = baseline
@@ -170,6 +170,11 @@ private struct ChartPlot: View, Equatable {
         let command = Color(rgb: AnalyticsPalette.marker)
         for i in chart.markers where chart.range.contains(i) {
             let sample = chart.samples[i]
+            if sample.reset {
+                let left = x(sample.time, plot)
+                context.fill(Path(CGRect(x: left, y: 0, width: 2, height: baseline)), with: .color(Color(rgb: 0xc499ff)))
+                if !sample.marker { continue }
+            }
             dot(sample, radius: sample.marker ? 4 : 2, color: sample.marker ? .gold : command)
         }
         if chart.style != .bars, let last = chart.visible.last, !last.missing {

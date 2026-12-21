@@ -1540,7 +1540,7 @@ fn long_session_opens_at_tail_and_finds_distant_tool_results() {
 fn large_shell_streams_keep_exact_files_and_bounded_previews() {
     let host = Host::new("long-output");
     let id = host.root();
-    let text = "a".to_owned() + &"水".repeat(156000);
+    let text = "a".to_owned() + &"水".repeat(156000) + "final diagnostic";
     fs::write(host.dir.join("input"), &text).unwrap();
     let batch = json!({"commands":[{"command":"cat input; cat input >&2; exit 7"}]});
     let result = host.call(&["shell", &batch.to_string()], Some(&id));
@@ -1549,15 +1549,14 @@ fn large_shell_streams_keep_exact_files_and_bounded_previews() {
     for stream in ["stdout", "stderr"] {
         let shown = row[stream].as_str().unwrap();
         let (prefix, note) = shown.split_once("\n[… ").unwrap();
-        let (count, path) = note
-            .trim_end_matches("]\n")
-            .split_once(" more chars in ")
-            .unwrap();
-        assert_eq!(prefix.chars().count(), 16_384);
-        assert!(text.starts_with(prefix));
+        let (note, tail) = note.split_once("]\n").unwrap();
+        let (count, path) = note.split_once(" more chars in ").unwrap();
+        assert_eq!(prefix.chars().count(), 5000);
+        assert_eq!(tail.chars().count(), 5000);
+        assert!(text.starts_with(prefix) && text.ends_with(tail));
         assert_eq!(
             count.parse::<usize>().unwrap(),
-            text[prefix.len()..].chars().count()
+            text.chars().count() - 10_000
         );
         assert_eq!(fs::read_to_string(path).unwrap(), text);
         assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
@@ -1576,9 +1575,9 @@ fn large_shell_streams_keep_exact_files_and_bounded_previews() {
     let path = rows[0]["stdout"]
         .as_str()
         .unwrap()
-        .strip_prefix("a水🌊\n[… 1 more chars in ")
+        .strip_prefix("a水\n[… 1 more chars in ")
         .unwrap()
-        .strip_suffix("]\n")
+        .strip_suffix("]\nz")
         .unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), "a水🌊z");
     assert_eq!(rows[1]["stdout"], text);
@@ -1592,7 +1591,7 @@ fn large_shell_streams_keep_exact_files_and_bounded_previews() {
             .0
             .chars()
             .count(),
-        16_384
+        5000
     );
 }
 
@@ -1660,7 +1659,13 @@ fn independent_shell_results_and_pipeline_failure() {
     let call = |parallel| {
         h.call(&["shell",&json!({"parallel":parallel,"commands":[{"command":"false | cat"},{"command":"printf separate; touch second"}]}).to_string()],Some(&id))
     };
-    assert_eq!(call(false)["isError"], true);
+    let sequential = call(false);
+    assert_eq!(sequential["isError"], true);
+    assert_eq!(sequential["results"][1]["status"], "skipped");
+    assert_eq!(
+        sequential["results"][1]["reason"],
+        "Sequential batch stopped: command at index 0 exited with code 1."
+    );
     assert!(!h.dir.join("second").exists());
     let result = call(true);
     assert_eq!(result["isError"], true);
@@ -1917,6 +1922,74 @@ fn analytics_distinguishes_measured_windows_from_billed_input() {
     );
     assert!(points[2]["context"]["outputs"].as_u64().unwrap() > 0);
     assert_eq!(points[3]["input"], 2800000);
+}
+
+#[test]
+fn analytics_distinguishes_cleanup_from_resets_and_neon_turns() {
+    let host = Host::new("context-reset");
+    let agent = host.root();
+    let db = host.db();
+    let event = |kind: &str, body: &str, data: Value| {
+        db.execute(
+            "INSERT INTO events(agent,kind,body,time,data) VALUES(?,?,?,(SELECT coalesce(max(seq),0)+1 FROM events),?)",
+            (&agent, kind, body, data.to_string()),
+        ).unwrap();
+        db.last_insert_rowid()
+    };
+    let usage = |used, input| json!({"model":"neon","context_used":used,"input":input,"cached":0,"output":40,"agy_turn_ms":7000,"request_usd":0.41});
+    event("session", "original", json!({"profile":"agy"}));
+    event("user", "keep the release name", json!({}));
+    let old = event(
+        "assistant",
+        "build status",
+        json!({"model":"neon","usage":usage(311603,1243455)}),
+    );
+    event("end", "", json!({"state":"idle"}));
+    event("usage", "", usage(135187, 134482));
+    event("user", "review", json!({}));
+    event(
+        "assistant",
+        "result",
+        json!({"model":"neon","usage":usage(316081,946268)}),
+    );
+    event("end", "", json!({"state":"idle"}));
+    let mut private = usage(132000, 130000);
+    private["handoff"] = (-old).into();
+    event("usage", "", private.clone());
+    event(
+        "assistant",
+        "",
+        json!({"handoff":-old,"model":"neon","usage":private,"session":"private"}),
+    );
+    event("context", "", json!({"op":"drop","ids":[old]}));
+    event("user", "resume", json!({}));
+    event(
+        "assistant",
+        "next",
+        json!({"model":"neon","usage":usage(210000,620000)}),
+    );
+    event("session", "resumed", json!({"profile":"agy"}));
+    event(
+        "assistant",
+        "done",
+        json!({"model":"neon","usage":usage(153082,1021672)}),
+    );
+    let report = host.call(&["agent", "analytics", &agent], None);
+    let points = report["points"].as_array().unwrap();
+    assert_eq!(points.len(), 6);
+    assert_eq!(points[0]["input"], 1243455);
+    assert_eq!(points[0]["aggregate"], true);
+    for i in [1, 3] {
+        assert_eq!(points[i]["kind"], "idle");
+        assert!(points[i]["context"].is_null());
+        assert_eq!(points[i]["usd"], 0.41);
+    }
+    assert_eq!(report["compactions"].as_array().unwrap().len(), 1);
+    let edit = &report["compactions"][0];
+    assert_eq!(edit["before"], 316081);
+    assert_eq!(edit["after"], 210000);
+    assert_eq!(report["resets"].as_array().unwrap().len(), 1);
+    assert_eq!(report["resets"][0]["after_point"], 5);
 }
 
 #[test]
@@ -2883,6 +2956,12 @@ fi
         std::thread::sleep(Duration::from_millis(5));
     }
     host.call(&["agent", "send", &agent, "--queue", "alert"], None);
+    host.db()
+        .execute(
+            "UPDATE events SET time=time-75000 WHERE agent=? AND body='alert'",
+            [&agent],
+        )
+        .unwrap();
     host.call(&["agent", "send", &agent, "peer update"], Some(&peer));
     host.call(&["agent", "send", &worker, "worker task"], Some(&agent));
     assert_eq!(
@@ -2921,7 +3000,12 @@ fi
         body
     };
     assert!(stamped(2).contains("completed"));
-    assert_eq!(stamped(3), "alert");
+    let (delay, message) = stamped(3).split_once('\n').unwrap();
+    assert!(
+        delay.starts_with("[Queued 7") && delay.ends_with("s before delivery]"),
+        "{delay}"
+    );
+    assert_eq!(message, "alert");
     assert_eq!(stamped(4), format!("[From {peer}]\npeer update"));
     assert_eq!(
         stamped(5),
@@ -4644,6 +4728,83 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
 }
 
 #[test]
+fn workspace_changes_append_and_restore_live_obligations_once() {
+    let host = Host::new("workspace-restoration");
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+cat > "$PLY_HOME/request"
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"}],"stopReason":"stop"}}'
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let agent = host.root();
+    let peer = host.root();
+    let ask = |text, sender: Option<&str>| {
+        host.call(&["agent", "send", &agent, text], sender);
+        assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+        serde_json::from_slice::<Value>(&fs::read(host.dir.join("request")).unwrap()).unwrap()["context"].take()
+    };
+    let first = ask("initial", None);
+    let db = host.db();
+    let dir = host.dir.join("next project");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join(".git")).unwrap();
+    fs::create_dir(dir.join("src")).unwrap();
+    host.call(&["agent", "cwd", "next project"], Some(&agent));
+    db.execute(
+        "UPDATE agents SET cwd=?,state='running',title='OTHER WRITER' WHERE id=?",
+        (dir.join("src").to_str(), &peer),
+    )
+    .unwrap();
+    let next = ask("where?", None);
+    assert_eq!(next["systemPrompt"], first["systemPrompt"]);
+    assert!(
+        next["messages"]
+            .as_array()
+            .unwrap()
+            .starts_with(first["messages"].as_array().unwrap())
+    );
+    let body = next["messages"].to_string();
+    assert!(
+        body.contains("next project")
+            && body.contains("OTHER WRITER")
+            && body.contains("shared files")
+    );
+    host.call(
+        &["agent", "status", "--attention", "Approve JUNIPER?"],
+        Some(&agent),
+    );
+    db.execute("INSERT INTO jobs(id,owner,command,cwd,pty,detached,state,created) VALUES('build-watch',?,'true','/',0,1,'running',1)",[&agent]).unwrap();
+    let stale: i64 = db
+        .query_row(
+            "SELECT seq FROM events WHERE agent=? AND body='initial'",
+            [&agent],
+            |r| r.get(0),
+        )
+        .unwrap();
+    host.call(&["context", "drop", &stale.to_string()], Some(&agent));
+    let restored = ask("report", Some(&peer));
+    let reminder = restored["messages"].to_string();
+    assert_eq!(
+        reminder.matches("Open decision: Approve JUNIPER?").count(),
+        1
+    );
+    assert_eq!(
+        reminder
+            .matches("Running job build-watch (no wake)")
+            .count(),
+        1
+    );
+    let again = ask("resume", None);
+    assert_eq!(
+        again["messages"]
+            .to_string()
+            .matches("Approve JUNIPER?")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn idle_cleanup_finishes_on_the_edit_and_yields_to_new_work() {
     let host = Host::new("idle-cleanup");
     let curl = host.dir.join("curl");
@@ -5110,6 +5271,7 @@ fi
     let body = fs::read_to_string(h.dir.join("request")).unwrap();
     assert_eq!(body.matches("context_reminder").count(), 1);
     assert!(body.contains("11 consecutive turns"));
+    assert!(body.contains("s since delivery"));
 }
 #[test]
 fn model_switch_refreshes_pricing_without_repeating_advice() {

@@ -22,7 +22,8 @@ use std::{
 // A queued input belongs where it was delivered, not where it was enqueued.
 const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind),coalesce(u.body,e.body),
     CASE WHEN u.seq IS NULL THEN e.data ELSE u.data END,e.time,
-    CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.model') END
+    CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.model') END,
+    CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.sent') END
     FROM events e LEFT JOIN events u ON u.seq=CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.seq') END AND u.agent=e.agent
     WHERE e.agent=?1 AND e.seq>?2 AND e.kind IN ('delivery','user','assistant','tool_call','tool_result','tool','session','usage','context','branch_summary','custom_message')
     AND (e.kind!='session' OR e.key IS NULL)
@@ -408,6 +409,35 @@ impl History {
         self.replay(db, agent, mode, &[])
     }
 
+    pub(super) fn idle_index(&mut self, eligible: &[i64]) -> String {
+        use std::fmt::Write;
+        let mut index = String::new();
+        for entry in self.entries.iter().filter(|e| !e.hidden) {
+            let msg = &self.messages[entry.slot];
+            let origin = msg["origin"].as_str().unwrap_or("system");
+            let body = msg["content"].as_str().unwrap_or_default();
+            let editable = eligible.binary_search(&entry.seq).is_ok();
+            if origin == "human" || (origin == "assistant" && !editable) || entry.edited {
+                writeln!(index, "{} {origin}: {body}", entry.seq).unwrap();
+            } else {
+                let mark = if editable { "*" } else { "" };
+                let preview = preview(msg);
+                let images = msg["media"].as_array().map_or(0, Vec::len);
+                write!(index, "{}{mark} {origin} {}B", entry.seq, body.len()).unwrap();
+                if entry.seq != entry.group {
+                    write!(index, " group={}", entry.group).unwrap();
+                }
+                if images > 0 {
+                    write!(index, " images={images}").unwrap();
+                }
+                writeln!(index, ": {preview}").unwrap();
+            }
+        }
+        self.messages.clear();
+        self.entries.clear();
+        index
+    }
+
     pub(super) fn restart(&mut self, db: &Connection, agent: &str) -> Result<()> {
         *self = Self::new(db, agent)?;
         self.replay(db, agent, Replay::Prompt, &[])
@@ -503,6 +533,13 @@ impl History {
                 Some(bytes) => serde_json::from_slice::<Value>(bytes)?,
                 None => Value::Null,
             };
+            if kind == "usage"
+                && data["handoff"].is_i64()
+                && self.handoff != data["handoff"].as_i64()
+            {
+                self.meter.charge(&data);
+                continue;
+            }
             if (data["handoff"].is_i64() && self.handoff != data["handoff"].as_i64())
                 || (data["compact"] == "soft" && matches!(kind, "user" | "assistant"))
                 || data["plyInactive"] == true
@@ -709,6 +746,14 @@ impl History {
                 && matches!(mode, Replay::Prompt | Replay::Resume | Replay::Transcript)
                 && matches!(kind, "user" | "tool" | "tool_result")
             {
+                if let Some(sent) = row.get::<_, Option<i64>>(7)?
+                    && time - sent >= 1000
+                {
+                    body.insert_str(
+                        0,
+                        &format!("[Queued {}s before delivery]\n", (time - sent) / 1000),
+                    );
+                }
                 self.clock.stamp(time, &mut body)?;
             }
             msg["timestamp"] = time.into();

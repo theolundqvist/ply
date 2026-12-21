@@ -8,6 +8,7 @@ use std::{
 };
 
 pub(crate) const DAY: i64 = 86_400_000;
+pub(crate) const RESET: u32 = 0xc499ff;
 const LEFT: f32 = 63.;
 const TOP: f32 = 10.;
 const RIGHT: f32 = 8.;
@@ -25,6 +26,7 @@ pub(crate) struct Sample {
     pub parts: [f64; 6],
     pub note: String,
     pub marker: bool,
+    pub reset: bool,
     pub missing: bool,
 }
 impl Sample {
@@ -112,7 +114,9 @@ impl Chart {
         let markers = samples
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| (s.marker || (!daily && !bars && !s.note.is_empty())).then_some(i))
+            .filter_map(|(i, s)| {
+                (s.marker || s.reset || (!daily && !bars && !s.note.is_empty())).then_some(i)
+            })
             .collect();
         Self {
             range: 0..0,
@@ -191,10 +195,9 @@ impl Chart {
         self.texture = Default::default();
     }
     pub fn latest(&self) -> Option<f64> {
-        self.samples
-            .iter()
-            .rev()
-            .find(|p| !p.missing)
+        self.samples[self.range.clone()]
+            .last()
+            .filter(|p| !p.missing)
             .map(Sample::total)
     }
     pub fn contains(&self, time: i64) -> bool {
@@ -323,12 +326,23 @@ impl Chart {
             tip = tip.child(
                 div()
                     .max_w(unit(320.))
-                    .text_color(rgb(if s.marker { GOLD } else { FG }))
+                    .text_color(rgb(if s.reset {
+                        RESET
+                    } else if s.marker {
+                        GOLD
+                    } else {
+                        FG
+                    }))
                     .child(s.note.clone()),
             );
         }
-        if s.missing {
-            tip = tip.child(small("Incomplete usage", GOLD));
+        if s.missing && !s.reset {
+            let message = if self.bars || self.dollars {
+                "Incomplete usage"
+            } else {
+                "No context reading"
+            };
+            tip = tip.child(small(message, GOLD));
         }
         tip
     }
@@ -356,10 +370,7 @@ impl Chart {
                     (center + bar.div_ceil(2)).min(width),
                 )
             } else {
-                let end = samples
-                    .get(i + 1)
-                    .filter(|p| !p.missing)
-                    .map_or(center + 1, x);
+                let end = samples.get(i + 1).map_or(center + 1, x);
                 (center, end.max(center + 1))
             };
             let mut bottom = height;
@@ -430,6 +441,12 @@ impl Chart {
         );
         for &i in self.markers.iter().filter(|i| self.range.contains(i)) {
             let s = &self.samples[i];
+            if s.reset {
+                rect(w, x(s.time), TOP, 2., height, RESET);
+                if !s.marker {
+                    continue;
+                }
+            }
             let radius = if s.marker { 4. } else { 2. };
             let r = px(radius * k);
             let center = xy(x(s.time), y(s.total()));
@@ -445,7 +462,7 @@ impl Chart {
             && !self.bars
             && let Some(last) = self.samples[self.range.clone()]
                 .last()
-                .filter(|s| !s.missing)
+                .filter(|s| !s.missing && !s.marker)
         {
             let r = px(3. * k);
             let center = xy(x(last.time), y(last.total()));

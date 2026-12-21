@@ -24,6 +24,7 @@ enum AnalyticsPalette {
         AnalyticsSeries(name: "Uncached", rgb: 0x669fe2),
         AnalyticsSeries(name: "Output", rgb: 0xe4ac60),
         AnalyticsSeries(name: "Unsplit", rgb: 0x81858c),
+        AnalyticsSeries(name: "Private maintenance", rgb: 0xb798ed),
     ]
     static let gold = 0xe7be82
     static let marker = 0xd6d6d6
@@ -91,6 +92,16 @@ struct AnalyticsTimeline: Decodable {
     struct Point: Decodable {
         let time: Int64
         let kind, model: String
+        let aggregate: Bool?
+        var isTurn: Bool { aggregate ?? (kind == "turn") }
+        var maintenance: Bool { kind == "idle" || kind == "handoff" || kind == "soft" }
+        var activity: String {
+            switch kind {
+            case "idle": "Idle cleanup"
+            case "handoff": "Model handoff"
+            default: kind
+            }
+        }
         let context: Mix?
         let input, cached, written, output: Int64?
         let usd, uncached_usd, cached_usd, output_usd: Double?
@@ -111,6 +122,11 @@ struct AnalyticsTimeline: Decodable {
         let requests: [Int]
         let usd, uncached_usd, cached_usd, output_usd: Double?
     }
+    struct Reset: Decodable {
+        let time: Int64
+        let after_point: Int?
+    }
+    var resets: [Reset]?
     let points: [Point]
     let tools: [Tool]
     let compactions: [Compaction]
@@ -198,6 +214,7 @@ struct ChartSample: Equatable {
     var parts = [Double](repeating: 0, count: 6)
     var note = ""
     var marker = false
+    var reset = false
     var missing = false
     var total: Double { parts.reduce(0, +) }
 }
@@ -340,7 +357,8 @@ struct SessionTimeline {
     let gaps: [String]
 
     var isEmpty: Bool { context.samples.isEmpty && usage[0].samples.isEmpty }
-    var usageTitle: String { mode == 2 ? "Session cost" : "Per request" }
+    let unitTitle: String
+    var usageTitle: String { mode == 2 ? "Session cost" : unitTitle }
     var zoomed: Bool { window != full }
     var focus: Int64? { episodes.indices.contains(selected) ? episodes[selected].time : nil }
     var canZoomIn: Bool { window.length >= 120_000 }
@@ -392,8 +410,16 @@ extension SessionTimeline {
         var sum = 0.0, priced = 0
         var allInput = 0.0, allCached = 0.0
         var partial = false
+        let turns = points.contains(where: \.isTurn)
+        unitTitle = turns ? (points.contains { !$0.isTurn } ? "Requests and turns" : "Per turn") : "Per request"
+        var maintenance = 0, privateUSD = 0.0, unpriced = false
         for p in points {
-            if let c = p.context {
+            if p.maintenance {
+                maintenance += 1
+                privateUSD += p.usd ?? 0
+                unpriced = unpriced || p.usd == nil
+            }
+            if let c = p.context, !p.maintenance {
                 contextIndex.append(context.count)
                 context.append(ChartSample(time: p.time, parts: [c.system, c.user, c.assistant, c.calls, c.outputs, c.total_only]))
             } else {
@@ -401,7 +427,7 @@ extension SessionTimeline {
             }
             let input = p.input.map(Double.init), cached = p.cached.map(Double.init), output = p.output.map(Double.init)
             var note = "\(p.model) · \(F.cost(p.usd))"
-            if p.kind != "inference" { F.append(&note, p.kind) }
+            if p.kind != "inference" { F.append(&note, p.activity) }
             if let input, let cached, input > 0 { F.append(&note, String(format: "%.1f%% cached", 100 * cached / input)) }
             if let written = p.written, written > 0 { F.append(&note, "\(F.tokens(written)) written") }
             var parts = [Double](repeating: 0, count: 6)
@@ -415,12 +441,18 @@ extension SessionTimeline {
                 parts[3] = input ?? 0
             }
             parts[2] = output ?? 0
+            if p.maintenance {
+                F.append(&note, "Input \(F.tokens(p.input)) · Cached \(F.tokens(p.cached)) · Output \(F.tokens(p.output))")
+                parts = [0, 0, 0, 0, parts.reduce(0, +), 0]
+            }
             tokens.append(ChartSample(time: p.time, parts: parts, note: note, missing: input == nil || cached == nil || output == nil))
             var spend = [Double](repeating: 0, count: 6)
             if let usd = p.usd {
                 sum += usd
                 priced += 1
-                if let c = p.cached_usd, let u = p.uncached_usd, let o = p.output_usd {
+                if p.maintenance {
+                    spend[4] = usd
+                } else if let c = p.cached_usd, let u = p.uncached_usd, let o = p.output_usd {
                     spend[0] = c
                     spend[1] = u
                     spend[2] = o
@@ -447,8 +479,16 @@ extension SessionTimeline {
             }
             if let i = index(tool.point) {
                 F.append(&context[i].note, op)
-            } else {
+            } else if tool.point == nil {
                 context.append(ChartSample(time: tool.time, note: op, missing: true))
+            }
+        }
+        for reset in data.resets ?? [] {
+            if let i = index(reset.after_point), context[i].time == reset.time {
+                context[i].reset = true
+                F.append(&context[i].note, "Session reset")
+            } else {
+                context.append(ChartSample(time: reset.time, note: "Session reset", reset: true, missing: true))
             }
         }
         var episodes: [AnalyticsEpisode] = []
@@ -458,7 +498,9 @@ extension SessionTimeline {
             if let before = e.before, before > 0, let result = e.after {
                 outcome += String(format: " (%+.1f%%)", Double(result - before) * 100 / Double(before))
             }
-            let detail = "\(outcome) · \(e.calls) requests · Turn \(F.cost(e.usd)) · Next \(after.map { F.cost($0.usd) } ?? "—")"
+            let aggregate = e.requests.contains { points.indices.contains($0) && points[$0].isTurn }
+            let units = aggregate ? "records" : "requests"
+            let detail = "\(outcome) · \(e.calls) \(units) · \(aggregate ? "Cost" : "Turn") \(F.cost(e.usd)) · Next \(after.map { F.cost($0.usd) } ?? "—")"
             var note = "\(e.kind) · \(detail)"
             if let first = e.point {
                 let last = e.after_point ?? points.count
@@ -497,6 +539,7 @@ extension SessionTimeline {
                     priorEdit = true
                     priorCached = p.cached
                 }
+                if p.maintenance && p.kind != "soft" { F.append(&action, p.activity) }
                 if action.isEmpty { action = p.kind == "soft" ? "Summary" : p.model }
                 rows.append(Self.row(p, action))
             }
@@ -509,7 +552,7 @@ extension SessionTimeline {
                 F.append(&breakdown, "\(before - result) tokens freed")
             }
             if let peak {
-                F.append(&breakdown, "Highest request \(String(format: "$%.4f", peak.usd)) at \(F.stamp(peak.time))")
+                F.append(&breakdown, "Highest \(aggregate ? "record" : "request") \(String(format: "$%.4f", peak.usd)) at \(F.stamp(peak.time))")
             }
             episodes.append(AnalyticsEpisode(time: time, title: "\(F.stamp(e.time, .paddedDayClock))   \(e.kind)",
                                               summary: detail, breakdown: breakdown, rows: rows))
@@ -529,7 +572,8 @@ extension SessionTimeline {
         selected = max(episodes.count - 1, 0)
         self.full = full
         window = full
-        summary = "\(points.count) records · \(data.tools.count) context operations · \(spend) API equivalent"
+        let included = maintenance > 0 ? " · Maintenance (\(maintenance)): \(unpriced ? "≥" : "")\(F.cost(privateUSD))" : ""
+        summary = "\(points.count) records · \(data.tools.count) context operations · \(spend) API equivalent\(included)"
         cacheRate = allInput > 0 ? String(format: "%.1f%%", 100 * allCached / allInput) : "—"
         cachePartial = partial && allInput > 0
         gaps = data.gaps

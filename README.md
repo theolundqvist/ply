@@ -65,7 +65,9 @@ ply join-pane -v  -s D  -t C
 
 The desktop keeps your focused pane and moves open panes with their drafts intact. Requests wait for the desktop if it’s offline. Moving a session doesn't restart it or change its parent.
 
-Parallel Bash commands return individual results to the agent as they finish, with each command’s original index and the number still outstanding. Sequential batches stop on failure. Each Bash command can set `limit` in characters per stream (stdout and stderr separately). The default is 16,384; `null` uses the default and `0` is unlimited. A truncated preview includes the omitted character count and a path to the full output on the host.
+Parallel Bash commands return individual results as they finish, with each command’s original index and the number still outstanding. Sequential batches stop on failure and report which command failed and why. Each command runs in a fresh shell. Use `ply agent cwd DIR` to change the starting directory for subsequent commands.
+
+`limit` counts characters separately for stdout and stderr. The default (`null`) keeps the first and last 5,000 characters; `0` is unlimited. A truncated preview includes the omitted count and the path to the full output on the host.
 
 `ply file inspect 01.png 02.png` lets the model read images without putting them in chat. It recognizes PNG, JPEG, GIF and WebP by their contents, even if the filename is wrong. Antigravity uses its native image reader. `ply file display result.png` shows you the file without adding its pixels to model context.
 
@@ -83,6 +85,8 @@ If the gateway rejects a request with `context_length_exceeded` before any outpu
 
 When a session goes idle, Ply checks for older context to trim before estimated cache expiry, independently of the active-work reminder. This includes background agents and subagents. For Astra and Sol that's 25 minutes after the last request started. Cache reuse isn't guaranteed. Cleanup aims for about 50K tokens while preserving decisions, outstanding work and useful evidence. A successful edit batch ends cleanup without sending the shortened history back to the model. New work takes priority; stopping or closing the session cancels cleanup.
 
+Antigravity can’t share its live cache with a separate cleanup session. For idle review, Ply sends the user’s instructions, recent answers and an index of older exchanges with IDs for reading the full text. This does not shorten the working chat unless the model chooses an edit.
+
 If the gateway refuses a connection or Codex is temporarily at capacity, Ply shows a countdown and retries the unanswered request up to ten times. Connection retries wait 1, 2, 4, then 8 seconds. Codex uses `retry-after-ms` or exponential backoff. Stop cancels the wait. Ply won’t replay a partial reply or a request that disconnected after reaching the gateway.
 
 ## Reading the pane
@@ -95,7 +99,9 @@ Agents wrap every answer in `<reply>` and `</reply>` on separate lines, includin
 
 During a model switch, messages wait for the next working turn. Private preparation stays out of the conversation.
 
-Ply shows the model Stockholm time on new messages, job and schedule notices, and tool results. The first timestamp includes the date and UTC offset, repeated at midnight and daylight-saving changes. Queued messages use delivery time. Chat text, original logs and the pre-update prompt prefix stay unchanged.
+Ply shows the model Stockholm time on new messages, notices and tool results. The date and UTC offset appear initially and at midnight or daylight-saving changes. Messages use delivery time and show whole seconds spent queued. Context reminders include elapsed time.
+
+When context is rebuilt, the model gets a snapshot of saved status, active children, jobs and scheduled checks, plus a way to look up original decisions. Automated notices leave open attention flags alone. At startup and directory changes, agents see who else is active in the same working tree. This is a snapshot, not an edit lock.
 
 **Settings → Mark chats read immediately** clears the unread dot as soon as the focused chat shows the latest reply, instead of waiting three seconds. It is off by default. Forks open at the bottom without treating copied history as new replies.
 
@@ -350,7 +356,9 @@ In sustained work on models with a long-context price increase, Ply can suggest 
 
 The desktop prepares Analytics for the focused chat in the background. Recent reports open from memory and refresh every 30 seconds while visible. **Refresh** requests fresh data without clearing the charts.
 
-`/analytics` plots measured context usage. It estimates the split by role from relative text sizes after accounting for fixed instructions where known. Images and provider formatting can affect the estimates. **Total only** means the request has no usable role history. Antigravity uses the reported window size, not cumulative turn input. Drag across either graph to zoom both, press **3** for the last three hours or **0** to reset. Use ←/→ to step through compactions and Tab to cycle between tokens, per-request USD and cumulative USD. The running total starts at the beginning of the session even when zoomed. Cache writes count toward uncached input; charges without a breakdown appear as Unsplit. `ply agent analytics [ID]` returns the data without opening the desktop.
+`/analytics` plots the working conversation’s context size. Compaction compares measured sizes before and after the edit. Session resets are marked separately. Role shares are estimates based on text sizes; **Total only** means no usable role history. The spending chart includes maintenance, such as idle cleanup and model handoffs, without treating those temporary sessions as changes to the working conversation. Antigravity reports whole turns, which can include several model requests.
+
+Drag either graph to zoom both, press **3** for the last three hours or **0** to reset. Use ←/→ to step through compactions and Tab to cycle between tokens, USD and cumulative USD. The running total starts at the beginning of the session even when zoomed. Cache writes count toward uncached input; charges without a breakdown appear as Unsplit. `ply agent analytics [ID]` returns the data without opening the desktop.
 
 **`/analytics` → All sessions** ranks the top 50 session trees on this host by API-equivalent cost. It starts with Codex in the last 24 hours; choose 5h, 24h, 7d or All models. Each row includes the root and all nested subagents, even closed ones. Expand it to see the root and the 20 most expensive subagents by direct cost. Click any contributor for its full timeline across models. Totals include sessions and subagents outside the displayed lists.
 

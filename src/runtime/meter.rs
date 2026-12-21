@@ -62,10 +62,11 @@ impl Meter {
 
     pub(super) fn reminder(&mut self, usage: &Value) -> Option<String> {
         let input = super::context_input(usage)?;
+        let elapsed = (now() - self.started).max(0) / 1000;
         if input >= self.hard {
             return Some(format!(
-                "Hard context limit reached ({input}/{} tokens). Compact now with ply context list, replace and drop before continuing. Preserve user requests, decisions and open work.",
-                self.hard
+                "Hard context limit reached ({input}/{} tokens, {}s since delivery). Compact now with ply context list, replace and drop before continuing. Preserve user requests, decisions and open work.",
+                self.hard, elapsed
             ));
         }
         let previous = if self.last["model"] == usage["model"] {
@@ -90,12 +91,12 @@ impl Meter {
             || (first < advisory && crossed(self.preferred))
         {
             self.early_advice = input >= 200_000;
-            let mut advice = String::new();
+            let mut advice = format!("{elapsed}s since delivery. ");
             if self.active_turns > 10 {
-                advice = format!(
+                advice.push_str(&format!(
                     "{} consecutive turns. Sustained work often lasts longer than expected. ",
                     self.active_turns
-                );
+                ));
             }
             advice.push_str("At a natural pause, batch substantial cuts to stale tool output. Keep working evidence; small edits can cost more than cached reads.");
             return Some(advice);
@@ -197,7 +198,8 @@ impl Meter {
         result
     }
 
-    pub fn record(&mut self, mut usage: Value) {
+    pub(super) fn charge(&mut self, usage: &Value) {
+        self.steps += 1;
         let tokens = COUNTERS.map(|key| usage[key].as_u64());
         for (total, count) in self.totals.iter_mut().zip(tokens) {
             *total = total.zip(count).map(|(sum, n)| sum + n);
@@ -227,11 +229,14 @@ impl Meter {
         } else {
             self.cost = None;
         }
+    }
+
+    pub fn record(&mut self, mut usage: Value) {
+        self.charge(&usage);
         if let Some(fields) = usage.as_object_mut() {
             fields.remove("cttl");
         }
         self.last = usage;
-        self.steps += 1;
     }
 
     fn remaining(&self) -> Option<u64> {

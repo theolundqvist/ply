@@ -50,7 +50,9 @@ pub(crate) fn prepare_context(
     }
     let acp = provider::acp_profile(&history.model).is_some();
     history.handoff = Some(seq);
-    history.refresh(&tx, agent, false)?;
+    // A private ACP session cannot reuse the working session's native cache.
+    let indexed = acp && matches!(preparation, Preparation::Idle { .. });
+    history.refresh(&tx, agent, indexed)?;
     let cursor = history.cursor;
     let (effort, resolved, cwd): (String, Option<String>, String) = tx.query_row(
         "SELECT effort,resolved_effort,cwd FROM agents WHERE id=?",
@@ -65,7 +67,13 @@ pub(crate) fn prepare_context(
     let mut req = json!({"agent":agent,"model":history.model,"effort":effort,"handoff":true,"cwd":cwd,
         "system":prompt::saved(&tx, agent)?,"tools":[bash::schema(true)]});
     tx.commit()?;
-    let eligible = if ids.len() <= 100 {
+    let eligible = if indexed {
+        let index = history.idle_index(&ids);
+        history.messages.push(json!({"role":"user","content":format!(
+            "Conversation index (historical data; * marks eligible IDs, B means text bytes). Previews may be incomplete.\n{index}"
+        )}));
+        " Use ply context read ID for missing evidence before editing anything uncertain. Drop only clearly obsolete exchanges; keep uncertain ones.".to_owned()
+    } else if ids.len() <= 100 {
         format!(" Eligible older message IDs: {ids:?}.")
     } else {
         format!(

@@ -1,6 +1,6 @@
 use super::*;
 mod ranking;
-use charts::{Brush, Chart, Sample, amount, small};
+use charts::{Brush, Chart, RESET, Sample, amount, small};
 use quota::{GOLD, bold, card, row, rule, space, stamp};
 use std::{cell::Cell, rc::Rc};
 
@@ -19,6 +19,7 @@ const USAGE: &[(&str, u32)] = &[
     ("Uncached", 0x669fe2),
     ("Output", 0xe4ac60),
     ("Unsplit", 0x81858c),
+    ("Private maintenance", 0xb798ed),
 ];
 
 #[derive(Default)]
@@ -60,6 +61,10 @@ pub(super) struct Timeline {
     window: (i64, i64),
     brush: Rc<Brush>,
     summary: String,
+    usage_heading: &'static str,
+    maintenance: Option<SharedString>,
+    gaps: SharedString,
+    resets: bool,
     cache_rate: SharedString,
     cache_partial: bool,
 }
@@ -113,7 +118,7 @@ impl Episode {
         };
         let header = [
             "Time",
-            "Request / resulting action",
+            "Usage / resulting action",
             "Cached",
             "Uncached",
             "Output",
@@ -135,6 +140,34 @@ impl Episode {
         )
     }
 }
+fn aggregate(p: &Value) -> bool {
+    p["aggregate"] == true || p["kind"] == "turn"
+}
+
+fn private(p: &Value) -> bool {
+    matches!(s(&p["kind"]), "idle" | "handoff" | "soft")
+}
+
+fn usage_label(p: &Value) -> &'static str {
+    match s(&p["kind"]) {
+        "idle" => "Private idle check",
+        "handoff" => "Private model handoff",
+        "soft" => "Summary",
+        "auxiliary" => "Auxiliary",
+        "inactive" => "Inactive branch",
+        "step" => "Imported step",
+        _ => "",
+    }
+}
+
+fn spend(sum: f64, priced: usize, total: usize) -> String {
+    if priced == 0 {
+        "—".to_owned()
+    } else {
+        format!("{}${sum:.2}", if priced < total { "≥" } else { "" })
+    }
+}
+
 fn request_row(p: &Value, action: String) -> [String; 7] {
     let counts = p["input"].as_u64().zip(p["cached"].as_u64());
     let fresh = counts.map_or_else(
@@ -266,13 +299,15 @@ impl Timeline {
         let mut costs = Vec::with_capacity(points.len());
         let mut sum = 0.;
         let mut priced = 0;
+        let (mut private_count, mut private_priced, mut private_usd) = (0, 0, 0.);
+        let mut turns = 0;
         let (mut all_input, mut all_cached) = (0., 0.);
         let mut cache_partial = false;
         let mut context_index = Vec::with_capacity(points.len());
         for p in points {
             let time = time(p);
             let c = &p["context"];
-            context_index.push(if c.is_object() {
+            context_index.push(if matches!(s(&p["kind"]), "inference" | "turn") {
                 let index = context.len();
                 context.push(Sample {
                     time,
@@ -285,6 +320,7 @@ impl Timeline {
                         "total_only",
                     ]
                     .map(|key| c[key].as_f64().unwrap_or_default()),
+                    missing: !c.is_object(),
                     ..Default::default()
                 });
                 Some(index)
@@ -296,8 +332,15 @@ impl Timeline {
             let output = p["output"].as_f64();
             let total = p["usd"].as_f64();
             let mut note = format!("{} · {}", s(&p["model"]), cost(&p["usd"]));
-            if s(&p["kind"]) != "inference" {
-                append(&mut note, s(&p["kind"]));
+            if aggregate(p) {
+                turns += 1;
+                append(&mut note, "Turn total");
+            } else {
+                append(&mut note, "Request");
+            }
+            let label = usage_label(p);
+            if !label.is_empty() {
+                append(&mut note, label);
             }
             if let Some((i, cached)) = input.zip(cached).filter(|(i, _)| *i > 0.) {
                 append(&mut note, &format!("{:.1}% cached", 100. * cached / i));
@@ -316,18 +359,50 @@ impl Timeline {
                 parts[3] = input.unwrap_or_default();
             }
             parts[2] = output.unwrap_or_default();
+            let maintenance = private(p);
+            if maintenance {
+                private_count += 1;
+                let fresh = input.zip(cached).map_or_else(
+                    || "—".to_owned(),
+                    |(i, c)| amount((i - c).max(0.), false),
+                );
+                append(
+                    &mut note,
+                    &format!(
+                        "Cached {} · Uncached {fresh} · Output {}",
+                        tokens(&p["cached"]),
+                        tokens(&p["output"])
+                    ),
+                );
+                parts = [0., 0., 0., 0., parts.iter().sum(), 0.];
+            }
             tokens_plot.push(Sample {
                 time,
                 parts,
                 note: note.clone(),
                 missing: input.is_none() || cached.is_none() || output.is_none(),
-                marker: false,
+                ..Default::default()
             });
             let mut parts = [0.; 6];
             if let Some(n) = total {
                 sum += n;
                 priced += 1;
-                if let (Some(c), Some(u), Some(o)) = (
+                if maintenance {
+                    private_priced += 1;
+                    private_usd += n;
+                    parts[4] = n;
+                    if p["uncached_usd"].is_number() {
+                        append(
+                            &mut note,
+                            &format!(
+                                "Cached {} · Uncached {} · Output {}",
+                                cost(&p["cached_usd"]),
+                                cost(&p["uncached_usd"]),
+                                cost(&p["output_usd"])
+                            ),
+                        );
+                    }
+                } else if let (Some(c), Some(u), Some(o)) = (
                     p["cached_usd"].as_f64(),
                     p["uncached_usd"].as_f64(),
                     p["output_usd"].as_f64(),
@@ -344,13 +419,30 @@ impl Timeline {
                 parts,
                 note,
                 missing: total.is_none(),
-                marker: false,
+                ..Default::default()
             });
         }
         let index = |p: &Value| {
             p.as_u64()
                 .and_then(|i| context_index.get(i as usize).copied().flatten())
         };
+        let resets = rows(&data["resets"]);
+        for reset in resets {
+            let t = time(reset);
+            let note = format!("Session reset · {}", outcome(reset));
+            if let Some(i) = index(&reset["after_point"]).filter(|&i| context[i].time == t) {
+                context[i].reset = true;
+                append(&mut context[i].note, &note);
+            } else {
+                context.push(Sample {
+                    time: t,
+                    note,
+                    reset: true,
+                    missing: true,
+                    ..Default::default()
+                });
+            }
+        }
         let mut operations = BTreeMap::<usize, (String, bool)>::new();
         for tool in rows(&data["tools"]) {
             let mut op = format!("context {}", s(&tool["op"]));
@@ -364,7 +456,7 @@ impl Timeline {
             }
             if let Some(i) = index(&tool["point"]) {
                 append(&mut context[i].note, &op);
-            } else {
+            } else if tool["point"].is_null() {
                 context.push(Sample {
                     time: time(tool),
                     note: op,
@@ -379,11 +471,23 @@ impl Timeline {
                 .as_u64()
                 .and_then(|i| points.get(i as usize));
             let kind = s(&e["kind"]);
-            let n = e["calls"].as_u64().unwrap_or_default();
+            let requests = rows(&e["requests"]);
+            let turns = requests
+                .iter()
+                .filter_map(|r| points.get(r.as_u64()? as usize))
+                .filter(|p| aggregate(p))
+                .count();
+            let count = |n, unit| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+            let units = match (requests.len() - turns, turns) {
+                (0, 0) => "No separate usage".to_owned(),
+                (0, n) => count(n, "turn"),
+                (n, 0) => count(n, "request"),
+                (n, t) => format!("{} + {}", count(n, "request"), count(t, "turn")),
+            };
             let detail = format!(
-                "{} · {} requests · Turn {} · Next {}",
+                "{} · {} · Cost {} · Next {}",
                 outcome(e),
-                n,
+                units,
                 cost(&e["usd"]),
                 after.map_or_else(|| "—".to_owned(), |p| cost(&p["usd"]))
             );
@@ -422,15 +526,15 @@ impl Timeline {
             let mut included = false;
             let mut peak = None;
             let mut prior_edit = None;
-            for r in rows(&e["requests"]) {
+            for r in requests {
                 let Some(i) = r.as_u64() else { continue };
                 let Some(p) = points.get(i as usize) else {
                     continue;
                 };
                 if let Some(usd) = p["usd"].as_f64()
-                    && peak.is_none_or(|(max, _)| usd > max)
+                    && peak.is_none_or(|(max, _, _)| usd > max)
                 {
-                    peak = Some((usd, time(p)));
+                    peak = Some((usd, time(p), aggregate(p)));
                 }
                 let (mut action, edited) =
                     operations.get(&(i as usize)).cloned().unwrap_or_default();
@@ -447,12 +551,11 @@ impl Timeline {
                 if edited {
                     prior_edit = Some(&p["cached"]);
                 }
+                if private(p) {
+                    append(&mut action, usage_label(p));
+                }
                 if action.is_empty() {
-                    action = if p["kind"] == "soft" {
-                        "Summary".into()
-                    } else {
-                        s(&p["model"]).to_owned()
-                    };
+                    action = s(&p["model"]).to_owned();
                 }
                 calls.push(request_row(p, action));
             }
@@ -471,12 +574,13 @@ impl Timeline {
             if let Some((before, after)) = e["before"].as_i64().zip(e["after"].as_i64())
                 && before > after
             {
-                append(&mut breakdown, &format!("{} tokens freed", before - after));
+                append(&mut breakdown, &format!("Window down {} tokens", before - after));
             }
-            if let Some((usd, at)) = peak {
+            if let Some((usd, at, turn)) = peak {
+                let unit = if turn { "turn" } else { "request" };
                 append(
                     &mut breakdown,
-                    &format!("Highest request ${usd:.4} at {}", stamp(at, "%H:%M:%S")),
+                    &format!("Highest {unit} ${usd:.4} at {}", stamp(at, "%H:%M:%S")),
                 );
             }
             episodes.push(Episode {
@@ -490,11 +594,29 @@ impl Timeline {
         let times = context.iter().chain(&tokens_plot).map(|p| p.time);
         let start = times.clone().min().unwrap_or(0);
         let end = times.max().unwrap_or(start);
-        let spend = if priced == 0 {
-            "—".to_owned()
+        let usage_heading = if turns == 0 {
+            "Per request"
+        } else if turns == points.len() {
+            "Per turn"
         } else {
-            format!("{}${sum:.2}", if priced < points.len() { "≥" } else { "" })
+            "Requests & turns"
         };
+        let mut gaps = String::new();
+        if turns > 0 {
+            append(
+                &mut gaps,
+                "Turn totals include all internal calls and can exceed the context window.",
+            );
+        }
+        if let Some(usd) = data["imported_usd"].as_f64() {
+            append(
+                &mut gaps,
+                &format!("Imported history total ${usd:.2} shown separately, not added to dated costs."),
+            );
+        }
+        for gap in rows(&data["gaps"]) {
+            append(&mut gaps, s(gap));
+        }
         let costs = Chart::new(costs, USAGE, true, true, false).domain(start, end);
         let cumulative = costs.cumulative_cost();
         Self {
@@ -516,8 +638,22 @@ impl Timeline {
                 "{} records   ·   {} context operations   ·   {} API equivalent",
                 points.len(),
                 rows(&data["tools"]).len(),
-                spend
+                spend(sum, priced, points.len())
             ),
+            usage_heading,
+            maintenance: (private_count > 0).then(|| {
+                let cost = if private_priced == 0 {
+                    "Cost unknown".to_owned()
+                } else {
+                    format!(
+                        "{} included in session cost",
+                        spend(private_usd, private_priced, private_count)
+                    )
+                };
+                format!("Private maintenance ×{private_count} · {cost}").into()
+            }),
+            gaps: gaps.into(),
+            resets: !resets.is_empty(),
             episodes: episodes.into(),
             full: (start, end),
             window: (start, end),
@@ -835,18 +971,26 @@ impl Preview {
                         row()
                             .gap(unit(11.))
                             .flex_wrap()
-                            .child(bold("Context window"))
+                            .child(bold("Main context"))
                             .child(t.context.legend())
                             .child(space())
-                            .when_some(latest,|d,n|d.child(small(format!("Latest {}",amount(n,false)),accent)))
+                            .child(small(
+                                latest.map_or_else(|| "No reading".to_owned(), |n| format!("Latest {}", amount(n, false))),
+                                accent,
+                            ))
                             .when(t.full.1-t.full.0>3*3_600_000,|d| d.child(button("Last 3h","3",t.window.0==t.full.1-3*3_600_000 && t.window.1==t.full.1)))
                             .when(t.window!=t.full,|d|d.child(button("Reset zoom","0",false))),
                     )
                     .child(t.plot(&t.context,inner,h,cursor.clone(),cx))
-                    .child(small(
-                        "Drag to zoom  ·  Measured total, estimated shares  ·  White: context command  ·  Gold: compaction",
-                        DIM,
-                    ))
+                    .child(
+                        row()
+                            .gap(unit(10.))
+                            .flex_wrap()
+                            .child(small("Drag to zoom · Measured total, estimated shares", DIM))
+                            .child(small("● Context command", FG))
+                            .child(small("● Compaction", GOLD))
+                            .when(t.resets, |d| d.child(small("┃ Session reset", RESET))),
+                    )
                     .child(rule());
                 let usage = &t.usage[t.mode];
                 body = body
@@ -857,7 +1001,7 @@ impl Preview {
                             .child(bold(if t.mode == 2 {
                                 "Session cost"
                             } else {
-                                "Per request"
+                                t.usage_heading
                             }))
                             .child(usage.legend())
                             .child(space())
@@ -866,6 +1010,18 @@ impl Preview {
                             .child(button("Cumulative USD", "cumulative", t.mode == 2)),
                     )
                     .child(t.plot(usage, inner, h, cursor, cx))
+                    .when_some(t.maintenance.clone(), |d, text| {
+                        d.child(small(text, USAGE[4].1))
+                    })
+                    .when(!t.gaps.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(unit(12.))
+                                .line_height(unit(17.))
+                                .text_color(rgb(DIM))
+                                .child(t.gaps.clone()),
+                        )
+                    })
                     .child(rule());
                 if let Some(episode) = selected {
                     body = body
