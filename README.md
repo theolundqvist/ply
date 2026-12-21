@@ -21,7 +21,7 @@ ply agent spawn -m astra -e high 'Review the offline map changes.'
 ply agent tree
 ```
 
-Use `-m neon`, `-m astra`, `-m fable`, `-m opus` or `-m sol` for both agents and subagents. Ply stores the alias and resolves it through the [model catalog](src/catalog.rs) at request time, so a model upgrade does not require changing spawn commands.
+Use `-m neon`, `-m astra`, `-m fable`, `-m opus`, `-m sonnet` or `-m sol` for both agents and subagents. Ply stores the alias and resolves it through the [model catalog](src/catalog.rs) at request time, so a model upgrade does not require changing spawn commands.
 
 Unless you supply `--title`, Ply names a session in the background. It sends up to 1,600 characters of the first text request to `anthropic/claude-haiku-4-5` through the host gateway, without attachments, tools or history. Set `PLY_TITLE_MODEL` on the daemon to choose another gateway chat model, or set it to an empty string to disable naming. A manual rename always wins. If naming fails, the directory name stays in place.
 

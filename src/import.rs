@@ -226,7 +226,9 @@ fn model(s: &str) -> &'static str {
         "neon"
     } else if s.contains("opus") || s.contains("haiku") {
         "opus"
-    } else if s.contains("fable") || s.contains("sonnet") {
+    } else if s.contains("sonnet") {
+        "sonnet"
+    } else if s.contains("fable") {
         "fable"
     } else if s.contains("sol") || s.contains("terra") {
         "sol"

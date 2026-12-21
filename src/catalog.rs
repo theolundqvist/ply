@@ -1,11 +1,12 @@
 use crate::{Connection, OptionalExtension, Result, Value, json, now};
 use std::{process::Command, sync::Mutex, thread};
 
-pub(crate) const ALIASES: [(&str, &str, &str); 5] = [
+pub(crate) const ALIASES: [(&str, &str, &str); 6] = [
     ("neon", "antigravity-cli/gemini-4-neon", "Gemini 4 Neon"),
     ("astra", "openai-codex/gpt-6.3-astra", "GPT-6.3 Astra"),
     ("fable", "anthropic/claude-fable-5-2", "Claude Fable 5.2"),
-    ("opus", "anthropic/claude-opus-5-5", "Claude Opus 5.5"),
+    ("opus", "anthropic/claude-opus-5-6", "Claude Opus 5.6"),
+    ("sonnet", "anthropic/claude-sonnet-5-6", "Claude Sonnet 5.6"),
     ("sol", "openai-codex/gpt-6.2-sol", "GPT-6.2 Sol"),
 ];
 
@@ -64,7 +65,8 @@ pub fn api_rates(model: &str, cost: &Value, input: u64) -> Option<[f64; 4]> {
             Some([4., 0.2, 15., 5.])
         }
         "openai/gpt-6.2-sol" | "openai-codex/gpt-6.2-sol" => Some([2., 0.1, 10., 2.5]),
-        "anthropic/claude-opus-5-5" => Some([4., 0.2, 20., 5.]),
+        "anthropic/claude-opus-5-6" | "anthropic/claude-opus-5-5" => Some([4., 0.2, 20., 5.]),
+        "anthropic/claude-sonnet-5-6" => Some([2., 0.1, 10., 2.5]),
         "anthropic/claude-fable-5-2" => Some([8., 0.2, 40., 10.]),
         "antigravity-cli/gemini-4-neon" => Some([3., 0.15, 15., 0.]),
         _ => None,
@@ -162,7 +164,13 @@ pub fn discover(c: &Connection) -> Result<Value> {
         )
         .optional()?;
     if let Some(data) = cached {
-        return Ok(serde_json::from_str(&data)?);
+        let catalog: Value = serde_json::from_str(&data)?;
+        if ALIASES
+            .iter()
+            .all(|&(alias, route, _)| catalog["routes"][alias] == route)
+        {
+            return Ok(catalog);
+        }
     }
     let mut catalog = json!({"models":{},"routes":{},"errors":[],"thinking":{}});
     for (_, selector, label) in ALIASES {

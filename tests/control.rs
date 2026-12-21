@@ -3251,7 +3251,7 @@ fn spawn_keeps_model_aliases_for_agents_and_subagents() {
     let host = Host::new("spawn-aliases");
     let parent = host.root();
     let db = host.db();
-    for alias in ["neon", "astra", "fable", "opus", "sol"] {
+    for alias in ["neon", "astra", "fable", "opus", "sonnet", "sol"] {
         for caller in [None, Some(parent.as_str())] {
             let agent = host.call(&["agent", "spawn", "-m", alias, "-e", "medium"], caller);
             let stored: String = db
@@ -5102,7 +5102,7 @@ if grep -q 'Private model handoff' request; then
     touch prepared
     exit 7
 fi
-if grep -q 'anthropic/claude-opus-5-5' request; then
+if grep -q 'anthropic/claude-opus-5-6' request; then
     printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply>\\nRecovered on opus.\\n</reply>\\n<stop/>"}],"usage":{"input":1000,"cacheRead":0,"cacheWrite":0,"output":20}}}\n'
     exit 0
 fi
@@ -5133,7 +5133,7 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     host.call(&["agent", "send", &agent, "Continue."], None);
     assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     let next: Value = serde_json::from_slice(&fs::read(host.dir.join("request")).unwrap()).unwrap();
-    assert_eq!(next["modelId"], "anthropic/claude-opus-5-5");
+    assert_eq!(next["modelId"], "anthropic/claude-opus-5-6");
 }
 
 #[test]
@@ -5295,7 +5295,7 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     if mode == "cancel" {
         assert_eq!(next["modelId"], latest["modelId"]);
     } else {
-        assert_eq!(next["modelId"], "anthropic/claude-opus-5-5");
+        assert_eq!(next["modelId"], "anthropic/claude-opus-5-6");
     }
     let replay = next["context"]["messages"].to_string();
     if mode == "removed" {
@@ -5483,7 +5483,7 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     );
     let flat = step(10_000);
     let header = flat["systemPrompt"][0].as_str().unwrap();
-    let transition = "Ply model switch: openai-codex/gpt-6.3-astra → anthropic/claude-opus-5-5";
+    let transition = "Ply model switch: openai-codex/gpt-6.3-astra → anthropic/claude-opus-5-6";
     assert!(flat["messages"].to_string().contains(transition));
     assert_eq!(
         step(11_000)["messages"]
@@ -5494,7 +5494,7 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     );
     let page = host.request(&json!({"op":"transcript","agent":agent}));
     assert!(!page["ok"]["events"].to_string().contains(transition));
-    assert!(header.contains("anthropic/claude-opus-5-5"));
+    assert!(header.contains("anthropic/claude-opus-5-6"));
     assert!(!header.contains("272000"));
     host.call(&["agent", "model", &agent, "-m", "sol", "-e", "high"], None);
     let sol = step(10_000);

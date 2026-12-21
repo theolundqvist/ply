@@ -242,7 +242,7 @@ fn search(c: &Connection, a: &Args, caller: Option<&str>) -> Result<Value> {
         ],
     )
 }
-const MODELS: &str = "neon,astra,fable,opus,sol";
+const MODELS: &str = "neon,astra,fable,opus,sonnet,sol";
 fn setting(c: &Connection, key: &str, default: &str) -> Result<String> {
     Ok(
         c.query_row("SELECT value FROM settings WHERE key=?", [key], |r| {

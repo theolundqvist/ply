@@ -12,7 +12,7 @@ use std::{
     process::Command,
 };
 
-const COMMANDS: &str = "Bash, separate stdout/stderr. Local commands: ply --help [QUERY]. Background work: ply job run, ply agent spawn (-m astra|sol|opus|fable|neon -e EFFORT; --root for independence). Costs: ply agent usage. Board: vb. Live external tools: ply mcp search/describe/call. Show files or tables: ply file display.\n\
+const COMMANDS: &str = "Bash, separate stdout/stderr. Local commands: ply --help [QUERY]. Background work: ply job run, ply agent spawn (-m astra|sol|opus|sonnet|fable|neon -e EFFORT; --root for independence). Costs: ply agent usage. Board: vb. Live external tools: ply mcp search/describe/call. Show files or tables: ply file display.\n\
 Fresh Bash `-eo pipefail`: `cd` and exports stay local. For repeated work, run `ply agent cwd DIR` once instead of prefixing each command with `cd`.\n\
 Link Ply chats as [chat title](ply://chat/ID) using the actual agent ID.\n\
 Brief subagents in a sentence or two: goal, relevant context and essential constraints. Leave the approach to them.\n\

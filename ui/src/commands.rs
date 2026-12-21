@@ -195,7 +195,7 @@ fn default_sidebar() -> u16 {
     200
 }
 fn default_favorites() -> Vec<SharedString> {
-    ["neon", "astra", "fable", "opus", "sol"]
+    ["neon", "astra", "fable", "opus", "sonnet", "sol"]
         .into_iter()
         .map(SharedString::from)
         .collect()

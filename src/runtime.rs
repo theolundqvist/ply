@@ -51,7 +51,10 @@ pub fn capacity(model: &str) -> Option<u64> {
             Some(922_000)
         }
         "openai-codex/gpt-6.2-sol" => Some(500_000),
-        "anthropic/claude-opus-5-5" | "anthropic/claude-fable-5-2" => Some(1_000_000),
+        "anthropic/claude-opus-5-6"
+        | "anthropic/claude-opus-5-5"
+        | "anthropic/claude-sonnet-5-6"
+        | "anthropic/claude-fable-5-2" => Some(1_000_000),
         "antigravity-cli/gemini-4-neon" | "agy2/gemini-4-neon" => Some(1_048_576),
         _ => None,
     }
