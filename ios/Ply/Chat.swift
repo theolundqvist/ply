@@ -331,8 +331,9 @@ struct Chat: View {
         .contentMargins(.horizontal, 18, for: .scrollContent)
         .scrollPosition($position)
         .onScrollGeometryChange(for: Bool.self) { g in
-            g.visibleRect.minY < 320 && g.visibleRect.height > 0 && g.contentSize.height > 0
-                && (!follow || g.contentSize.height < g.visibleRect.height + 320)
+            let buffer = g.visibleRect.height * 6
+            return buffer > 0 && g.contentSize.height > 0 && g.visibleRect.minY < buffer
+                && (!follow || g.contentSize.height < g.visibleRect.height + buffer)
         } action: { _, near in nearTop = near }
         .task(id: active && (nearTop || loadingBefore != nil) && !historyError && earlier == nil ? transcript.before : nil) {
             guard active, nearTop, !historyError, earlier == nil,

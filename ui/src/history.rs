@@ -24,7 +24,8 @@ fn visible_reply(body: &str, reply: chat::Reply) -> bool {
     !body.is_empty() && (reply == chat::Reply::Explicit || !SILENT_REPLIES.contains(&body))
 }
 
-const WINDOW: usize = 240;
+const BUFFER_SCREENS: f32 = 6.;
+const WINDOW: usize = 1_000;
 const WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -60,6 +61,7 @@ pub(super) struct History {
     pub anchor: Cell<Option<(usize, Pixels)>>,
     edge_pending: Option<bool>,
     prefill: Cell<Option<bool>>,
+    overdraw: Pixels,
 }
 
 impl History {
@@ -330,17 +332,30 @@ impl Pane {
         self.history.prefill.set(Some(false));
     }
 
+    pub(super) fn size_history(&mut self, height: Pixels) {
+        let buffer = height * BUFFER_SCREENS;
+        if height <= px(0.) || (buffer..=buffer + height * 3.).contains(&self.history.overdraw) {
+            return;
+        }
+        // GPUI fixes the measurement margin at construction. Keep the same row through resizes.
+        let top = self.scroll.logical_scroll_top();
+        self.history.overdraw = buffer + height;
+        self.scroll = ListState::new(
+            self.scroll.item_count(),
+            ListAlignment::Top,
+            self.history.overdraw,
+        );
+        self.scroll.scroll_to(top);
+        self.history.prefill.set(Some(false));
+    }
+
     pub(super) fn prefill(&self, id: usize, window: &mut Window, cx: &mut Context<Preview>) {
         let Some(down) = self.history.prefill.take() else {
             return;
         };
-        if !self.tool_view.grouped()
-            || !(if down {
-                self.history.newer
-            } else {
-                self.history.older
-            })
+        if !(self.history.newer || self.history.older)
             || self.history.bytes >= WINDOW_BYTES
+            || self.blocks.len() >= WINDOW
         {
             return;
         }
@@ -349,6 +364,9 @@ impl Pane {
                 && pane.history.edge_pending.is_none()
             {
                 pane.prefetch(id, down, cx);
+                if pane.history.loading.is_none() {
+                    pane.prefetch(id, !down, cx);
+                }
             }
         });
     }
@@ -753,11 +771,9 @@ impl Pane {
         }
         self.smooth = None;
         self.following = follow;
-        self.history.prefill.set(match fetch {
-            Older | Latest => Some(false),
-            Newer | UnreadFrom(_) => Some(true),
-            _ => None,
-        });
+        self.history
+            .prefill
+            .set(Some(matches!(fetch, Newer | UnreadFrom(_) | Earlier)));
         match fetch {
             _ if follow => (),
             Earlier => self.history.anchor.set(Some((0, px(0.)))),
@@ -882,7 +898,7 @@ impl Pane {
         } else {
             offset
         };
-        if viewport.size.height > px(0.) && distance < viewport.size.height.min(px(800.)) {
+        if viewport.size.height > px(0.) && distance < viewport.size.height * BUFFER_SCREENS {
             self.request(id, if down { Newer } else { Older }, cx);
         }
     }

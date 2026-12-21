@@ -65,6 +65,8 @@ ply join-pane -v  -s D  -t C
 
 The desktop keeps your focused pane and moves open panes with their drafts intact. Requests wait for the desktop if it’s offline. Moving a session doesn't restart it or change its parent.
 
+Chats prefetch about six screens of history beyond the current view. Desktop keeps a bounded local window, so large outputs or heavily collapsed tool runs can shorten the buffer. This doesn't change what the model receives.
+
 Parallel Bash commands return individual results as they finish, with each command’s original index and the number still outstanding. Sequential batches stop on failure and report which command failed and why. Each command runs in a fresh shell. Use `ply agent cwd DIR` to change the starting directory for subsequent commands.
 
 `limit` counts characters separately for stdout and stderr. The default (`null`) keeps the first and last 5,000 characters; `0` is unlimited. A truncated preview includes the omitted count and the path to the full output on the host.

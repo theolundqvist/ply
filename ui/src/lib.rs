@@ -1532,6 +1532,9 @@ impl Preview {
                     cx,
                 ));
             } else {
+                if pane.is_chat() {
+                    pane.size_history(px(r.size()[1]));
+                }
                 root = root.child(self.panes[&id].draw(id, r, window, self, cx));
             }
         }
