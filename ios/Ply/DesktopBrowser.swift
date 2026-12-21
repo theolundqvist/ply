@@ -177,6 +177,7 @@ struct DesktopBrowser: View {
                 ForEach(visible, id: \.self) { index in
                     let tab = desktop.tabs[index]
                     let signal = desktop.signal(tab, seen: workspace.seen)
+                    let subagents = desktop.subagents(tab)
                     let single = tab.ids.count == 1 ? desktop.session(tab.id) : nil
                     Button {
                         if let single { workspace.path.append(.chat(single)) }
@@ -190,7 +191,14 @@ struct DesktopBrowser: View {
                             }
                             Text(name(tab, single) + (tab.zoom ? " · zoom" : "")).lineLimit(2)
                             Spacer(minLength: 4)
-                            if tab.ids.count > 1 { Text("\(tab.ids.count) panes").font(.caption).foregroundStyle(Color.dim) }
+                            if tab.ids.count > 1 {
+                                VStack(alignment: .trailing, spacing: 3) {
+                                    Text("\(tab.ids.count) panes").font(.caption).foregroundStyle(Color.dim)
+                                    if subagents.count > 0 { SubagentBadge(count: subagents.count, working: subagents.working) }
+                                }
+                            } else if subagents.count > 0 {
+                                SubagentBadge(count: subagents.count, working: subagents.working)
+                            }
                         }
                     }.buttonStyle(.plain)
                     .contextMenu {
@@ -238,6 +246,7 @@ struct DesktopBrowser: View {
                     let id = tab.ids[index]
                     let session = desktop.session(id)
                     let signal = desktop.signal(id, seen: workspace.seen)
+                    let subagents = desktop.subagents(id)
                     let plugin = desktop.panes[id]?.source
                     let blank = desktop.panes[id]?.blank == true
                     Button {
@@ -254,7 +263,8 @@ struct DesktopBrowser: View {
                                         .font(.caption.monospaced()).foregroundStyle(Color.dim)
                                 } else { Text(plugin != nil ? "Plugin" : blank ? "Empty chat" : "Desktop only").font(.caption).foregroundStyle(Color.dim) }
                             }
-                            Spacer()
+                            Spacer(minLength: 4)
+                            if subagents.count > 0 { SubagentBadge(count: subagents.count, working: subagents.working) }
                         }
                     }.buttonStyle(.plain).disabled(session == nil && plugin == nil && !blank)
                     .contextMenu {

@@ -35,6 +35,34 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(desktop.signal(0, seen: [:]).kind, .waiting)
     }
 
+    func testSubagentCountsAndWorkingDotMatchDesktopSemantics() throws {
+        let splitLayout = #"{"current":0,"tabs":[["Work",{"Split":{"horizontal":true,"ratio":0.5,"first":{"Pane":0},"second":{"Pane":1}}},0,false]],"panes":{"0":{"agent":"p1","cwd":"/tmp"},"1":{"agent":"p2","cwd":"/tmp"}}}"#
+        let json = #"{"ok":{"sessions":[{"id":"p1","title":"Main","cwd":"/tmp","state":"idle","updated":5},{"id":"p2","title":"Side","cwd":"/tmp","state":"idle","updated":5}],"children":{"p1":{"count":2,"running":["c1"]},"p2":{"count":1,"running":["c2","c3"]}},"indicators":{"c1":{"state":"waiting_other","runtime":"running","updated":5},"c2":{"state":"waiting_user","runtime":"idle","updated":4},"c3":{"state":"waiting_other","runtime":"running","updated":5}},"workspace":"\#(splitLayout.replacingOccurrences(of: "\"", with: "\\\""))","workspace_hash":"h2"}}"#
+        let desktop = try XCTUnwrap(try status(json).layout(previous: nil))
+        XCTAssertEqual(desktop.subagents(0), Desktop.SubagentSummary(count: 2, working: false))
+        XCTAssertEqual(desktop.subagents(1), Desktop.SubagentSummary(count: 1, working: true))
+        XCTAssertEqual(desktop.subagents(desktop.tabs[0]), Desktop.SubagentSummary(count: 3, working: true))
+        XCTAssertEqual(Set(desktop.runningChildren), Set(["c1", "c2", "c3"]))
+        let cleared = try status(#"{"ok":{"sessions":[],"children":{},"workspace_hash":"h2","workspace_unchanged":true}}"#)
+        let next = try XCTUnwrap(cleared.layout(previous: desktop))
+        XCTAssertEqual(next.subagents(0), Desktop.SubagentSummary(count: 0, working: false))
+    }
+
+    func testLiveActivityFormattingMatchesDesktop() throws {
+        let payload = Data(#"{"subagents":[{"id":"a1","name":"Opus","task":"  Fix\n\tbug  ","started":1000}],"tools":[{"name":"Job","task":"cargo test","started":2000}],"waiting_for":["Opus","Astra"]}"#.utf8)
+        let activity = try JSONDecoder().decode(LiveActivity.self, from: payload)
+        XCTAssertFalse(activity.isEmpty)
+        XCTAssertEqual(activity.runningSubagents.first?.summary, "Fix  bug")
+        XCTAssertEqual(activity.waitingText, "Waiting for Opus and Astra")
+        let duplicate = try JSONDecoder().decode(LiveActivity.self, from: Data(#"{"waiting_for":["Opus","Opus"]}"#.utf8))
+        XCTAssertEqual(duplicate.waitingText, "Waiting for 2 subagents")
+        let single = try JSONDecoder().decode(LiveActivity.self, from: Data(#"{"waiting_for":["Astra"]}"#.utf8))
+        XCTAssertEqual(single.waitingText, "Waiting for Astra")
+        XCTAssertEqual(LiveActivity.elapsed(42), "42s")
+        XCTAssertEqual(LiveActivity.elapsed(125), "2m 5s")
+        XCTAssertEqual(LiveActivity.elapsed(3661), "1h 1m 1s")
+    }
+
     func testOlderHostsOmitTheLayoutButUnsavedDesktopsSendNull() throws {
         let legacy: Desktop.Status = try SSHBridge.decode(reply(nil))
         XCTAssertFalse(legacy.synced)

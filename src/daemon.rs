@@ -594,6 +594,12 @@ fn request(
         Some("desktop") => {
             let workspace = if q["mobile_workspace"] == true {
                 let (layout, hash, opened) = panes::mobile(c)?;
+                if q["mobile_children"] == true {
+                    q["children"] = opened
+                        .as_object()
+                        .map(|m| m.keys().cloned().map(Value::String).collect::<Vec<_>>().into())
+                        .unwrap_or_else(|| json!([]));
+                }
                 q["opened"] = opened;
                 Some((layout, hash))
             } else {

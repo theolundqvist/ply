@@ -30,6 +30,12 @@ struct Session: Codable, Identifiable, Hashable {
     var running: Bool { state == "running" }
     var project: String { URL(fileURLWithPath: cwd).lastPathComponent }
     var date: Date { Date(timeIntervalSince1970: Double(updated) / 1000) }
+
+    static func livePlaceholder(id: String, title: String, cwd: String, started: Int64, parent: String?) -> Session {
+        Session(id: id, title: title, cwd: cwd, state: "running", updated: started, started: started,
+                model: nil, effort: nil, resolved_effort: nil, activity: nil, snippet: nil, parent: parent,
+                handoff: nil, handoff_effort: nil, handoff_seq: nil, next_check: nil, notice: nil, inferred: nil)
+    }
 }
 
 struct DirectoryPage: Codable {
@@ -153,8 +159,50 @@ struct ReplyChange: Decodable {
     let folded: Bool
 }
 
+struct LiveActivity: Decodable, Equatable {
+    struct Item: Decodable, Equatable {
+        let id: String?
+        let name: String
+        let task: String
+        let started: Int64
+
+        var summary: String {
+            task.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\t", with: " ")
+        }
+    }
+
+    let subagents: [Item]?
+    let tools: [Item]?
+    let waiting_for: [String]?
+
+    var runningSubagents: [Item] { subagents ?? [] }
+    var runningTools: [Item] { tools ?? [] }
+    var isEmpty: Bool { runningSubagents.isEmpty && runningTools.isEmpty }
+
+    var waitingText: String? {
+        guard let names = waiting_for, !names.isEmpty else { return nil }
+        if names.count == 1 { return "Waiting for \(names[0])" }
+        if names.count == 2 && names[0] != names[1] { return "Waiting for \(names[0]) and \(names[1])" }
+        return "Waiting for \(names.count) subagents"
+    }
+
+    static func elapsed(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        if s < 60 { return "\(s)s" }
+        if s < 3600 { return "\(s / 60)m \(s % 60)s" }
+        return "\(s / 3600)h \(s / 60 % 60)m \(s % 60)s"
+    }
+}
+
 struct Snapshot: Decodable {
-    struct Children: Decodable { let count: Int; let running: [String] }
+    struct Children: Decodable, Equatable {
+        let count: Int
+        let running: [String]
+        static let empty = Children(count: 0, running: [])
+    }
     let sessions: [Session]
     let indicators: [String: Desktop.Indicator]?
     let events: [String: [Event]]
@@ -165,6 +213,7 @@ struct Snapshot: Decodable {
     let edits: [String: [ReplyChange]]?
     let edit_head: [String: Int64]?
     let children: [String: Children]?
+    let live_activity: [String: LiveActivity]?
 }
 
 struct History: Decodable {
@@ -331,7 +380,7 @@ extension SSHBridge {
 
     func snapshot(_ id: String, after cursor: Int64, editHead: Int64? = nil) async throws -> Snapshot {
         var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id],
-                                      "indicators": [String](), "usage": false]
+                                      "mobile_children": true, "indicators": [] as [String], "live_activity": true, "usage": false]
         if let editHead { request["edit_after"] = [id: editHead] }
         return try await call(request, retryStale: true, fastResume: true)
     }

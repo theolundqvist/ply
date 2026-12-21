@@ -15,7 +15,9 @@ struct Chat: View {
     @State private var rows = Transcript.Rows()
     @State private var queued: [String] = []
     @State private var queueSeqs: [Int64?] = []
-    @State private var children = 0
+    @State private var children = Snapshot.Children.empty
+    @State private var childIndicators: [String: Desktop.Indicator] = [:]
+    @State private var liveActivity: LiveActivity?
     @State private var draft: ChatDraft?
     @State private var model = ""
     @State private var effort = "high"
@@ -48,6 +50,7 @@ struct Chat: View {
 
     private var bridge: SSHBridge { workspace.bridge }
     private var running: Bool { current?.running == true }
+    private var workingChild: Bool { Desktop.workingChild(children, indicators: childIndicators) }
     private var level: ToolView { workspace.tools.level(for: agent) }
     private var route: Route { split.map(Route.split) ?? pane.map(Route.blank) ?? cleared.map(Route.cleared) ?? .chat(session) }
     private var active: Bool { phase == .active && initialized && workspace.path.last == route }
@@ -72,16 +75,21 @@ struct Chat: View {
         // clipping rows at its upper edge while the user scrolls.
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let draft {
-                composer(draft)
-                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top in
-                        anchors.composerTop = top
-                        updateLatest()
+                VStack(spacing: 0) {
+                    if agent != nil, let liveActivity, !liveActivity.isEmpty {
+                        LiveActivityPanel(activity: liveActivity, open: openSubagent)
                     }
-                    .overlay(alignment: .top) {
-                        if agent != nil && !follow && !nearBottom {
-                            latestButton.offset(y: -Self.latestDiameter - 8)
-                        }
+                    composer(draft)
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top in
+                    anchors.composerTop = top
+                    updateLatest()
+                }
+                .overlay(alignment: .top) {
+                    if agent != nil && !follow && !nearBottom {
+                        latestButton.offset(y: -Self.latestDiameter - 8)
                     }
+                }
             }
         }
         // Paint behind the keyboard's rounded corners, not just the safe content rect.
@@ -93,8 +101,16 @@ struct Chat: View {
                 VStack(spacing: 2) {
                     Text(current?.title ?? (split == nil ? "New session" : "New pane")).font(.headline).lineLimit(1)
                     if let current {
-                        Text(workspace.desktop?.catalog[current.cwd]?.name ?? current.project)
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        HStack(spacing: 5) {
+                            Text(workspace.desktop?.catalog[current.cwd]?.name ?? current.project)
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            if let agent, children.count > 0 {
+                                Text("·").font(.caption).foregroundStyle(.secondary)
+                                Button { workspace.path.append(.children(agent)) } label: {
+                                    SubagentBadge(count: children.count, working: workingChild)
+                                }.buttonStyle(.plain)
+                            }
+                        }
                     } else if split != nil, let tab {
                         Text(tab.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
@@ -115,7 +131,7 @@ struct Chat: View {
                             ForEach(ToolView.allCases) { Text($0.label).tag(Optional($0)) }
                             Text("Use default (level \(workspace.tools.defaultLevel.rawValue))").tag(ToolView?.none)
                         }.pickerStyle(.menu)
-                        Button("Subagents (\(children))", systemImage: "person.2") { workspace.path.append(.children(agent)) }
+                        Button("Subagents (\(children.count))", systemImage: "person.2") { workspace.path.append(.children(agent)) }
                         Button("Session usage", systemImage: "chart.bar") { commands.sheet = .sessionUsage(agent) }
                         Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.session(agent))) }
                         Button("Copy session ID", systemImage: "doc.on.doc") { UIPasteboard.general.string = agent }
@@ -147,7 +163,15 @@ struct Chat: View {
             let directory = target?.cwd ?? workspace.projectFilter ?? workspace.hello?.cwd ?? ""
             let cwd = session?.cwd ?? cleared?.cwd ?? saved?.pane_cwd ?? saved?.cwd ?? directory
             openDraft(session?.id, cwd: cwd, project: cleared.map(\.project) ?? (target?.project == true ? target?.cwd : workspace.projectFilter))
-            if let id = session?.id, let cached = workspace.transcripts.cached(id) { transcript = cached }
+            if let id = session?.id {
+                if let cached = workspace.transcripts.cached(id) { transcript = cached }
+                if let group = workspace.desktop?.childrenGroup(for: id) {
+                    children = group
+                    for childID in group.running {
+                        if let hint = workspace.desktop?.indicator(for: childID) { childIndicators[childID] = hint }
+                    }
+                }
+            }
             initialized = true
         }
         .onChange(of: active ? agent : nil, initial: true) { previous, current in
@@ -178,7 +202,9 @@ struct Chat: View {
                     effort = info.handoff_effort ?? info.effort ?? effort
                     queued = page.queued?[agent] ?? []
                     queueSeqs = page.queue_seqs?[agent] ?? []
-                    children = page.children?[agent]?.count ?? 0
+                    children = page.children?[agent] ?? .empty
+                    childIndicators = page.indicators ?? [:]
+                    liveActivity = page.live_activity?[agent]
                     let restore = !follow && !scrolling && page.edits?[agent]?.isEmpty == false ? anchors.center : nil
                     transcript.apply(page, for: agent)
                     workspace.transcripts[agent] = transcript
@@ -277,7 +303,7 @@ struct Chat: View {
                 if running || current?.handoff != nil {
                     HStack {
                         ProgressView().controlSize(.small)
-                        Text(current?.activity ?? "Working")
+                        Text(liveActivity?.waitingText ?? current?.activity ?? "Working")
                         if let session = current, session.handoff != nil { Text(session.date, style: .timer) }
                     }.font(.footnote).foregroundStyle(.secondary)
                 } else if let idleStatus, queued.isEmpty, !transcript.events.isEmpty {
@@ -415,6 +441,13 @@ struct Chat: View {
             .padding(10).background(Color.surface, in: RoundedRectangle(cornerRadius: 12))
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
+    }
+
+    private func openSubagent(_ item: LiveActivity.Item) {
+        guard let id = item.id else { return }
+        let title = item.summary.isEmpty ? item.name : item.summary
+        let cwd = current?.cwd ?? draft?.cwd ?? ""
+        workspace.path.append(.chat(.livePlaceholder(id: id, title: title, cwd: cwd, started: item.started, parent: agent)))
     }
 
     private func openAttachment(_ file: FileRef) {

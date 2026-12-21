@@ -461,7 +461,13 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     }
     tx.commit()?;
     if let Some(visible) = req["indicators"].as_array() {
-        reply["indicators"] = crate::states::indicators(opened, visible);
+        let mut visible = visible.clone();
+        if req["mobile_children"] == true {
+            for group in reply["children"].as_object().into_iter().flat_map(|m| m.values()) {
+                visible.extend(group["running"].as_array().into_iter().flatten().cloned());
+            }
+        }
+        reply["indicators"] = crate::states::indicators(opened, &visible);
     }
     // Avoid a second SSH handshake for small SVGs without front-loading large previews.
     let mut budget = 64 * 1024;

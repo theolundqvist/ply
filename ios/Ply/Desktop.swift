@@ -75,6 +75,7 @@ struct Desktop: Decodable {
     var hash: String?
     private var sessions: [String: Session] = [:]
     private var indicators: [String: Indicator] = [:]
+    private var children: [String: Snapshot.Children] = [:]
     private enum CodingKeys: CodingKey { case tabs, panes, current, projects, reads }
 
     struct Indicator: Decodable {
@@ -85,17 +86,19 @@ struct Desktop: Decodable {
     struct Status: Decodable {
         let sessions: [Session]
         let indicators: [String: Indicator]?
+        let children: [String: Snapshot.Children]?
         let workspace, hash: String?
         let unchanged: Bool
         let synced: Bool
         private enum CodingKeys: String, CodingKey {
-            case sessions, indicators, workspace, hash = "workspace_hash", unchanged = "workspace_unchanged"
+            case sessions, indicators, children, workspace, hash = "workspace_hash", unchanged = "workspace_unchanged"
         }
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
             sessions = try fields.decode([Session].self, forKey: .sessions)
             indicators = try fields.decodeIfPresent([String: Indicator].self, forKey: .indicators)
+            children = try fields.decodeIfPresent([String: Snapshot.Children].self, forKey: .children)
             workspace = try fields.decodeIfPresent(String.self, forKey: .workspace)
             hash = try fields.decodeIfPresent(String.self, forKey: .hash)
             unchanged = try fields.decodeIfPresent(Bool.self, forKey: .unchanged) ?? false
@@ -208,6 +211,61 @@ struct Desktop: Decodable {
         }
     }
 
+    struct SubagentSummary: Equatable {
+        let count: Int
+        let working: Bool
+    }
+
+    static func workingChild(_ group: Snapshot.Children?, indicators: [String: Indicator]?) -> Bool {
+        guard let group else { return false }
+        return group.running.contains { id in
+            let hint = indicators?[id]
+            let inferred = hint?.runtime == "running" ? hint?.state : nil
+            switch inferred {
+            case "erroring", "waiting_user", "waiting_other": return false
+            default: return true
+            }
+        }
+    }
+
+    func childrenGroup(for agent: String) -> Snapshot.Children? { children[agent] }
+    func indicator(for agent: String) -> Indicator? { indicators[agent] }
+
+    func subagents(for agent: String) -> SubagentSummary {
+        guard let group = children[agent], group.count > 0 else { return SubagentSummary(count: 0, working: false) }
+        return SubagentSummary(count: group.count, working: Self.workingChild(group, indicators: indicators))
+    }
+
+    func subagents(_ id: Int) -> SubagentSummary {
+        guard let pane = panes[id], pane.unavailable == nil, !pane.agent.isEmpty else {
+            return SubagentSummary(count: 0, working: false)
+        }
+        return subagents(for: pane.agent)
+    }
+
+    func subagents(_ tab: Tab) -> SubagentSummary {
+        var seen = Set<String>()
+        var count = 0
+        var working = false
+        for id in tab.ids {
+            guard let pane = panes[id], pane.unavailable == nil, !pane.agent.isEmpty,
+                  seen.insert(pane.agent).inserted else { continue }
+            let summary = subagents(for: pane.agent)
+            count += summary.count
+            working = working || summary.working
+        }
+        return SubagentSummary(count: count, working: working)
+    }
+
+    var runningChildren: [String] {
+        var seen = Set<String>()
+        var ids: [String] = []
+        for group in children.values {
+            for id in group.running where seen.insert(id).inserted { ids.append(id) }
+        }
+        return ids
+    }
+
     var opened: [String: Int64] {
         // Metadata only: no transcript reads, placements or desktop commands.
         var opened: [String: Int64] = [:]
@@ -218,11 +276,20 @@ struct Desktop: Decodable {
     mutating func update(_ status: Status, previous: Desktop? = nil) {
         sessions = Dictionary(status.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         indicators = status.indicators ?? [:]
+        if let incoming = status.children { children = incoming }
+        else if let previous { children = previous.children }
         // The host can return a partial indicator batch while refreshing its cache.
         if let previous {
             for item in status.sessions where indicators[item.id] == nil {
                 if let hint = previous.indicators[item.id], hint.runtime == item.state, hint.updated == item.updated {
                     indicators[item.id] = hint
+                }
+            }
+            for group in children.values {
+                for id in group.running where indicators[id] == nil {
+                    if let hint = previous.indicators[id], hint.runtime == "running" {
+                        indicators[id] = hint
+                    }
                 }
             }
         }
@@ -231,8 +298,10 @@ struct Desktop: Decodable {
 
 extension SSHBridge {
     func desktop(previous: Desktop?) async throws -> Desktop? {
-        var fields: [String: Any] = ["op": "desktop", "mobile_workspace": true, "usage": false,
-                                     "opened": [String: Int64](), "indicators": [String]()]
+        var fields: [String: Any] = ["op": "desktop", "mobile_workspace": true, "mobile_children": true, "usage": false,
+                                     "opened": [String: Int64](),
+                                     "children": Array(previous?.opened.keys ?? []),
+                                     "indicators": previous?.runningChildren ?? []]
         fields["workspace_hash"] = previous?.hash
         let reply = try await request(Self.line(fields), retryStale: true, fastResume: true)
         let status: Desktop.Status = try Self.decode(reply)
@@ -250,7 +319,10 @@ extension SSHBridge {
         var layout = try Desktop.decode(text)
         let opened = layout.opened
         if !opened.isEmpty {
-            let status: Desktop.Status = try await call(["op": "desktop", "opened": opened, "indicators": [String](), "usage": false], retryStale: true, fastResume: true)
+            let status: Desktop.Status = try await call(["op": "desktop", "opened": opened,
+                                                         "children": Array(opened.keys),
+                                                         "indicators": previous?.runningChildren ?? [],
+                                                         "usage": false], retryStale: true, fastResume: true)
             layout.update(status, previous: previous)
         }
         return layout

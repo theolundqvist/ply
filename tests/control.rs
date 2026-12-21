@@ -255,6 +255,36 @@ fn mobile_desktop_without_a_saved_layout_reports_none() {
 }
 
 #[test]
+fn mobile_desktop_reports_open_children_for_saved_panes() {
+    let host = Host::new("mobile-children");
+    let parent = host.root();
+    let active = host.call(
+        &["agent", "spawn", "-m", "astra", "-e", "high", "--title", "worker", "hi"],
+        Some(&parent),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dead = host.call(
+        &["agent", "spawn", "-m", "astra", "-e", "high", "--title", "old", "hi"],
+        Some(&parent),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    host.call(&["agent", "kill", &dead], Some(&parent));
+    let saved = json!({"current":0,"tabs":[["Work",{"Pane":0},0,false]],
+        "panes":{"0":{"agent":parent,"cwd":host.dir}}});
+    host.request(&json!({"op":"workspace","state":saved.to_string()}));
+    let reply = host.request(&json!({
+        "op":"desktop","mobile_workspace":true,"mobile_children":true,"usage":false,"indicators":[]
+    }))["ok"]
+        .take();
+    assert_eq!(reply["children"][&parent]["count"], 1);
+    assert_eq!(reply["children"][&parent]["running"], json!([active]));
+}
+
+#[test]
 fn mobile_split_stays_in_the_selected_tab_even_before_desktop_ack() {
     let host = Host::new("phone-split");
     let agent = host.root();
