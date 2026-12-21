@@ -69,6 +69,7 @@ CREATE VIEW IF NOT EXISTS desktop_events AS
  FROM chat_events e LEFT JOIN revisions r ON r.revision=CASE WHEN e.kind='assistant' THEN
    (SELECT max(revision) FROM revisions WHERE seq=e.seq) END;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+INSERT OR IGNORE INTO settings SELECT 'clock_after',coalesce(max(seq),0) FROM events;
 CREATE TABLE IF NOT EXISTS automations(
  id TEXT PRIMARY KEY, creator TEXT, owner TEXT, target TEXT, cwd TEXT NOT NULL,
  model TEXT NOT NULL, effort TEXT NOT NULL, prompt TEXT NOT NULL, cron TEXT,

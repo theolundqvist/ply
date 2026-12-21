@@ -12,6 +12,7 @@ plugins = ["dep:ply-plugin"]
 [dependencies]
 base64 = "0.22"
 imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-zoneinfo"] }
 url = "2.5"
 jsonc-parser = { version = "0.34", features = ["serde"] }
 kamadak-exif = "0.6"

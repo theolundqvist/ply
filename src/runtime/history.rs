@@ -6,6 +6,11 @@ use crate::{
     provider::{Session, acp_profile},
     registry::agy_profile,
 };
+use jiff::{
+    Timestamp,
+    civil::Date,
+    tz::{Offset, TimeZone},
+};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::{
@@ -173,11 +178,41 @@ struct Entry {
     hidden: bool,
 }
 
+struct MessageClock {
+    after: i64,
+    zone: TimeZone,
+    day: Option<(Date, Offset)>,
+}
+
+impl MessageClock {
+    fn stamp(&mut self, millis: i64, body: &mut String) -> Result<()> {
+        let local = Timestamp::from_millisecond(millis)?.to_zoned(self.zone.clone());
+        let day = (local.date(), local.offset());
+        let label = if self.day.replace(day) == Some(day) {
+            format!(
+                "[{:02}:{:02}:{:02}]\n",
+                local.hour(),
+                local.minute(),
+                local.second()
+            )
+        } else {
+            format!(
+                "[{} Europe/Stockholm {}]\n",
+                local.strftime("%F %T"),
+                local.strftime("%:z")
+            )
+        };
+        body.insert_str(0, &label);
+        Ok(())
+    }
+}
+
 pub(super) struct History {
     pub model: String,
     pub messages: Vec<Value>,
     pub session: Option<Session>,
     pub meter: Meter,
+    clock: MessageClock,
     pub(super) prompt: Option<super::prompt::Prompt>,
     pending_feedback: bool,
     recent_turn: Option<(i64, usize)>,
@@ -313,10 +348,17 @@ pub(super) fn handoff_candidates(db: &Connection, agent: &str) -> Result<Vec<i64
 
 impl History {
     pub fn new(db: &Connection, agent: &str) -> Result<Self> {
-        let model: String =
-            db.query_row("SELECT model FROM agents WHERE id=?", [agent], |r| r.get(0))?;
+        let (model, after): (String, i64) = db.query_row(
+            "SELECT model,(SELECT CAST(value AS INTEGER) FROM settings WHERE key='clock_after') FROM agents WHERE id=?",
+            [agent], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         Ok(Self {
             meter: Meter::new(db, &model)?,
+            clock: MessageClock {
+                after,
+                zone: TimeZone::get("Europe/Stockholm")?,
+                day: None,
+            },
             model,
             session: None,
             messages: Vec::new(),
@@ -661,7 +703,15 @@ impl History {
                 }
                 .into();
             }
-            msg["timestamp"] = row.get::<_, i64>(5)?.into();
+            let time = data["origin_time"].as_i64().unwrap_or(row.get(5)?);
+            // Keep the pre-upgrade prefix byte-identical and native assistant history intact.
+            if cursor > self.clock.after
+                && matches!(mode, Replay::Prompt | Replay::Resume | Replay::Transcript)
+                && matches!(kind, "user" | "tool" | "tool_result")
+            {
+                self.clock.stamp(time, &mut body)?;
+            }
+            msg["timestamp"] = time.into();
             msg["content"] = Value::String(body);
             self.entries.push(Entry {
                 seq,
@@ -697,7 +747,9 @@ pub fn fork(db: &Connection, from: &str, to: &str) -> Result<()> {
         let map = msg.as_object_mut().unwrap();
         let mut kind = map.remove("role").unwrap();
         let mut body = map.remove("content").unwrap();
-        map.remove("timestamp");
+        if let Some(time) = map.remove("timestamp") {
+            map.insert("origin_time".into(), time);
+        }
         if let Some(original) = map.remove("recorded_kind") {
             kind = original;
             if let Value::String(text) = &mut body {

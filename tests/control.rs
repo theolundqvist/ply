@@ -2769,6 +2769,83 @@ fi
 }
 
 #[test]
+fn stockholm_clock_uses_event_time_and_preserves_old_prefix_across_restarts() {
+    let mut host = Host::new("clock");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+cat > "$PLY_HOME/request"
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"}],"stopReason":"stop"}}'
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = host.db();
+    let event = |at: &str, kind: &str, text: &str| {
+        db.execute(
+            "INSERT INTO events(agent,kind,body,time) VALUES(?,?,?,unixepoch(?)*1000)",
+            (&agent, kind, text, at),
+        )
+        .unwrap();
+    };
+    event("2026-03-28 22:58:00", "user", "legacy");
+    db.execute("DELETE FROM settings WHERE key='clock_after'", [])
+        .unwrap();
+    host.crash();
+    host.start();
+    event("2026-03-28 22:59:59", "user", "before midnight");
+    event("2026-03-28 23:00:00", "user", "next day");
+    event("2026-03-29 00:59:59", "tool_result", "last winter second");
+    event("2026-03-29 01:00:00", "user", "summer");
+    event("2026-10-25 00:15:00", "user", "first occurrence");
+    event("2026-10-25 01:15:00", "user", "second occurrence");
+    let request = |h: &Host| {
+        h.call(&["agent", "send", &agent, "resume"], None);
+        assert_eq!(h.call(&["agent", "wait", &agent], None)["state"], "idle");
+        let body: Value =
+            serde_json::from_slice(&fs::read(h.dir.join("request")).unwrap()).unwrap();
+        body["context"]["messages"].as_array().unwrap().clone()
+    };
+    let first = request(&host);
+    let text = |i: usize| first[i]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text(0), "legacy");
+    assert_eq!(
+        text(1),
+        "[2026-03-28 23:59:59 Europe/Stockholm +01:00]\nbefore midnight"
+    );
+    assert_eq!(
+        text(2),
+        "[2026-03-29 00:00:00 Europe/Stockholm +01:00]\nnext day"
+    );
+    assert_eq!(
+        text(3),
+        "[01:59:59]\n[Recorded tool_result]\nlast winter second"
+    );
+    assert_eq!(
+        text(4),
+        "[2026-03-29 03:00:00 Europe/Stockholm +02:00]\nsummer"
+    );
+    assert_eq!(
+        text(5),
+        "[2026-10-25 02:15:00 Europe/Stockholm +02:00]\nfirst occurrence"
+    );
+    assert_eq!(
+        text(6),
+        "[2026-10-25 02:15:00 Europe/Stockholm +01:00]\nsecond occurrence"
+    );
+    host.crash();
+    host.start();
+    assert!(request(&host).starts_with(&first));
+    assert_eq!(
+        db.query_row(
+            "SELECT body FROM events WHERE agent=? AND kind='tool_result'",
+            [&agent],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "last winter second"
+    );
+}
+
+#[test]
 fn queued_messages_reach_the_next_model_step_without_interrupting_a_running_tool() {
     let host = Host::new("queued-at-tool");
     let agent = host.root();
@@ -2829,13 +2906,25 @@ fi
             .unwrap()
             .contains("completed")
     );
-    assert_eq!(messages[3]["content"][0]["text"], "alert");
+    let stamped = |idx: usize| {
+        let msg = &messages[idx];
+        let (label, body) = msg["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .split_once('\n')
+            .unwrap();
+        let local = jiff::Timestamp::from_millisecond(msg["timestamp"].as_i64().unwrap())
+            .unwrap()
+            .in_tz("Europe/Stockholm")
+            .unwrap();
+        assert!(label.contains(&local.strftime("%T").to_string()), "{label}");
+        body
+    };
+    assert!(stamped(2).contains("completed"));
+    assert_eq!(stamped(3), "alert");
+    assert_eq!(stamped(4), format!("[From {peer}]\npeer update"));
     assert_eq!(
-        messages[4]["content"][0]["text"],
-        format!("[From {peer}]\npeer update")
-    );
-    assert_eq!(
-        messages[5]["content"][0]["text"],
+        stamped(5),
         format!(
             "[From {worker}]\nPROBE ({worker}) finished: idle. Read with ply agent logs {worker}\nprobe result"
         )

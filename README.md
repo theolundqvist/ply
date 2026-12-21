@@ -95,6 +95,8 @@ Agents wrap every answer in `<reply>` and `</reply>` on separate lines, includin
 
 During a model switch, messages wait for the next working turn. Private preparation stays out of the conversation.
 
+Ply shows the model Stockholm time on new messages, job and schedule notices, and tool results. The first timestamp includes the date and UTC offset, repeated at midnight and daylight-saving changes. Queued messages use delivery time. Chat text, original logs and the pre-update prompt prefix stay unchanged.
+
 **Settings → Mark chats read immediately** clears the unread dot as soon as the focused chat shows the latest reply, instead of waiting three seconds. It is off by default. Forks open at the bottom without treating copied history as new replies.
 
 **Settings → Show Latest ↓ button** controls both the shortcut shown when you scroll up in a chat and its temporary **Loading…** label. It defaults to on. Hiding it leaves **⌘K → Jump to latest message** and app update notices available.
