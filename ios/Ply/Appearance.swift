@@ -1,0 +1,198 @@
+import SwiftUI
+import UIKit
+
+/// Local to this device: never sent to the server or tied to a workspace.
+@Observable
+final class Appearance {
+    enum Accent: String, CaseIterable, Identifiable {
+        case blue, white
+        var id: String { rawValue }
+        var title: String { rawValue.capitalized }
+        var rgb: Int { self == .blue ? 0x79b8ff : 0xffffff }
+        var color: Color { Color(rgb: rgb) }
+    }
+
+    static let accentKey = "appearance.accent"
+    static let shared = Appearance()
+    @ObservationIgnored private let defaults: UserDefaults
+    var accent: Accent {
+        didSet { defaults.set(accent.rawValue, forKey: Self.accentKey) }
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        accent = defaults.string(forKey: Self.accentKey).flatMap(Accent.init(rawValue:)) ?? .blue
+    }
+}
+
+enum AppIcon: String, CaseIterable, Identifiable {
+    case original, puffin, blue, white
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var preview: String { "IconPreview" + title }
+    // These are asset catalog names, also listed in project.yml's alternate icons.
+    var alternateName: String? {
+        switch self {
+        case .original: nil
+        case .puffin: "PlyPuffin"
+        case .blue: "PlyBlue"
+        case .white: "PlyWhite"
+        }
+    }
+    static func matching(_ name: String?) -> AppIcon? {
+        allCases.first { $0.alternateName == name }
+    }
+}
+
+@MainActor
+protocol AppIconDriver {
+    var supportsAlternateIcons: Bool { get }
+    var alternateIconName: String? { get }
+    func setAlternateIconName(_ name: String?) async throws
+}
+
+@MainActor
+private struct SystemAppIconDriver: AppIconDriver {
+    var supportsAlternateIcons: Bool { UIApplication.shared.supportsAlternateIcons }
+    var alternateIconName: String? { UIApplication.shared.alternateIconName }
+    func setAlternateIconName(_ name: String?) async throws {
+        try await UIApplication.shared.setAlternateIconName(name)
+    }
+}
+
+/// UIKit is authoritative; persist only the icon actually reported by the OS.
+@MainActor @Observable
+final class AppIconStore {
+    static let iconKey = "appearance.appIcon"
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let driver: any AppIconDriver
+    private(set) var actualName: String?
+    private(set) var supported = false
+    private(set) var pending: AppIcon?
+    var error: String?
+    var selected: AppIcon? { AppIcon.matching(actualName) }
+    var isChanging: Bool { pending != nil }
+
+    init(defaults: UserDefaults = .standard, driver: (any AppIconDriver)? = nil) {
+        self.defaults = defaults
+        self.driver = driver ?? SystemAppIconDriver()
+        refresh()
+    }
+
+    func refresh() {
+        supported = driver.supportsAlternateIcons
+        actualName = driver.alternateIconName
+        defaults.set(actualName ?? AppIcon.original.rawValue, forKey: Self.iconKey)
+    }
+
+    func select(_ icon: AppIcon) async {
+        guard !isChanging else { return }
+        refresh()
+        guard supported else {
+            error = "This device does not support alternate app icons."
+            return
+        }
+        guard selected != icon else { return }
+        error = nil
+        pending = icon
+        defer { pending = nil }
+        do {
+            try await driver.setAlternateIconName(icon.alternateName)
+            refresh()
+            if selected != icon { error = "The app icon did not change. Please try again." }
+        } catch {
+            refresh()
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+struct AppearanceSettings: View {
+    @Environment(Appearance.self) private var appearance
+    @Environment(AppIconStore.self) private var icons
+
+    var body: some View {
+        @Bindable var appearance = appearance
+        Section {
+            Picker("Accent color", selection: $appearance.accent) {
+                ForEach(Appearance.Accent.allCases) { accent in
+                    Text(accent.title).tag(accent)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("appearance.accent")
+            NavigationLink {
+                AppIconPicker()
+            } label: {
+                HStack {
+                    Text("App icon")
+                    Spacer()
+                    Text(icons.selected?.title ?? "Custom").foregroundStyle(.secondary)
+                    if let icon = icons.selected { IconPreview(icon: icon, size: 28) }
+                }
+            }
+            .accessibilityIdentifier("appearance.appIcon")
+        } header: {
+            Text("Appearance")
+        } footer: {
+            Text("Accent color changes Ply on this device. The Home Screen icon is chosen separately.")
+        }
+    }
+}
+
+private struct IconPreview: View {
+    let icon: AppIcon
+    var size: CGFloat = 44
+    var body: some View {
+        Image(icon.preview).resizable().aspectRatio(contentMode: .fit)
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+struct AppIconPicker: View {
+    @Environment(AppIconStore.self) private var icons
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(AppIcon.allCases) { icon in
+                    Button {
+                        Task { await icons.select(icon) }
+                    } label: {
+                        HStack(spacing: 12) {
+                            IconPreview(icon: icon)
+                            Text(icon.title).foregroundStyle(Color.ink)
+                            Spacer()
+                            if icons.pending == icon {
+                                ProgressView().accessibilityLabel("Changing app icon")
+                            } else if icons.selected == icon {
+                                Image(systemName: "checkmark").foregroundStyle(Color.ply)
+                            }
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(icons.isChanging || !icons.supported)
+                    .accessibilityIdentifier("appearance.icon." + icon.rawValue)
+                    .accessibilityValue(icons.pending == icon ? "Changing" : icons.selected == icon ? "Selected" : "")
+                    .accessibilityAddTraits(icons.selected == icon ? .isSelected : [])
+                }
+            } footer: {
+                Text(icons.supported
+                     ? "Changes the icon on your Home Screen without changing the app’s accent color. iOS may show a confirmation."
+                     : "Alternate app icons are not available on this device.")
+            }
+        }
+        .navigationTitle("App icon")
+        .navigationBarTitleDisplayMode(.inline)
+        .scrollContentBackground(.hidden).background(Color.canvas)
+        .task { icons.refresh() }
+        .alert("Couldn’t change app icon", isPresented: Binding(
+            get: { icons.error != nil }, set: { if !$0 { icons.error = nil } }
+        )) {
+            Button("OK", role: .cancel) { icons.error = nil }
+        } message: { Text(icons.error ?? "") }
+    }
+}

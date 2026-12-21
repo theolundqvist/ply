@@ -74,6 +74,7 @@ struct Desktop: Decodable {
     let reads: Reads?
     var hash: String?
     private var sessions: [String: Session] = [:]
+    private var tabHistory: [String: TabHistory] = [:]
     private var indicators: [String: Indicator] = [:]
     private var children: [String: Snapshot.Children] = [:]
     private enum CodingKeys: CodingKey { case tabs, panes, current, projects, reads }
@@ -83,15 +84,23 @@ struct Desktop: Decodable {
         let updated: Int64
         let notice: Int64?
     }
+    struct TabHistory: Decodable {
+        let id: String
+        let sent, created, updated: Int64?
+        var timestamp: Int64? { sent ?? created ?? updated }
+    }
+
     struct Status: Decodable {
         let sessions: [Session]
         let indicators: [String: Indicator]?
         let children: [String: Snapshot.Children]?
+        let tabHistory: [TabHistory]?
         let workspace, hash: String?
         let unchanged: Bool
         let synced: Bool
         private enum CodingKeys: String, CodingKey {
             case sessions, indicators, children, workspace, hash = "workspace_hash", unchanged = "workspace_unchanged"
+            case tabHistory = "sidebar_history"
         }
 
         init(from decoder: Decoder) throws {
@@ -99,6 +108,7 @@ struct Desktop: Decodable {
             sessions = try fields.decode([Session].self, forKey: .sessions)
             indicators = try fields.decodeIfPresent([String: Indicator].self, forKey: .indicators)
             children = try fields.decodeIfPresent([String: Snapshot.Children].self, forKey: .children)
+            tabHistory = try fields.decodeIfPresent([TabHistory].self, forKey: .tabHistory)
             workspace = try fields.decodeIfPresent(String.self, forKey: .workspace)
             hash = try fields.decodeIfPresent(String.self, forKey: .hash)
             unchanged = try fields.decodeIfPresent(Bool.self, forKey: .unchanged) ?? false
@@ -169,6 +179,64 @@ struct Desktop: Decodable {
     func session(_ id: Int) -> Session? {
         guard let pane = panes[id], pane.unavailable == nil else { return nil }
         return sessions[pane.agent]
+    }
+
+    struct TabSection: Identifiable {
+        let id, title: String
+        var indices: [Int]
+    }
+
+    /// The Mac rail orders by the latest human send, not streaming/background activity.
+    /// Keep this a presentation projection: workspace indices, focus and pane order stay intact.
+    func tabSections(project: String? = nil, now: Date = Date(), calendar: Calendar = .current) -> [TabSection] {
+        let visible = tabs.indices.filter { project == nil || self.project(tabs[$0]) == project }
+        let dated = visible.map { index -> (index: Int, timestamp: Int64?) in
+            let timestamp = tabs[index].ids.compactMap { id -> Int64? in
+                guard let pane = panes[id], pane.unavailable == nil, !pane.agent.isEmpty else { return nil }
+                return tabHistory[pane.agent]?.timestamp ?? sessions[pane.agent]?.updated
+            }.max()
+            return (index, timestamp)
+        }.sorted { lhs, rhs in
+            switch (lhs.timestamp, rhs.timestamp) {
+            case let (a?, b?) where a != b: return a > b
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return lhs.index < rhs.index
+            }
+        }
+        let today = calendar.startOfDay(for: now)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        var sections: [TabSection] = []
+        for item in dated {
+            let id: String
+            let title: String
+            if let timestamp = item.timestamp {
+                let date = Date(timeIntervalSince1970: Double(timestamp) / 1000)
+                let day = date >= today ? today : calendar.startOfDay(for: date)
+                id = "day:\(day.timeIntervalSince1970)"
+                let age = calendar.dateComponents([.day], from: day, to: today).day ?? 0
+                switch age {
+                case ...0: title = "Today"
+                case 1: title = "Yesterday"
+                default:
+                    formatter.dateFormat = age < 7 ? "EEEE" : "MMM d"
+                    title = formatter.string(from: day)
+                }
+            } else {
+                // Non-chat panes have no persisted send time; don't invent a date on each refresh.
+                id = "undated"
+                title = "Other tabs"
+            }
+            if sections.last?.id == id {
+                sections[sections.count - 1].indices.append(item.index)
+            } else {
+                sections.append(TabSection(id: id, title: title, indices: [item.index]))
+            }
+        }
+        return sections
     }
 
     struct Signal {
@@ -275,6 +343,7 @@ struct Desktop: Decodable {
 
     mutating func update(_ status: Status, previous: Desktop? = nil) {
         sessions = Dictionary(status.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        tabHistory = Dictionary((status.tabHistory ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         indicators = status.indicators ?? [:]
         if let incoming = status.children { children = incoming }
         else if let previous { children = previous.children }
@@ -298,8 +367,8 @@ struct Desktop: Decodable {
 
 extension SSHBridge {
     func desktop(previous: Desktop?) async throws -> Desktop? {
-        var fields: [String: Any] = ["op": "desktop", "mobile_workspace": true, "mobile_children": true, "usage": false,
-                                     "opened": [String: Int64](),
+        var fields: [String: Any] = ["op": "desktop", "mobile_workspace": true, "mobile_children": true, "usage": false, "sidebar_history": true,
+                                     "opened": previous?.opened ?? [:],
                                      "children": Array((previous?.opened ?? [:]).keys),
                                      "indicators": previous?.runningChildren ?? []]
         fields["workspace_hash"] = previous?.hash
@@ -322,7 +391,7 @@ extension SSHBridge {
             let status: Desktop.Status = try await call(["op": "desktop", "opened": opened,
                                                          "children": Array(opened.keys),
                                                          "indicators": previous?.runningChildren ?? [],
-                                                         "usage": false], retryStale: true, fastResume: true)
+                                                         "usage": false, "sidebar_history": true], retryStale: true, fastResume: true)
             layout.update(status, previous: previous)
         }
         return layout

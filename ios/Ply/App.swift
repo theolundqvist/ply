@@ -5,7 +5,8 @@ extension Color {
     init(rgb: Int) {
         self.init(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
     }
-    static let ply = Color(rgb: 0x95dc99)
+    // Reading the observable preference here also updates explicit brand-colored views.
+    static var ply: Color { Appearance.shared.accent.color }
     static let canvas = Color(rgb: 0x1c1c1c)
     static let ink = Color(rgb: 0xdcdcdc)
     static let dim = Color(rgb: 0xa3a3a3)
@@ -17,6 +18,8 @@ extension Color {
 struct PlyApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var workspace = Workspace()
+    @State private var appearance = Appearance.shared
+    @State private var icons = AppIconStore()
     @UIApplicationDelegateAdaptor(NotificationDelegate.self) private var notifications
 
     var body: some Scene {
@@ -70,6 +73,8 @@ struct PlyApp: App {
                 }
             }
             .environment(workspace)
+            .environment(appearance)
+            .environment(icons)
             .environment(notifications.alerts)
             .onChange(of: workspace.hello == nil ? nil : ObjectIdentifier(workspace.bridge), initial: true) { _, _ in
                 notifications.alerts.attach(workspace)
@@ -94,7 +99,7 @@ struct PlyApp: App {
             .tint(.ply)
             .onChange(of: phase) { _, value in
                 if value == .background { workspace.suspend() }
-                if value == .active { workspace.resume() }
+                if value == .active { workspace.resume(); icons.refresh() }
                 if value == .active && notifications.alerts.denied { notifications.alerts.refresh() }
             }
         }
@@ -312,6 +317,7 @@ struct Setup: View {
                 if let error { Text(error).font(.callout).foregroundStyle(.orange) }
                 switch step {
                 case .setup:
+                    AppearanceSettings()
                     if workspace.hello != nil { WaitingAlertSettings() }
                     ToolVisibilitySettings()
                     if !advanced && workspace.bridge.server.valid {

@@ -36,6 +36,9 @@ targets:
         INFOPLIST_KEY_NSCameraUsageDescription: Scan the QR code in Ply on your Mac to set up your server connection.
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect over SSH when your server is on the local network.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # actool generates CFBundleAlternateIcons (including iPad) from these sets.
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "PlyPuffin PlyBlue PlyWhite"
+        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
     dependencies:
       - package: swift-nio-ssh
         product: NIOSSH

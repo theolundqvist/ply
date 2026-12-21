@@ -72,6 +72,7 @@ struct DesktopBrowser: View {
     @State private var loading = true
     @State private var request = UUID()
     @State private var anchor: Int?
+    @State private var groupingNow = Date()
     @State private var renaming: RenameTarget?
     private var active: Bool {
         phase == .active && !workspace.settings && (tabID.map { workspace.path.last == .panes($0) } ?? workspace.path.isEmpty)
@@ -142,6 +143,7 @@ struct DesktopBrowser: View {
     }
 
     private func load() async {
+        groupingNow = Date()
         let token = UUID()
         request = token
         let bridge = workspace.bridge
@@ -171,56 +173,71 @@ struct DesktopBrowser: View {
                 }.padding(.horizontal, 16)
             }.overlay(alignment: .bottom) { Color.rule.frame(height: 0.5) }
         }
-        let visible = desktop.tabs.indices.filter { workspace.projectFilter == nil || desktop.project(desktop.tabs[$0]) == workspace.projectFilter }
+        let sections = desktop.tabSections(project: workspace.projectFilter, now: groupingNow)
+        let ordered = sections.flatMap(\.indices)
+        let ordinals = Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($0.element, $0.offset + 1) })
         ScrollView {
             LazyVStack(spacing: 0) {
-                ForEach(visible, id: \.self) { index in
-                    let tab = desktop.tabs[index]
-                    let signal = desktop.signal(tab, seen: workspace.seen)
-                    let subagents = desktop.subagents(tab)
-                    let single = tab.ids.count == 1 ? desktop.session(tab.id) : nil
-                    Button {
-                        if let single { workspace.path.append(.chat(single)) }
-                        else if tab.ids.count == 1, desktop.panes[tab.id]?.source != nil { workspace.path.append(.plugin(tab.id)) }
-                        else if tab.ids.count == 1, desktop.panes[tab.id]?.blank == true { workspace.path.append(.blank(tab.id)) }
-                        else { workspace.path.append(.panes(tab.id)) }
-                    } label: {
-                        line(index + 1, signal, index == desktop.current) {
-                            if let path = desktop.project(tab), let project = catalog[path] {
-                                ProjectTile(path: path, project: project).accessibilityLabel(project.name)
-                            }
-                            Text(name(tab, single) + (tab.zoom ? " · zoom" : "")).lineLimit(2)
-                            Spacer(minLength: 4)
-                            if tab.ids.count > 1 {
-                                VStack(alignment: .trailing, spacing: 3) {
-                                    Text("\(tab.ids.count) panes").font(.caption).foregroundStyle(Color.dim)
-                                    if subagents.count > 0 { SubagentBadge(count: subagents.count, working: subagents.working) }
+                ForEach(sections) { section in
+                    Text(section.title).font(.caption.weight(.semibold)).foregroundStyle(Color.dim)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 8)
+                        .accessibilityAddTraits(.isHeader)
+                    ForEach(section.indices.map { TabItem(index: $0, tab: desktop.tabs[$0]) }) { item in
+                        let index = item.index
+                        let tab = item.tab
+                        let signal = desktop.signal(tab, seen: workspace.seen)
+                        let subagents = desktop.subagents(tab)
+                        let single = tab.ids.count == 1 ? desktop.session(tab.id) : nil
+                        Button {
+                            if let single { workspace.path.append(.chat(single)) }
+                            else if tab.ids.count == 1, desktop.panes[tab.id]?.source != nil { workspace.path.append(.plugin(tab.id)) }
+                            else if tab.ids.count == 1, desktop.panes[tab.id]?.blank == true { workspace.path.append(.blank(tab.id)) }
+                            else { workspace.path.append(.panes(tab.id)) }
+                        } label: {
+                            line(ordinals[index] ?? index + 1, signal, index == desktop.current) {
+                                if let path = desktop.project(tab), let project = catalog[path] {
+                                    ProjectTile(path: path, project: project).accessibilityLabel(project.name)
                                 }
-                            } else if subagents.count > 0 {
-                                SubagentBadge(count: subagents.count, working: subagents.working)
+                                Text(name(tab, single) + (tab.zoom ? " · zoom" : "")).lineLimit(2)
+                                Spacer(minLength: 4)
+                                if tab.ids.count > 1 {
+                                    VStack(alignment: .trailing, spacing: 3) {
+                                        Text("\(tab.ids.count) panes").font(.caption).foregroundStyle(Color.dim)
+                                        if subagents.count > 0 { SubagentBadge(count: subagents.count, working: subagents.working) }
+                                    }
+                                } else if subagents.count > 0 {
+                                    SubagentBadge(count: subagents.count, working: subagents.working)
+                                }
                             }
-                        }
-                    }.buttonStyle(.plain)
-                    .contextMenu {
-                        Button("New pane in this tab", systemImage: "rectangle.split.2x1") {
-                            workspace.path.append(.split(desktop.splitTarget(tab)))
-                        }
-                        if let single {
-                            Button("Rename", systemImage: "pencil") { renaming = .session(id: single.id, title: single.title) }
-                            Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.session(single.id))) }
-                            Button("Close session", systemImage: "xmark", role: .destructive) {
-                                workspace.changeChat(.init(agent: single.id))
-                            }.disabled(workspace.changingChat)
-                        } else if tab.focus >= 0 {
-                            Button("Rename tab", systemImage: "pencil") { renaming = .tab(pane: tab.focus, name: tab.name) }
+                        }.buttonStyle(.plain)
+                        .contextMenu {
+                            Button("New pane in this tab", systemImage: "rectangle.split.2x1") {
+                                workspace.path.append(.split(desktop.splitTarget(tab)))
+                            }
+                            if let single {
+                                Button("Rename", systemImage: "pencil") { renaming = .session(id: single.id, title: single.title) }
+                                Button("Session analytics", systemImage: "chart.xyaxis.line") { workspace.path.append(.analytics(.session(single.id))) }
+                                Button("Close session", systemImage: "xmark", role: .destructive) {
+                                    workspace.changeChat(.init(agent: single.id))
+                                }.disabled(workspace.changingChat)
+                            } else if tab.focus >= 0 {
+                                Button("Rename tab", systemImage: "pencil") { renaming = .tab(pane: tab.focus, name: tab.name) }
+                            }
                         }
                     }
                 }
-                if visible.isEmpty {
+                if sections.isEmpty {
                     ContentUnavailableView("No open tabs", systemImage: "rectangle.split.2x1", description: Text("Start a session with + or open a tab on your Mac."))
                 }
             }
         }
+    }
+
+    private struct TabItem: Identifiable {
+        let index: Int
+        let tab: Desktop.Tab
+        var id: Int { tab.id }
     }
 
     /// Like the desktop, a single-chat tab shows its session's current title.
