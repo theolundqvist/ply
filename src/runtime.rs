@@ -532,7 +532,7 @@ fn run_loop(
         }
         let mut assistant = response?;
         let answered = assistant["calls"].as_array().is_none_or(Vec::is_empty);
-        let observed = assistant["observed_tool_ms"].is_object();
+        let observed = assistant["usage"]["observed_tool_ms"].is_object();
         worked |= !answered || observed;
         let body = assistant["content"].take();
         let data = assistant
