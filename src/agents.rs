@@ -660,6 +660,18 @@ pub fn handle(
                 )?,
             );
         }
+        "status" if a.words.is_empty() => {
+            if a.has("attention") {
+                return Err("supply status text with --attention".into());
+            }
+            let id = resolve(c, a.get("agent").or(caller).ok_or("supply --agent ID")?)?;
+            let (status, attention): (String, bool) = c.query_row(
+                "SELECT status,attention FROM agents WHERE id=?",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            return Ok(json!({"id":id,"status":status,"attention":attention}));
+        }
         "logs" => return transcript(c, &target()?, &a),
         "wait" => return daemon::activity::wait(c, &target()?, req, socket),
         "show" => {

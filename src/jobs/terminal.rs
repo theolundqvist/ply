@@ -77,6 +77,39 @@ pub(super) fn resize(id: &str, cols: u16, rows: u16) -> Result<Value> {
     Ok(json!({"id":id,"cols":cols,"rows":rows}))
 }
 
+pub(super) fn notice_tail(id: &str) -> io::Result<String> {
+    const BYTES: usize = 1024;
+    const LINES: usize = 8;
+    let file = File::open(log_path(id))?;
+    let end = file.metadata()?.len();
+    let offset = end.saturating_sub(BYTES as u64);
+    let mut buf = [0; BYTES];
+    let bytes = &mut buf[..(end - offset) as usize];
+    file.read_exact_at(bytes, offset)?;
+    let mut bytes = &bytes[..];
+    while offset > 0 && bytes.first().is_some_and(|b| b & 0xc0 == 0x80) {
+        bytes = &bytes[1..];
+    }
+    let raw = String::from_utf8_lossy(bytes);
+    let text = raw.trim_end();
+    let line = text
+        .rmatch_indices('\n')
+        .nth(LINES - 1)
+        .map_or(0, |(i, _)| i + 1);
+    // Lossy conversion can expand invalid bytes beyond the read limit.
+    let start = text.ceil_char_boundary(line.max(text.len().saturating_sub(BYTES)));
+    let mut tail = String::with_capacity(text.len() - start);
+    let mut chars = text[start..].chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            chars.find(|c| ('@'..='~').contains(c));
+        } else if !c.is_control() || matches!(c, '\n' | '\t') {
+            tail.push(c);
+        }
+    }
+    Ok(tail)
+}
+
 fn tail_start(file: &File, end: u64, mut lines: u64) -> io::Result<u64> {
     if lines == 0 {
         return Ok(end);

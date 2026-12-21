@@ -11,6 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+// Provider cache prefix: keep deployed tool text and shape fixed. Add guidance in prompt::parts.
 pub(super) fn schema(streaming: bool) -> Value {
     let parallel = if streaming {
         "Parallel results arrive individually as commands finish, with original index and remaining count. Pending results arrive automatically. Continue independent work; if only waiting for results, send <stop/> alone to resume on completion."
@@ -26,12 +27,17 @@ pub(super) fn schema(streaming: bool) -> Value {
                 "commands":{"type":"array","minItems":1,"items":{
                     "type":"object","additionalProperties":false,"required":["command","timeout","limit"],
                     "properties":{"command":{"type":"string"},"timeout":{"type":"number","minimum":0},
-                        "limit":{"type":["integer","null"],"minimum":0,"description":format!("Characters per stdout/stderr preview. null: {PREVIEW}; 0: unlimited. Truncated streams show the first and last halves, omitted character count and full file path.")}}
+                        "limit":{"type":["integer","null"],"minimum":0,"description":"Characters per stdout/stderr preview. null: 10000; 0: unlimited. Truncated streams show the first and last halves, omitted character count and full file path."}}
                 }},
                 "parallel":{"type":"boolean"}
             }
         }
     })
+}
+
+pub(super) enum Update {
+    Yield,
+    Output(Value, Vec<Value>),
 }
 
 pub(super) struct Batch<'a> {
@@ -413,6 +419,12 @@ impl Running {
         };
         let status = self.process.0.wait()?;
         let mut result = json!({"index":self.index,"status":reason,"exit":status.code(),"signal":status.signal(),"elapsed_ms":self.start.elapsed().as_millis()});
+        if reason == "exited"
+            && (status.code() == Some(128 + libc::SIGPIPE)
+                || status.signal() == Some(libc::SIGPIPE))
+        {
+            result["hint"] = "Possible SIGPIPE: an early reader exit (e.g. head) can break the upstream pipe and fail the pipeline under pipefail.".into();
+        }
         result["stdout"] = Value::String(self.streams[0].take());
         result["stderr"] = Value::String(self.streams[1].take());
         let before = media.len();
@@ -450,6 +462,12 @@ fn specification(item: &Value) -> Result<(&str, Option<Duration>, usize)> {
     Ok((cmd, timeout, limit))
 }
 
+fn yield_deadline(command: &str, start: Instant) -> Option<Instant> {
+    let (line, _) = command.strip_prefix("# yield ")?.split_once('\n')?;
+    let seconds = line.trim().strip_suffix('s')?.parse().ok()?;
+    start.checked_add(Duration::try_from_secs_f64(seconds).ok()?)
+}
+
 fn failed_command(result: &Value) -> bool {
     result["exit"] != 0 || result["status"] != "exited"
 }
@@ -480,7 +498,7 @@ impl Batch<'_> {
         &self,
         args: &Value,
         media: &mut Vec<Value>,
-        partial: Option<&dyn Fn(Value, Vec<Value>)>,
+        mut updates: Option<&std::sync::mpsc::Sender<Update>>,
     ) -> Result<Value> {
         let parallel = match args.get("parallel") {
             Some(v) => v.as_bool().ok_or("parallel must be boolean")?,
@@ -498,7 +516,8 @@ impl Batch<'_> {
             .iter()
             .map(specification)
             .collect::<Result<Vec<_>>>()?;
-        let partial = partial.filter(|_| parallel && specs.len() > 1);
+        let partial = updates.filter(|_| parallel && specs.len() > 1);
+        let mut yield_at: Option<Instant> = None;
         let mut remaining = specs.len();
         let mut results = vec![Value::Null; if partial.is_some() { 1 } else { remaining }];
         let mut stopped = None;
@@ -513,12 +532,12 @@ impl Batch<'_> {
             } else if error && !parallel && remaining > 0 {
                 stopped = Some(skip_reason(index, &result));
             }
-            if let Some(send) = partial
+            if let Some(tx) = partial
                 && remaining > 0
             {
                 let mut value = json!({"isError":error,"remaining":remaining});
                 value["results"] = Value::Array(vec![result]);
-                send(value, std::mem::take(media));
+                let _ = tx.send(Update::Output(value, std::mem::take(media)));
             } else {
                 results[if partial.is_some() { 0 } else { index }] = result;
             }
@@ -547,6 +566,11 @@ impl Batch<'_> {
                 )?;
                 match Running::spawn(self, seq, index, command, timeout, limit) {
                     Ok(child) => {
+                        if updates.is_some()
+                            && let Some(at) = yield_deadline(command, child.start)
+                        {
+                            yield_at = Some(yield_at.map_or(at, |t| t.min(at)));
+                        }
                         running.push(child);
                     }
                     Err(err) => {
@@ -565,6 +589,9 @@ impl Batch<'_> {
             while !running.is_empty() {
                 fds.clear();
                 let mut wait = Duration::from_millis(30);
+                if let Some(at) = yield_at {
+                    wait = wait.min(at.saturating_duration_since(Instant::now()));
+                }
                 for child in &running {
                     if let Some(timeout) = child.timeout {
                         wait = wait.min(timeout.saturating_sub(child.start.elapsed()));
@@ -600,7 +627,15 @@ impl Batch<'_> {
                         let index = running.swap_remove(pos).index;
                         self.finished(index, &res["elapsed_ms"])?;
                         failed |= finish(index, res, media);
+                        // Sequential: this command finished. Parallel: the first result already yields.
+                        yield_at = None;
                     }
+                }
+                if yield_at.is_some_and(|at| Instant::now() >= at)
+                    && let Some(tx) = updates.take()
+                {
+                    let _ = tx.send(Update::Yield);
+                    yield_at = None;
                 }
             }
         }

@@ -29,7 +29,9 @@ Unless you supply `--title`, Ply names a session in the background. It sends up 
 
 `ply agent send` wakes an idle background parent with the full report. Peers can also reach an idle background session while it owns a live job or owns or receives an enabled schedule. To take over a worker, send it instructions or use `ply agent watch ID` so it can report back while you’re idle.
 
-`ply agent watch ID` asks for the next completion notice. Watching your own subagent does not duplicate its automatic notice. `ply agent wait ID` blocks until the agent finishes. `ply job run COMMAND` starts a persistent process and wakes its owner on completion. `--no-wake` suppresses that notice without changing ownership. Use `ply schedule add`, `list`, `pause`, `resume` or `remove` for timed prompts.
+`ply agent status` reads your saved status and attention flag. Add text to set it, or use `--agent ID` to select an agent. A subagent's final reply travels with its completion, so it only needs `ply agent send` for interim messages. An identical report already sent during that run isn't repeated. `ply agent watch ID` asks for the next completion notice. Watching your own subagent does not duplicate its automatic notice. `ply agent wait ID` blocks until the agent finishes.
+
+`ply job run COMMAND` starts a persistent process and wakes its owner with the last eight lines of output (up to 1 KiB). `--no-wake` suppresses that notice without changing ownership. Relaunching the same active agent job in the same directory with the same owner and notification mode returns its ID. Use `--new` for a separate copy. Use `ply schedule add`, `list`, `pause`, `resume` or `remove` for timed prompts.
 
 You can also steer an agent mid-command. With Antigravity, steering cancels the current generation and resumes the same conversation with your message. A queued user message waits for the current batch of tools to finish. Scheduled checks, job completions and subagent completions can reach a working agent while a long command continues in the background. Its result arrives separately. An idle agent wakes for the check. Compaction requests get their own turn.
 
@@ -68,6 +70,8 @@ The desktop keeps your focused pane and moves open panes with their drafts intac
 Chats prefetch about six screens of history beyond the current view. Desktop keeps a bounded local window, so large outputs or heavily collapsed tool runs can shorten the buffer. This doesn't change what the model receives.
 
 Parallel Bash commands return individual results as they finish, with each command’s original index and the number still outstanding. Sequential batches stop on failure and report which command failed and why. Each command runs in a fresh shell. Use `ply agent cwd DIR` to change the starting directory for subsequent commands.
+
+In the native shell tool, start a command with a separate `# yield 2s` line to keep working if the batch still runs after two seconds. The result arrives automatically. The timeout still applies. This is not a persistent job. A possible broken pipe is explained alongside the original failure. Workspace hints show available command alternatives when common tools are missing.
 
 `limit` counts characters separately for stdout and stderr. The default (`null`) keeps the first and last 5,000 characters; `0` is unlimited. A truncated preview includes the omitted count and the path to the full output on the host.
 

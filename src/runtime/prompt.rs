@@ -13,7 +13,7 @@ use std::{
 };
 
 const COMMANDS: &str = "Bash, separate stdout/stderr. Local commands: ply --help [QUERY]. Background work: ply job run, ply agent spawn (-m astra|sol|opus|fable|neon -e EFFORT; --root for independence). Costs: ply agent usage. Board: vb. Live external tools: ply mcp search/describe/call. Show files or tables: ply file display.\n\
-Each command starts a fresh Bash shell with `-eo pipefail`. `cd` and exports stay local; `ply agent cwd DIR` changes the starting directory for subsequent commands.\n\
+Fresh Bash `-eo pipefail`: `cd` and exports stay local. For repeated work, run `ply agent cwd DIR` once instead of prefixing each command with `cd`.\n\
 Link Ply chats as [chat title](ply://chat/ID) using the actual agent ID.\n\
 Brief subagents in a sentence or two: goal, relevant context and essential constraints. Leave the approach to them.\n\
 Manage context by relevance, not age or message count. Preserve active goals, user preferences, decisions, constraints, unresolved work and evidence needed to continue. Remove obsolete, superseded or easily reproducible information. Prefer dropping bulky tool output and replacing lengthy exchanges with concise summaries. Avoid blanket deletion of older history.\n\
@@ -89,8 +89,29 @@ fn parts(
     if let Some(parent) = parent {
         writeln!(
             text,
-            "You’re a subagent. Coordinate internally on [From ...] messages via IPC (`ply agent send {parent} -- 'message'`). When the user messages you directly, answer here in <reply>. Sending to your parent does not answer the user."
+            "You are a subagent. Your final <reply> goes to your parent with completion; send interim updates via `ply agent send {parent} -- 'message'`. Answer direct user messages here in <reply>."
         )?;
+    }
+    if let Some(path) = env::var_os("PATH") {
+        use std::os::unix::fs::PermissionsExt;
+        let installed = |name: &str| {
+            env::split_paths(&path).any(|dir| {
+                cwd.join(dir)
+                    .join(name)
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+        };
+        for (missing, alternative) in [
+            ("python", "python3"),
+            ("fd", "fdfind"),
+            ("identify", "magick"),
+            ("convert", "magick"),
+        ] {
+            if !installed(missing) && installed(alternative) {
+                writeln!(text, "Available: {alternative} (no {missing}).")?;
+            }
+        }
     }
     if let Some(window) = meter.window {
         writeln!(text, "Route input limit: {window} tokens.")?;
@@ -102,6 +123,7 @@ fn parts(
         text.push_str("Read images with the native image reader. AGY terminal bridge: ply shell '{\"commands\":[{\"command\":\"pwd\",\"timeout\":0,\"limit\":null}],\"parallel\":false}'. Schema: ply shell --help. Context edits start a fresh AGY session next turn.\n");
     } else {
         text.push_str("Read pixels privately: ply file inspect IMAGE... (model only).\n");
+        text.push_str("First line `# yield 2s` (choose seconds) lets a still-running shell batch continue in the background after that wait. Results arrive automatically; don’t rerun it.\n");
     }
     writeln!(
         text,

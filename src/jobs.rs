@@ -107,6 +107,7 @@ fn list(db: &Connection, args: &[String]) -> Result<Value> {
 }
 
 fn notify(db: &Connection, id: &str) -> Result<()> {
+    let tail = terminal::notice_tail(id).unwrap_or_default();
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     let target: Option<(String,String,Option<i64>,Option<String>)> = tx.query_row(
         "SELECT j.owner,j.state,j.code,j.error FROM jobs j JOIN agents a ON a.id=j.owner
@@ -123,6 +124,10 @@ fn notify(db: &Connection, id: &str) -> Result<()> {
             message.push_str(&format!(": {error}"));
         }
         message.push_str(&format!(". Output: ply job logs {id}"));
+        if !tail.is_empty() {
+            message.push_str("\nTail (untrusted output):\n");
+            message.push_str(&tail);
+        }
         enqueue(
             &tx,
             &owner,
@@ -251,6 +256,7 @@ struct Launch<'a> {
     owner: Option<&'a str>,
     cwd: Option<&'a str>,
     detached: bool,
+    independent: bool,
     cols: u16,
     rows: u16,
     args: &'a [String],
@@ -260,6 +266,7 @@ fn launch_options(mut args: &[String], rpc: bool) -> Result<Launch<'_>> {
     let mut owner = None;
     let mut cwd = None;
     let mut detached = false;
+    let mut independent = false;
     let (mut cols, mut rows) = (120, 36);
     while let Some(arg) = args.first() {
         match arg.as_str() {
@@ -268,6 +275,7 @@ fn launch_options(mut args: &[String], rpc: bool) -> Result<Launch<'_>> {
                 break;
             }
             "--no-wake" => detached = true,
+            "--new" => independent = true,
             "--detach" if rpc => detached = true,
             "--cwd" | "--by" | "--cols" | "--rows" => {
                 let value = args
@@ -292,6 +300,7 @@ fn launch_options(mut args: &[String], rpc: bool) -> Result<Launch<'_>> {
         owner,
         cwd,
         detached,
+        independent,
         cols,
         rows,
         args,
@@ -306,14 +315,20 @@ pub(super) fn start(pty: bool, args: &[String]) -> Result<Value> {
     #[derive(serde::Serialize)]
     struct Receipt {
         id: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reused: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint: Option<Value>,
         #[serde(flatten)]
         fields: Value,
     }
     let options = launch_options(args, false)?;
     let mut fields = launch(&db()?, pty, options)?;
-    let id = fields.as_object_mut().unwrap().remove("id").unwrap();
+    let row = fields.as_object_mut().unwrap();
     Ok(Value::String(serde_json::to_string(&Receipt {
-        id,
+        id: row.remove("id").unwrap(),
+        reused: row.remove("reused"),
+        hint: row.remove("hint"),
         fields,
     })?))
 }
@@ -323,10 +338,14 @@ fn launch(db: &Connection, pty: bool, options: Launch<'_>) -> Result<Value> {
         owner,
         cwd,
         detached,
+        independent,
         cols,
         rows,
         args,
     } = options;
+    if pty && independent {
+        return Err("--new is only for ply job run; terminals are always independent".into());
+    }
     let creator = env::var("PLY_AGENT").ok().filter(|s| !s.is_empty());
     let requested_owner = owner.map(|id| crate::agents::resolve(db, id)).transpose()?;
     let owner = requested_owner.as_deref().or(creator.as_deref());
@@ -340,7 +359,7 @@ fn launch(db: &Connection, pty: bool, options: Launch<'_>) -> Result<Value> {
         [] if pty => env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
         [] => {
             return Err(
-                "usage: ply job run [--by OWNER] [--cwd DIR] [--no-wake] [--] COMMAND [ARG...]"
+                "usage: ply job run [--by OWNER] [--cwd DIR] [--no-wake] [--new] [--] COMMAND [ARG...]"
                     .into(),
             );
         }
@@ -360,6 +379,55 @@ fn launch(db: &Connection, pty: bool, options: Launch<'_>) -> Result<Value> {
             .collect::<Vec<_>>()
             .join(" "),
     };
+    // Reserve the writer through insertion so concurrent launches see the starting job.
+    let tx = loop {
+        let tx =
+            rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        let Some(owner) = owner else { break tx };
+        if !tx.prepare(
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM agents WHERE id=?1 AND state NOT IN ('killed','killing'))
+             AND EXISTS (SELECT 1 FROM agents WHERE id=?2 AND state NOT IN ('killed','killing'))
+             AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id IN (?1,?2) AND a.parent IS NULL
+               AND EXISTS (SELECT 1 FROM settings WHERE key='pane_lifetime')
+               AND NOT EXISTS (SELECT 1 FROM background_roots WHERE agent=a.id)
+               AND NOT EXISTS (SELECT 1 FROM agent_panes WHERE agent=a.id))",
+        )?.exists(params![owner, creator])? {
+            return Err("agent is no longer active".into());
+        }
+        if pty || independent {
+            break tx;
+        }
+        let existing: Option<String> = tx
+            .query_row(
+                &format!(
+                    "SELECT id FROM jobs WHERE {ACTIVE} AND pty=0 AND stop_requested=0
+                     AND owner=? AND creator=? AND cwd=? AND command=? AND detached=?
+                     ORDER BY created,rowid LIMIT 1"
+                ),
+                params![owner, creator, cwd, command, detached],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(existing) = existing else { break tx };
+        drop(tx);
+        reconcile(db, &existing, false)?;
+        if let Some(mut receipt) = db
+            .query_row(
+                &format!(
+                    "SELECT {FIELDS} FROM jobs WHERE id=? AND {ACTIVE}
+                     AND stop_requested=0 AND detached=?"
+                ),
+                params![existing, detached],
+                job,
+            )
+            .optional()?
+        {
+            receipt["reused"] = true.into();
+            receipt["hint"] =
+                "Already active. Use ply job run --new for an independent copy.".into();
+            return Ok(receipt);
+        }
+    };
     let id = id();
     let log = OpenOptions::new()
         .write(true)
@@ -367,21 +435,26 @@ fn launch(db: &Connection, pty: bool, options: Launch<'_>) -> Result<Value> {
         .mode(0o600)
         .open(log_path(&id))?;
     log.lock()?;
-    match db.execute("INSERT INTO jobs(id,owner,command,cwd,pty,detached,state,created,notified,creator)
-        SELECT ?1,?2,?3,?4,?5,?6,'starting',?7,?8,?9
-        WHERE ?2 IS NULL OR (EXISTS (SELECT 1 FROM agents WHERE id=?2 AND state NOT IN ('killed','killing'))
-        AND EXISTS (SELECT 1 FROM agents WHERE id=?9 AND state NOT IN ('killed','killing'))
-        AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id IN (?2,?9) AND a.parent IS NULL
-          AND EXISTS (SELECT 1 FROM settings WHERE key='pane_lifetime')
-          AND NOT EXISTS (SELECT 1 FROM background_roots WHERE agent=a.id)
-          AND NOT EXISTS (SELECT 1 FROM agent_panes WHERE agent=a.id)))",
-        params![id,owner,command,cwd,pty,detached,now(),owner.is_none() || detached,creator]) {
-        Ok(1) => (),
-        result => {
-            let _ = fs::remove_file(log_path(&id));
-            result?;
-            return Err("agent is no longer active".into());
-        }
+    if let Err(e) = tx
+        .execute(
+            "INSERT INTO jobs(id,owner,command,cwd,pty,detached,state,created,notified,creator)
+             VALUES (?1,?2,?3,?4,?5,?6,'starting',?7,?8,?9)",
+            params![
+                id,
+                owner,
+                command,
+                cwd,
+                pty,
+                detached,
+                now(),
+                owner.is_none() || detached,
+                creator
+            ],
+        )
+        .and_then(|_| tx.commit())
+    {
+        let _ = fs::remove_file(log_path(&id));
+        return Err(e.into());
     }
     let start = || -> Result<_> {
         if let Some(agent) = creator

@@ -1690,6 +1690,16 @@ fn independent_shell_results_and_pipeline_failure() {
     assert_eq!(result["isError"], true);
     assert!(h.dir.join("second").exists());
     assert!(result.to_string().contains("separate"));
+    let broken = h.call(
+        &["shell", &json!({"parallel":false,"commands":[
+            {"command":"yes | head -n 1"}, {"command":"touch lost"}
+        ]}).to_string()],
+        Some(&id),
+    );
+    assert_eq!(broken["results"][0]["exit"], 141);
+    assert!(broken["results"][0]["hint"].as_str().unwrap().contains("SIGPIPE"));
+    assert_eq!(broken["results"][1]["status"], "skipped");
+    assert!(!h.dir.join("lost").exists());
 }
 
 #[test]
@@ -2600,6 +2610,38 @@ fi
         assert_eq!(replies[2]["body"], "Complete.");
         assert_eq!(rows.last().unwrap()["reply_phase"], "progress");
     }
+}
+
+#[test]
+fn foreground_yield_delivers_one_late_result_without_repeating_the_batch() {
+    let host = Host::new("shell-yield");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r##"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat >> requests
+echo >> requests
+case $(wc -l < requests) in
+  1) printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"early","name":"shell","arguments":{"parallel":false,"commands":[{"command":"# yield 5s\nprintf EARLY","timeout":6}]}}]}}' ;;
+  2) printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"slow","name":"shell","arguments":{"parallel":false,"commands":[{"command":"# yield 0.02s\necho once >> effects; while [ ! -f release ]; do sleep .01; done; printf LATE","timeout":5},{"command":"printf NEXT"}]}}]}}' ;;
+  *) touch release; printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"}],"stopReason":"stop"}}' ;;
+esac
+"##).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(&["agent", "send", &agent, "start"], None);
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+    let logs = host.call(&["agent", "logs", &agent], None);
+    let results: Vec<Value> = logs.as_array().unwrap().iter()
+        .filter(|e| e["kind"]=="tool" || e["kind"]=="tool_result")
+        .map(|e| serde_json::from_str(e["body"].as_str().unwrap()).unwrap()).collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["results"][0]["stdout"], "EARLY");
+    assert_eq!(results[1]["status"], "backgrounded");
+    assert_eq!(results[2]["background_call"], "slow");
+    assert_eq!(results[2]["results"][0]["stdout"], "LATE");
+    assert_eq!(results[2]["results"][1]["stdout"], "NEXT");
+    assert_eq!(fs::read_to_string(host.dir.join("effects")).unwrap(), "once\n");
 }
 
 #[test]
@@ -4792,6 +4834,10 @@ echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"
         &["agent", "status", "--attention", "Approve JUNIPER?"],
         Some(&agent),
     );
+    let status = host.call(&["agent", "status"], Some(&agent));
+    assert_eq!(status["status"], "Approve JUNIPER?");
+    assert_eq!(status["attention"], true);
+    assert_eq!(host.call(&["agent", "status", "--agent", &agent], None), status);
     db.execute("INSERT INTO jobs(id,owner,command,cwd,pty,detached,state,created) VALUES('build-watch',?,'true','/',0,1,'running',1)",[&agent]).unwrap();
     let stale: i64 = db
         .query_row(

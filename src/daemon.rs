@@ -211,12 +211,15 @@ fn finish(c: &mut Connection, agent: &str, seq: i64, state: &str, detail: &str) 
             if state == "idle" {
                 // A queued request can predate the previous run's final response.
                 let reply: Option<String> = tx.query_row(
-                    "SELECT body FROM events WHERE agent=?1 AND kind='assistant'
-                     AND seq>(SELECT seq FROM events WHERE agent=?1 AND kind='delivery'
-                         AND seq>?2 AND json_extract(data,'$.seq')=?2 ORDER BY seq LIMIT 1)
-                     AND json_extract(data,'$.handoff') IS NULL AND json_extract(data,'$.reply_phase')='reply'
-                     AND body<>'' ORDER BY seq DESC LIMIT 1",
-                    (agent, seq), |r| r.get(0),
+                    "WITH start AS (SELECT seq FROM events WHERE agent=?1 AND kind='delivery'
+                         AND seq>?2 AND json_extract(data,'$.seq')=?2 ORDER BY seq LIMIT 1),
+                     final AS (SELECT body FROM events WHERE agent=?1 AND kind='assistant'
+                         AND seq>(SELECT seq FROM start) AND json_extract(data,'$.handoff') IS NULL
+                         AND json_extract(data,'$.reply_phase')='reply' AND body<>'' ORDER BY seq DESC LIMIT 1)
+                     SELECT body FROM final WHERE NOT EXISTS (
+                         SELECT 1 FROM events WHERE agent=?3 AND kind='user' AND seq>(SELECT seq FROM start)
+                         AND json_extract(data,'$.sender')=?1 AND body=final.body)",
+                    (agent, seq, &parent), |r| r.get(0),
                 ).optional()?;
                 if let Some(text) = reply {
                     message.push('\n');
