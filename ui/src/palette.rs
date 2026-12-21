@@ -72,8 +72,6 @@ pub struct Palette {
     models: Option<models::List>,
     fonts: Vec<String>,
     #[cfg(target_os = "macos")]
-    has_icons: bool,
-    #[cfg(target_os = "macos")]
     icons: Vec<app_icon::Icon>,
     pub(super) backdrop: Option<Entity<AnalyticsBackdrop>>,
     mcp: mcp::Browser,
@@ -348,8 +346,6 @@ impl Preview {
             session: Default::default(),
             session_parent: session_parent.clone(),
             models: matches!(page, Model | DefaultModel).then(models::List::default),
-            #[cfg(target_os = "macos")]
-            has_icons: matches!(page, Settings | Commands) && app_icon::available(),
             #[cfg(target_os = "macos")]
             icons: Vec::new(),
             fonts: if page == FontFamily {
@@ -1253,7 +1249,7 @@ impl Preview {
             }
         }
         #[cfg(target_os = "macos")]
-        if menu.has_icons {
+        if matches!(page, Settings | Commands) {
             out.push(Entry::new(
                 AppIcon.title(),
                 "Dock on this Mac",

@@ -15,6 +15,8 @@ use std::{
 
 // Older updaters package only the executable, without an icon resource.
 const ORIGINAL: &[u8] = include_bytes!("../Ply.icns");
+const PUFFIN: &[u8] = include_bytes!("../Puffin.icns");
+const BUILT_INS: [(&str, &[u8]); 2] = [("Original", ORIGINAL), ("Puffin", PUFFIN)];
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 fn personal() -> PathBuf {
@@ -60,12 +62,10 @@ fn candidates(dir: &Path) -> impl Iterator<Item = PathBuf> {
         })
 }
 
-pub(super) fn available() -> bool {
-    candidates(&personal().with_file_name("Icons")).any(|path| open(&path).is_some())
-}
-
 fn save(path: &Path, data: &[u8]) -> io::Result<()> {
-    let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir)?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
     staged.write_all(data)?;
     staged
         .as_file()
@@ -87,14 +87,22 @@ fn apply(data: &[u8], persist: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn install() {
-    let saved = personal();
-    if let Some(data) = read(&saved)
-        && data != ORIGINAL
-        && candidates(&saved.with_file_name("Icons")).any(|path| {
+fn built_in(data: &[u8]) -> bool {
+    BUILT_INS.iter().any(|&(_, bytes)| bytes == data)
+}
+
+fn saved_artwork(saved: &Path) -> Option<Vec<u8>> {
+    let data = read(saved)?;
+    (built_in(&data)
+        || candidates(&saved.with_file_name("Icons")).any(|path| {
             path.metadata().is_ok_and(|m| m.len() == data.len() as u64)
                 && read(&path).is_some_and(|bytes| bytes == data)
-        })
+        }))
+    .then_some(data)
+}
+
+pub(super) fn install() {
+    if let Some(data) = saved_artwork(&personal())
         && apply(&data, false).is_ok()
     {
         return;
@@ -102,18 +110,23 @@ pub(super) fn install() {
     let _ = apply(ORIGINAL, false);
 }
 
+enum Artwork {
+    BuiltIn(&'static [u8]),
+    Local(PathBuf),
+}
+
 pub(super) struct Icon {
     pub name: String,
     pub preview: Option<Arc<RenderImage>>,
     pub selected: bool,
-    path: Option<PathBuf>,
+    artwork: Artwork,
 }
 
 impl Icon {
     pub fn select(&self) -> Result<(), &'static str> {
-        match &self.path {
-            Some(path) => apply(&read(path).ok_or("Could not read app icon")?, true),
-            None => apply(ORIGINAL, true),
+        match &self.artwork {
+            Artwork::Local(path) => apply(&read(path).ok_or("Could not read app icon")?, true),
+            Artwork::BuiltIn(data) => apply(data, true),
         }
     }
 }
@@ -123,23 +136,29 @@ pub(super) fn choices() -> Vec<Icon> {
 }
 
 fn load(saved: &Path) -> Vec<Icon> {
-    let mut current = read(saved).filter(|data| data != ORIGINAL);
-    let mut icons = vec![Icon {
-        name: "Original".into(),
-        preview: preview(ORIGINAL),
-        selected: true,
-        path: None,
-    }];
+    let mut current = read(saved);
+    let mut icons: Vec<_> = BUILT_INS
+        .into_iter()
+        .map(|(name, data)| Icon {
+            name: name.into(),
+            preview: preview(data),
+            selected: current.as_deref() == Some(data),
+            artwork: Artwork::BuiltIn(data),
+        })
+        .collect();
     let mut paths: Vec<_> = candidates(&saved.with_file_name("Icons")).collect();
     paths.sort();
     for path in paths {
         let Some(data) = read(&path) else { continue };
+        if built_in(&data) {
+            continue;
+        }
         let selected = current.take_if(|bytes| *bytes == data).is_some();
         icons.push(Icon {
             name: path.file_stem().unwrap().to_string_lossy().into_owned(),
             preview: preview(&data),
             selected,
-            path: Some(path),
+            artwork: Artwork::Local(path),
         });
     }
     icons[0].selected = !icons[1..].iter().any(|icon| icon.selected);
@@ -165,11 +184,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn puffin_is_available_without_local_icons_and_survives_relaunch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let saved = tmp.path().join("Ply/Personal.icns");
+        let icons = load(&saved);
+        assert!(icons[0].selected && !icons[1].selected);
+        assert_eq!(icons[1].name, "Puffin");
+        assert!(icons[1].preview.is_some());
+        let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(PUFFIN)).unwrap();
+        assert!(image.isValid());
+        save(&saved, PUFFIN).unwrap();
+        assert_eq!(saved_artwork(&saved).as_deref(), Some(PUFFIN));
+        save(&saved.with_file_name("Icons/Puffin.icns"), PUFFIN).unwrap();
+        let icons = load(&saved);
+        assert_eq!(icons.len(), 2);
+        assert!(!icons[0].selected && icons[1].selected);
+    }
+
+    #[test]
     fn local_choices_follow_contents_not_order_and_reset_to_original() {
         let tmp = tempfile::tempdir().unwrap();
         let saved = tmp.path().join("Personal.icns");
         let dir = tmp.path().join("Icons");
-        assert_eq!(load(&saved).len(), 1);
+        assert_eq!(load(&saved).len(), 2);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("broken.icns"), b"not an icon").unwrap();
         fs::write(dir.join("other.png"), ORIGINAL).unwrap();
@@ -182,7 +219,9 @@ mod tests {
         let icons = load(&saved);
         assert_eq!(icons.len(), 3);
         assert!(icons[2].selected && icons[2].preview.is_some());
+        assert_eq!(saved_artwork(&saved), Some(bytes.clone()));
         fs::remove_file(dir.join("B.icns")).unwrap();
+        assert!(saved_artwork(&saved).is_none());
         assert!(load(&saved)[0].selected);
         assert_eq!(fs::read(&saved).unwrap(), bytes);
         save(&saved, ORIGINAL).unwrap();

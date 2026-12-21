@@ -257,7 +257,7 @@ In sidebar mode, **⌘N** or **⌘T** opens a tab, **⌘D** splits right and **�
 
 Use **⌘K → Font** or `/font` to choose an installed chat and composer font. Code and terminal panes keep their fixed-width font. **Font size** and **Line spacing** are separate settings.
 
-On macOS, put `.icns` files in `~/Library/Application Support/Ply/Icons/` to reveal **Settings → App icon**. Pick a preview for the running app’s Dock icon, or **Original** to reset it. Artwork and the selection stay on this Mac.
+On macOS, open **Settings → App icon** to choose **Puffin** or reset to **Original**. To add your own Dock icons, put `.icns` files in `~/Library/Application Support/Ply/Icons/`. Your choice stays on this Mac.
 
 The daemon saves your keyboard shortcuts, projects and icons, saved filters, model and effort defaults, favorites, working directory, appearance, status bar and session groups. Connect another desktop to the same daemon to load them, even if you’ve turned off reopening tabs.
 
