@@ -69,7 +69,7 @@ fn parse(choice: &Value) -> Option<String> {
     // Models sometimes overshoot. Keep whole words within both sidebar limits.
     let mut title = text
         .split_whitespace()
-        .take(3)
+        .take(4)
         .collect::<Vec<_>>()
         .join(" ");
     while title.chars().count() > 32 {
@@ -90,7 +90,11 @@ mod tests {
     fn shortens_generated_titles_at_word_boundaries() {
         assert_eq!(
             title("Mobile link click issue").as_deref(),
-            Some("MOBILE LINK CLICK")
+            Some("MOBILE LINK CLICK ISSUE")
+        );
+        assert_eq!(
+            title("Mobile link click issue fix").as_deref(),
+            Some("MOBILE LINK CLICK ISSUE")
         );
         assert_eq!(
             title("Fullscreen focus theft investigation").as_deref(),
@@ -104,8 +108,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_responses_even_after_three_words() {
-        assert_eq!(title("One two three\nmore"), None);
+    fn rejects_invalid_responses_even_after_four_words() {
+        assert_eq!(title("One two three four\nmore"), None);
         assert_eq!(title("---"), None);
         assert_eq!(
             parse(
