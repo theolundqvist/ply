@@ -41,43 +41,24 @@
   <main>
     <article id="why-ply">
       <p>I was looking for something like Claude Code with less stuff in it. I was pretty sick of the bloat, both in the UI and in all the instructions the model had to read before it got to mine.</p>
-      <p>After a while I figured I might as well write exactly what I wanted in Rust. A week after the first commit, the Ply harness was <a href="#lines">under 4,000 lines</a>.</p>
+      <p>So I wrote Ply in Rust. The harness I ended up with was <a href="#lines">under 4,000 lines</a>.</p>
       <section id="context">
         <h2>Giving the agent Bash</h2>
         <p>The model gets one tool, Bash. I got the idea from <a href="https://microsoft.github.io/FreeHand/">Microsoft’s FreeHand</a>. It means that when I write a command line tool for myself, I’ve also written one for the agent. I can give it the name and let it figure out the rest from <code>--help</code>.</p>
-        <p>Ply itself is one of those tools. The agent can run <code>ply context list</code> to see what’s taking up space in its own context window.</p>
-        <p>If I’ve asked for an offline map to fit in 40 MB, I’d rather the agent forget the last 10,000 lines of test output than the first sentence of our conversation. So I let it choose what to keep.</p>
-        <fieldset class="terminal">
-          <legend>Try editing the agent’s context</legend>
-          <input type="radio" name="memory" id="inspect" checked>
-          <label for="inspect">Inspect</label>
-          <input type="radio" name="memory" id="trim">
-          <label for="trim">Replace</label>
-          <input type="radio" name="memory" id="restore">
-          <label for="restore">Restore</label>
-          <figure><pre><samp><span>$</span> ply context list --largest 3</samp></pre></figure>
-          <figure><pre><samp><span>$</span> ply context replace 42 'All offline tests passed'</samp></pre></figure>
-          <figure><pre><samp><span>$</span> ply context restore 42</samp></pre></figure>
-          <div class="memory">
-            <div><samp>40</samp> Keep the map under 40 MB <small>6 tokens</small></div>
-            <div class="log"><samp>42</samp> 10,000 lines of test output <small>77,500 tokens</small></div>
-            <div class="summary"><samp>42</samp> All offline tests passed <small>6 tokens</small></div>
-            <div><samp>43</samp> Next: test the longest route <small>7 tokens</small></div>
-          </div>
-        </fieldset>
-        <p class="note">In this example the agent replaces a test log with six tokens. The full log stays on disk. Token counts are estimates.</p>
-        <p>On Tuesday I added <a href="https://github.com/theolundqvist/ply/blob/7be1ad47f5dd7407fc639a63cc54c752a49a66b3/src/runtime/prompt.rs#L134-L139">one line to the prompt</a> asking the agent to get back below a third of its token budget when it cleaned up. I <a href="https://github.com/theolundqvist/ply/commit/a451c9a">removed it 22 minutes later</a>.</p>
-        <p>The provider may already have the whole conversation cached. Edit a message near the top and you can lose the cache for everything after it. Sometimes it’s cheaper to leave the 10,000 lines in.</p>
-        <p>I haven’t compared this with keeping a rolling summary yet. I’d like to give both versions the same job, change my mind halfway through and ask for 20 MB instead. Then just measure the two files.</p>
+        <p>That includes Ply itself. An agent can see which parts of its context window take up the most space, or read just the messages I wrote.</p>
+        <pre><samp><span>$</span> ply context list --largest 10
+<span>$</span> ply context list --origin human</samp></pre>
+        <p>I let the agent decide what to keep. It can replace a long command’s output with a note to itself and restore the original later. My copy of the conversation stays intact.</p>
+        <p>At first I <a href="https://github.com/theolundqvist/ply/blob/7be1ad47f5dd7407fc639a63cc54c752a49a66b3/src/runtime/prompt.rs#L134-L139">asked it to get below a third of its token budget</a> whenever it compacted the conversation. I <a href="https://github.com/theolundqvist/ply/commit/a451c9a">took that out</a>. If the provider has already cached the conversation, editing a message near the top can invalidate the cache for everything after it. The shorter version can cost more.</p>
       </section>
       <section id="panes">
         <h2>A hiking planner</h2>
-        <p>I do want quite a lot of UI for some things. Here I’m trying to work out if I can sleep an hour longer on Saturday and still get back before it rains.</p>
+        <p>I wanted to be able to ask an agent to build me a UI in the middle of a conversation. Here’s a demo of that.</p>
         <figure>
           <a href="images/trail.webp"><img loading="lazy" src="images/trail.webp" width="1344" height="848" alt="A map of Pine Lake beside a custom pane showing the forecast and walking times."></a>
           <figcaption>The pane on the right is a <a href="https://github.com/theolundqvist/ply#plugin-panes">Rust plugin</a> running in Ply. The hike, forecast and chat are made up.</figcaption>
         </figure>
-        <p>I can ask the agent to build that view next to our chat and keep it for next weekend. Your copy of Ply knows nothing about hiking.</p>
+        <p>I can keep the pane for next weekend without adding a hiking planner to your copy of Ply.</p>
       </section>
       <section id="iphone">
         <h2>On my phone</h2>

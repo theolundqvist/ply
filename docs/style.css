@@ -127,42 +127,15 @@ main a, summary { color: var(--mint); text-decoration: underline; text-underline
 main a:hover, summary:hover { text-decoration-color: currentColor }
 figure > a, .phone a { display: block; overflow: hidden; border-radius: 9px; cursor: zoom-in }
 figure, fieldset { margin-block: 28px }
-figcaption, .note, .architecture fieldset p { font: 15px/1.6 Inter, sans-serif; color: var(--muted); text-wrap: pretty; letter-spacing: -.015em }
+figcaption, .architecture fieldset p { font: 15px/1.6 Inter, sans-serif; color: var(--muted); text-wrap: pretty; letter-spacing: -.015em }
 figcaption { margin-top: 14px; max-width: 676px; margin-inline: auto }
-.note { margin-top: -14px }
 summary { cursor: pointer; font-weight: 500 }
 details { margin-block: 18px }
 details p { font-size: 18px; margin-top: 16px }
 code, samp, pre, .mux label { font: .9em/1.65 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; letter-spacing: -.025em }
 p code { font-size: .79em }
-pre, .terminal { background: #101e28; border-radius: 10px }
-pre { text-align: left; padding: 22px; white-space: pre-wrap; overflow-wrap: anywhere; color: #b0c5d3 }
+pre { background: #101e28; border-radius: 10px; text-align: left; padding: 22px; white-space: pre-wrap; overflow-wrap: anywhere; color: #b0c5d3 }
 samp, pre code { color: #f2f7fa; font: inherit }
-.terminal { padding: 6px 22px 22px }
-.terminal pre { padding-inline: 0 }
-.memory { display: grid; gap: 5px; font-size: 15px; text-align: left }
-.memory > div {
-  display: grid;
-  grid-template-columns: auto 1fr auto;
-  align-items: center;
-  gap: 12px;
-  background: #20394c;
-  color: #b6e1ff;
-  padding: 10px 14px;
-  border-radius: 5px;
-}
-.memory small, .memory samp { font: 13px monospace; color: inherit }
-.memory .log {
-  min-height: 128px;
-  color: #ffd1b3;
-  background: repeating-linear-gradient(#462e25 0 6px, #50342a 6px 8px);
-}
-.memory .summary, #trim:checked ~ .memory .log { display: none }
-#trim:checked ~ .memory .summary { display: grid; background: #164130; color: var(--mint) }
-@media (prefers-reduced-motion: no-preference) {
-  .memory .summary, #restore:checked ~ .memory .log { animation: reveal .32s ease-out }
-  @keyframes reveal { from { opacity: .45; transform: translateY(4px) } }
-}
 fieldset { padding: 0; border: 0; min-width: 0; text-align: center }
 fieldset figure { margin: 0; display: none }
 fieldset figcaption { margin: 16px auto 20px }
@@ -216,9 +189,6 @@ aside { border-block: 1px solid var(--line); padding: 40px 0 22px }
   section, aside { margin-top: 40px }
   h2 { font-size: 31px }
   p { font-size: 19px }
-  .terminal { padding: 6px 14px 14px }
-  .memory > div { grid-template-columns: auto 1fr; gap: 2px 10px; padding: 10px; font-size: 14px }
-  .memory small { grid-column: 2 }
   pre { font-size: 13px; padding: 18px 14px }
   label, .mux label { font-size: 14px; padding: 9px 2vw }
   .network { font-size: clamp(12px, 3.2vw, 16px); grid-template-columns: 27% 1fr 27% 1fr 27% }
