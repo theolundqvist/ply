@@ -119,3 +119,110 @@ systemctl --user enable --now ply-ios-watch.timer
 ```
 
 The timer checks `main` about once a minute when the Mac worker is online and idle. The first run queues the current version. Later runs compare app sources, assets, project settings, configuration script and package lockfile. Only listed, enrolled aliases qualify. Each phone gets a separate job; manual jobs take precedence over new watch requests. Explicit failures back off up to an hour. Cancelled or already claimed jobs with unknown results are not retried for that version. Check `ply-mac status` and `journalctl --user -u ply-ios-watch.service`. Remove a name from the file to stop future requests, or disable all with `systemctl --user disable --now ply-ios-watch.timer`. Cancel any already queued job separately.
+
+### Other Mac projects (including Scape Dev)
+
+The same worker can run named tasks for other projects. Existing `build`, `test`,
+`install`, phone aliases and automatic watches still mean **Ply iOS**. Project tasks
+use `ply-mac run PROJECT TASK` and are never added to automatic watches.
+
+Upgrade the Linux command first, as above. On the Mac, from a trusted checkout:
+
+```sh
+python3 deploy/ply-mac.py upgrade
+```
+
+This upgrades the existing worker in place, keeping its host, phones and approved
+projects. It refuses to interrupt a queued/running job or discard an undelivered
+result. For the first upgrade from the older Ply-only worker, keep the host queue
+idle and do not enqueue work during setup: that older worker does not yet share
+the new local lifecycle lock. A Mac with no worker can use
+`setup --host my-linux-host` for project tasks
+without configuring Ply signing or installing XcodeGen.
+
+Approve scripts **on the Mac**. For example, a project can provide a build script
+and a test script:
+
+```sh
+python3 deploy/ply-mac.py approve-project example \
+    --directory "$HOME/Developer/example" \
+    --task build /absolute/path/to/reviewed-build.sh \
+    --task test /absolute/path/to/reviewed-tests.sh
+```
+
+Review the scripts and the approval prompt. Approval copies the scripts into the
+worker's private directory, records their content hashes and captures the current
+`PATH`. It does not expose a remote shell. The host can select only an approved
+project/task and optionally a full 40-character commit SHA, not commands, paths,
+arguments, source URLs, signing settings or device IDs. Scripts receive the SHA
+as data in `PLY_SOURCE_SHA` (empty if omitted), `PLY_TASK_NAME`, a project-specific
+cache directory in `PLY_TASK_ROOT`, and the local configuration path in
+`PLY_MAC_CONFIG`. They run with the approved working directory and `/bin/bash`.
+The script is responsible for interpreting and verifying a requested SHA.
+
+**This is code trust, not a sandbox:** any process running as the Linux account can
+request these tasks. Build phases and dependencies run with your Mac user's
+permissions. If a script accepts requested revisions, approval also trusts the
+code in those revisions. Do not approve untrusted repositories or scripts. Keep
+private signing credentials on the Mac; use task-specific tools and existing
+provisioning rather than scripts which export credentials.
+
+From Linux, after the next Mac heartbeat:
+
+```sh
+ply-mac status
+ply-mac run example build
+ply-mac run example test --sha FULL_40_CHARACTER_COMMIT_SHA
+```
+
+The queue remains single-flight across Ply and all projects. The status includes
+approved project/task names, not local paths. Execution rechecks the Mac's current
+approval and script hashes. Re-approving a project replaces its tasks and approval
+version; revoking or changing approval invalidates queued requests. Old workers
+cannot claim project jobs. Upgrading or changing profiles never replays an
+ambiguous install. A successful generic result means the approved script exited
+successfully, not that every application's functionality was tested. Full project
+logs remain on the Mac; only a bounded task outcome returns to Linux.
+
+To revoke a project on the Mac:
+
+```sh
+python3 "$HOME/Library/Application Support/Ply/iOS-worker/worker.py" \
+    revoke-project example
+```
+
+#### Scape Dev profile
+
+`deploy/mac-scape.sh` is a reusable direct-device build/install task, **not** a
+TestFlight or production release. Approve it against an already provisioned,
+clean Scape checkout on your Mac. Xcode, Node 22, pnpm/bun dependencies, the
+existing development signing identity/profile and the owner phone must already
+work there. The adapter does not install dependencies, register devices or change
+signing. The worker's configured owner phone is its only install destination.
+
+```sh
+python3 deploy/ply-mac.py approve-project scape \
+    --directory "$HOME/Documents/scape-ios-assistant-send" \
+    --task build "$PWD/deploy/mac-scape.sh" \
+    --task install "$PWD/deploy/mac-scape.sh"
+```
+
+From Linux:
+
+```sh
+ply-mac run scape build --sha FULL_40_CHARACTER_COMMIT_SHA
+ply-mac run scape install --sha FULL_40_CHARACTER_COMMIT_SHA
+```
+
+The adapter requires an exact SHA and the expected Scape upstream. It preserves
+local edits: only a clean checkout that can fast-forward to the requested commit
+is eligible. It does not reset, stash, clean or switch your branch. A different
+branch or older commit requires a separately prepared checkout and local
+re-approval, rather than silently replacing your working files. It verifies the
+built `com.scape.app.dev` bundle and configured signing team before installing.
+Install and launch are separate steps. A successful `scape install` task confirms
+installation; launch warnings are recorded in the Mac log and do not turn an
+accepted installation into a retryable failure. Inspect that log before retrying
+any failed or ambiguous install. A successful launch does not prove a crash-free
+session or a tested email-send flow. Scape's simulator tests are not implicitly enrolled; approve a
+reviewed test script separately when needed.
