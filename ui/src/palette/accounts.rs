@@ -134,7 +134,13 @@ impl Preview {
         // and the final CLI response. This also covers stale-row renewals.
         let local_browser = crate::target::is_mac() && !terminal;
         self.quota.local_login_pending = local_browser;
-        self.quota.sign_in = local_browser.then(|| "Checking for OMP…".into());
+        self.quota.sign_in = Some(if terminal {
+            "Opening Terminal…".into()
+        } else if local_browser {
+            "Checking for OMP…".into()
+        } else {
+            "Opening browser…".into()
+        });
         cx.notify();
         cx.spawn_in(w, async move |view, cx| {
             let result = async {
@@ -142,24 +148,23 @@ impl Preview {
                     return Ok(None);
                 }
                 let label = label.as_deref().unwrap_or(name);
-                if view
-                    .update_in(cx, |v, _, cx| {
-                        v.quota.sign_in = Some(if terminal {
-                            "Opening Terminal…".into()
-                        } else if let Some(email) = &email {
-                            format!("Choose {email} in your browser.")
-                        } else {
-                            format!("Finish signing in to {label} in your browser.")
-                        });
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    return Ok(None);
+                let (opened, ready) = async_channel::bounded(1);
+                let prompt = match &email {
+                    Some(email) => format!("Choose {email} in your browser."),
+                    None => format!("Finish signing in to {label} in your browser."),
+                };
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { login(command, email.as_deref(), ticket, opened) });
+                if local_browser || ready.recv().await.is_ok() {
+                    let _ = view.update_in(cx, |v, _, cx| {
+                        if LOGIN.lock().unwrap().0 == ticket {
+                            v.quota.sign_in = Some(prompt);
+                            cx.notify();
+                        }
+                    });
                 }
-                cx.background_executor()
-                    .spawn(async move { login(command, email.as_deref(), ticket) })
-                    .await?;
+                task.await?;
                 Ok::<_, io::Error>(Some(if terminal {
                     "Finish signing in to Antigravity in Terminal.".into()
                 } else if local_browser {
@@ -267,7 +272,12 @@ async fn prepare_omp(
 }
 
 // Keep interactive sign-in out of saved job logs and chat history.
-fn login(command: &'static str, email: Option<&str>, ticket: u64) -> io::Result<()> {
+fn login(
+    command: &'static str,
+    email: Option<&str>,
+    ticket: u64,
+    ready: async_channel::Sender<()>,
+) -> io::Result<()> {
     // The provider redirects the browser to this port on the host.
     let (provider, port) = match command {
         "ply login claude" => ("claude", 54545),
@@ -322,6 +332,9 @@ fn login(command: &'static str, email: Option<&str>, ticket: u64) -> io::Result<
         if opened || !url.starts_with("https://") {
             continue;
         }
+        if LOGIN.lock().unwrap().0 != ticket {
+            break;
+        }
         if let (54545, Some(email)) = (port, email) {
             let hint = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("login_hint", email)
@@ -337,6 +350,7 @@ fn login(command: &'static str, email: Option<&str>, ticket: u64) -> io::Result<
             return Err(Error::other("Could not open the browser"));
         }
         opened = true;
+        let _ = ready.try_send(());
     }
     let status = child.wait()?;
     if status.success() {

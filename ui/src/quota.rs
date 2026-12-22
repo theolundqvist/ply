@@ -632,10 +632,12 @@ impl Account<'_> {
                     .rounded(unit(5.))
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(RULE)))
-                    .on_click(cx.listener(move |v, _, w, cx| {
+                    .on_click(cx.listener(move |v, event: &gpui::ClickEvent, w, cx| {
                         // A Codex row with a saved reset is clickable itself.
                         cx.stop_propagation();
-                        v.sign_in(command, Some(account.clone()), email.clone(), w, cx);
+                        if event.click_count() < 2 {
+                            v.sign_in(command, Some(account.clone()), email.clone(), w, cx);
+                        }
                     })),
             );
         }
