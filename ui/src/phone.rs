@@ -5,12 +5,18 @@ use quota::{GOLD, SOFT, bold, card, label, row, rule, space};
 use sha2::{Digest, Sha256};
 use std::{io, sync::Arc};
 
+mod local;
 pub(crate) mod ssh;
 
 pub(crate) enum Pairing {
     Preparing,
-    Scan(Arc<RenderImage>, Arc<ssh::Server>, bool),
-    Confirm(u32, Arc<ssh::Server>, String),
+    Scan(
+        Arc<RenderImage>,
+        Arc<ssh::Server>,
+        bool,
+        Option<local::Offer>,
+    ),
+    Confirm(u64, Arc<ssh::Server>, String, Option<Arc<local::Receipt>>),
     Authorizing,
     Authorized,
     Failed(SharedString),
@@ -35,12 +41,24 @@ fn qr_image(data: &[u8]) -> io::Result<Arc<RenderImage>> {
     Ok(Arc::new(RenderImage::new([Frame::new(pixels)])))
 }
 
+fn confirm(server: Arc<ssh::Server>, key: String, receipt: Option<Arc<local::Receipt>>) -> Pairing {
+    let code = u64::from_be_bytes(Sha256::digest(key.as_bytes())[..8].try_into().unwrap());
+    Pairing::Confirm(code, server, key, receipt)
+}
+
 impl Preview {
     pub(crate) fn begin_pairing(&mut self, cx: &mut Context<Self>) {
         self.pairing_task(Pairing::Preparing, cx, || {
             let server = ssh::Server::current()?;
-            let payload = serde_json::to_vec(&json!({"v":2,"server":server}))?;
-            Ok(Pairing::Scan(qr_image(&payload)?, Arc::new(server), false))
+            let local = local::Offer::open().ok();
+            let endpoint = local.as_ref().map(local::Offer::endpoint).transpose()?;
+            let payload = serde_json::to_vec(&json!({"v":2,"server":server,"local":endpoint}))?;
+            Ok(Pairing::Scan(
+                qr_image(&payload)?,
+                Arc::new(server),
+                false,
+                local,
+            ))
         });
     }
 
@@ -63,6 +81,9 @@ impl Preview {
                     && menu.input.entity_id() == id
                 {
                     menu.phone = Some(next);
+                    if matches!(menu.phone, Some(Pairing::Scan(.., Some(_)))) {
+                        v.wait_for_phone(cx);
+                    }
                     cx.notify();
                 }
             });
@@ -70,8 +91,74 @@ impl Preview {
         .detach();
     }
 
+    fn approve_phone(
+        &mut self,
+        server: Arc<ssh::Server>,
+        key: String,
+        receipt: Option<Arc<local::Receipt>>,
+        cx: &mut Context<Self>,
+    ) {
+        let executor = cx.background_executor().clone();
+        self.pairing_task(Pairing::Authorizing, cx, move || {
+            server.authorize(&key)?;
+            if let Some(receipt) = receipt {
+                executor
+                    .clone()
+                    .spawn(async move {
+                        for _ in 0..12 {
+                            receipt.approved();
+                            executor.timer(std::time::Duration::from_secs(1)).await;
+                        }
+                    })
+                    .detach();
+            }
+            Ok(Pairing::Authorized)
+        });
+    }
+
+    fn wait_for_phone(&self, cx: &mut Context<Self>) {
+        let id = self.panel.as_ref().unwrap().input.entity_id();
+        cx.spawn(async move |view, cx| {
+            let expires = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                if view
+                    .update(cx, |v, cx| {
+                        let Some(menu) = v.panel.as_mut().filter(|m| m.input.entity_id() == id)
+                        else {
+                            return false;
+                        };
+                        let Some(Pairing::Scan(_, server, _, local)) = &mut menu.phone else {
+                            return false;
+                        };
+                        if std::time::Instant::now() >= expires {
+                            *local = None;
+                            cx.notify();
+                            return false;
+                        }
+                        let Some((key, peer)) = local.as_ref().and_then(local::Offer::receive)
+                        else {
+                            return true;
+                        };
+                        let receipt = local.take().unwrap().receipt(peer);
+                        menu.phone = Some(confirm(server.clone(), key, Some(Arc::new(receipt))));
+                        cx.notify();
+                        false
+                    })
+                    .ok()
+                    != Some(true)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn paste_phone(&mut self, cx: &mut Context<Self>) {
-        let Some(Pairing::Scan(_, server, invalid)) =
+        let Some(Pairing::Scan(_, server, invalid, _)) =
             self.panel.as_mut().and_then(|m| m.phone.as_mut())
         else {
             return;
@@ -89,8 +176,7 @@ impl Preview {
             cx.notify();
             return;
         };
-        let code = u32::from_be_bytes(Sha256::digest(key.as_bytes())[..4].try_into().unwrap());
-        let next = Pairing::Confirm(code, server.clone(), key.to_owned());
+        let next = confirm(server.clone(), key.to_owned(), None);
         self.panel.as_mut().unwrap().phone = Some(next);
         cx.notify();
     }
@@ -150,11 +236,15 @@ impl Preview {
         };
         match stage {
             Stage::Preparing => body = body.child("Checking your SSH connection…"),
-            Stage::Scan(image, server, invalid) => {
+            Stage::Scan(image, server, invalid, local) => {
                 let size = (height - 330.).clamp(196., 310.).min(width - 44.);
                 body = body
                     .child(destination(server))
-                    .child("Scan in Ply on your phone, then tap Copy pairing code.")
+                    .child(if local.is_some() {
+                        "Scan in Ply on your phone, then compare the codes here."
+                    } else {
+                        "Scan in Ply on your phone, then tap Copy pairing code."
+                    })
                     .child(
                         row()
                             .justify_center()
@@ -178,17 +268,17 @@ impl Preview {
                     })
                     .child(twingate());
             }
-            Stage::Confirm(code, server, _) => {
+            Stage::Confirm(code, server, _, receipt) => {
                 let id = menu.input.entity_id();
                 let code = *code;
                 body = body
                     .child(destination(server))
                     .child("Only approve if this code matches the one on your phone.")
                     .child(
-                        bold(format!("{code:08X}"))
+                        bold(if receipt.is_some() { format!("{code:016X}") } else { format!("{:08X}", code >> 32) })
                             .font_family(chat::MONO)
                             .text_center()
-                            .text_size(unit(36.))
+                            .text_size(unit(if receipt.is_some() { 26. } else { 36. }))
                             .line_height(unit(54.))
                             .text_color(rgb(ACCENT)),
                     )
@@ -207,15 +297,10 @@ impl Preview {
                                 cx.stop_propagation();
                                 if let Some(menu) = &v.panel
                                     && menu.input.entity_id() == id
-                                    && let Some(Stage::Confirm(active,server,key))=&menu.phone
-                                    && *active==code
+                                    && let Some(Stage::Confirm(active, server, key, receipt)) = &menu.phone
+                                    && *active == code
                                 {
-                                    let server=server.clone();
-                                    let key=key.clone();
-                                    v.pairing_task(Stage::Authorizing,cx,move || {
-                                        server.authorize(&key)?;
-                                        Ok(Stage::Authorized)
-                                    });
+                                    v.approve_phone(server.clone(), key.clone(), receipt.clone(), cx);
                                     cx.notify();
                                 }
                             })),
@@ -225,7 +310,7 @@ impl Preview {
             Stage::Authorized => {
                 body = body
                     .child(bold("Phone authorized").text_color(rgb(ACCENT)))
-                    .child("Finish connecting in Ply on your phone.")
+                    .child("If your phone hasn’t connected, tap Connect to server.")
                     .child(twingate());
             }
             Stage::Failed(message) => {

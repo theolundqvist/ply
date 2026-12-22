@@ -38,8 +38,8 @@ private let bridgeCommand = "~/.local/bin/ply bridge"
 struct Identity {
     let publicKey: String
     var publicLine: String { "restrict,command=\"\(bridgeCommand)\" \(publicKey) ply-ios" }
-    var pairingCode: String {
-        SHA256.hash(data: Data(publicKey.utf8)).prefix(4).map { String(format: "%02X", $0) }.joined()
+    func pairingCode(local: Bool) -> String {
+        SHA256.hash(data: Data(publicKey.utf8)).prefix(local ? 8 : 4).map { String(format: "%02X", $0) }.joined()
     }
 
     static func prepare() async throws -> Identity {

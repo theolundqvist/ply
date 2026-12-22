@@ -15,8 +15,12 @@ open Ply.xcodeproj
 The optional argument is an already trusted SSH alias. The script reads the user, host, port and **public** Ed25519 host key and writes `Ply/Server.json` (ignored by Git). This file goes in the app bundle, so remove it and rerun `python3 configure.py` before sharing a generic build. Without a preset, enter these fields in the app. The phone must reach that host directly; SSH jump hosts and the Mac's SSH config are not used at runtime.
 
 1. Select the Ply scheme, a signing team you control and your device (iOS 18+). Change the bundle identifier if needed. Run in Xcode.
-2. On the Mac, open `/connect-phone`. Scan the QR code in Ply on the phone and tap **Copy pairing code**. On the Mac, click **Paste pairing code**. If Universal Clipboard is unavailable, use **Share pairing code** and copy the shared text on the Mac.
-3. Compare the fingerprints on both screens before approving. Tap **Connect to server** on the phone. Sign in to Twingate first if your server requires it. The Mac doesn't accept incoming connections.
+2. On your Mac, open `/connect-phone`. Scan that QR code in Ply on your phone. Allow local network access on both devices. If your server uses Twingate, sign in on the phone first.
+3. Compare the fingerprints on both screens. If they match, select **Codes match · Approve phone** on the Mac. The phone connects automatically.
+
+While the QR is open, the Mac listens for a pairing request for up to two minutes on a private IPv4 address. The phone sends its public key and scan ID over local UDP. The Mac authorizes the key only after you approve. Acknowledgment starts SSH with the server key pinned by the QR code.
+
+If the devices can’t reach each other, tap **Use pairing code instead** → **Copy pairing code** on the phone and **Paste pairing code** on the Mac. Compare the fingerprints, approve, then tap **Connect to server**. Use **Share pairing code** if Universal Clipboard is unavailable.
 
 Each device keeps its own private key in Keychain. For manual setup, use **Advanced** and verify `/etc/ssh/ssh_host_ed25519_key.pub` over an already trusted connection. Append the **Copy device public key** line to `~/.ssh/authorized_keys` on the host.
 

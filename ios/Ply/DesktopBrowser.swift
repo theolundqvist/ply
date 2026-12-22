@@ -69,7 +69,6 @@ struct DesktopBrowser: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.scenePhase) private var phase
     @State private var error: String?
-    @State private var loading = true
     @State private var request = UUID()
     @State private var anchor: Int?
     @State private var groupingNow = Date()
@@ -84,12 +83,17 @@ struct DesktopBrowser: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let error { Text(error).font(.footnote).foregroundStyle(.orange).padding(10) }
+            if workspace.desktop != nil, let error { Text(error).font(.footnote).foregroundStyle(.orange).padding(10) }
             if let desktop = workspace.desktop {
                 if tabID == nil { tabs(desktop) }
                 else if let selected { panes(desktop, selected) }
                 else { ContentUnavailableView("Tab closed", systemImage: "rectangle.slash") }
-            } else if loading { ProgressView().frame(maxHeight: .infinity) }
+            } else if let error {
+                ContentUnavailableView {
+                    Label("Couldn’t load tabs", systemImage: "wifi.exclamationmark")
+                } description: { Text(error) }
+                actions: { Button("Retry") { Task { await load() } } }
+            } else if !workspace.tabsLoaded { ProgressView("Loading tabs…").frame(maxHeight: .infinity) }
             else {
                 ContentUnavailableView {
                     Label("No synced tabs", systemImage: "rectangle.split.2x1")
@@ -147,20 +151,20 @@ struct DesktopBrowser: View {
         let token = UUID()
         request = token
         let bridge = workspace.bridge
-        var online = false
-        defer { workspace.loadedTabs(on: bridge, online: online) }
         do {
             let layout = try await bridge.desktop(previous: workspace.desktop)
-            online = true
-            guard active, !Task.isCancelled, token == request else { return }
+            guard workspace.bridge === bridge, active, !Task.isCancelled, token == request else { return }
             if let previous = selected, let desktop = workspace.desktop, let layout {
                 anchor = layout.successor(of: previous, in: desktop)?.id
             }
             workspace.desktop = layout
+            workspace.loadedTabs(on: bridge)
             if let filter = workspace.projectFilter, layout?.catalog[filter] == nil { workspace.projectFilter = nil }
             error = nil
-        } catch { if token == request && !Task.isCancelled { self.error = error.localizedDescription } }
-        loading = false
+        } catch {
+            guard workspace.bridge === bridge, active, !Task.isCancelled, token == request else { return }
+            self.error = error.localizedDescription
+        }
     }
 
     @ViewBuilder private func tabs(_ desktop: Desktop) -> some View {

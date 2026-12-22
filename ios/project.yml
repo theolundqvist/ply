@@ -15,7 +15,7 @@ settings:
     GENERATE_INFOPLIST_FILE: YES
     TARGETED_DEVICE_FAMILY: '1,2'
     MARKETING_VERSION: 1.0
-    CURRENT_PROJECT_VERSION: 17
+    CURRENT_PROJECT_VERSION: 18
 targets:
   Ply:
     type: application
@@ -34,7 +34,7 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_NSCameraUsageDescription: Scan the QR code in Ply on your Mac to set up your server connection.
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect over SSH when your server is on the local network.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Send this phone’s public key to your Mac for approval and connect to local SSH servers.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # actool generates CFBundleAlternateIcons (including iPad) from these sets.
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "PlyPuffin PlyTerminal PlyLiquidSilver PlyBlade PlyOrbit PlyDrop PlyWebbing PlyWebbingPlain PlyBlue PlyWhite"

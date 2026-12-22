@@ -486,7 +486,7 @@ For both workspaces, use the same Mac prerequisites and a trusted SSH alias or `
 
 This installs Ply at `~/Applications/Ply.app` and builds updates from `main`. Choose **Restart Ply** from ⌘K to switch to the latest build.
 
-Open `/connect-phone` and scan the QR in Ply on your iPhone. Copy the phone’s public pairing code, paste it in Ply on the Mac and compare the fingerprints before approving. The phone connects directly to the Linux host over SSH. Your Mac never listens for connections. If your server uses Twingate, sign in on the phone first.
+Open `/connect-phone` on your Mac and scan the QR code in Ply on your iPhone. On the same local network, compare the fingerprints and approve on your Mac. Ply on the phone connects directly to the Linux host over SSH. If your network blocks pairing, use **Use pairing code instead**. See [iPhone setup](ios/README.md#build-and-pair).
 
 On iPhone, **Settings → Notifications → Agent pings** can send a push after 1–60 minutes when your Mac is idle. Inferred alerts are optional. [Apple push setup and activity detection](ios/README.md#waiting-for-you-notifications).
 

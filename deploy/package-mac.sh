@@ -70,6 +70,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>$(date +%s)</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>NSLocalNetworkUsageDescription</key><string>Pair your phone with Ply on this Mac.</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>LSMultipleInstancesProhibited</key><true/>
 </dict></plist>

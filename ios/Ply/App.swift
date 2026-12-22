@@ -28,6 +28,7 @@ struct PlyApp: App {
                 if workspace.hello != nil {
                     NavigationStack(path: $workspace.path) {
                         DesktopBrowser(tabID: nil)
+                            .id(ObjectIdentifier(workspace.bridge))
                             .navigationDestination(for: Route.self) { route in
                                 switch route {
                                 case .sessions: Sessions(parent: nil)
@@ -213,12 +214,12 @@ final class Workspace {
         chatError = nil
         bridge = candidate
         path = []
-        desktop = nil
         projectFilter = nil
         tabsLoaded = false
         staleHello = false
         refreshingHello = false
         launch = LaunchCache(server)
+        desktop = launch.desktop
         transcripts = TranscriptCache(disk: launch.chats)
         analytics = AnalyticsCache()
         replies = [:]
@@ -240,10 +241,10 @@ final class Workspace {
         seen = UserDefaults.standard.dictionary(forKey: seenKey) as? [String: Int64] ?? [:]
     }
 
-    func loadedTabs(on loaded: SSHBridge, online: Bool) {
+    func loadedTabs(on loaded: SSHBridge) {
         guard loaded === bridge else { return }
         if !tabsLoaded { tabsLoaded = true }
-        guard online, staleHello, !refreshingHello else { return }
+        guard staleHello, !refreshingHello else { return }
         refreshingHello = true
         Task {
             defer { if loaded === bridge { refreshingHello = false } }
@@ -318,6 +319,7 @@ struct Setup: View {
     @State private var advanced = false
     @State private var scanning = false
     @State private var step = Step.setup
+    @State private var waiting: Task<Void, Never>?
     @State private var operation: Task<Void, Never>?
     @State private var retryOnReturn = false
     @State private var error: String?
@@ -371,11 +373,11 @@ struct Setup: View {
                         guard scanning else { return }
                         scanning = false
                         switch result {
-                        case .success(let pairing): step = .approval(pairing)
+                        case .success(let pairing): pair(pairing)
                         case .failure(let problem): error = problem.message
                         }
                     }
-                    .navigationTitle("Scan the code on your Mac").navigationBarTitleDisplayMode(.inline)
+                    .navigationTitle("Only scan your own Mac’s code").navigationBarTitleDisplayMode(.inline)
                     .toolbar { Button("Cancel") { scanning = false } }
                 }
             }
@@ -394,14 +396,13 @@ struct Setup: View {
                 try? await Task.sleep(for: .seconds(2))
                 if !Task.isCancelled { copied = false }
             }
-            .onDisappear { operation?.cancel() }
+            .onDisappear { cancelOperations() }
             .onChange(of: phase) { _, phase in
                 if phase == .background {
                     scanning = false
                     if operation != nil { retryOnReturn = true }
                     if case .ssh = step { retryOnReturn = true }
-                    operation?.cancel()
-                    operation = nil
+                    cancelOperations()
                 } else if phase == .active && retryOnReturn {
                     retryOnReturn = false
                     connect(step)
@@ -419,7 +420,7 @@ struct Setup: View {
                 else { error = PairingScanner.unavailable.message }
             }.font(.headline).disabled(identity == nil)
         } footer: {
-            Text("In Ply on your Mac, run /connect-phone and scan the QR code here. This phone connects directly to your server over SSH.")
+            Text("Only scan a code you opened with /connect-phone in Ply on your own Mac. Scanning trusts the server’s SSH host key and sends your phone’s public key to the Mac for approval.")
         }
         twingate
         Button {
@@ -445,35 +446,59 @@ struct Setup: View {
         }
     }
 
+    private func pair(_ pairing: Pairing) {
+        step = .approval(pairing)
+        guard let local = pairing.local, let identity else { return }
+        waiting = Task {
+            let approved = await local.approved(publicKey: identity.publicKey)
+            guard !Task.isCancelled else { return }
+            waiting = nil
+            if approved { connect(.ssh(pairing.server)) }
+            else { error = "No approval received. If you already approved on your Mac, connect directly. Otherwise use a pairing code." }
+        }
+    }
+
     @ViewBuilder private func approval(_ pairing: Pairing, identity: Identity) -> some View {
         let payload = "ply-phone:" + identity.publicKey
         Section {
             Text(pairing.server.address).font(.body.monospaced())
             replacementWarning(pairing.server)
-        } header: { Text("Confirm server") } footer: {
-            Text("Continue only if you scanned your own Mac. Ply trusts the server’s SSH host key from this QR code.")
-        }
+        } header: { Text("Server") }
         Section {
-            LabeledContent("Phone fingerprint") {
-                Text(identity.pairingCode).font(.title2.monospaced().bold()).foregroundStyle(Color.ply)
-            }
-            Button {
-                UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: payload]], options: [
-                    .localOnly: false, .expirationDate: Date().addingTimeInterval(120)
-                ])
-                copied = true
-            } label: {
-                Label(copied ? "Pairing code copied" : "Copy pairing code", systemImage: copied ? "checkmark" : "doc.on.doc")
-            }
-            ShareLink(item: payload) { Label("Share pairing code", systemImage: "square.and.arrow.up") }
+            Text(identity.pairingCode(local: waiting != nil))
+                .font(.title2.monospaced().bold()).foregroundStyle(Color.ply)
+                .lineLimit(1).minimumScaleFactor(0.65)
+            if waiting != nil { ProgressView("Waiting for approval on your Mac…") }
         } footer: {
-            Text("Paste the code in Ply on your Mac within 2 minutes. If Universal Clipboard isn’t available, share the code instead. Approve access to your files and agents only if the fingerprints match.")
+            Text("Approve access to your files and agents on your Mac only if the fingerprints match.")
+        }
+        if waiting != nil {
+            Button("Use pairing code instead") { cancelOperations() }
+        } else {
+            Section {
+                Button {
+                    UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: payload]], options: [
+                        .localOnly: false, .expirationDate: Date().addingTimeInterval(120)
+                    ])
+                    copied = true
+                } label: {
+                    Label(copied ? "Pairing code copied" : "Copy pairing code", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                ShareLink(item: payload) { Label("Share pairing code", systemImage: "square.and.arrow.up") }
+            } footer: {
+                Text("Paste the code in Ply on your Mac within 2 minutes. If Universal Clipboard isn’t available, share the code instead.")
+            }
         }
         Section {
             if operation != nil { ProgressView("Connecting over SSH…") }
-            else { Button(error == nil ? "Connect to server" : "Retry connection") { connect(step) } }
+            else {
+                Button("Connect to server") {
+                    cancelOperations()
+                    connect(step)
+                }
+            }
         } footer: {
-            Text("If this phone is already approved, skip copying and connect directly.")
+            Text("Use this if your Mac has already approved this phone.")
         }
         Button("Cancel pairing", role: .cancel) { reset() }
         twingate
@@ -519,9 +544,15 @@ struct Setup: View {
         }
     }
 
-    private func reset() {
+    private func cancelOperations() {
+        waiting?.cancel()
+        waiting = nil
         operation?.cancel()
         operation = nil
+    }
+
+    private func reset() {
+        cancelOperations()
         retryOnReturn = false
         copied = false
         step = .setup
