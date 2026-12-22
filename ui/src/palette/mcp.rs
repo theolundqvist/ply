@@ -41,8 +41,9 @@ impl Preview {
         };
         menu.mcp.state = State::Loading;
         let id = menu.input.entity_id();
+        let host = self.target;
         menu.search = Some(cx.spawn(async move |view, cx| {
-            let data = remote::metadata(request).await;
+            let data = remote::metadata(host, request).await;
             let _ = view.update(cx, |v, cx| {
                 // Reopening even the same service creates a different palette input.
                 if let Some(menu) = &mut v.panel

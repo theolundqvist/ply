@@ -1,4 +1,5 @@
 use super::*;
+use crate::target::Target;
 use attachments::Attachment;
 use std::{
     collections::VecDeque,
@@ -148,7 +149,7 @@ impl Outbox {
         });
     }
 
-    pub fn pump(&mut self, tx: &Sender<remote::Request>, id: usize, agent: &str) {
+    pub fn pump(&mut self, target: Target, tx: &Sender<remote::Request>, id: usize, agent: &str) {
         let Some(m) = self.0.front_mut() else { return };
         if !m.ready.is_some_and(|at| at <= Instant::now()) {
             return;
@@ -166,7 +167,7 @@ impl Outbox {
         } else {
             m.files.as_slice()
         };
-        match remote::send(tx, id, m.request.clone(), files) {
+        match remote::send(target, tx, id, m.request.clone(), files) {
             Ok(()) => m.ready = None,
             Err(e) => m.retry(e),
         }
@@ -275,7 +276,7 @@ impl Outbox {
 
 #[cfg(test)]
 mod tests {
-    use super::{Attachment, Duration, Instant, Outbox, Queued, attachments, json, remote};
+    use super::{Attachment, Duration, Instant, Outbox, Queued, Target, attachments, json, remote};
     use std::sync::mpsc;
 
     #[test]
@@ -285,7 +286,7 @@ mod tests {
         let mut queued = Vec::new();
         for key in ["first", "second"] {
             queue.push(json!({"op":"spawn","key":key,"args":["--",key]}), vec![]);
-            queue.pump(&tx, 7, "");
+            queue.pump(Target::Cloud, &tx, 7, "");
         }
         let (id, first) = rx.try_recv().unwrap();
         assert_eq!(id, 7);
@@ -307,7 +308,7 @@ mod tests {
                 .is_none()
         );
         queue.0[0].ready = Some(Instant::now());
-        queue.pump(&tx, 7, "");
+        queue.pump(Target::Cloud, &tx, 7, "");
         assert_eq!(rx.try_recv().unwrap().1, first);
         let agent = queue
             .receive(first.clone(), receipt("first"), &mut queued)
@@ -316,7 +317,7 @@ mod tests {
         assert_eq!(queued[0].seq, Some(10));
         assert_eq!(queued[0].body.as_deref(), Some("first"));
         assert_eq!(queue.echo(0).unwrap().body.as_deref(), Some("second"));
-        queue.pump(&tx, 7, &agent);
+        queue.pump(Target::Cloud, &tx, 7, &agent);
         let (_, second) = rx.try_recv().unwrap();
         assert_eq!(
             second,
@@ -363,7 +364,13 @@ mod tests {
         let attach = |body: &str| {
             let start = body.find("[a.png]").unwrap();
             let span = start..start + "[a.png]".len();
-            Attachment::recover(remote::key().unwrap(), span, "a.png".into()).unwrap()
+            Attachment::recover(
+                Target::ThisMac,
+                remote::key().unwrap(),
+                span,
+                "a.png".into(),
+            )
+            .unwrap()
         };
         let (tx, rx) = mpsc::channel();
         let mut outbox = Outbox::default();
@@ -378,7 +385,7 @@ mod tests {
         );
         // An uploaded request that the server then refused still owns its files.
         outbox.0[0].request["attachments"] = json!([{"path":"/x"}]);
-        outbox.pump(&tx, 7, "");
+        outbox.pump(Target::ThisMac, &tx, 7, "");
         let (_, request) = rx.try_recv().unwrap();
         let refused = json!({"error":"not a working directory: /gone"});
         assert!(outbox.sending());
@@ -400,7 +407,7 @@ mod tests {
         let mut outbox = Outbox::default();
         let mut queued = vec![];
         outbox.push(json!({"op":"spawn","key":"a","args":["--","hey"]}), vec![]);
-        outbox.pump(&tx, 7, "");
+        outbox.pump(Target::ThisMac, &tx, 7, "");
         let (_, request) = rx.try_recv().unwrap();
         let receipt = json!({"ok":{"accepted":true,"key":"a","id":"new","seq":10}});
         outbox.receive(request, receipt, &mut queued).unwrap();
@@ -443,7 +450,7 @@ mod tests {
             json!({"op":"send","key":"k","args":["a","--","hi"]}),
             vec![],
         );
-        queue.pump(&tx, 1, "a");
+        queue.pump(Target::Cloud, &tx, 1, "a");
         let (_, mut request) = rx.try_recv().unwrap();
         request["attachments"] = json!([{"path":"/uploaded"}]);
         for _ in 0..20 {
@@ -452,10 +459,10 @@ mod tests {
                     .receive(request.clone(), json!({"error":"busy"}), &mut queued)
                     .is_none()
             );
-            queue.pump(&tx, 1, "a");
+            queue.pump(Target::Cloud, &tx, 1, "a");
             assert!(rx.try_recv().is_err());
             queue.0[0].ready = Some(Instant::now());
-            queue.pump(&tx, 1, "a");
+            queue.pump(Target::Cloud, &tx, 1, "a");
             assert_eq!(rx.try_recv().unwrap().1, request);
         }
         assert!(queued.is_empty());

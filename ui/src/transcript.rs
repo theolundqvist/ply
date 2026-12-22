@@ -511,16 +511,17 @@ impl Pane {
                 Row::Work { .. } => None,
             })
             .peekable();
-        cx.global::<Selection>().retain_messages(id, |seq| {
-            // Keep selections on other pages, but not hidden progress or superseded deltas.
-            if self.history.older && self.blocks.first().is_some_and(|b| seq < b.seq)
-                || self.history.newer && self.blocks.last().is_some_and(|b| seq > b.seq)
-            {
-                return true;
-            }
-            while messages.next_if(|&n| n < seq).is_some() {}
-            messages.peek() == Some(&seq)
-        });
+        cx.global::<Selection>()
+            .retain_messages(cx.entity_id(), id, |seq| {
+                // Keep selections on other pages, but not hidden progress or superseded deltas.
+                if self.history.older && self.blocks.first().is_some_and(|b| seq < b.seq)
+                    || self.history.newer && self.blocks.last().is_some_and(|b| seq > b.seq)
+                {
+                    return true;
+                }
+                while messages.next_if(|&n| n < seq).is_some() {}
+                messages.peek() == Some(&seq)
+            });
         let unread = self.unread_row(rows.iter().copied());
         // The unread cursor still anchors scrolling when the divider is hidden.
         let gap = if !settings.show_unread_divider() {
@@ -810,7 +811,7 @@ mod tests {
         use super::work_duration;
         let mut blocks = [
             Block::new("user", "Check this"),
-            Block::media(&json!({"name":"input.png"}), true),
+            Block::media(crate::Target::Cloud, &json!({"name":"input.png"}), true),
             Block::tool(&json!({"kind":"shell", "tool_ms":250}), "check"),
             Block::new("assistant", "Done"),
         ];
@@ -851,12 +852,12 @@ mod tests {
     fn answers_group_updates_across_outputs_but_keep_attachments_and_replies() {
         let mut blocks = vec![
             Block::new("user", "Check this"),
-            Block::media(&json!({"name":"input.png"}), true),
+            Block::media(crate::Target::Cloud, &json!({"name":"input.png"}), true),
             Block::tool(&json!({"kind":"tool_call"}), "check"),
-            Block::media(&json!({"name":"chart.png"}), false),
+            Block::media(crate::Target::Cloud, &json!({"name":"chart.png"}), false),
             Block::new("assistant", "Checking"),
             Block::tool(&json!({"sender":"Job"}), "done"),
-            Block::media(&json!({"table":[["result"]]}), false),
+            Block::media(crate::Target::Cloud, &json!({"table":[["result"]]}), false),
             Block::tool(&json!({"kind":"shell"}), "report"),
             Block::new("assistant", "Done"),
             Block::new("user", "Next"),

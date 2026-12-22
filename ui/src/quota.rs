@@ -1,4 +1,5 @@
 use super::*;
+use crate::target::Target;
 use jiff::{Timestamp, tz::TimeZone};
 use live::{rows, s};
 use std::sync::Arc;
@@ -41,14 +42,14 @@ pub(super) struct Usage {
     credits_error: Option<String>,
 }
 
-fn cache() -> std::path::PathBuf {
-    crate::Preferences::path().with_file_name("usage.json")
+fn cache(target: Target) -> std::path::PathBuf {
+    target.path().with_file_name("usage.json")
 }
 
 impl Usage {
-    pub(super) fn cached() -> Self {
+    pub(super) fn cached(target: Target) -> Self {
         let mut usage = Self::default();
-        if let Some(data) = std::fs::read(cache())
+        if let Some(data) = std::fs::read(cache(target))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         {
@@ -64,7 +65,7 @@ impl Usage {
             .is_none_or(|t| now - t >= freshness::INTERVAL)
     }
 
-    fn receive(&mut self, data: Value, cx: &Context<Preview>) {
+    fn receive(&mut self, target: Target, data: Value, cx: &Context<Preview>) {
         if data["sampled"] != self.data["sampled"] {
             self.awaiting_sample = None;
         }
@@ -72,7 +73,7 @@ impl Usage {
         let data = self.data.clone();
         cx.background_executor()
             .spawn(async move {
-                if let Err(e) = save(&data) {
+                if let Err(e) = save(target, &data) {
                     eprintln!("saving usage: {e}");
                 }
             })
@@ -80,9 +81,9 @@ impl Usage {
     }
 }
 
-fn save(data: &Value) -> std::io::Result<()> {
+fn save(target: Target, data: &Value) -> std::io::Result<()> {
     use std::io::Write;
-    let path = cache();
+    let path = cache(target);
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -97,8 +98,9 @@ impl Preview {
         if read && std::mem::replace(&mut self.quota.loading, true) {
             return;
         }
+        let target = self.target;
         cx.spawn(async move |view, cx| {
-            let result = remote::metadata(request).await;
+            let result = remote::metadata(target, request).await;
             let _ = view.update(cx, |v, cx| {
                 if read {
                     v.quota.loading = false;
@@ -110,7 +112,7 @@ impl Preview {
                         {
                             v.models.request(&v.tx);
                         }
-                        v.quota.receive(data, cx);
+                        v.quota.receive(target, data, cx);
                     }
                     Ok(_) => {}
                     Err(error) => v.error = Some(error.into()),
@@ -940,11 +942,15 @@ impl Preview {
             w.prompt(
                 PromptLevel::Warning,
                 "Let all Astra sessions spend paid Codex credits after all plans run out?",
-                Some("All accounts · Until turned off"),
+                Some(&format!(
+                    "{} · All accounts · Until turned off",
+                    self.target.label()
+                )),
                 &["Cancel", "Use credits"],
                 cx,
             )
         });
+        let target = self.target;
         cx.spawn_in(w, async move |view, cx| {
             if let Some(prompt) = prompt {
                 let approved = prompt.await == Ok(1);
@@ -961,12 +967,12 @@ impl Preview {
                 }
             }
             let request = json!({"op":"codex-credits","enabled":enabled,"confirm":true});
-            let result = remote::metadata(request).await;
+            let result = remote::metadata(target, request).await;
             let _ = view.update_in(cx, |v, _, cx| {
                 v.quota.updating_credits = false;
                 match result {
                     Ok(data) if data["codexCredits"]["enabled"] == enabled => {
-                        v.quota.receive(data, cx)
+                        v.quota.receive(target, data, cx)
                     }
                     Ok(_) => {
                         v.quota.credits_error =
@@ -991,10 +997,14 @@ impl Preview {
         let prompt = w.prompt(
             PromptLevel::Warning,
             &format!("Use a reset for {label}?"),
-            Some("This spends one saved reset."),
+            Some(&format!(
+                "{} · This spends one saved reset.",
+                self.target.label()
+            )),
             &["Cancel", "Use reset"],
             cx,
         );
+        let target = self.target;
         cx.spawn_in(w, async move |view, cx| {
             let approved = prompt.await == Ok(1);
             if view
@@ -1012,7 +1022,7 @@ impl Preview {
                 return;
             }
             // A dedicated bridge sends this mutation once, never on reconnect.
-            let result = remote::metadata(request).await;
+            let result = remote::metadata(target, request).await;
             let _ = view.update_in(cx, |v, _, cx| {
                 v.quota.resetting = false;
                 v.quota.reset_message = Some(match result {
@@ -1264,8 +1274,21 @@ impl Preview {
 }
 
 #[cfg(test)]
-mod credit_tests {
-    use super::credit_amount;
+mod tests {
+    use super::{Target, cache, credit_amount};
+
+    #[test]
+    fn quota_caches_follow_their_own_workspace_settings() {
+        let cloud = cache(Target::Cloud);
+        let local = cache(Target::ThisMac);
+        assert_ne!(cloud, local);
+        assert_eq!(cloud.with_file_name("settings.json"), Target::Cloud.path());
+        assert_eq!(
+            local.with_file_name("settings.json"),
+            Target::ThisMac.path()
+        );
+    }
+
     #[test]
     fn credit_balances_are_not_dollars_or_reset_counts() {
         assert_eq!(credit_amount(131122.059), "131,122.06");

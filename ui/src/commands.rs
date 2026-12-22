@@ -148,7 +148,7 @@ pub struct Preferences {
     #[serde(default)]
     pub colours: colours::Colours,
     #[serde(default)]
-    zoom_steps: i8,
+    pub(super) zoom_steps: i8,
     pub reopen: bool,
     #[serde(default)]
     pub notification_minutes: u8,
@@ -247,9 +247,6 @@ impl Preferences {
     pub fn scale(&self) -> f32 {
         1. + f32::from(self.zoom_steps.clamp(-4, 10)) / 10.
     }
-    pub(super) fn path() -> PathBuf {
-        target::current().settings(target::support())
-    }
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -327,14 +324,20 @@ impl Preview {
             Show(MoveTab) => split || self.tabs.len() > 1,
             Show(Resize) => split && !t.zoom,
             Direction(key, _) => neighbor(&self.rects, t.focus, key).is_some(),
-            Close => !p.agent.is_empty() || split || self.tabs.len() > 1 || !p.is_chat(),
+            Close => {
+                (self.has_peer && self.sole_blank(cx))
+                    || !p.agent.is_empty()
+                    || split
+                    || self.tabs.len() > 1
+                    || !p.is_chat()
+            }
             Clear => p.is_chat() && !p.blank(cx) && !p.pending(),
             DetachTerminal => p.term.as_ref().is_some_and(|t| !t.closing && t.active()),
             UndoClose => !self.closed.is_empty(),
-            CheckUpdates => self.running_revision.is_some(),
-            Show(ConnectPhone) => !target::is_mac(),
-            UpdateDaemon => !target::is_mac() && self.online && self.daemon_status.is_none(),
-            Switch(_) => self.visible_tabs().iter().any(|&i| i != self.current),
+            CheckUpdates => cx.global::<workspace::Updates>().running.is_some(),
+            Show(ConnectPhone) => !self.target.is_mac(),
+            UpdateDaemon => !self.target.is_mac() && self.online && self.daemon_status.is_none(),
+            Switch(_) => self.has_peer || self.visible_tabs().iter().any(|&i| i != self.current),
             Jump(_) | Bottom | Show(Find) => {
                 !p.blocks.is_empty() || p.history.older || p.history.newer
             }
@@ -372,6 +375,7 @@ impl Preview {
                 if a == ToggleReopen {
                     self.settings.reopen = !self.settings.reopen;
                 } else if a == ToggleSidebar {
+                    self.user_layout_changed = true;
                     self.settings.sidebar_mode = !self.settings.sidebar_mode;
                     self.sync_alerts(cx);
                 } else if a == ToggleLiveActivity {
@@ -398,7 +402,15 @@ impl Preview {
             Restart => self.restart(cx),
             UndoClose => self.undo_close(cx),
             Clear => self.clear_session(focus, cx),
-            Close | DetachTerminal => self.close_pane(focus, matches!(a, DetachTerminal), cx),
+            Close | DetachTerminal => {
+                let last = self.has_peer
+                    && self.tabs.len() == 1
+                    && matches!(self.tabs[0].tree, Layout::Pane(_));
+                self.close_pane(focus, matches!(a, DetachTerminal), cx);
+                if last && self.sole_blank(cx) {
+                    self.park_tab(w, cx);
+                }
+            }
             Send => self.submit(cx),
             Terminal => self.terminal(None, cx),
             Balance => {
@@ -417,11 +429,7 @@ impl Preview {
                 self.paste(w, cx);
             }
             New => self.new_chat(cx),
-            Switch(prev) => {
-                if let Some(i) = self.next_visible(prev) {
-                    self.select(i);
-                }
-            }
+            Switch(prev) => self.cycle_tabs(prev, w, cx),
             Rename => self.rename(cx),
             Split(right) => {
                 self.split_pane(right, cx);
@@ -434,6 +442,7 @@ impl Preview {
                 }
                 .clamp(-4, 10);
                 if steps != self.settings.zoom_steps {
+                    self.user_layout_changed = true;
                     self.settings.zoom_steps = steps;
                     if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
                         self.error = Some(e.to_string().into());
@@ -460,6 +469,7 @@ impl Preview {
                 let p = self.panes.get_mut(&focus).unwrap();
                 let result = remote::key().map_err(|e| e.to_string()).and_then(|key| {
                     remote::send(
+                        self.target,
                         &self.tx,
                         focus,
                         json!({"op":"compact","key":key,"args":[p.agent,method]}),
@@ -578,6 +588,9 @@ impl Preview {
     }
 
     pub(crate) fn check_remote_ready(&self) -> Result<(), &'static str> {
+        if !self.foreground {
+            return Err("that host is not focused in Ply");
+        }
         if self.panel.is_some()
             || self.rename.is_some()
             || self.viewer.is_some()
@@ -638,6 +651,22 @@ impl Preview {
             return Err("command unavailable in this pane");
         }
         self.refocus(w, cx);
+        if let Action::Switch(prev) = command.action {
+            if let Some(i) = self.next_visible(prev).filter(|i| *i != self.current) {
+                self.select(i);
+                self.refocus(w, cx);
+                return Ok("done");
+            }
+            self.focus_existing(previous);
+            return Err("no other tab on this host");
+        }
+        // Desktop navigation is for the user. CLI requests must never
+        // redirect focus (and the next user's keystroke) to another host.
+        if command.action == Action::Close && !command.confirm_remote() {
+            self.close_pane(target, false, cx);
+            self.refocus(w, cx);
+            return Ok("dispatched");
+        }
         if command.confirm_remote() {
             self.confirming = true;
             let pane = &self.panes[&target];
@@ -654,6 +683,7 @@ impl Preview {
                 let _ = view.update_in(cx, |v, w, cx| {
                     v.confirming = false;
                     if approved
+                        && v.foreground
                         && v.tabs[v.current].focus == target
                         && v.panes[&target].agent == agent
                         && v.panel.is_none()

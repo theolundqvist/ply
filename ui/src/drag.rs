@@ -262,6 +262,7 @@ impl Preview {
 
 #[derive(Clone)]
 pub(super) struct TabDrag {
+    pub target: Target,
     pub pane: usize,
     pub title: SharedString,
 }
@@ -296,6 +297,9 @@ fn reorder_tab(tabs: &mut Vec<Tab>, current: usize, pane: usize, target: usize) 
 
 impl Preview {
     pub(super) fn drop_tab(&mut self, drag: &TabDrag, target: usize, cx: &mut Context<Self>) {
+        if drag.target != self.target {
+            return;
+        }
         self.current = reorder_tab(&mut self.tabs, self.current, drag.pane, target);
         self.reveal_tab(target);
         cx.notify();

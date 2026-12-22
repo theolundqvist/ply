@@ -288,7 +288,7 @@ impl Preview {
         for session in self.imports.sessions() {
             let id = self.next;
             self.next += 1;
-            let mut pane = Pane::new(&self.settings, cx);
+            let mut pane = Pane::new(self.target, &self.settings, cx);
             pane.import_source = Some(session.id.clone());
             pane.title = session.title.as_str().into();
             self.panes.insert(id, pane);
@@ -526,7 +526,7 @@ impl Preview {
             }
             let message = item.message.as_deref().unwrap_or("Moved to Ply, continue.");
             let q = json!({"op":"send","key":item.key,"args":[p.agent,"--",message]});
-            match remote::send(&self.tx, CONTINUE, q, &[]) {
+            match remote::send(self.target, &self.tx, CONTINUE, q, &[]) {
                 Ok(()) => {
                     p.continuing = true;
                     self.imports.sending.push_back((id, item.key));
@@ -577,7 +577,7 @@ impl Preview {
     }
     fn preview_session(&mut self, index: usize, cx: &mut Context<Self>) {
         let row = &self.imports.status.sessions[index];
-        let mut pane = Pane::new(&self.settings, cx);
+        let mut pane = Pane::new(self.target, &self.settings, cx);
         pane.agent.clone_from(&row.id);
         pane.request(PREVIEW, history::Fetch::Latest, cx);
         self.panel.as_mut().unwrap().reading = Some(Box::new(Reading {

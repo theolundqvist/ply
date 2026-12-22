@@ -25,13 +25,21 @@ impl Preview {
             window.viewport_size().width.into(),
         )
     }
+}
+
+impl Desktop {
     pub(super) fn sidebar(
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let accent = Theme::current(cx).accent();
-        let row = unit(ROW + 9.);
+        let sources = self.sidebar_sources(cx);
+        let dual = sources.len() > 1;
+        let row = unit(if dual { 44. } else { ROW + 9. });
+        let focused = self.focused();
+        let reveal = focused.update(cx, |v, _| v.history_index.reveal.take());
+        let view = focused.read(cx);
         let mut list = div()
             .id("tabs")
             .flex_1()
@@ -40,17 +48,18 @@ impl Preview {
             .flex_col()
             .px(unit(6.))
             .overflow_y_scroll()
-            .track_scroll(&self.sidebar);
-        let visible = self.visible_tabs();
-        let rows = self.sidebar_rows(&visible);
-        let reveal = self.history_index.reveal.take();
-        let current = self.tabs[self.current].project_path();
-        let mixed = visible
-            .iter()
-            .any(|&i| self.tabs[i].project_path() != current);
+            .track_scroll(&view.sidebar);
+        let current = view.tabs[view.current].project_path();
+        let mixed = sources.iter().any(|source| {
+            let host = source.host.read(cx);
+            source
+                .visible
+                .iter()
+                .any(|&i| host.tabs[i].project_path() != current)
+        });
         let now = rail::now();
-        for (n, item) in rows.iter().enumerate() {
-            let entry = match item {
+        for (n, item) in rail::merged(&sources).enumerate() {
+            let (source, entry) = match item {
                 rail::Row::Day(label) => {
                     list = list.child(
                         div()
@@ -64,42 +73,42 @@ impl Preview {
                     );
                     continue;
                 }
-                rail::Row::Entry(entry) => entry.clone(),
+                rail::Row::Entry(source, entry) => (source, entry.clone()),
             };
+            let target = source.target;
+            let foreground = self.active == target;
+            let host = source.host.read(cx);
             let (tab, title, indicator, updated, id) = match &entry {
                 rail::Entry::Tab(i) => {
-                    if reveal == Some(*i) {
-                        self.sidebar.scroll_to_item(n);
+                    if foreground && reveal == Some(*i) {
+                        view.sidebar.scroll_to_item(n);
                     }
-                    let t = &self.tabs[*i];
-                    let title = self.tab_label(t);
-                    let id = ElementId::from(("tab", *i));
+                    let t = &host.tabs[*i];
+                    let title = host.tab_label(t);
+                    let id = ElementId::from((target.label(), *i));
                     (
                         Some(t),
                         title,
-                        self.tab_indicator(t),
-                        self.tab_updated(t),
+                        host.tab_indicator(t),
+                        host.tab_updated(t),
                         id,
                     )
                 }
                 rail::Entry::Session(agent) => {
-                    let Some(r) = self.session_row(agent) else {
+                    let Some(r) = host.session_row(agent) else {
                         continue;
                     };
                     let title = SharedString::from(
-                        self.settings.chat_title(live::s(&r["title"])).into_owned(),
+                        host.settings.chat_title(live::s(&r["title"])).into_owned(),
                     );
                     let updated = r["updated"].as_i64().unwrap_or(0);
-                    let id = ElementId::Name(format!("session-{agent}").into());
-                    (None, title, self.session_indicator(r), updated, id)
+                    let id = ElementId::Name(format!("{}-session-{agent}", target.label()).into());
+                    (None, title, host.session_indicator(r), updated, id)
                 }
             };
-            let index = match entry {
-                rail::Entry::Tab(i) => Some(i),
-                rail::Entry::Session(_) => None,
-            };
-            let active = index == Some(self.current);
-            if active && let Some(input) = &self.rename {
+            let anchor = tab.map(|tab| tab.focus);
+            let active = foreground && entry == rail::Entry::Tab(host.current);
+            if active && let Some(input) = &host.rename {
                 list = list.child(
                     div()
                         .flex_none()
@@ -125,61 +134,112 @@ impl Preview {
                 .when(active || indicator.unread, |d| d.text_color(rgb(FG)))
                 .when(active, |d| d.bg(rgb(rail::SELECTED)))
                 .when(!active, |d| {
-                    row_hover(d, tab.is_some() && self.moving.is_some(), accent)
+                    row_hover(
+                        d,
+                        foreground && tab.is_some() && host.moving.is_some(),
+                        accent,
+                    )
                 })
                 .child(rail::marker(indicator, ("ring", n)))
                 .when_some(tab.filter(|t| mixed && t.project), |d, t| {
-                    d.child(self.settings.project_tile(&t.cwd, 16.))
+                    d.child(host.settings.project_tile(&t.cwd, 16.))
                 })
-                .child(div().flex_1().min_w_0().truncate().child(title.clone()))
                 .child(
                     div()
-                        .flex_none()
-                        .text_size(unit(12.))
-                        .text_color(rgb(rail::FAINT))
-                        .child(rail::age(updated, now)),
-                );
-            let item = match (index, tab) {
-                (Some(i), Some(t)) => item
-                    .when(!active, |d| {
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().child(title.clone()))
+                        .when(dual, |d| {
+                            d.line_height(unit(17.)).child(
+                                div()
+                                    .truncate()
+                                    .text_size(unit(11.))
+                                    .text_color(rgb(DIM))
+                                    .child(format!(
+                                        "{} · {}",
+                                        target.label(),
+                                        rail::age(updated, now)
+                                    )),
+                            )
+                        }),
+                )
+                .when(!dual, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(unit(12.))
+                            .text_color(rgb(rail::FAINT))
+                            .child(rail::age(updated, now)),
+                    )
+                });
+            let item = match anchor {
+                Some(pane) => item
+                    .when(foreground && !active, |d| {
                         d.on_mouse_up(
                             MouseButton::Left,
                             cx.listener(move |this, _, w, cx| {
-                                if this.moving.is_some() {
-                                    this.move_to_tab(i, cx);
-                                    this.refocus(w, cx);
-                                    cx.stop_propagation();
+                                if this.active == target {
+                                    this.focused().update(cx, |v, cx| {
+                                        if v.moving.is_some()
+                                            && let Some(i) = v.tab_at_anchor(pane)
+                                            && i != v.current
+                                        {
+                                            v.move_to_tab(i, cx);
+                                            v.refocus(w, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    });
                                 }
                             }),
                         )
                     })
                     .on_drag(
                         drag::TabDrag {
-                            pane: t.focus,
+                            target,
+                            pane,
                             title,
                         },
                         |drag, _, _, cx| cx.new(|_| drag.clone()),
                     )
-                    .drag_over::<drag::TabDrag>(move |d, _, _, _| {
-                        d.bg(rgb(0x2a2a2a)).text_color(rgb(accent))
+                    .drag_over::<drag::TabDrag>(move |d, drag, _, _| {
+                        if drag.target == target {
+                            d.bg(rgb(0x2a2a2a)).text_color(rgb(accent))
+                        } else {
+                            d
+                        }
                     })
                     .on_drop(cx.listener(move |this, drag: &drag::TabDrag, _, cx| {
-                        this.drop_tab(drag, i, cx);
+                        if drag.target == target {
+                            this.sidebar_drop(drag, Some(pane), cx);
+                        }
                     })),
                 _ => item,
             };
             list = list.child(
                 item.on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
-                    this.apply_name(cx);
-                    this.open_entry(&entry, w, cx);
-                    if e.click_count() >= 2 {
-                        this.rename(cx);
-                    }
-                    this.refocus(w, cx);
+                    this.focused().update(cx, |v, cx| v.apply_name(cx));
+                    this.focus(target, w, cx);
+                    this.focused().update(cx, |v, cx| {
+                        if v.target != target {
+                            return;
+                        }
+                        if let Some(pane) = anchor {
+                            let Some(i) = v.tab_at_anchor(pane) else {
+                                return;
+                            };
+                            v.open_entry(&rail::Entry::Tab(i), w, cx);
+                        } else {
+                            v.open_entry(&entry, w, cx);
+                        }
+                        if e.click_count() >= 2 {
+                            v.rename(cx);
+                            v.refocus(w, cx);
+                        }
+                    });
                 })),
             );
         }
-        // The empty space after the last tab is also a drop target.
+        // Blank space moves a tab to the end of its own host's visible tabs.
         list = list.child(
             div()
                 .flex_1()
@@ -188,11 +248,35 @@ impl Preview {
                     d.border_t_2().border_color(rgb(accent))
                 })
                 .on_drop(cx.listener(|this, drag: &drag::TabDrag, _, cx| {
-                    if let Some(&target) = this.visible_tabs().last() {
-                        this.drop_tab(drag, target, cx);
-                    }
+                    this.sidebar_drop(drag, None, cx);
                 })),
         );
+        focused.update(cx, |v, cx| v.sidebar_frame(list, window, cx))
+    }
+
+    fn sidebar_drop(&self, drag: &drag::TabDrag, anchor: Option<usize>, cx: &mut App) {
+        if let Some((_, host)) = self.hosts().find(|(target, _)| *target == drag.target) {
+            host.update(cx, |v, cx| {
+                let index = match anchor {
+                    Some(pane) => v.tab_at_anchor(pane),
+                    None => v.visible_tabs().last().copied(),
+                };
+                if let Some(i) = index {
+                    v.drop_tab(drag, i, cx);
+                }
+            });
+        }
+    }
+}
+
+impl Preview {
+    // A daemon update can move or close a tab before its click/drop is delivered.
+    fn tab_at_anchor(&self, pane: usize) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.tree.contains(pane))
+    }
+
+    fn sidebar_frame(&self, list: Stateful<Div>, window: &Window, cx: &mut Context<Self>) -> Div {
+        let accent = Theme::current(cx).accent();
         let mut tools = div()
             .flex()
             .flex_col()
@@ -206,6 +290,7 @@ impl Preview {
                 d.child(k.display(shortcuts::OS).to_string())
             });
         if let Some(filter) = &self.filter {
+            let visible = self.visible_tabs();
             let label = filter.name.as_deref().unwrap_or(&filter.source);
             let outside = !visible.contains(&self.current);
             tools = tools.child(

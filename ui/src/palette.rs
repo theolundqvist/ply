@@ -126,6 +126,8 @@ enum Pick {
     Run(Action),
     #[cfg(target_os = "macos")]
     StartOn(target::Target),
+    #[cfg(target_os = "macos")]
+    ToggleHosts,
     Visibility(ToolView),
     InheritVisibility,
     ToggleFinalAnswers,
@@ -400,8 +402,9 @@ impl Preview {
             let id = self.tabs[self.current].focus;
             let menu = self.panel.as_mut().unwrap();
             let target = menu.input.entity_id();
+            let host = self.target;
             menu.search = Some(cx.spawn(async move |view, cx| {
-                let result = remote::metadata(json!({"op":"prompts"})).await;
+                let result = remote::metadata(host, json!({"op":"prompts"})).await;
                 let _ = view.update(cx, |v, cx| {
                     if let Some(menu) = &mut v.panel
                         && menu.input.entity_id() == target
@@ -422,8 +425,9 @@ impl Preview {
             let menu = self.panel.as_mut().unwrap();
             menu.pulls = pulls;
             let target = menu.input.entity_id();
+            let host = self.target;
             menu.search = Some(cx.spawn(async move |view, cx| {
-                let saved = remote::metadata(json!({"op":"session-prs", "focused": focused}))
+                let saved = remote::metadata(host, json!({"op":"session-prs", "focused": focused}))
                     .await
                     .unwrap_or_default();
                 let _ = view.update(cx, |v, cx| {
@@ -468,11 +472,12 @@ impl Preview {
         menu.hits = None;
         menu.index = 0;
         menu.scroll.scroll_to_item(0);
+        let host = self.target;
         menu.search = Some(cx.spawn(async move |view, cx| {
             if let Some(wait) = wait {
                 wait.await;
             }
-            let result = remote::metadata(q).await;
+            let result = remote::metadata(host, q).await;
             let _ = view.update(cx, |v, cx| {
                 if let Some(menu) = &mut v.panel
                     && menu.input.entity_id() == target
@@ -550,16 +555,22 @@ impl Preview {
                         "Local files and Bash · works without the cloud server",
                     ),
                 ] {
-                    if host == target::current() && !self.online {
+                    if host == self.target && !self.online {
                         continue;
                     }
-                    let hint = if host == target::current() {
-                        "This workspace"
+                    let hint = if host == self.target {
+                        "Current host"
                     } else {
-                        "Separate window"
+                        "New tab"
                     };
                     out.push(Entry::new(host.label(), hint, Pick::StartOn(host)).detail(detail));
                 }
+                let (title, hint) = if self.split_hosts {
+                    ("Show only this tab", "End split")
+                } else {
+                    ("Show Cloud and This Mac side by side", "Split")
+                };
+                out.push(Entry::new(title, hint, Pick::ToggleHosts));
             }
             #[cfg(feature = "plugins")]
             Plugins => match &self.plugin_catalog.entries {
@@ -1214,9 +1225,14 @@ impl Preview {
                     );
                 }
             }
-            Accounts | AddAccount | EditAccount => {
-                accounts::entries(&self.quota, &mut out, page, &menu.account, input)
-            }
+            Accounts | AddAccount | EditAccount => accounts::entries(
+                self.target,
+                &self.quota,
+                &mut out,
+                page,
+                &menu.account,
+                input,
+            ),
             Usage | Import | Analytics | ConnectPhone => {}
             SessionUsage => {
                 if !p.agent.is_empty() {
@@ -1326,6 +1342,8 @@ impl Preview {
         match pick {
             #[cfg(target_os = "macos")]
             Pick::StartOn(target) => self.start_on(target, w, cx),
+            #[cfg(target_os = "macos")]
+            Pick::ToggleHosts => self.toggle_hosts(w, cx),
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
             #[cfg(feature = "plugins")]
             Pick::Install(plugin) => self.install_plugin(plugin.prompt.clone(), cx),

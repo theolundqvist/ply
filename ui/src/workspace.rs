@@ -1,7 +1,8 @@
 use super::*;
+use crate::target::Target;
 use attachments::Attachment;
 use serde::{Deserialize, Serialize};
-use std::{fs, io, ops::Range};
+use std::{fs, io, ops::Range, time::Instant};
 
 pub const AGENTS: usize = usize::MAX - 14;
 pub const LOAD: usize = usize::MAX - 4;
@@ -10,14 +11,12 @@ pub const SAVE: usize = usize::MAX - 5;
 #[cfg(target_os = "macos")]
 fn installed_app() -> io::Result<std::path::PathBuf> {
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
-    Ok(target::current().app(std::path::Path::new(&home)))
+    Ok(std::path::PathBuf::from(home).join("Applications/Ply.app"))
 }
 
 fn installed_exe() -> io::Result<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
-    return Ok(installed_app()?
-        .join("Contents/MacOS")
-        .join(if target::is_mac() { "Ply Local" } else { "Ply" }));
+    return Ok(installed_app()?.join("Contents/MacOS/Ply"));
     #[cfg(not(target_os = "macos"))]
     {
         // After an atomic install Linux appends " (deleted)" to the running executable path.
@@ -36,9 +35,8 @@ pub fn installed_revision() -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn managed_cloud() -> bool {
-    !target::is_mac()
-        && std::env::current_exe().is_ok_and(|exe| installed_exe().is_ok_and(|p| p == exe))
+fn managed_install() -> bool {
+    std::env::current_exe().is_ok_and(|exe| installed_exe().is_ok_and(|p| p == exe))
 }
 
 #[cfg(target_os = "macos")]
@@ -70,13 +68,13 @@ fn run_updater() -> io::Result<std::process::Output> {
     cmd.output()
 }
 
-// A legacy icon updater could install today's picker without either helper.
+// A legacy icon updater could install today's picker without the bundled CLI.
 // A picker click may repair a managed install, not run a custom update script.
 #[cfg(target_os = "macos")]
 pub(super) fn repair_local() -> io::Result<()> {
-    if !managed_cloud() {
+    if !managed_install() {
         return Err(io::Error::other(
-            "Ply Local is missing from this copy of Ply",
+            "The bundled CLI is missing from this copy of Ply",
         ));
     }
     refresh_updater()?;
@@ -85,7 +83,7 @@ pub(super) fn repair_local() -> io::Result<()> {
         || !fs::read(path).is_ok_and(|s| s == include_bytes!("../../deploy/update-mac.sh"))
     {
         return Err(io::Error::other(
-            "Ply Local is missing · the Mac updater is not the managed version",
+            "The bundled CLI is missing · the Mac updater is not the managed version",
         ));
     }
     if !run_updater()?.status.success() {
@@ -123,7 +121,11 @@ fn relaunching() -> bool {
 }
 
 pub fn instance() -> io::Result<Option<fs::File>> {
-    let path = Preferences::path().with_file_name("instance.lock");
+    lock(Target::Cloud)
+}
+
+pub(super) fn lock(target: Target) -> io::Result<Option<fs::File>> {
+    let path = target.path().with_file_name("instance.lock");
     fs::create_dir_all(path.parent().unwrap())?;
     let file = fs::File::options()
         .create(true)
@@ -144,16 +146,12 @@ pub fn instance() -> io::Result<Option<fs::File>> {
 #[derive(Default)]
 pub struct Sync {
     pub loaded: bool,
-    #[cfg(target_os = "macos")]
     pub(super) new_chat: bool,
-    pub(super) installing_local: bool,
     pub agents: Option<Vec<String>>,
     pub placement: i64,
     pub reads: indicator::Reads,
     saving: bool,
     pub(super) quitting: bool,
-    warned_quit: Option<std::time::Instant>,
-    pub(super) restarting: bool,
     last: String,
     cached: std::collections::BTreeSet<String>,
 }
@@ -170,6 +168,19 @@ struct Workspace {
     tabs: Vec<(String, Layout, usize, bool)>,
     current: usize,
     panes: BTreeMap<usize, View>,
+}
+impl Workspace {
+    fn unsaved(&self, last: Option<&str>) -> bool {
+        match last {
+            Some(saved) => serde_json::to_string(self).unwrap() != saved,
+            // An unused, disconnected host shouldn't block the other host.
+            // Even before restoration, however, its composer accepts drafts.
+            None => self
+                .panes
+                .values()
+                .any(|p| !p.draft.is_empty() || !p.files.is_empty()),
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct View {
@@ -264,8 +275,8 @@ impl View {
             page: p.page,
         }
     }
-    fn open(self, pref: &Preferences, cx: &mut App) -> io::Result<Pane> {
-        let mut p = Pane::new(pref, cx);
+    fn open(self, target: Target, pref: &Preferences, cx: &mut App) -> io::Result<Pane> {
+        let mut p = Pane::new(target, pref, cx);
         p.agent = self.agent;
         p.import_source = self.import_source;
         if p.import_source.is_some() {
@@ -307,7 +318,7 @@ impl View {
             .into_iter()
             .enumerate()
             .map(|(i, (key, span, name))| {
-                let file = Attachment::recover(key, span, name)?;
+                let file = Attachment::recover(target, key, span, name)?;
                 let tag = self
                     .draft
                     .get(file.span.clone())
@@ -374,7 +385,7 @@ impl Preview {
             return;
         }
         for f in &p.input.read(cx).files {
-            if let Err(e) = f.persist() {
+            if let Err(e) = f.persist(self.target) {
                 self.error = Some(e.to_string().into());
                 return;
             }
@@ -490,7 +501,7 @@ impl Preview {
             self.focus_existing(other);
             return;
         }
-        let p = match pane.open(&self.settings, cx) {
+        let p = match pane.open(self.target, &self.settings, cx) {
             Ok(p) => p,
             Err(e) => {
                 self.error = Some(e.to_string().into());
@@ -565,7 +576,7 @@ impl Preview {
         }
         let mut panes = BTreeMap::new();
         for (id, view) in snap.panes {
-            panes.insert(id, view.open(&self.settings, cx)?);
+            panes.insert(id, view.open(self.target, &self.settings, cx)?);
         }
         self.next = ordered.last().unwrap() + 1;
         let mut current = snap.current;
@@ -575,7 +586,7 @@ impl Preview {
             if focused.is_chat() && focused.input.read(cx).value().is_empty() {
                 focused.input = draft.clone();
             } else {
-                let mut pane = Pane::new(&self.settings, cx);
+                let mut pane = Pane::new(self.target, &self.settings, cx);
                 pane.input = draft.clone();
                 panes.insert(self.next, pane);
                 current = tabs.len();
@@ -788,25 +799,14 @@ impl Preview {
         }
     }
     pub fn save_workspace(&mut self, cx: &mut Context<Self>) {
-        self.sync_agents();
-        if !self.workspace.loaded
-            || self.workspace.saving
-            || !self.online
-            || self.initial
-            || self.drag.is_some()
-        {
-            return;
+        if self.workspace.quitting {
+            self.schedule_shutdown(None, cx);
+        } else {
+            self.flush_workspace(cx);
         }
-        if self.panes.values().any(|p| {
-            // A message stuck on an error is saved as a draft instead of blocking every save.
-            p.continuing
-                || p.outbox.sending()
-                || p.term
-                    .as_ref()
-                    .is_some_and(|t| t.job.is_empty() || t.closing)
-        }) {
-            return;
-        }
+    }
+
+    fn workspace_snapshot(&self, cx: &App) -> Workspace {
         // Keep the wire format readable by older desktops.
         let mut panes = BTreeMap::new();
         let mut ids = Vec::new();
@@ -817,10 +817,9 @@ impl Preview {
                 panes.insert(id, View::capture(&self.panes[&id], tab, cx));
             }
         }
-        let placement = self.workspace.placement;
-        let state = serde_json::to_string(&Workspace {
+        Workspace {
             projects: self.settings.projects.clone(),
-            placement,
+            placement: self.workspace.placement,
             reads: self.workspace.reads.clone(),
             tabs: self
                 .tabs
@@ -829,23 +828,36 @@ impl Preview {
                 .collect(),
             current: self.current,
             panes,
-        })
-        .unwrap();
+        }
+    }
+
+    // True only when the server has acknowledged the *current* workspace.
+    fn flush_workspace(&mut self, cx: &mut Context<Self>) -> bool {
+        self.sync_agents();
+        if !self.workspace.loaded
+            || self.workspace.saving
+            || !self.online
+            || self.initial
+            || self.drag.is_some()
+        {
+            return false;
+        }
+        if self.panes.values().any(|p| {
+            // A message stuck on an error is saved as a draft instead of blocking every save.
+            p.continuing
+                || p.outbox.sending()
+                || p.term
+                    .as_ref()
+                    .is_some_and(|t| t.job.is_empty() || t.closing)
+        }) {
+            return false;
+        }
+        let state = serde_json::to_string(&self.workspace_snapshot(cx)).unwrap();
         if state == self.workspace.last {
             self.acknowledge_moves();
-            if !self.preferences.pending
-                && std::mem::take(&mut self.workspace.quitting)
-                && !self.defer_instruction_quit(cx)
-            {
-                if !std::mem::take(&mut self.workspace.restarting) {
-                    cx.quit();
-                } else if let Err(err) = relaunch(cx) {
-                    self.error = Some(format!("Restart failed: {err}").into());
-                    cx.notify();
-                }
-            }
-            return;
+            return true;
         }
+        let placement = self.workspace.placement;
         self.workspace.saving = true;
         let files = self
             .panes
@@ -857,11 +869,12 @@ impl Preview {
         self.workspace
             .cached
             .extend(files.iter().map(|f| f.token.clone()));
+        let target = self.target;
         let tx = self.tx.clone();
         self.workspace.last = state.clone();
         cx.background_executor()
             .spawn(async move {
-                let q = match files.iter().try_for_each(Attachment::persist) {
+                let q = match files.iter().try_for_each(|f| f.persist(target)) {
                     Ok(()) => views::capabilities(
                         json!({"op":"workspace","state":state,"placement_ack":placement}),
                     ),
@@ -870,6 +883,7 @@ impl Preview {
                 let _ = tx.send((SAVE, q));
             })
             .detach();
+        false
     }
     pub fn workspace_reply(&mut self, id: usize, reply: Value, cx: &mut Context<Self>) {
         if id == SAVE {
@@ -879,8 +893,7 @@ impl Preview {
             self.error = Some(error.to_owned().into());
             self.workspace.last.clear();
             self.workspace.cached.clear();
-            self.workspace.quitting = false;
-            self.workspace.restarting = false;
+            self.cancel_quit(cx);
             return;
         }
         if id == LOAD {
@@ -903,6 +916,7 @@ impl Preview {
                 self.error = Some("Use Update daemon to save desktop settings".into());
             }
             if self.settings.reopen {
+                let dir = Attachment::cache_dir(self.target);
                 let keep = self
                     .panes
                     .values()
@@ -911,11 +925,11 @@ impl Preview {
                 self.workspace.cached = keep
                     .into_iter()
                     .filter(|id| {
-                        let local = Attachment::cache_dir().join(id);
+                        let local = dir.join(id);
                         local.is_file() || local.with_extension("path").is_file()
                     })
                     .collect();
-                if let Ok(files) = fs::read_dir(Attachment::cache_dir()) {
+                if let Ok(files) = fs::read_dir(dir) {
                     for f in files.flatten() {
                         let path = f.path();
                         if let Some(id) = path.file_stem().and_then(|n| n.to_str())
@@ -928,7 +942,6 @@ impl Preview {
                     }
                 }
             }
-            #[cfg(target_os = "macos")]
             self.open_requested_chat(cx);
             self.poll_workspace();
         } else if self.workspace.quitting {
@@ -936,97 +949,85 @@ impl Preview {
         }
     }
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        if self.defer_instruction_quit(cx) {
-            return;
-        }
-        if !self.workspace.loaded || !self.online || self.initial || self.preferences.unsaved() {
-            if (self.preferences.pending || self.panes.values().any(|p| !p.outbox.is_empty()))
-                && self
-                    .workspace
-                    .warned_quit
-                    .is_none_or(|t| t.elapsed().as_secs() >= 5)
-            {
-                self.workspace.warned_quit = Some(std::time::Instant::now());
-                self.error = Some("Unsaved changes · quit again within 5s to abandon them".into());
-                cx.notify();
-                return;
-            }
-            cx.quit();
-            return;
-        }
-        self.apply_name(cx);
-        self.workspace.quitting = true;
-        self.save_workspace(cx);
-    }
-    pub fn track_quit(w: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.weak_entity();
-        w.on_window_should_close(cx, move |_, cx| {
-            view.update(cx, |v, cx| {
-                v.quit(cx);
-                false
-            })
-            .unwrap_or(true)
-        });
+        self.schedule_shutdown(Some(Exit::Quit), cx);
     }
     pub fn restart(&mut self, cx: &mut Context<Self>) {
-        if !self.workspace.loaded || self.initial || !self.online || self.preferences.unsaved() {
-            self.error =
-                Some("Reconnect to save your workspace and settings before restarting".into());
-            return;
-        }
-        self.workspace.restarting = true;
-        self.quit(cx);
+        self.schedule_shutdown(Some(Exit::Restart), cx);
     }
 
-    pub fn watch_updates(cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
-        if managed_cloud() {
-            cx.background_executor()
-                .spawn(async {
-                    let _ = refresh_updater();
-                })
-                .detach();
+    // The coordinator visits both hosts, including this entity. Release the
+    // current GPUI borrow before starting or resuming a shutdown pass.
+    fn schedule_shutdown(&self, request: Option<Exit>, cx: &mut Context<Self>) {
+        let desktop = self.desktop.clone();
+        cx.defer(move |cx| {
+            let _ = desktop.update(cx, |d, cx| d.shutdown(request, cx));
+        });
+    }
+
+    pub(super) fn cancel_quit(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.workspace.quitting) {
+            self.schedule_shutdown(None, cx);
         }
-        cx.spawn(async move |view, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(60))
-                    .await;
-                let installed = cx
-                    .background_executor()
-                    .spawn(async { installed_revision() })
-                    .await;
-                if view
-                    .update(cx, |v, cx| {
-                        let available = installed.is_some() && installed != v.running_revision;
-                        if v.update_available != available {
-                            v.update_available = available;
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+    }
+
+    fn prepare_quit(&mut self, cx: &mut Context<Self>) -> Flush {
+        let instructions_pending = self.workspace.quitting && self.defer_instruction_quit(cx);
+        if !self.workspace.quitting {
+            return Flush::Failed(
+                self.error
+                    .clone()
+                    .unwrap_or_else(|| "Could not save changes".into()),
+            );
+        }
+        if instructions_pending {
+            return Flush::Waiting;
+        }
+        if !self.workspace.loaded || self.initial || !self.online {
+            let snapshot = self.workspace_snapshot(cx);
+            let rename = self.rename.as_ref().map(|edit| edit.read(cx).value());
+            if self.workspace.saving
+                || self.preferences.pending
+                || rename.is_some()
+                || self
+                    .panes
+                    .values()
+                    .any(|p| p.pending() || p.input.read(cx).composing())
+                || snapshot.unsaved(
+                    (self.workspace.loaded && !self.initial).then_some(&self.workspace.last),
+                )
+            {
+                return Flush::Unsaved(
+                    serde_json::to_string(&(snapshot, &self.settings, rename)).unwrap(),
+                );
             }
-        })
-        .detach();
+            return Flush::Ready;
+        }
+        self.apply_name(cx);
+        if !self.flush_workspace(cx) {
+            return Flush::Waiting;
+        }
+        if self.preferences.unsaved() {
+            return Flush::Unsaved(serde_json::to_string(&self.settings).unwrap());
+        }
+        if self.preferences.pending {
+            Flush::Waiting
+        } else {
+            Flush::Ready
+        }
     }
 
     pub fn check_updates(&mut self, cx: &mut Context<Self>) {
         const CHECK: &str = "Checking for updates…";
-        if self.workspace.installing_local {
-            return;
-        }
-        if self.update_available {
+        let updates = cx.global_mut::<Updates>();
+        if updates.available {
             self.restart(cx);
             return;
         }
-        if self.update_status.as_deref() == Some(CHECK) {
+        if updates.status.as_deref() == Some(CHECK) {
             return;
         }
-        self.update_status = Some(CHECK.into());
-        let running = self.running_revision.clone();
+        updates.status = Some(CHECK.into());
+        let running = updates.running.clone();
         let work = cx.background_executor().spawn(async move {
             Some(match run_updater() {
                 Ok(out) if out.status.success() => {
@@ -1044,28 +1045,228 @@ impl Preview {
         cx.spawn(async move |view, cx| {
             let Some(result) = work.await else {
                 let _ = view.update(cx, |v, cx| {
-                    v.update_status = None;
-                    v.update_available = true;
+                    let updates = cx.global_mut::<Updates>();
+                    updates.status = None;
+                    updates.available = true;
                     v.restart(cx);
                     cx.notify();
                 });
                 return;
             };
-            let _ = view.update(cx, |v, cx| {
-                v.update_status = Some(result.into());
+            let _ = view.update(cx, |_, cx| {
+                cx.global_mut::<Updates>().status = Some(result.into());
                 cx.notify();
             });
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(8))
                 .await;
-            let _ = view.update(cx, |v, cx| {
-                if v.update_status.as_deref() == Some(result) {
-                    v.update_status = None;
+            let _ = view.update(cx, |_, cx| {
+                let updates = cx.global_mut::<Updates>();
+                if updates.status.as_deref() == Some(result) {
+                    updates.status = None;
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+}
+
+// One application install and restart, independent of the selected tab.
+pub(super) struct Updates {
+    pub running: Option<String>,
+    pub available: bool,
+    pub status: Option<SharedString>,
+}
+impl Global for Updates {}
+
+impl Desktop {
+    pub(super) fn watch_updates(cx: &mut Context<Self>) {
+        let running = installed_revision();
+        let installed = running.is_some();
+        cx.set_global(Updates {
+            running,
+            available: false,
+            status: None,
+        });
+        if !installed {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if managed_install() {
+            cx.background_executor()
+                .spawn(async {
+                    let _ = refresh_updater();
+                })
+                .detach();
+        }
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(60))
+                    .await;
+                let installed = cx
+                    .background_executor()
+                    .spawn(async { installed_revision() })
+                    .await;
+                if view
+                    .update(cx, |_, cx| {
+                        let updates = cx.global_mut::<Updates>();
+                        let available = installed.is_some() && installed != updates.running;
+                        if updates.available != available {
+                            updates.available = available;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Exit {
+    Quit,
+    Restart,
+}
+
+enum Flush {
+    Ready,
+    Waiting,
+    Unsaved(String),
+    Failed(SharedString),
+}
+
+// Discard permission applies only to the hosts and edits in the warning.
+#[derive(Default)]
+pub(super) struct Shutdown {
+    pending: Option<Exit>,
+    leaving: bool,
+    warning: Option<(Instant, BTreeMap<Target, String>)>,
+    discard: BTreeMap<Target, String>,
+}
+
+impl Shutdown {
+    fn begin(&mut self, request: Exit, now: Instant) -> bool {
+        if self.leaving || self.pending.is_some() {
+            return false;
+        }
+        self.pending = Some(request);
+        if let Some((at, changes)) = self.warning.take()
+            && request == Exit::Quit
+            && now.duration_since(at).as_secs() < 5
+        {
+            self.discard = changes;
+        }
+        true
+    }
+
+    fn advance(
+        &mut self,
+        hosts: impl Iterator<Item = (Target, Flush)>,
+        now: Instant,
+    ) -> Result<Option<Exit>, String> {
+        let Some(request) = self.pending else {
+            return Ok(None);
+        };
+        let mut waiting = false;
+        let mut unsaved = BTreeMap::new();
+        for (target, status) in hosts {
+            match status {
+                Flush::Ready => (),
+                Flush::Waiting => waiting = true,
+                Flush::Unsaved(state) => {
+                    unsaved.insert(target, state);
+                }
+                Flush::Failed(error) => {
+                    *self = Self::default();
+                    return Err(format!("{} · {error}", target.label()));
+                }
+            }
+        }
+        if unsaved
+            .iter()
+            .any(|(target, state)| self.discard.get(target) != Some(state))
+        {
+            let labels = unsaved
+                .keys()
+                .map(|t| t.label())
+                .collect::<Vec<_>>()
+                .join(" and ");
+            *self = Self::default();
+            if request == Exit::Restart {
+                return Err(format!(
+                    "{labels} · Reconnect to save changes before restarting"
+                ));
+            }
+            self.warning = Some((now, unsaved));
+            return Err(format!(
+                "{labels} · Unsaved changes · quit again within 5s to abandon them"
+            ));
+        }
+        if waiting {
+            return Ok(None);
+        }
+        self.pending = None;
+        self.leaving = true;
+        Ok(Some(request))
+    }
+}
+
+impl Desktop {
+    pub(super) fn track_quit(w: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        w.on_window_should_close(cx, move |_, cx| {
+            view.update(cx, |v, cx| {
+                v.quit(cx);
+                false
+            })
+            .unwrap_or(true)
+        });
+    }
+
+    pub(super) fn quit(&mut self, cx: &mut Context<Self>) {
+        self.shutdown(Some(Exit::Quit), cx);
+    }
+
+    fn shutdown(&mut self, request: Option<Exit>, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if let Some(request) = request {
+            if !self.shutdown.begin(request, now) {
+                return;
+            }
+            for (_, host) in self.hosts() {
+                host.update(cx, |v, _| v.workspace.quitting = true);
+            }
+        }
+        // Recheck every current snapshot together. A host that already saved
+        // may have been edited while waiting for the other host's receipt.
+        let hosts = self
+            .hosts()
+            .map(|(target, host)| (target, host.update(cx, Preview::prepare_quit)));
+        let error = match self.shutdown.advance(hosts, now) {
+            Ok(None) => return,
+            Ok(Some(Exit::Quit)) => return cx.quit(),
+            Ok(Some(Exit::Restart)) => match relaunch(cx) {
+                Ok(()) => return,
+                Err(err) => {
+                    self.shutdown = Shutdown::default();
+                    format!("Restart failed: {err}")
+                }
+            },
+            Err(error) => error,
+        };
+        for (_, host) in self.hosts() {
+            host.update(cx, |v, _| v.workspace.quitting = false);
+        }
+        self.focused().update(cx, |v, cx| {
+            v.error = Some(error.into());
+            cx.notify();
+        });
     }
 }
 
@@ -1163,6 +1364,82 @@ fn tile_agents(
                 source.retain(|&p| p != id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::{Exit, Flush, Instant, Shutdown, Target::*};
+    use std::time::Duration;
+
+    #[test]
+    fn waits_for_both_hosts_and_rechecks_edits_without_reentering() {
+        use Flush::{Ready, Waiting};
+        let mut shutdown = Shutdown::default();
+        let now = Instant::now();
+        assert!(shutdown.begin(Exit::Restart, now));
+        let hosts = |cloud, local| [(Cloud, cloud), (ThisMac, local)].into_iter();
+        assert_eq!(shutdown.advance(hosts(Ready, Waiting), now), Ok(None));
+        assert!(!shutdown.begin(Exit::Quit, now));
+        // Cloud was edited while waiting for the local receipt.
+        assert_eq!(shutdown.advance(hosts(Waiting, Ready), now), Ok(None));
+        assert_eq!(
+            shutdown.advance(hosts(Ready, Ready), now),
+            Ok(Some(Exit::Restart))
+        );
+        assert_eq!(shutdown.advance(hosts(Ready, Ready), now), Ok(None));
+        assert!(!shutdown.begin(Exit::Restart, now));
+    }
+
+    #[test]
+    fn a_failed_save_cancels_the_whole_request_even_if_a_late_receipt_arrives() {
+        let mut shutdown = Shutdown::default();
+        let now = Instant::now();
+        assert!(shutdown.begin(Exit::Restart, now));
+        let hosts = [
+            (Cloud, Flush::Waiting),
+            (ThisMac, Flush::Failed("AGENTS.md".into())),
+        ];
+        assert_eq!(
+            shutdown.advance(hosts.into_iter(), now),
+            Err("This Mac · AGENTS.md".into())
+        );
+        let hosts = [(Cloud, Flush::Ready), (ThisMac, Flush::Ready)];
+        assert_eq!(shutdown.advance(hosts.into_iter(), now), Ok(None));
+        assert!(shutdown.begin(Exit::Quit, now));
+    }
+
+    #[test]
+    fn only_a_second_timely_quit_can_discard_the_same_edits() {
+        let mut shutdown = Shutdown::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(5);
+        let hosts = |draft: &str, cloud| {
+            [(Cloud, cloud), (ThisMac, Flush::Unsaved(draft.into()))].into_iter()
+        };
+        for (request, draft, at) in [
+            (Exit::Quit, "draft", now),
+            (Exit::Restart, "draft", now),
+            (Exit::Quit, "draft", now),
+            (Exit::Quit, "draft", later),
+            (Exit::Quit, "edited", later),
+        ] {
+            assert!(shutdown.begin(request, at));
+            let warning = shutdown
+                .advance(hosts(draft, Flush::Ready), at)
+                .unwrap_err();
+            assert!(warning.contains("This Mac"));
+            assert_eq!(warning.contains("quit again"), request == Exit::Quit);
+        }
+        assert!(shutdown.begin(Exit::Quit, later));
+        assert_eq!(
+            shutdown.advance(hosts("edited", Flush::Waiting), later),
+            Ok(None)
+        );
+        assert_eq!(
+            shutdown.advance(hosts("edited", Flush::Ready), later),
+            Ok(Some(Exit::Quit))
+        );
     }
 }
 
@@ -1285,6 +1562,31 @@ mod restore_tests {
     use super::{Layout, Workspace, json, views};
 
     #[test]
+    fn disconnected_hosts_protect_drafts_and_attachments_before_and_after_restore() {
+        let mut snapshot: Workspace = serde_json::from_value(json!({
+            "tabs":[["Chat",Layout::Pane(1),1,false]], "current":0,
+            "panes":{"1":{"agent":"", "draft":"", "selection":[{"start":0,"end":0},false],
+                "cwd":"/", "model":"sol", "effort":"high", "files":[], "expanded":[]}}
+        }))
+        .unwrap();
+        assert!(!snapshot.unsaved(None));
+        snapshot.panes.get_mut(&1).unwrap().draft = "draft".into();
+        assert!(snapshot.unsaved(None));
+        let saved = serde_json::to_string(&snapshot).unwrap();
+        assert!(!snapshot.unsaved(Some(&saved)));
+        let pane = snapshot.panes.get_mut(&1).unwrap();
+        pane.draft.clear();
+        assert!(snapshot.unsaved(Some(&saved)));
+        snapshot
+            .panes
+            .get_mut(&1)
+            .unwrap()
+            .files
+            .push(("token".into(), 0..1, "image".into()));
+        assert!(snapshot.unsaved(None));
+    }
+
+    #[test]
     fn invalid_plugin_is_local_to_its_pane_and_round_trips_without_decoding() {
         let chat = json!({
             "agent":"session", "draft":"keep this", "selection":[{"start":0,"end":0},false],
@@ -1321,15 +1623,15 @@ mod restore_tests {
 
     #[test]
     fn another_laptops_draft_attachment_does_not_prevent_workspace_restore() {
-        let token = crate::remote::key().unwrap();
-        let file =
-            crate::attachments::Attachment::recover(token, 0..1, "image.png".into()).unwrap();
-        assert!(file.missing());
-        file.persist().unwrap();
-        assert!(file.with_reader(|_, _| Ok(())).is_err());
-        assert!(
-            crate::attachments::Attachment::recover("../bad".into(), 0..1, "bad".into()).is_err()
-        );
+        use super::{Attachment, Target};
+        for target in [Target::Cloud, Target::ThisMac] {
+            let token = crate::remote::key().unwrap();
+            let file = Attachment::recover(target, token, 0..1, "image.png".into()).unwrap();
+            assert!(file.missing());
+            file.persist(target).unwrap();
+            assert!(file.with_reader(|_, _| Ok(())).is_err());
+            assert!(Attachment::recover(target, "../bad".into(), 0..1, "bad".into()).is_err());
+        }
     }
 
     #[test]

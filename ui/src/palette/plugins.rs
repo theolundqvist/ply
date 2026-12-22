@@ -107,13 +107,15 @@ impl Preview {
                     .map(|p| (p.name.clone(), p.preview.clone()))
                     .collect()
             });
+        let target = self.target;
         let loading = cx.background_executor().spawn(async move {
             let mut previews = cached.unwrap_or_else(local_previews);
             let mut known = json!({});
             for (name, preview) in &previews {
                 known[name] = preview.digest.as_str().into();
             }
-            let data = remote::metadata(json!({"op":"plugin-catalog","previews":known})).await?;
+            let data =
+                remote::metadata(target, json!({"op":"plugin-catalog","previews":known})).await?;
             rows(&data)
                 .iter()
                 .map(|item| {

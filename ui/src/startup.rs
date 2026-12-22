@@ -1,6 +1,6 @@
 //! One launch, from entry into run() to the frame after restored content is drawn.
 //! Keep only aggregate numbers; never log requests, pane IDs, titles or errors.
-use super::{BTreeMap, Context, Preferences, Preview, Value, Window, json, telemetry};
+use super::{BTreeMap, Context, Preview, Value, Window, json, telemetry};
 use serde::Serialize;
 use std::{
     io::Write,
@@ -210,10 +210,11 @@ impl Preview {
         };
         let elapsed = launch.start.elapsed();
         let end = SystemTime::now();
+        let target = self.target;
         cx.background_executor()
             .spawn(async move {
                 let stats = launch.report(end, elapsed, timed_out);
-                let path = Preferences::path().with_file_name("startup.json");
+                let path = target.path().with_file_name("startup.json");
                 if let Err(e) = save(&path, &stats) {
                     eprintln!("Could not save startup timings: {e}");
                 }

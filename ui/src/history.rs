@@ -401,7 +401,9 @@ impl Pane {
                     );
                 }
                 "end" if tail => self.stream.clear(),
-                "media" => self.blocks.push(Block::media(&e["data"], false)),
+                "media" => self
+                    .blocks
+                    .push(Block::media(self.target, &e["data"], false)),
                 "shell" | "tool_call" => {
                     if tail {
                         self.stream.working = true;
@@ -419,8 +421,11 @@ impl Pane {
                     } else if !body.trim().is_empty() {
                         self.blocks.push(Block::new(kind, body));
                     }
-                    self.blocks
-                        .extend(rows(&e["data"]).iter().map(|file| Block::media(file, sent)));
+                    self.blocks.extend(
+                        rows(&e["data"])
+                            .iter()
+                            .map(|file| Block::media(self.target, file, sent)),
+                    );
                 }
                 "assistant" | "error" => {
                     let reply = phase(e);
@@ -651,8 +656,9 @@ impl Pane {
             }
         }
         self.history.error = None;
+        let host = self.target;
         self.history.loading = Some(cx.spawn(async move |view, cx| {
-            let page = remote::metadata(q).await;
+            let page = remote::metadata(host, q).await;
             let _ = view.update(cx, |v, cx| {
                 if id != import::PREVIEW
                     && let Some(launch) = &mut v.startup
@@ -907,8 +913,12 @@ impl Pane {
 impl Preview {
     pub(super) fn reading_focus(&self, active: bool) -> Option<usize> {
         let id = self.tabs[self.current].focus;
-        (active && self.panel.is_none() && self.viewer.is_none() && self.panes[&id].is_chat())
-            .then_some(id)
+        (active
+            && self.foreground
+            && self.panel.is_none()
+            && self.viewer.is_none()
+            && self.panes[&id].is_chat())
+        .then_some(id)
     }
 
     fn reading_pane(&self, window: &Window) -> Option<usize> {

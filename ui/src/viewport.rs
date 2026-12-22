@@ -8,16 +8,26 @@ use std::{
 };
 use transcript::Row;
 
+// A request belongs to a Preview, not just a pane: the two hosts may have
+// identical pane, agent and sequence IDs, and both can request the same frame.
+#[derive(Default)]
+struct Captures(BTreeMap<EntityId, Capture>);
+impl Global for Captures {}
+
+impl Captures {
+    fn for_pane(&self, owner: EntityId, pane: usize) -> Option<&Capture> {
+        self.0.get(&owner).filter(|capture| capture.pane == pane)
+    }
+}
+
 struct Capture {
     pane: usize,
     target: String,
     reply: Box<dyn FnOnce(Value)>,
     _expiry: Task<()>,
     drawing: Cell<Option<usize>>,
-    pieces: RefCell<BTreeMap<Key, Piece>>,
-    coverage: Cell<Option<Coverage>>,
+    pieces: Rc<RefCell<BTreeMap<Key, Piece>>>,
 }
-impl Global for Capture {}
 
 struct Piece {
     text: SharedString,
@@ -63,29 +73,38 @@ pub(super) fn request(
         Ok(id) => id,
         Err(error) => return reply(json!({"error":error})),
     };
-    let expiry = cx.spawn(async move |view, cx| {
+    let owner = cx.entity_id();
+    if cx.default_global::<Captures>().0.contains_key(&owner) {
+        return reply(json!({"error":"chat viewport capture already in progress"}));
+    }
+    let expiry = cx.spawn(async move |_, cx| {
         cx.background_executor().timer(Duration::from_secs(2)).await;
-        let _ = view.update(cx, |_, cx| {
-            let capture = cx.remove_global::<Capture>();
-            (capture.reply)(json!({"error":"chat pane did not render"}));
+        cx.update(|cx| {
+            if let Some(capture) = cx.global_mut::<Captures>().0.remove(&owner) {
+                (capture.reply)(json!({"error":"chat pane did not render"}));
+            }
         });
     });
-    cx.set_global(Capture {
-        pane,
-        target: target.to_owned(),
-        reply: Box::new(reply),
-        _expiry: expiry,
-        drawing: Cell::new(None),
-        pieces: RefCell::default(),
-        coverage: Cell::new(None),
-    });
+    cx.global_mut::<Captures>().0.insert(
+        owner,
+        Capture {
+            pane,
+            target: target.to_owned(),
+            reply: Box::new(reply),
+            _expiry: expiry,
+            drawing: Cell::new(None),
+            pieces: Default::default(),
+        },
+    );
     cx.notify();
 }
 
-pub(super) fn drawing(pane: usize, block: &Block, cx: &App) {
-    if let Some(capture) = cx.try_global::<Capture>()
-        && capture.pane == pane
-    {
+fn current<'a>(cx: &'a Context<Preview>, pane: usize) -> Option<&'a Capture> {
+    cx.try_global::<Captures>()?.for_pane(cx.entity_id(), pane)
+}
+
+pub(super) fn drawing(pane: usize, block: &Block, cx: &Context<Preview>) {
+    if let Some(capture) = current(cx, pane) {
         capture
             .drawing
             .set(block.published().then_some(block.seq as usize));
@@ -97,23 +116,24 @@ pub(super) fn watch(
     text: &SharedString,
     layout: &TextLayout,
     links: Option<(&Rc<chat::Links>, &[Range<usize>])>,
-    cx: &App,
+    cx: &Context<Preview>,
 ) -> Option<impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + use<>> {
     if let Some(probe) = cx.try_global::<revisions::Measure>() {
         probe.push(text, layout);
         return None;
     }
-    let capture = cx.try_global::<Capture>()?;
-    if capture.pane != key[0] || capture.drawing.get() != Some(key[1]) {
+    let capture = current(cx, key[0])?;
+    if capture.drawing.get() != Some(key[1]) {
         return None;
     }
+    let pieces = capture.pieces.clone();
     let text = text.clone();
     let layout = layout.clone();
     let links = Cell::new(links.map(|(targets, ranges)| (targets.clone(), ranges.to_vec())));
-    Some(move |_, w: &mut Window, cx: &mut App| {
+    Some(move |_, w: &mut Window, _: &mut App| {
         let mask = w.content_mask().bounds;
         if mask.size.width > px(0.) {
-            cx.global::<Capture>().pieces.borrow_mut().insert(
+            pieces.borrow_mut().insert(
                 key,
                 Piece {
                     text: text.clone(),
@@ -133,7 +153,7 @@ pub(super) fn observe(
     inset: Pixels,
     cx: &mut Context<Preview>,
 ) -> Stateful<Div> {
-    let Some(capture) = cx.try_global::<Capture>().filter(|c| c.pane == id) else {
+    let Some(capture) = current(cx, id) else {
         return output;
     };
     capture.pieces.borrow_mut().clear();
@@ -149,11 +169,11 @@ pub(super) fn observe(
         )
     });
     let finish = cx.processor(|view, coverage, w, cx| {
-        let capture = cx.global::<Capture>();
-        capture.coverage.set(coverage);
-        let result = read(view, &capture.target, w, cx);
-        let capture = cx.remove_global::<Capture>();
-        (capture.reply)(result);
+        let owner = cx.entity_id();
+        if let Some(capture) = cx.global_mut::<Captures>().0.remove(&owner) {
+            let result = read(view, &capture, coverage, w);
+            (capture.reply)(result);
+        }
     });
     output.child(
         canvas(measure, move |_, coverage, w, cx| finish(coverage, w, cx))
@@ -411,18 +431,13 @@ impl Piece {
     }
 }
 
-fn read(view: &Preview, target: &str, w: &Window, cx: &App) -> Value {
-    let id = match pane_id(view, target, w) {
-        Ok(id) => id,
+fn read(view: &Preview, capture: &Capture, coverage: Option<Coverage>, w: &Window) -> Value {
+    let id = match pane_id(view, &capture.target, w) {
+        Ok(id) if id == capture.pane => id,
+        Ok(_) => return json!({"error":"no current chat layout"}),
         Err(error) => return json!({"error":error}),
     };
-    let Some(capture) = cx
-        .try_global::<Capture>()
-        .filter(|c| c.pane == id && c.target == target)
-    else {
-        return json!({"error":"no current chat layout"});
-    };
-    let Some(coverage) = capture.coverage.get() else {
+    let Some(coverage) = coverage else {
         return json!({"error":"chat viewport is empty or not laid out"});
     };
     let pane = &view.panes[&id];
@@ -461,4 +476,31 @@ fn read(view: &Preview, target: &str, w: &Window, cx: &App) -> Value {
         }
     }
     output.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Capture, Captures, Cell, EntityId, Task};
+
+    #[test]
+    fn matching_panes_capture_and_finish_in_their_own_preview() {
+        let (cloud, mac) = (EntityId::from(1), EntityId::from(2));
+        let capture = || Capture {
+            pane: 7,
+            target: "same-agent".into(),
+            reply: Box::new(|_| {}),
+            _expiry: Task::ready(()),
+            drawing: Cell::new(None),
+            pieces: Default::default(),
+        };
+        let mut captures = Captures::default();
+        captures.0.insert(cloud, capture());
+        assert!(captures.for_pane(mac, 7).is_none());
+        assert!(captures.for_pane(cloud, 8).is_none());
+        captures.0.insert(mac, capture());
+        captures.for_pane(cloud, 7).unwrap().drawing.set(Some(42));
+        assert_eq!(captures.for_pane(mac, 7).unwrap().drawing.get(), None);
+        captures.0.remove(&mac);
+        assert_eq!(captures.for_pane(cloud, 7).unwrap().drawing.get(), Some(42));
+    }
 }

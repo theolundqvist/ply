@@ -1,6 +1,7 @@
 //! Mac pings are independent of Jev, unread markers and transcript loading.
 //! An explicit ping takes precedence over an inferred wait for the same turn.
 use super::*;
+use crate::target::Target;
 #[path = "../../shared/ping.rs"]
 mod message;
 mod permission;
@@ -35,8 +36,8 @@ impl Authorization {
                 v.authorization.status = status;
                 if test && status == Permission::Allowed && enabled(&v.settings) {
                     cx.show_system_notification(SystemNotification {
-                        tag: "ply-test".into(),
-                        title: "Ply".into(),
+                        tag: tag(v.target, "test"),
+                        title: title(v.target, "Ply"),
                         body: "Test notification — Mac banners are working.".into(),
                         actions: vec![],
                     });
@@ -55,6 +56,21 @@ pub(super) fn enabled(prefs: &Preferences) -> bool {
     cfg!(target_os = "macos") && prefs.notification_minutes != 0
 }
 
+// Both workspaces share a notification center. Include the host even on
+// non-interactive banners so posting or dismissing one never affects the other.
+pub(super) fn tag(target: Target, name: impl std::fmt::Display) -> SharedString {
+    let host = if target.is_mac() { "mac" } else { "cloud" };
+    format!("ply-{host}:{name}").into()
+}
+
+pub(super) fn unread_tag(target: Target, agent: &str) -> SharedString {
+    tag(target, format_args!("unread:{agent}"))
+}
+
+pub(super) fn title(target: Target, text: &str) -> SharedString {
+    format!("{} · {text}", target.label()).into()
+}
+
 #[derive(Default)]
 pub(super) struct Alerts {
     baseline: Option<i64>,
@@ -68,34 +84,38 @@ enum Trigger {
 }
 struct Wait {
     trigger: Trigger,
-    sent: bool,
+    posted_tag: Option<SharedString>,
     seen: bool,
     local_wait: bool,
 }
 impl Wait {
-    fn due(&mut self, focused: bool, waiting: Option<bool>) -> bool {
+    fn due(
+        &mut self,
+        target: Target,
+        agent: &str,
+        focused: bool,
+        waiting: Option<bool>,
+    ) -> Option<SharedString> {
         // A ping seen in the active conversation must never fire later when
         // switching tabs, even if the pane was scrolled up at the time.
         self.seen |= focused;
-        if self.sent || self.seen || !waiting.unwrap_or(self.local_wait) {
-            return false;
+        if self.posted_tag.is_some() || self.seen || !waiting.unwrap_or(self.local_wait) {
+            return None;
         }
-        self.sent = true;
-        true
+        let tag = tag(target, format_args!("wait:{agent}"));
+        self.posted_tag = Some(tag.clone());
+        Some(tag)
     }
-}
-fn tag(agent: &str) -> String {
-    format!("ply-wait:{agent}")
-}
-fn dismiss(agent: &str, wait: &Wait, cx: &App) {
-    if wait.sent {
-        cx.dismiss_system_notification(&tag(agent)).detach();
+    fn dismiss(&mut self, cx: &App) {
+        if let Some(tag) = self.posted_tag.take() {
+            cx.dismiss_system_notification(&tag).detach();
+        }
     }
 }
 impl Alerts {
     pub fn announced(&self, agent: &str, seq: i64) -> bool {
         self.pending.get(agent).is_some_and(|wait| {
-            wait.sent
+            wait.posted_tag.is_some()
                 && (matches!(wait.trigger, Trigger::Ping(_)) || wait.trigger == Trigger::Reply(seq))
         })
     }
@@ -103,18 +123,18 @@ impl Alerts {
         enabled(prefs) && prefs.automatic_notifications && self.baseline.is_none()
     }
     pub fn clear(&mut self, cx: &App) {
-        for (agent, wait) in &self.pending {
-            dismiss(agent, wait, cx);
+        for wait in self.pending.values_mut() {
+            wait.dismiss(cx);
         }
         *self = Self::default();
     }
     pub fn reset_inferred(&mut self, cx: &App) {
         self.baseline = None;
-        self.pending.retain(|agent, wait| {
+        self.pending.retain(|_, wait| {
             if matches!(wait.trigger, Trigger::Ping(_)) {
                 return true;
             }
-            dismiss(agent, wait, cx);
+            wait.dismiss(cx);
             false
         });
     }
@@ -152,14 +172,14 @@ impl Preview {
                 .filter(|w| w.trigger == Trigger::Ping(id))
                 .unwrap_or(Wait {
                     trigger: Trigger::Ping(id),
-                    sent: false,
+                    posted_tag: None,
                     seen: false,
                     local_wait: true,
                 });
-            if wait.due(focused(agent), Some(true)) {
+            if let Some(tag) = wait.due(self.target, agent, focused(agent), Some(true)) {
                 cx.show_system_notification(SystemNotification {
-                    tag: tag(agent).into(),
-                    title: "Agent ping".into(),
+                    tag,
+                    title: title(self.target, "Agent ping"),
                     body: row["message"]
                         .as_str()
                         .filter(|s| message::valid(s))
@@ -169,9 +189,8 @@ impl Preview {
                     actions: vec![],
                 });
             }
-            if wait.seen && wait.sent {
-                dismiss(agent, &wait, cx);
-                wait.sent = false;
+            if wait.seen {
+                wait.dismiss(cx);
             }
             self.alerts.pending.insert(agent.to_owned(), wait);
         }
@@ -210,7 +229,7 @@ impl Preview {
                 } else {
                     Wait {
                         trigger: Trigger::Reply(seq),
-                        sent: false,
+                        posted_tag: None,
                         seen: false,
                         local_wait: pane
                             .last_reply
@@ -226,11 +245,11 @@ impl Preview {
                 } else {
                     Some(false)
                 };
-                if wait.due(focused(agent), waiting) {
+                if let Some(tag) = wait.due(self.target, agent, focused(agent), waiting) {
                     previous.remove(agent);
                     cx.show_system_notification(SystemNotification {
-                        tag: tag(agent).into(),
-                        title: "Waiting for you".into(),
+                        tag,
+                        title: title(self.target, "Waiting for you"),
                         body: "An agent needs your input.".into(),
                         actions: vec![],
                     });
@@ -238,36 +257,57 @@ impl Preview {
                 self.alerts.pending.insert(agent.clone(), wait);
             }
         }
-        for (agent, wait) in previous {
-            dismiss(&agent, &wait, cx);
+        for wait in previous.values_mut() {
+            wait.dismiss(cx);
         }
     }
+
+    pub(super) fn open_notification(
+        &mut self,
+        agent: &str,
+        unread: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if unread && !alerts::enabled(&self.settings) {
+            return;
+        }
+        cx.activate(true);
+        w.activate_window();
+        self.panel = None;
+        self.viewer = None;
+        self.open(agent, w, cx);
+    }
 }
+
+fn destination(tag: &str) -> Option<(Target, &str, bool)> {
+    // Never infer a host from the visible tab or the chat ID.
+    let (host, rest) = tag.split_once(':')?;
+    let target = match host {
+        "ply-cloud" => Target::Cloud,
+        "ply-mac" => Target::ThisMac,
+        _ => return None,
+    };
+    let (kind, agent) = rest.split_once(':')?;
+    let unread = match kind {
+        "wait" => false,
+        "unread" => true,
+        _ => return None,
+    };
+    if agent.is_empty() || agent.len() > 128 || !agent.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((target, agent, unread))
+}
+
 pub(super) fn listen(handle: AnyWindowHandle, cx: &App) {
     if !cfg!(target_os = "macos") {
         return;
     }
     cx.on_system_notification_response(move |response, cx| {
-        let unread = response.tag.strip_prefix("ply-unread:");
-        let Some(agent) = unread.or_else(|| response.tag.strip_prefix("ply-wait:")) else {
-            return;
-        };
-        let Some(window) = handle.downcast::<Preview>() else {
-            return;
-        };
-        let _ = window.update(cx, |v, w, cx| {
-            if (unread.is_some() && !alerts::enabled(&v.settings))
-                || agent.is_empty()
-                || agent.len() > 128
-                || !agent.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                return;
-            }
-            cx.activate(true);
-            w.activate_window();
-            v.panel = None;
-            v.open(agent, w, cx);
-        });
+        if let Some((target, agent, unread)) = destination(&response.tag) {
+            crate::open_notification(handle, target, agent, unread, cx);
+        }
     });
 }
 
@@ -331,7 +371,40 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
-    use super::{Trigger, Wait};
+    use super::{
+        Target::{Cloud, ThisMac},
+        Trigger, Wait, destination, tag, unread_tag,
+    };
+
+    #[test]
+    fn banners_route_to_their_origin_even_with_identical_chat_ids() {
+        for host in [Cloud, ThisMac] {
+            let wait = ping().due(host, "aabb", false, None).unwrap();
+            assert_eq!(destination(&wait), Some((host, "aabb", false)));
+            let unread = unread_tag(host, "aabb");
+            assert_eq!(destination(&unread), Some((host, "aabb", true)));
+        }
+        assert_ne!(tag(Cloud, "notifications"), tag(ThisMac, "notifications"));
+    }
+
+    #[test]
+    fn unscoped_unknown_and_invalid_banners_do_not_open_a_chat() {
+        for tag in [
+            "ply-wait:deadbeef",
+            "ply-unread:deadbeef",
+            "ply-other:wait:deadbeef",
+            "ply-cloud:test",
+            "ply-mac:notifications",
+            "ply-mac:other:aabb",
+            "ply-mac:unread:",
+            "ply-cloud:wait:aabb:ccdd",
+            "ply-cloud:wait:xyz",
+            &format!("ply-mac:wait:{}", "a".repeat(129)),
+        ] {
+            assert_eq!(destination(tag), None);
+        }
+    }
+
     #[test]
     fn edits_ignore_stale_snapshots_until_acknowledged() {
         let mut inbox = super::PingInbox::default();
@@ -352,18 +425,18 @@ mod tests {
         Wait {
             trigger: Trigger::Ping(12),
             local_wait: true,
-            sent: false,
+            posted_tag: None,
             seen: false,
         }
     }
     #[test]
     fn immediate_unless_viewing_this_chat() {
         let mut visible = ping();
-        assert!(!visible.due(true, None));
-        assert!(!visible.due(false, None));
+        assert!(visible.due(Cloud, "aa", true, None).is_none());
+        assert!(visible.due(Cloud, "aa", false, None).is_none());
         let mut hidden = ping();
-        assert!(hidden.due(false, None));
-        assert!(!hidden.due(false, None));
+        assert!(hidden.due(Cloud, "aa", false, None).is_some());
+        assert!(hidden.due(Cloud, "aa", false, None).is_none());
     }
     #[test]
     fn inferred_wait_fires_once_when_status_changes() {
@@ -371,8 +444,8 @@ mod tests {
             trigger: Trigger::Reply(12),
             ..ping()
         };
-        assert!(!wait.due(false, Some(false)));
-        assert!(wait.due(false, Some(true)));
-        assert!(!wait.due(false, Some(true)));
+        assert!(wait.due(Cloud, "aa", false, Some(false)).is_none());
+        assert!(wait.due(Cloud, "aa", false, Some(true)).is_some());
+        assert!(wait.due(Cloud, "aa", false, Some(true)).is_none());
     }
 }

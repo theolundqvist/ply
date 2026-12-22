@@ -747,8 +747,9 @@ impl Preview {
             return;
         }
         cache.pending.push(args.clone());
+        let host = self.target;
         cx.spawn(async move |view, cx| {
-            let result = remote::metadata(json!({"op":"analytics","args":args})).await;
+            let result = remote::metadata(host, json!({"op":"analytics","args":args})).await;
             let _ = view.update(cx, |v, cx| {
                 let cache = &mut v.analytics_cache;
                 cache.pending.retain(|q| q != &args);

@@ -1,13 +1,43 @@
 //! Dock badge and opt-in system notifications for chats with unread replies.
+use super::notifications::unread_tag;
 use super::*;
+use crate::target::Target;
 use std::collections::BTreeSet;
 
 pub(super) fn enabled(prefs: &Preferences) -> bool {
     cfg!(target_os = "macos") && prefs.sidebar_mode && prefs.notify
 }
 
-fn tag(agent: &str) -> String {
-    format!("ply-unread:{agent}")
+// One Dock tile and one macOS permission prompt per app, but independent
+// subscriptions and read cursors. A host can only replace its own contribution.
+#[derive(Default, Clone, Copy)]
+struct Center {
+    cloud: usize,
+    mac: usize,
+    requested: bool,
+}
+impl Global for Center {}
+
+impl Center {
+    fn set_count(&mut self, target: Target, count: usize) -> Option<usize> {
+        let slot = match target {
+            Target::Cloud => &mut self.cloud,
+            Target::ThisMac => &mut self.mac,
+        };
+        if *slot == count {
+            return None;
+        }
+        *slot = count;
+        Some(self.cloud + self.mac)
+    }
+
+    fn sync(target: Target, count: usize, cx: &mut App) {
+        let mut center = cx.try_global::<Self>().copied().unwrap_or_default();
+        if let Some(total) = center.set_count(target, count) {
+            cx.set_global(center);
+            badge(total);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -17,12 +47,10 @@ pub(super) struct Alerts {
     // Daemon event head when the user opted in. Independent of read cursors:
     // count older unread replies, but never announce them on launch or re-enable.
     pub baseline: Option<i64>,
-    badge: usize,
     // Latest reply observed per chat. Only a newer one notifies.
     notices: BTreeMap<String, i64>,
     posted: BTreeMap<String, i64>,
-    // Whether this launch has already asked macOS for permission.
-    authorized: bool,
+    confirmation: bool,
 }
 
 impl Alerts {
@@ -30,13 +58,15 @@ impl Alerts {
         self.posted.get(id) == Some(&seq)
     }
 
-    fn dismiss(&mut self, cx: &App) {
+    fn dismiss(&mut self, target: Target, cx: &App) {
         self.baseline = None;
         for (id, _) in std::mem::take(&mut self.posted) {
-            cx.dismiss_system_notification(&tag(&id)).detach();
+            cx.dismiss_system_notification(&unread_tag(target, &id))
+                .detach();
         }
-        if self.authorized {
-            cx.dismiss_system_notification("notifications").detach();
+        if std::mem::take(&mut self.confirmation) {
+            cx.dismiss_system_notification(&notifications::tag(target, "notifications"))
+                .detach();
         }
     }
 
@@ -103,11 +133,8 @@ impl Preview {
             self.history_requested = false;
             self.history_index = Default::default();
             let alerts = &mut self.unread_alerts;
-            if alerts.badge != 0 {
-                badge(0);
-                alerts.badge = 0;
-            }
-            alerts.dismiss(cx);
+            Center::sync(self.target, 0, cx);
+            alerts.dismiss(self.target, cx);
             alerts.notices.clear();
             return;
         }
@@ -115,11 +142,14 @@ impl Preview {
             return;
         }
         if enabled(&self.settings) {
-            if !self.unread_alerts.authorized {
+            if !cx
+                .try_global::<Center>()
+                .is_some_and(|center| center.requested)
+            {
                 self.enable_notifications(false, cx);
             }
         } else if self.unread_alerts.baseline.is_some() {
-            self.unread_alerts.dismiss(cx);
+            self.unread_alerts.dismiss(self.target, cx);
         }
         let mut alerts = std::mem::take(&mut self.unread_alerts);
         // Same chats as the sidebar, regardless of the active filter.
@@ -132,14 +162,12 @@ impl Preview {
         });
         let watching = self.watching(alerts.active);
         let (unread, fresh) = alerts.scan(chats, &self.workspace.reads, watching);
-        if alerts.badge != unread.len() {
-            alerts.badge = unread.len();
-            badge(alerts.badge);
-        }
+        Center::sync(self.target, unread.len(), cx);
         alerts.posted.retain(|id, _| {
             let keep = enabled(&self.settings) && unread.contains(id.as_str());
             if !keep {
-                cx.dismiss_system_notification(&tag(id)).detach();
+                cx.dismiss_system_notification(&unread_tag(self.target, id))
+                    .detach();
             }
             keep
         });
@@ -153,16 +181,12 @@ impl Preview {
                 let Some((title, indicator)) = self.chat(id) else {
                     continue;
                 };
-                let title = if title.is_empty() {
-                    "Ply".into()
-                } else {
-                    title
-                };
+                let title = if title.is_empty() { "Ply" } else { &title };
                 alerts.posted.insert(id.to_owned(), seq);
-                // The chat is the tag: a newer reply replaces its notification.
+                // A newer reply replaces only this host's chat notification.
                 cx.show_system_notification(SystemNotification {
-                    tag: tag(id).into(),
-                    title,
+                    tag: unread_tag(self.target, id),
+                    title: notifications::title(self.target, title),
                     body: indicator.alert().into(),
                     actions: vec![],
                 });
@@ -175,7 +199,7 @@ impl Preview {
     // set when the user has just turned notifications on.
     // Clicks are routed by `notifications::listen`, shared with agent pings.
     fn enable_notifications(&mut self, confirm: bool, cx: &mut Context<Self>) {
-        self.unread_alerts.authorized = true;
+        cx.default_global::<Center>().requested = true;
         let granted = authorize();
         cx.spawn(async move |view, cx| {
             // macOS drops notifications posted before the user answers.
@@ -190,9 +214,10 @@ impl Preview {
                     return;
                 }
                 if granted {
+                    this.unread_alerts.confirmation = true;
                     cx.show_system_notification(SystemNotification {
-                        tag: "notifications".into(),
-                        title: "Notifications on".into(),
+                        tag: notifications::tag(this.target, "notifications"),
+                        title: notifications::title(this.target, "Notifications on"),
                         body: "Ply will tell you when a chat has an unread reply.".into(),
                         actions: vec![],
                     });
@@ -213,7 +238,7 @@ impl Preview {
         if enabled(&self.settings) {
             self.enable_notifications(true, cx);
         } else {
-            self.unread_alerts.dismiss(cx);
+            self.unread_alerts.dismiss(self.target, cx);
         }
     }
 }
@@ -269,7 +294,22 @@ fn badge(_: usize) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{Alerts, indicator::Reads};
+    use super::{
+        Alerts, Center,
+        Target::{Cloud, ThisMac},
+        indicator::Reads,
+    };
+
+    #[test]
+    fn dock_counts_both_hosts_and_clears_only_the_changed_host() {
+        let mut center = Center::default();
+        assert_eq!(center.set_count(Cloud, 2), Some(2));
+        assert_eq!(center.set_count(ThisMac, 2), Some(4));
+        assert_eq!(center.set_count(Cloud, 2), None);
+        assert_eq!(center.set_count(Cloud, 0), Some(2));
+        assert_eq!(center.set_count(ThisMac, 1), Some(1));
+        assert_eq!(center.set_count(ThisMac, 0), Some(0));
+    }
 
     #[test]
     fn unread_notifications_require_both_settings() {

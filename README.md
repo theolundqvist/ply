@@ -398,13 +398,15 @@ The companion service (`systemctl --user status ply-codex-credits`) uses OMP’s
 
 ## Choosing a host
 
-**Cloud** is the default. **This Mac** opens a separate **Ply Local** window. Choose a host before writing your prompt; choosing another one starts a new chat there, never moves an existing chat or copies an unsent draft. Both windows can stay open. If the cloud server is unreachable, use **New chat on This Mac**. Nothing falls back to local execution automatically.
+**Cloud** and **This Mac** are tabs in the same Ply window. Click the host next to the model, or type **/host** in an empty chat. Select a host to start a new tab or choose **Show Cloud and This Mac side by side**. Switch tabs with ⌘1, ⌘2, … or use the shared sidebar. ⌘T opens a tab on the focused host.
+
+Each chat stays on its original host. Choosing another host never moves a session, draft or pending send. If the server is unreachable, **New chat on This Mac** still works; Ply never switches execution hosts on connection failure.
 
 - **Cloud:** the Linux server runs Bash and keeps working while your Mac sleeps. Phone pairing, the optional Mac worker and **Update daemon** belong here.
 - **This Mac:** Bash runs as your signed-in Mac user, **without a sandbox**. It can read, change or delete files your account can access, subject to macOS permissions. No incoming SSH, special privacy grants or cloud login are required. Provider requests still use the internet and may include local files and tool results. The Mac must be awake to work.
 - **One rule for agents:** Bash, files, `localhost`, jobs, terminals and child agents all use the session host. `ply where` prints its OS, architecture and current working directory. Opening a local chat does not grant cloud agents access to a Mac shell.
 
-In **Ply Local**, choose **⌘K → Add account** to sign in on this Mac if needed. Claude and Codex use local OMP (19.8.7 or later). If it’s missing or incompatible, Ply asks before downloading a verified private copy. Antigravity needs the `agy` CLI. Local Claude and Codex responses appear per model step rather than token by token. Accounts are not copied from the server.
+In a **This Mac** tab, choose **⌘K → Add account** to sign in on this Mac if needed. Claude and Codex use local OMP (19.8.7 or later). If it’s missing or incompatible, Ply asks before downloading a verified private copy. Antigravity needs the `agy` CLI. Local Claude and Codex responses appear per model step rather than token by token. Accounts are not copied from the server.
 
 Local chats, jobs and the daemon socket live under `~/.ply-local`. Desktop caches are separate under `~/Library/Application Support/Ply/Local`. Closing a window does not stop jobs or scheduled work; the local daemon can stay alive between chats. It starts on demand and adopts an updated bundle when idle on reconnect.
 
@@ -438,7 +440,7 @@ For a Mac-only installation, install Xcode Command Line Tools, rustup and OpenSS
 
 ```sh
 ./deploy/install-updates.sh --local-only
-open "$HOME/Applications/Ply.app/Contents/Helpers/Ply Local.app"
+open "$HOME/Applications/Ply.app"
 ```
 
 For both workspaces, use the same Mac prerequisites and a trusted SSH alias or `user@host`. With rustup on the Mac and Rust on the Linux host, this installs a missing server over SSH, checks the connection, builds the Mac app and enables updates. On Debian and Ubuntu the host installer uses apt for missing system packages (root or passwordless sudo required).

@@ -1,10 +1,13 @@
 use super::*;
+use crate::target::Target;
 use std::{
     io::{self, BufRead, BufReader, Error},
     process::{Command, Stdio},
+    sync::{Mutex, MutexGuard},
 };
 
 pub(super) fn entries(
+    target: Target,
     usage: &quota::Usage,
     out: &mut Vec<Entry>,
     page: Page,
@@ -56,7 +59,7 @@ pub(super) fn entries(
                 },
                 Pick::SignIn(cmd),
             );
-            if crate::target::is_mac() {
+            if target.is_mac() {
                 entry = entry.detail(if terminal {
                     "Requires the Antigravity CLI on this Mac"
                 } else {
@@ -102,8 +105,16 @@ pub(super) fn entries(
 
 // Keep stdin open for interactive logins. A host login can be replaced by
 // dropping stdin, but local OMP waits for its loopback callback even on EOF.
-static LOGIN: std::sync::Mutex<(u64, Option<std::process::ChildStdin>)> =
-    std::sync::Mutex::new((0, None));
+type Login = Mutex<(u64, Option<std::process::ChildStdin>)>;
+
+fn login_slot(target: Target) -> &'static Login {
+    static CLOUD: Login = Mutex::new((0, None));
+    static MAC: Login = Mutex::new((0, None));
+    match target {
+        Target::Cloud => &CLOUD,
+        Target::ThisMac => &MAC,
+    }
+}
 
 impl Preview {
     // Adding an account and renewing a stale account share the same consent flow.
@@ -124,15 +135,17 @@ impl Preview {
             "ply login agy" => "Antigravity",
             _ => return,
         };
+        let target = self.target;
+        let slot = login_slot(target);
         let ticket = {
-            let mut current = LOGIN.lock().unwrap();
+            let mut current = slot.lock().unwrap();
             *current = (current.0 + 1, None);
             current.0
         };
         let terminal = command == "ply login agy";
-        // Reserve the local callback before spawning, across setup, the browser
-        // and the final CLI response. This also covers stale-row renewals.
-        let local_browser = crate::target::is_mac() && !terminal;
+        // Block repeat local sign-ins during setup as well as the browser flow.
+        // This also covers stale-row renewals.
+        let local_browser = target.is_mac() && !terminal;
         self.quota.local_login_pending = local_browser;
         self.quota.sign_in = Some(if terminal {
             "Opening Terminal…".into()
@@ -144,7 +157,7 @@ impl Preview {
         cx.notify();
         cx.spawn_in(w, async move |view, cx| {
             let result = async {
-                if local_browser && !prepare_omp(&view, cx, name).await? {
+                if local_browser && !prepare_omp(target, &view, cx, name).await? {
                     return Ok(None);
                 }
                 let label = label.as_deref().unwrap_or(name);
@@ -155,10 +168,10 @@ impl Preview {
                 };
                 let task = cx
                     .background_executor()
-                    .spawn(async move { login(command, email.as_deref(), ticket, opened) });
+                    .spawn(async move { login(target, command, email.as_deref(), ticket, opened) });
                 if local_browser || ready.recv().await.is_ok() {
                     let _ = view.update_in(cx, |v, _, cx| {
-                        if LOGIN.lock().unwrap().0 == ticket {
+                        if slot.lock().unwrap().0 == ticket {
                             v.quota.sign_in = Some(prompt);
                             cx.notify();
                         }
@@ -176,7 +189,7 @@ impl Preview {
             }
             .await;
             {
-                let mut current = LOGIN.lock().unwrap();
+                let mut current = slot.lock().unwrap();
                 if current.0 != ticket {
                     return;
                 }
@@ -193,7 +206,7 @@ impl Preview {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(15))
                 .await;
-            if LOGIN.lock().unwrap().0 == ticket {
+            if slot.lock().unwrap().0 == ticket {
                 let _ = view.update_in(cx, |v, _, cx| {
                     v.quota.sign_in = None;
                     cx.notify();
@@ -226,13 +239,14 @@ fn setup_omp(mut cli: Command, flag: &str) -> io::Result<bool> {
 }
 
 async fn prepare_omp(
+    target: Target,
     view: &WeakEntity<Preview>,
     cx: &mut AsyncWindowContext,
     name: &str,
 ) -> io::Result<bool> {
     if cx
         .background_executor()
-        .spawn(async { setup_omp(crate::target::local_cli()?, "--check") })
+        .spawn(async move { setup_omp(target.local_cli()?, "--check") })
         .await?
     {
         return Ok(true);
@@ -267,27 +281,53 @@ async fn prepare_omp(
         return Ok(false);
     }
     cx.background_executor()
-        .spawn(async { setup_omp(crate::target::local_cli()?, "--install") })
+        .spawn(async move { setup_omp(target.local_cli()?, "--install") })
         .await
+}
+
+// SSH forwarding and local OMP bind the same loopback port per provider.
+// Keep the guard in the worker until the child exits, even across tab switches.
+struct Callback {
+    provider: &'static str,
+    port: u16,
+    _guard: MutexGuard<'static, ()>,
+}
+
+fn callback(command: &str) -> io::Result<Option<Callback>> {
+    static CLAUDE: Mutex<()> = Mutex::new(());
+    static CODEX: Mutex<()> = Mutex::new(());
+    let (provider, port, lock) = match command {
+        "ply login claude" => ("claude", 54545, &CLAUDE),
+        "ply login codex" => ("codex", 1455, &CODEX),
+        _ => return Ok(None),
+    };
+    let guard = lock
+        .try_lock()
+        .map_err(|_| Error::other("Finish the other browser sign-in for this provider first."))?;
+    Ok(Some(Callback {
+        provider,
+        port,
+        _guard: guard,
+    }))
 }
 
 // Keep interactive sign-in out of saved job logs and chat history.
 fn login(
+    target: Target,
     command: &'static str,
     email: Option<&str>,
     ticket: u64,
     ready: async_channel::Sender<()>,
 ) -> io::Result<()> {
-    // The provider redirects the browser to this port on the host.
-    let (provider, port) = match command {
-        "ply login claude" => ("claude", 54545),
-        "ply login codex" => ("codex", 1455),
-        _ => return terminal(command),
+    let Some(callback) = callback(command)? else {
+        return terminal(target, command);
     };
-    let local = crate::target::is_mac();
+    let slot = login_slot(target);
+    let port = callback.port;
+    let local = target.is_mac();
     let mut login = if local {
-        let mut cli = crate::target::local_cli()?;
-        cli.args(["login", provider]);
+        let mut cli = target.local_cli()?;
+        cli.args(["login", callback.provider]);
         cli
     } else if let Some(host) = crate::remote::host()? {
         let mut ssh = Command::new("/usr/bin/ssh");
@@ -316,23 +356,28 @@ fn login(
         .spawn()?;
     let stdin = child.stdin.take();
     {
-        let mut current = LOGIN.lock().unwrap();
+        let mut current = slot.lock().unwrap();
         if current.0 == ticket {
             current.1 = stdin;
         }
     }
+    let stdout = child.stdout.take();
+    // Dropping Child alone would leave SSH forwarding after releasing the port guard.
+    let mut abort = |error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        error
+    };
     let mut opened = false;
-    for line in child
-        .stdout
-        .take()
+    for line in stdout
         .into_iter()
         .flat_map(|out| BufReader::new(out).lines())
     {
-        let mut url = line?;
+        let mut url = line.map_err(&mut abort)?;
         if opened || !url.starts_with("https://") {
             continue;
         }
-        if LOGIN.lock().unwrap().0 != ticket {
+        if slot.lock().unwrap().0 != ticket {
             break;
         }
         if let (54545, Some(email)) = (port, email) {
@@ -346,8 +391,13 @@ fn login(
         } else {
             "xdg-open"
         };
-        if !Command::new(opener).arg(url).status()?.success() {
-            return Err(Error::other("Could not open the browser"));
+        if !Command::new(opener)
+            .arg(url)
+            .status()
+            .map_err(&mut abort)?
+            .success()
+        {
+            return Err(abort(Error::other("Could not open the browser")));
         }
         opened = true;
         let _ = ready.try_send(());
@@ -388,9 +438,9 @@ fn local_terminal(cli: &Command) -> io::Result<String> {
 }
 
 // Antigravity asks for a code to be pasted back.
-fn terminal(command: &str) -> std::io::Result<()> {
-    let line = if crate::target::is_mac() {
-        local_terminal(&crate::target::local_cli()?)?
+fn terminal(target: Target, command: &str) -> std::io::Result<()> {
+    let line = if target.is_mac() {
+        local_terminal(&target.local_cli()?)?
     } else if let Some(host) = crate::remote::host()? {
         format!("exec /usr/bin/ssh -t {host} '~/.local/bin/{command}'")
     } else {
@@ -398,7 +448,9 @@ fn terminal(command: &str) -> std::io::Result<()> {
     };
     if cfg!(target_os = "macos") {
         use std::{fs, io::Write, os::unix::fs::PermissionsExt};
-        let script = Preferences::path().with_file_name(format!("Sign in · {command}.command"));
+        let script = target
+            .path()
+            .with_file_name(format!("Sign in · {command}.command"));
         let parent = script.parent().unwrap();
         fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
@@ -428,7 +480,21 @@ fn terminal(command: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, local_terminal, setup_omp};
+    use super::{Command, Target, callback, local_terminal, login_slot, setup_omp};
+
+    #[test]
+    fn logins_are_independent_but_browser_ports_are_shared() {
+        assert!(!std::ptr::eq(
+            login_slot(Target::Cloud),
+            login_slot(Target::ThisMac)
+        ));
+        let codex = callback("ply login codex").unwrap().unwrap();
+        assert!(callback("ply login codex").is_err());
+        assert!(callback("ply login claude").unwrap().is_some());
+        assert!(callback("ply login agy").unwrap().is_none());
+        drop(codex);
+        assert!(callback("ply login codex").unwrap().is_some());
+    }
 
     #[test]
     fn reopening_add_account_during_setup_or_loopback_does_not_offer_another_login() {
@@ -439,7 +505,7 @@ mod tests {
             usage.sign_in = Some(progress.into());
             for page in [Accounts, AddAccount] {
                 let mut out = vec![];
-                entries(&usage, &mut out, page, "", "");
+                entries(Target::ThisMac, &usage, &mut out, page, "", "");
                 assert_eq!(out[0].title, progress);
                 assert!(matches!(out[0].pick, Pick::Info));
                 assert!(!out.iter().any(|e| matches!(e.pick, Pick::SignIn(_))));
@@ -447,8 +513,12 @@ mod tests {
         }
         usage.local_login_pending = false;
         let mut out = vec![];
-        entries(&usage, &mut out, AddAccount, "", "");
+        entries(Target::ThisMac, &usage, &mut out, AddAccount, "", "");
         assert!(out.iter().any(|e| matches!(e.pick, Pick::SignIn(_))));
+        assert!(out.iter().all(|e| e.detail.contains("on this Mac")));
+        out.clear();
+        entries(Target::Cloud, &usage, &mut out, AddAccount, "", "");
+        assert!(out.iter().all(|e| !e.detail.contains("on this Mac")));
     }
 
     #[test]

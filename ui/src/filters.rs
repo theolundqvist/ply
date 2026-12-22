@@ -75,6 +75,9 @@ impl Preview {
 
     // Always return real workspace indices; never rewrite or detach hidden tabs.
     pub(crate) fn visible_tabs(&self) -> Vec<usize> {
+        if self.parked {
+            return Vec::new();
+        }
         match &self.filter {
             None => (0..self.tabs.len()).collect(),
             Some(active) => self.matching(&active.query),
@@ -98,16 +101,8 @@ impl Preview {
     }
 
     pub(super) fn reveal_tab(&mut self, i: usize) {
-        if self.settings.sidebar_mode {
-            // Resolve against the next frame's actual rows, after send/filter changes.
-            self.history_index.reveal = Some(i);
-            return;
-        }
-        if self.filter.is_none() {
-            self.strip.scroll_to_item(i);
-        } else if let Some(pos) = self.visible_tabs().iter().position(|&id| id == i) {
-            self.strip.scroll_to_item(pos);
-        }
+        // Position is resolved against both hosts at the next render.
+        self.history_index.reveal = Some(i);
     }
 
     pub(crate) fn filter_action(&mut self, action: FilterAction) -> Result<Value, String> {

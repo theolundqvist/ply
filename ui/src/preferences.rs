@@ -208,7 +208,7 @@ impl Preview {
             return Ok(());
         }
         let (prefs, migrate) = if data["saved"].is_null() {
-            legacy(&Preferences::path(), &data["projects"])?
+            legacy(&self.target.path(), &data["projects"])?
         } else {
             (serde_json::from_value(data["saved"].clone())?, false)
         };

@@ -1,4 +1,5 @@
 use super::{ACCENT, DIM, FG, Preview, RULE, cockpit, selection, unit, viewport};
+use crate::target::Target;
 use gpui::{prelude::*, *};
 use markdown::{
     ParseOptions,
@@ -38,8 +39,12 @@ pub(super) fn chat_target(url: &str) -> Option<&str> {
 }
 
 pub(super) fn open_link(url: &str, window: &mut Window, cx: &mut App) {
+    open_link_in(crate::active_preview(window, cx), url, window, cx);
+}
+
+fn open_link_in(view: Option<Entity<Preview>>, url: &str, window: &mut Window, cx: &mut App) {
     if let Some(id) = chat_target(url) {
-        if let Some(view) = window.root::<Preview>().flatten() {
+        if let Some(view) = view {
             view.update(cx, |v, cx| v.open_chat_link(id, window, cx));
         }
     } else {
@@ -170,11 +175,16 @@ impl Rich {
         self.flash = (!range.is_empty()).then(|| Box::new(Flash { at, range }));
     }
 
-    fn draw(&self, key: selection::Key, cx: &App) -> AnyElement {
+    fn draw(&self, key: selection::Key, cx: &Context<Preview>) -> AnyElement {
         self.draw_with_flash(key, self.flash.as_deref(), cx)
     }
 
-    fn draw_with_flash(&self, key: selection::Key, flash: Option<&Flash>, cx: &App) -> AnyElement {
+    fn draw_with_flash(
+        &self,
+        key: selection::Key,
+        flash: Option<&Flash>,
+        cx: &Context<Preview>,
+    ) -> AnyElement {
         let mut runs = Cow::Borrowed(self.runs.as_slice());
         if let Some(flash) = flash {
             let remaining = 1. - flash.at.elapsed().as_secs_f32() / 1.5;
@@ -188,7 +198,7 @@ impl Rich {
             super::Theme::current(cx).paint(&mut runs);
             let body = selection::styled(key, self.text.clone(), runs, cx);
             let watch = viewport::watch(key, &self.text, body.layout(), None, cx);
-            return selection::selectable(key, self.text.clone(), body.layout().clone(), body)
+            return selection::selectable(key, self.text.clone(), body.layout().clone(), body, cx)
                 .when_some(watch, Div::on_children_prepainted)
                 .into_any_element();
         };
@@ -224,6 +234,9 @@ impl Rich {
         let text = selection::styled(key, content.clone(), decorated.runs, cx);
         let layout = text.layout().clone();
         let watch = viewport::watch(key, &content, &layout, Some((&links, &ranges)), cx);
+        // A click can originate in the unfocused workspace. Pane IDs and
+        // relative paths are meaningful only in the Preview that drew them.
+        let origin = cx.weak_entity();
         let body = InteractiveText::new(("link", key[2] + key[4]), text).on_click(
             ranges,
             move |i, window, cx| {
@@ -231,21 +244,21 @@ impl Rich {
                 let url = &links[i].1;
                 #[cfg(feature = "plugins")]
                 if let Some(plugin) = super::views::linked_plugin(url) {
-                    if let Some(view) = window.root::<Preview>().flatten() {
+                    if let Some(view) = origin.upgrade() {
                         view.update(cx, |v, cx| v.open_adjacent(key[0], plugin, window, cx));
                     }
                     return;
                 }
                 if let Some(path) = super::views::file_link(url) {
-                    if let Some(view) = window.root::<Preview>().flatten() {
+                    if let Some(view) = origin.upgrade() {
                         view.update(cx, |v, cx| v.open_file(key[0], path, window, cx));
                     }
                 } else {
-                    open_link(url, window, cx);
+                    open_link_in(origin.upgrade(), url, window, cx);
                 }
             },
         );
-        let body = selection::selectable(key, content, layout.clone(), body)
+        let body = selection::selectable(key, content, layout.clone(), body, cx)
             .when_some(watch, Div::on_children_prepainted);
         if badges.is_empty() {
             return body.into_any_element();
@@ -1113,8 +1126,9 @@ impl super::Pane {
         let Body::Tool(tool) = &mut self.blocks[i].body else {
             unreachable!()
         };
+        let target = self.target;
         tool.loading = Some(cx.spawn(async move |view, cx| {
-            let result = super::remote::metadata(q).await;
+            let result = super::remote::metadata(target, q).await;
             let _ = view.update(cx, |v, cx| {
                 let Some(p) = v.chat_pane(id) else { return };
                 let Some(i) = p.index(seq) else { return };
@@ -1183,10 +1197,10 @@ impl Block {
         }
     }
 
-    pub fn media(data: &serde_json::Value, sent: bool) -> Self {
+    pub fn media(target: Target, data: &serde_json::Value, sent: bool) -> Self {
         if !sent
             && let Some(rows) = data["table"].as_array()
-            && let Some(block) = Self::display_table(rows)
+            && let Some(block) = Self::display_table(target, rows)
         {
             return block;
         }
@@ -1199,12 +1213,12 @@ impl Block {
             background: false,
             reply: Reply::Plain,
             prose: false,
-            body: Body::Media(super::artifact::Artifact::new(data), sent),
+            body: Body::Media(super::artifact::Artifact::new(target, data), sent),
             prs: OnceCell::new(),
         }
     }
 
-    fn display_table(rows: &[serde_json::Value]) -> Option<Self> {
+    fn display_table(target: Target, rows: &[serde_json::Value]) -> Option<Self> {
         let width = rows.first()?.as_array()?.len();
         if width == 0 {
             return None;
@@ -1221,7 +1235,7 @@ impl Block {
                     text
                 } else {
                     let path = item["source"].as_str()?;
-                    files.insert((r, i), super::artifact::Artifact::new(item));
+                    files.insert((r, i), super::artifact::Artifact::new(target, item));
                     bytes += item["data"].as_str().map_or(0, str::len);
                     path.rsplit('/').next()?
                 };

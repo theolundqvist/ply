@@ -1,4 +1,5 @@
 use super::{RULE, TextInput, unit};
+use crate::target::Target;
 use gpui::{
     App, ClipboardEntry, Context, ImageFormat, RenderImage, SvgRenderer, SvgSize, div, img,
     prelude::*, rgb, size,
@@ -107,14 +108,19 @@ impl Attachment {
         }
     }
 
-    pub fn cache_dir() -> PathBuf {
-        super::Preferences::path().with_file_name("draft-files")
+    pub fn cache_dir(target: Target) -> PathBuf {
+        target.path().with_file_name("draft-files")
     }
-    pub fn recover(token: String, span: Range<usize>, name: String) -> io::Result<Self> {
+    pub fn recover(
+        target: Target,
+        token: String,
+        span: Range<usize>,
+        name: String,
+    ) -> io::Result<Self> {
         if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(io::Error::other("Invalid local attachment reference"));
         }
-        let local = Self::cache_dir().join(&token);
+        let local = Self::cache_dir(target).join(&token);
         let source = if local.with_extension("path").exists() {
             Source::File(std::fs::read_to_string(local.with_extension("path"))?.into())
         } else if local.is_file() {
@@ -133,12 +139,12 @@ impl Attachment {
     pub(super) fn missing(&self) -> bool {
         matches!(self.source, Source::Missing)
     }
-    pub fn persist(&self) -> io::Result<()> {
+    pub fn persist(&self, target: Target) -> io::Result<()> {
         if self.missing() {
             return Ok(());
         }
         use std::{fs, os::unix::fs::DirBuilderExt};
-        let dir = Self::cache_dir();
+        let dir = Self::cache_dir(target);
         fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)
@@ -437,6 +443,19 @@ pub fn paste(cx: &mut App) -> Result<Vec<Attachment>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_files_stay_in_each_hosts_existing_cache() {
+        let root = crate::target::support();
+        assert_eq!(
+            Attachment::cache_dir(Target::Cloud),
+            root.join("draft-files")
+        );
+        assert_eq!(
+            Attachment::cache_dir(Target::ThisMac),
+            root.join("Local/draft-files")
+        );
+    }
 
     #[test]
     fn drop_preserves_media_order_and_rejects_mixed_directory_drops() {

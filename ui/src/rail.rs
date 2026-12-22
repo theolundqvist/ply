@@ -17,7 +17,7 @@ const UNREAD: u32 = 0x4c8dff;
 pub(super) struct History {
     rows: Vec<Value>,
     by_id: std::collections::HashMap<String, usize>,
-    timeline: Option<(Order, Rc<[Row]>)>,
+    timeline: Option<(Order, Rc<[Item]>)>,
     pub reveal: Option<usize>,
 }
 
@@ -61,22 +61,65 @@ struct Order {
     zone: TimeZone,
 }
 
-pub(super) enum Row {
-    Day(SharedString),
-    Entry(Entry),
+struct Item {
+    entry: Entry,
+    sent: i64,
+    pinned: bool,
+    day: SharedString,
 }
 
-fn shortcuts(rows: &[Row]) -> Vec<Entry> {
-    rows.iter()
+pub(super) struct Source<H> {
+    pub target: Target,
+    pub host: H,
+    pub visible: Vec<usize>,
+    items: Rc<[Item]>,
+}
+
+pub(super) enum Row<'a, H> {
+    Day(&'a SharedString),
+    Entry(&'a Source<H>, &'a Entry),
+}
+
+// Each daemon owns its own history cache and ID space. Merge the sorted streams
+// without re-sorting history, reformatting dates, or grouping by active host.
+pub(super) fn merged<H>(sources: &[Source<H>]) -> impl Iterator<Item = Row<'_, H>> {
+    let mut streams: Vec<_> = sources
+        .iter()
+        .map(|source| (source, source.items.as_ref()))
+        .collect();
+    let mut last = None;
+    std::iter::from_fn(move || {
+        let (host, stream) = streams
+            .iter_mut()
+            .filter(|(_, s)| !s.is_empty())
+            .min_by_key(|(_, s)| {
+                let item = &s[0];
+                (
+                    !item.pinned,
+                    std::cmp::Reverse(item.sent),
+                    matches!(item.entry, Entry::Session(_)),
+                )
+            })?;
+        let (item, tail) = (*stream).split_first()?;
+        *stream = tail;
+        let heading = (last != Some(&item.day)).then_some(Row::Day(&item.day));
+        last = Some(&item.day);
+        Some(heading.into_iter().chain([Row::Entry(*host, &item.entry)]))
+    })
+    .flatten()
+}
+
+fn shortcuts<H>(sources: &[Source<H>]) -> Vec<(Target, Entry)> {
+    merged(sources)
         .filter_map(|row| match row {
-            Row::Entry(entry) => Some(entry.clone()),
+            Row::Entry(source, entry) => Some((source.target, entry.clone())),
             Row::Day(_) => None,
         })
         .collect()
 }
 
 impl History {
-    fn timeline(&mut self, order: Order) -> Rc<[Row]> {
+    fn timeline(&mut self, order: Order) -> Rc<[Item]> {
         if let Some((cached, rows)) = &self.timeline
             && *cached == order
         {
@@ -101,17 +144,16 @@ impl History {
         if let Some((i, ms)) = order.pinned {
             items.insert(0, (ms, Entry::Tab(i)));
         }
-        let mut rows = Vec::with_capacity(items.len() + 4);
-        let mut last = None;
-        for (ms, entry) in items {
-            let label = day(ms, order.today, &order.zone);
-            if last.as_ref() != Some(&label) {
-                rows.push(Row::Day(label.clone().into()));
-                last = Some(label);
-            }
-            rows.push(Row::Entry(entry));
-        }
-        let rows: Rc<[Row]> = rows.into();
+        let rows: Rc<[Item]> = items
+            .into_iter()
+            .enumerate()
+            .map(|(position, (sent, entry))| Item {
+                entry,
+                sent,
+                pinned: position == 0 && order.pinned.is_some(),
+                day: day(sent, order.today, &order.zone).into(),
+            })
+            .collect();
         self.timeline = Some((order, rows.clone()));
         rows
     }
@@ -147,13 +189,7 @@ impl Preview {
         )
     }
 
-    // Chat history: open tabs plus recent top-level sessions, ordered by
-    // your last message so only sending moves a row. ⌘1… follows this order.
-    pub(super) fn sidebar_entries(&mut self) -> Vec<Entry> {
-        shortcuts(&self.sidebar_rows(&self.visible_tabs()))
-    }
-
-    pub(super) fn sidebar_rows(&mut self, visible: &[usize]) -> Rc<[Row]> {
+    fn sidebar_items(&mut self, visible: &[usize], now: &Zoned) -> Rc<[Item]> {
         let history = &mut self.history_index;
         let mut open = self.filter.is_none().then(Vec::new);
         let mut ids = Vec::new();
@@ -179,7 +215,6 @@ impl Preview {
         // Keep the text editor mounted even if a live status change hides its tab.
         let pinned =
             (self.rename.is_some() && !visible.contains(&self.current)).then(|| tab(self.current));
-        let now = Zoned::now();
         history.timeline(Order {
             tabs,
             open,
@@ -197,6 +232,29 @@ impl Preview {
             }
             Entry::Session(id) => self.open(id, w, cx),
         }
+    }
+}
+
+impl Desktop {
+    pub(super) fn sidebar_sources(&self, cx: &mut App) -> Vec<Source<Entity<Preview>>> {
+        let now = Zoned::now();
+        self.hosts()
+            .map(|(target, host)| {
+                let visible = host.read(cx).visible_tabs();
+                let items = host.update(cx, |v, _| v.sidebar_items(&visible, &now));
+                Source {
+                    target,
+                    host,
+                    visible,
+                    items,
+                }
+            })
+            .collect()
+    }
+
+    // Numbered shortcuts follow the displayed order, excluding day headings.
+    pub(super) fn sidebar_entries(&self, cx: &mut App) -> Vec<(Target, Entry)> {
+        shortcuts(&self.sidebar_sources(cx))
     }
 }
 
@@ -315,9 +373,27 @@ fn ring(b: Bounds<Pixels>, delta: f32, w: &mut Window) {
 mod tests {
     use super::{
         Entry::{Session, Tab},
-        History, Order, Rc, Row, TimeZone, Value, json, notice, sent, shortcuts,
+        History, Item, Order, Rc, Row, Source, Target, TimeZone, Value, json, merged, notice, sent,
+        shortcuts,
     };
+    use Target::{Cloud, ThisMac};
     use jiff::civil::date;
+
+    fn source(target: Target, items: Rc<[Item]>) -> Source<()> {
+        Source {
+            target,
+            host: (),
+            items,
+            visible: vec![],
+        }
+    }
+
+    fn entries(items: Rc<[Item]>) -> Vec<super::Entry> {
+        shortcuts(&[source(Cloud, items)])
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect()
+    }
 
     fn order() -> Order {
         Order {
@@ -341,7 +417,7 @@ mod tests {
         let rows = history.timeline(order());
         assert!(Rc::ptr_eq(&rows, &history.timeline(order())));
         assert_eq!(
-            shortcuts(&rows),
+            entries(rows),
             [
                 Session("a".into()),
                 Tab(3),
@@ -353,10 +429,10 @@ mod tests {
             tabs: vec![(3, 7)],
             ..order()
         });
-        assert!(matches!(sent[1], Row::Entry(Tab(3))));
+        assert!(matches!(sent[0].entry, Tab(3)));
         history.replace(vec![]);
         assert_eq!(
-            shortcuts(&history.timeline(Order {
+            entries(history.timeline(Order {
                 tabs: vec![(3, 7)],
                 ..order()
             })),
@@ -369,18 +445,88 @@ mod tests {
         let mut history = History::default();
         history.replace(vec![json!({"id":"a"}), json!({"id":"b"})]);
         let rows = history.timeline(order());
-        assert!(matches!(&rows[0], Row::Day(s) if s.as_ref() == "Today"));
+        assert_eq!(rows[0].day.as_ref(), "Today");
         let tomorrow = history.timeline(Order {
             today: date(1970, 1, 2),
             ..order()
         });
-        assert!(matches!(&tomorrow[0], Row::Day(s) if s.as_ref() == "Yesterday"));
+        assert_eq!(tomorrow[0].day.as_ref(), "Yesterday");
         let filtered = history.timeline(Order {
             open: None,
             pinned: Some((1, 0)),
             ..order()
         });
-        assert_eq!(shortcuts(&filtered), [Tab(1), Tab(3)]);
+        assert_eq!(entries(filtered), [Tab(1), Tab(3)]);
+    }
+
+    #[test]
+    fn merged_shortcuts_and_day_headings_follow_last_send_across_hosts() {
+        let mut cloud = History::default();
+        let mut local = History::default();
+        cloud.replace(vec![
+            json!({"id":"open", "sent":99}),
+            json!({"id":"shared", "sent":7}),
+        ]);
+        local.replace(vec![
+            json!({"id":"open", "sent":8}),
+            json!({"id":"shared", "sent":5}),
+        ]);
+        let sources = [
+            source(Cloud, cloud.timeline(order())),
+            source(
+                ThisMac,
+                local.timeline(Order {
+                    tabs: vec![(3, 9)],
+                    open: Some(vec![]),
+                    ..order()
+                }),
+            ),
+        ];
+        assert_eq!(
+            shortcuts(&sources),
+            [
+                (ThisMac, Tab(3)),
+                (ThisMac, Session("open".into())),
+                (Cloud, Session("shared".into())),
+                (Cloud, Tab(3)),
+                (ThisMac, Session("shared".into())),
+            ]
+        );
+        assert_eq!(
+            merged(&sources)
+                .filter(|r| matches!(r, Row::Day(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn merged_rail_pins_filtered_rename_before_newer_foreign_tabs() {
+        let mut cloud = History::default();
+        let mut local = History::default();
+        local.replace(vec![json!({"id":"hidden", "sent":100})]);
+        let sources = [
+            source(Cloud, cloud.timeline(order())),
+            source(
+                ThisMac,
+                local.timeline(Order {
+                    pinned: Some((0, -86_400_000)),
+                    open: None,
+                    ..order()
+                }),
+            ),
+        ];
+        assert_eq!(
+            shortcuts(&sources),
+            [(ThisMac, Tab(0)), (Cloud, Tab(3)), (ThisMac, Tab(3))]
+        );
+        let headings: Vec<_> = merged(&sources)
+            .filter_map(|row| match row {
+                Row::Day(label) => Some(label.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headings, ["Yesterday", "Today"]);
     }
 
     #[test]

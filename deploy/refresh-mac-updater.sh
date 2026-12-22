@@ -1,6 +1,6 @@
 #!/bin/bash
-# Only migrate exact known copies. The icon-sync variant bundled the Cloud
-# executable but never the local workspace. Preserve that version for rollback.
+# Only migrate exact known copies. The icon-sync variant shipped the UI
+# without the native daemon. Preserve that version for rollback.
 set -euo pipefail
 base="$HOME/Library/Application Support/Ply"
 script="$base/update-mac.sh"

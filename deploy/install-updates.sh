@@ -44,10 +44,15 @@ PLIST
 plutil -lint "$plist"
 domain="gui/$(id -u)"
 "$base/update-mac.sh"
-codesign --verify --strict "$HOME/Applications/Ply.app"
+codesign --verify --deep --strict "$HOME/Applications/Ply.app"
 if launchctl print "$domain/$label" >/dev/null 2>&1; then launchctl bootout "$domain/$label"; fi
 launchctl enable "$domain/$label"
 launchctl bootstrap "$domain" "$plist"
 if [[ -z "$host" ]]; then
-    printf 'Start a local chat: open %q\n' "$HOME/Applications/Ply.app/Contents/Helpers/Ply Local.app"
+    # Explicit first-run choice only. A missing or unreachable server on
+    # an existing installation must never imply local execution.
+    if [[ ! -e "$config/mac-host" && ! -e "$base/window-host" ]]; then
+        printf 'only-mac\n' > "$base/window-host"
+    fi
+    printf 'Open Ply and choose This Mac: open %q\n' "$HOME/Applications/Ply.app"
 fi

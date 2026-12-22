@@ -16,12 +16,21 @@ on:
       - 'src/runtime/bash.rs'
       - 'ui/Cargo.*'
       - 'ui/src/bin/**'
+      - 'ui/src/lib.rs'
+      - 'ui/src/desktop.rs'
+      - 'ui/src/workspace.rs'
       - 'ui/src/remote.rs'
       - 'ui/src/target.rs'
       - 'tests/jobs.rs'
       - 'tests/local.rs'
       - 'tests/smoke_local.py'
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Select an available Mac architecture
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-26-intel]
 permissions:
   contents: read
 concurrency:
@@ -29,13 +38,15 @@ concurrency:
   cancel-in-progress: true
 jobs:
   smoke:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Build and verify the signed app and local helpers
+      - name: Test bundle and updater migrations
+        run: python3 tests/test_mac_package.py
+      - name: Build and verify the signed app and native daemon
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           brew list --versions openssl@3 >/dev/null || brew install openssl@3
@@ -44,7 +55,7 @@ jobs:
           mkdir -p "$HOME/Applications"
           bash deploy/package-mac.sh "$GITHUB_SHA"
           app="$HOME/Applications/Ply.app"
-          # Reproduce an older installer that shipped just Cloud at this revision.
+          # Repair a same-revision install missing the daemon.
           mv "$app/Contents/Helpers" "$RUNNER_TEMP/before-repair"
           mkdir -p "$HOME/Library/Application Support/Ply"
           cp ui/Puffin.icns "$HOME/Library/Application Support/Ply/Personal.icns"
@@ -52,7 +63,9 @@ jobs:
           icon=$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")
           cmp ui/Puffin.icns "$app/Contents/Resources/$icon"
           test -x "$app/Contents/Helpers/ply"
-          test -x "$app/Contents/Helpers/Ply Local.app/Contents/MacOS/Ply Local"
+          test -x "$app/Contents/MacOS/Ply"
+          test -x "$app/Contents/MacOS/ply-mcp"
+          test -z "$(find "$app/Contents" -name '*.app' -print)"
           codesign --verify --deep --strict "$app"
       - name: Exercise local bridge, jobs and Bash without credentials
         run: python3 tests/smoke_local.py "$RUNNER_TEMP/ply-build/Applications/Ply.app/Contents/Helpers/ply"

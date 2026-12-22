@@ -29,6 +29,7 @@ mod live;
 #[path = "../../shared/telemetry.rs"]
 mod telemetry;
 use indicator::Indicator;
+mod desktop;
 mod notifications;
 mod outbox;
 mod preferences;
@@ -41,7 +42,9 @@ mod sidebar;
 mod startup;
 mod subagents;
 mod target;
+use desktop::{Desktop, active_preview, open_notification};
 use selection::Selection;
+use target::Target;
 mod revisions;
 mod transcript;
 mod viewer;
@@ -186,6 +189,7 @@ struct Queued {
 }
 
 struct Pane {
+    target: Target,
     agent: String,
     agent_cwd: Option<String>,
     cleared: Option<String>,
@@ -253,7 +257,7 @@ impl Pane {
         cx: &mut Context<Preview>,
     ) -> impl IntoElement + use<> {
         let tab = &view.tabs[view.current];
-        let active = tab.focus == id;
+        let active = view.foreground && tab.focus == id;
         let scale = view.bar_scale(cx);
         let gutter = if r.size()[0] < 480. * view.settings.scale() {
             12.
@@ -304,6 +308,14 @@ impl Pane {
                         cx.listener(move |this, paths: &gpui::ExternalPaths, w, cx| {
                             match attachments::dropped(paths) {
                                 Ok(files) if !files.is_empty() => {
+                                    // Finder delivers a drop without a prior mouse-down.
+                                    // Bind typing and Enter to the recipient before the next event.
+                                    if !this.foreground {
+                                        let target = this.target;
+                                        this.navigate(w, cx, move |d, w, cx| {
+                                            d.focus(target, w, cx)
+                                        });
+                                    }
                                     this.focus_pane(id, w, cx);
                                     this.panes[&id]
                                         .input
@@ -551,14 +563,21 @@ impl Tab {
     }
 }
 struct Preview {
+    desktop: WeakEntity<Desktop>,
+    target: Target,
+    foreground: bool,
+    split_hosts: bool,
+    has_peer: bool,
+    // Each daemon always keeps one placeholder pane. Don't show that empty
+    // placeholder after closing the last tab on one of two hosts.
+    parked: bool,
+    user_layout_changed: bool,
+    bounds: Option<Rect>,
     panes: BTreeMap<usize, Pane>,
     workspace: workspace::Sync,
     reading: Option<(usize, Task<()>)>,
     closed: Vec<workspace::Closed>,
-    update_status: Option<SharedString>,
     daemon_status: Option<SharedString>,
-    running_revision: Option<String>,
-    update_available: bool,
     session_results: Value,
     recent_sessions: Value,
     background_search: Option<palette::Palette>,
@@ -620,18 +639,27 @@ struct Preview {
     usage: Value,
 }
 impl Preview {
-    fn new(window: &mut Window, cx: &mut Context<Self>, start: std::time::Instant) -> Self {
+    fn new(
+        target: Target,
+        desktop: WeakEntity<Desktop>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        start: std::time::Instant,
+    ) -> Self {
         let startup = Some(startup::Startup::new(start, cx));
-        let (tx, rx) = remote::start();
+        let (tx, rx) = remote::start(target);
         Self::listen(rx, window, cx);
-        Self::track_quit(window, cx);
-        let running_revision = workspace::installed_revision();
-        if running_revision.is_some() {
-            Self::watch_updates(cx);
-        }
         let settings = Preferences::default();
-        let primary = Pane::new(&settings, cx);
-        let mut view = Self {
+        let primary = Pane::new(target, &settings, cx);
+        Self {
+            target,
+            desktop,
+            foreground: !target.is_mac(),
+            split_hosts: false,
+            has_peer: false,
+            parked: false,
+            user_layout_changed: false,
+            bounds: None,
             tx,
             online: false,
             preferred_context: 300,
@@ -649,10 +677,7 @@ impl Preview {
             workspace: Default::default(),
             reading: None,
             closed: Vec::new(),
-            update_status: None,
             daemon_status: None,
-            running_revision,
-            update_available: false,
             session_results: Value::Null,
             recent_sessions: Value::Null,
             background_search: None,
@@ -671,7 +696,7 @@ impl Preview {
             table_drag: None,
             error: None,
             models: Default::default(),
-            quota: quota::Usage::cached(),
+            quota: quota::Usage::cached(target),
             imports: Default::default(),
             sessions: Value::Null,
             crons: Value::Null,
@@ -699,36 +724,7 @@ impl Preview {
             history_index: Default::default(),
             history_requested: false,
             unread_alerts: Default::default(),
-        };
-        view.unread_alerts.active = window.is_window_active() && window.is_visible();
-        let weak = cx.weak_entity();
-        let handle = window.window_handle();
-        notifications::listen(handle, cx);
-        cx.observe_window_activation(window, |v, w, cx| {
-            v.unread_alerts.active = w.is_window_active() && w.is_visible();
-            cx.notify();
-            if w.is_window_active() && v.panel.as_ref().is_some_and(|m| m.page == Page::Settings) {
-                v.authorization.check(false, cx);
-            }
-        })
-        .detach();
-        cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle() != handle {
-                return;
-            }
-            if let Some(view) = weak.upgrade() {
-                view.update(cx, |this, cx| {
-                    if this.shortcut(&event.keystroke, window, cx) {
-                        cx.stop_propagation();
-                        window.prevent_default();
-                        this.refocus(window, cx);
-                    }
-                });
-            }
-        })
-        .detach();
-        view.refocus(window, cx);
-        view
+        }
     }
     fn focus_pane(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_name(cx);
@@ -737,6 +733,9 @@ impl Preview {
         self.refocus(window, cx);
     }
     fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.foreground {
+            return;
+        }
         let pane = &self.panes[&self.tabs[self.current].focus];
         let input = self
             .panel
@@ -811,7 +810,8 @@ impl Preview {
     fn new_pane(&mut self, cx: &mut App) -> usize {
         let id = self.next;
         self.next += 1;
-        self.panes.insert(id, Pane::new(&self.settings, cx));
+        self.panes
+            .insert(id, Pane::new(self.target, &self.settings, cx));
         id
     }
     fn new_tab(&mut self, title: &'static str, cwd: String, cx: &mut App) -> usize {
@@ -838,6 +838,9 @@ impl Preview {
         ((ROW + 5.) * self.settings.scale()).max(if cfg!(target_os = "macos") { 26. } else { 0. })
     }
     fn area(&self, w: &Window) -> Rect {
+        self.bounds.unwrap_or_else(|| self.content_area(w))
+    }
+    fn content_area(&self, w: &Window) -> Rect {
         let size = w.viewport_size();
         Rect {
             min: if self.settings.sidebar_mode {
@@ -914,6 +917,13 @@ impl Preview {
             }
             return true;
         }
+        if self.panel.is_none()
+            && self.rename.is_none()
+            && let Some(number) = shortcuts::tab_number(stroke)
+        {
+            self.jump_tab(number, w, cx);
+            return true;
+        }
         if !self.workspace.loaded && self.settings.reopen {
             // The host picker is entirely local. Keep its keyboard navigation
             // and the new-chat shortcut available during an SSH outage, but
@@ -934,6 +944,14 @@ impl Preview {
                     self.show(Page::Slash, cx);
                     return true;
                 }
+            }
+            if binding == Some(Close)
+                && self.has_peer
+                && self.panel.is_none()
+                && self.sole_blank(cx)
+            {
+                self.park_tab(w, cx);
+                return true;
             }
             if binding == Some(Paste) {
                 self.paste(w, cx);
@@ -1031,28 +1049,7 @@ impl Preview {
                 return true;
             }
         }
-        let action = if let Some(number) = shortcuts::tab_number(stroke) {
-            if self.settings.sidebar_mode {
-                let entries = self.sidebar_entries();
-                if let Some(entry) = if number == 0 {
-                    entries.last()
-                } else {
-                    entries.get(number - 1)
-                } {
-                    self.open_entry(entry, w, cx);
-                }
-                return true;
-            }
-            let visible = self.visible_tabs();
-            if let Some(&i) = if number == 0 {
-                visible.last()
-            } else {
-                visible.get(number - 1)
-            } {
-                self.select(i);
-            }
-            return true;
-        } else if let Some(action) = binding.filter(|a| match a {
+        let action = if let Some(action) = binding.filter(|a| match a {
             Stop => {
                 !terminal
                     && self.panes[&id].state == "running"
@@ -1091,7 +1088,7 @@ impl Preview {
     }
     fn workspace_status(&self, mut tools: Div, cx: &mut Context<Self>) -> Div {
         #[cfg(target_os = "macos")]
-        if !self.online && !target::is_mac() {
+        if !self.online && !self.target.is_mac() {
             tools = tools.child(
                 div()
                     .id("offline-local")
@@ -1105,7 +1102,10 @@ impl Preview {
                     ),
             );
         }
-        if target::is_mac() && self.online && live::rows(&self.quota.data["accounts"]).is_empty() {
+        if self.target.is_mac()
+            && self.online
+            && live::rows(&self.quota.data["accounts"]).is_empty()
+        {
             tools = tools.child(
                 div()
                     .id("mac-account")
@@ -1120,15 +1120,13 @@ impl Preview {
                     })),
             );
         }
-        if self.workspace.installing_local {
-            tools = tools.child("Installing This Mac…");
-        } else if let Some(status) = &self.daemon_status {
+        if let Some(status) = &self.daemon_status {
             tools = tools.child(status.clone());
         } else if let Some(error) = &self.error {
             tools = tools.child(div().text_color(rgb(0xff9285)).child(error.clone()));
         } else if !self.online {
             tools = tools.child("Connecting…");
-        } else if let Some(status) = &self.update_status {
+        } else if let Some(status) = &cx.global::<workspace::Updates>().status {
             tools = tools.child(status.clone());
         }
         if let Some(status) = self.import_status() {
@@ -1144,7 +1142,7 @@ impl Preview {
                     })),
             );
         }
-        if self.update_available {
+        if cx.global::<workspace::Updates>().available {
             tools = tools.child(
                 div()
                     .id("update-now")
@@ -1156,23 +1154,13 @@ impl Preview {
         }
         tools
     }
-    fn strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let height = px(self.strip_height());
+    fn append_tabs(
+        &self,
+        mut bar: Stateful<Div>,
+        offset: usize,
+        cx: &mut Context<Self>,
+    ) -> (Stateful<Div>, usize) {
         let accent = Theme::current(cx).accent();
-        let mut bar = div()
-            .id("tabs")
-            .absolute()
-            .left_0()
-            .top_0()
-            .w_full()
-            .h(height)
-            .line_height(height)
-            .flex()
-            .overflow_x_scroll()
-            .track_scroll(&self.strip)
-            .bg(rgb(0x222222))
-            .text_size(unit(13.))
-            .text_color(rgb(DIM));
         let current = self.tabs[self.current].project_path();
         let mut visible = self.visible_tabs();
         // Keep the text editor mounted even if a live status change hides its tab.
@@ -1187,7 +1175,9 @@ impl Preview {
         let show_tab_colors = self.jev_status && self.shown(extensions::Field::TabDots);
         for (position, &i) in visible.iter().enumerate() {
             let t = &self.tabs[i];
-            let active = i == self.current;
+            let active = self.foreground && i == self.current;
+            let target = self.target;
+            let anchor = t.focus;
             if active && let Some(input) = &self.rename {
                 bar = bar.child(
                     div()
@@ -1202,7 +1192,7 @@ impl Preview {
             let title = self.tab_label(t);
             bar = bar.child(
                 div()
-                    .id(("tab", i))
+                    .id((if target.is_mac() { "mac-tab" } else { "tab" }, i))
                     .flex_none()
                     .h_full()
                     .whitespace_nowrap()
@@ -1231,21 +1221,21 @@ impl Preview {
                     .flex()
                     .items_center()
                     .gap(unit(if mixed { 5. } else { 10. }))
-                    .child(
-                        div()
-                            .child(shortcuts::tab_label(position))
-                            .when(show_tab_colors, |d| {
-                                let status = self.extensions.styled(self.tab_indicator(t));
-                                d.when_some(status.tab_number_color(), |d, color| {
-                                    d.text_color(rgb(color))
-                                })
-                            }),
-                    )
+                    .child(div().child(shortcuts::tab_label(offset + position)).when(
+                        show_tab_colors,
+                        |d| {
+                            let status = self.extensions.styled(self.tab_indicator(t));
+                            d.when_some(status.tab_number_color(), |d, color| {
+                                d.text_color(rgb(color))
+                            })
+                        },
+                    ))
                     .when(mixed && t.project, |d| {
                         d.child(self.settings.project_tile(&t.cwd, 16.))
                     })
                     .on_drag(
                         drag::TabDrag {
+                            target,
                             pane: t.focus,
                             title: title.clone(),
                         },
@@ -1258,31 +1248,26 @@ impl Preview {
                         this.drop_tab(drag, i, cx);
                     }))
                     .child(title)
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.apply_name(cx);
-                        if this.current == i {
-                            this.rename(cx)
-                        } else {
-                            this.select(i)
+                    .when(self.has_peer, |d| {
+                        d.child(
+                            div()
+                                .text_size(unit(11.))
+                                .text_color(rgb(DIM))
+                                .child(target.label()),
+                        )
+                    })
+                    .on_click(move |_, w, cx| {
+                        if let Some(desktop) = w.root::<Desktop>().flatten() {
+                            desktop.update(cx, |d, cx| d.click_tab(target, anchor, w, cx));
                         }
-                        this.refocus(w, cx);
-                    })),
+                    }),
             )
         }
-        // The empty space after the last tab is also a drop target.
-        bar = bar.child(
-            window_grip()
-                .h_full()
-                .flex_1()
-                .drag_over::<drag::TabDrag>(move |d, _, _, _| {
-                    d.border_l_2().border_color(rgb(accent))
-                })
-                .on_drop(cx.listener(|this, drag: &drag::TabDrag, _, cx| {
-                    if let Some(&target) = this.visible_tabs().last() {
-                        this.drop_tab(drag, target, cx);
-                    }
-                })),
-        );
+        (bar, offset + visible.len())
+    }
+    fn strip_tools(&self, cx: &mut Context<Self>) -> Div {
+        let visible = self.visible_tabs();
+        let accent = Theme::current(cx).accent();
         let mut tools = div()
             .flex()
             .flex_none()
@@ -1372,6 +1357,60 @@ impl Preview {
                     })),
             );
         }
+        tools
+    }
+}
+
+impl Desktop {
+    fn strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let front = self.focused();
+        let height = px(front.read(cx).strip_height());
+        let accent = Theme::current(cx).accent();
+        let mut bar = div()
+            .id("tabs")
+            .absolute()
+            .left_0()
+            .top_0()
+            .w_full()
+            .h(height)
+            .line_height(height)
+            .flex()
+            .overflow_x_scroll()
+            .track_scroll(&front.read(cx).strip)
+            .bg(rgb(0x222222))
+            .text_size(unit(13.))
+            .text_color(rgb(DIM));
+        let mut offset = 0;
+        for (_, host) in self.hosts() {
+            (bar, offset) = host.update(cx, |v, cx| {
+                if v.foreground
+                    && let Some(index) = v.history_index.reveal.take()
+                    && let Some(pos) = v.visible_tabs().iter().position(|i| *i == index)
+                {
+                    v.strip.scroll_to_item(offset + pos);
+                }
+                v.append_tabs(bar, offset, cx)
+            });
+        }
+        let tools = front.update(cx, |v, cx| v.strip_tools(cx));
+        // The empty space after the last tab is also a drop target.
+        bar = bar.child(
+            window_grip()
+                .h_full()
+                .flex_1()
+                .drag_over::<drag::TabDrag>(move |d, _, _, _| {
+                    d.border_l_2().border_color(rgb(accent))
+                })
+                .on_drop(cx.listener(|this, drag: &drag::TabDrag, _, cx| {
+                    if let Some((_, owner)) = this.hosts().find(|(t, _)| *t == drag.target) {
+                        owner.update(cx, |v, cx| {
+                            if let Some(&index) = v.visible_tabs().last() {
+                                v.drop_tab(drag, index, cx);
+                            }
+                        });
+                    }
+                })),
+        );
         div()
             .absolute()
             .top_0()
@@ -1423,10 +1462,10 @@ impl Render for AnalyticsBackdrop {
     }
 }
 
-impl Render for Preview {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Preview {
+    fn frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         window.set_rem_size(px(BASE_REM * self.settings.scale()));
-        cx.global::<Selection>().begin_frame();
+        Selection::begin_frame(cx);
         if sidebar_mode(cx) != self.settings.sidebar_mode {
             cx.set_global(SidebarMode(self.settings.sidebar_mode));
             self.sidebar_drag = false;
@@ -1444,15 +1483,6 @@ impl Render for Preview {
         if std::mem::take(&mut self.refocus_needed) {
             self.refocus(window, cx);
         }
-        let area = self.area(window);
-        let tab = &self.tabs[self.current];
-        self.rects.clear();
-        self.handles.clear();
-        if tab.zoom {
-            self.rects.push((tab.focus, area));
-        } else {
-            tab.tree.arrange(area, &mut self.rects, &mut self.handles);
-        }
         let (font_size, line_height) = self.chat_type(cx);
         if cx.global::<chat::Typeface>().0 != self.settings.font_family {
             cx.set_global(chat::Typeface(self.settings.font_family.clone()));
@@ -1461,7 +1491,7 @@ impl Render for Preview {
         if Theme::current(cx) != colours {
             cx.set_global(colours);
         }
-        let root = div()
+        div()
             .relative()
             .size_full()
             .overflow_hidden()
@@ -1487,6 +1517,7 @@ impl Render for Preview {
                 }
                 if this.sidebar_drag && e.pressed_button == Some(MouseButton::Left) {
                     let width = f32::from(e.position.x) / this.settings.scale();
+                    this.user_layout_changed = true;
                     this.settings.sidebar = width
                         .clamp(*sidebar::WIDTH.start(), *sidebar::WIDTH.end())
                         .round() as u16;
@@ -1525,7 +1556,19 @@ impl Render for Preview {
                     }
                     this.finish_drag(cx);
                 }),
-            );
+            )
+    }
+    fn surface(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let area = self.area(window);
+        let tab = &self.tabs[self.current];
+        self.rects.clear();
+        self.handles.clear();
+        if tab.zoom {
+            self.rects.push((tab.focus, area));
+        } else {
+            tab.tree.arrange(area, &mut self.rects, &mut self.handles);
+        }
+        let root = div().absolute().inset_0().id(self.target.label());
         let root = if let Some(backdrop) = self.panel.as_ref().and_then(|m| m.backdrop.as_ref()) {
             root.child(
                 backdrop
@@ -1533,8 +1576,11 @@ impl Render for Preview {
                     .cached(StyleRefinement::default().size_full()),
             )
         } else {
-            self.workspace_surface(root, window, cx)
+            root.child(self.workspace_surface(div().size_full(), window, cx))
         };
+        root.into_any_element()
+    }
+    fn overlays(&self, root: Div, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let tab = &self.tabs[self.current];
         let root = root.when(
             tab.zoom
@@ -1573,13 +1619,13 @@ impl Preview {
             let pane = self.panes.get_mut(&id).unwrap();
             #[cfg(feature = "plugins")]
             if let Some(views::View::Plugin(plugin)) = &mut pane.view {
-                plugin.show(id, self.online, cx);
+                plugin.show(self.target, id, self.online, cx);
             }
             if let Some(term) = pane.term.as_mut() {
                 root = root.child(term.render(
                     id,
                     r,
-                    (id == tab.focus, bar_scale),
+                    (self.foreground && id == tab.focus, bar_scale),
                     &self.tx,
                     window,
                     cx,
@@ -1613,43 +1659,25 @@ impl Preview {
         }
         self.startup_frame(window, cx);
         let accent = Theme::current(cx).accent();
-        let navigation = if self.settings.sidebar_mode {
-            self.sidebar(window, cx).into_any_element()
-        } else {
-            self.strip(window, cx).into_any_element()
-        };
-        root.child(navigation)
-            .when_some(self.drop_preview(), |d, r| {
-                d.child(
-                    at(r)
-                        .bg(rgba((accent << 8) | 0x24))
-                        .border_2()
-                        .border_color(rgb(accent))
-                        .rounded(unit(7.)),
-                )
-            })
+        root.when_some(self.drop_preview(), |d, r| {
+            d.child(
+                at(r)
+                    .bg(rgba((accent << 8) | 0x24))
+                    .border_2()
+                    .border_color(rgb(accent))
+                    .rounded(unit(7.)),
+            )
+        })
     }
 }
 
 pub fn run() {
-    run_workspace(target::Target::Cloud);
-}
-
-#[cfg(target_os = "macos")]
-pub fn run_local() {
-    run_workspace(target::Target::ThisMac);
-}
-
-fn run_workspace(here: target::Target) {
-    target::select(here);
     let start = std::time::Instant::now();
     let Some(_lock) = workspace::instance().expect("Open workspace lock") else {
         return;
     };
     let mut guard = telemetry::init("desktop", workspace::installed_revision());
     let application = gpui_platform::application();
-    #[cfg(target_os = "macos")]
-    let requests = target::requests(&application);
     application.run(move |cx| {
         if guard.is_some() {
             frames::start(cx);
@@ -1696,16 +1724,8 @@ fn run_workspace(here: target::Target) {
             ..Default::default()
         };
         let opening = cx.open_window(options, move |w, cx| {
-            w.set_window_title(if target::is_mac() {
-                "Ply · This Mac"
-            } else {
-                "Ply"
-            });
-            cx.new(|cx| {
-                #[cfg(target_os = "macos")]
-                Preview::listen_for_chats(requests, cx);
-                Preview::new(w, cx, start)
-            })
+            w.set_window_title("Ply");
+            cx.new(|cx| Desktop::new(w, cx, start))
         });
         cx.spawn(async move |cx| {
             if let Err(e) = opening.await {

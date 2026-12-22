@@ -1,10 +1,11 @@
 //! The host owns the plugin and its behavior. Only data crosses the bridge;
 //! no executable, filesystem access or arbitrary desktop commands live here.
 use super::*;
+use crate::target::Target;
 use ply_plugin::{Kind, Node, View};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -117,12 +118,12 @@ impl Plugin {
         }
     }
 
-    pub fn show(&mut self, id: usize, online: bool, cx: &mut Context<Preview>) {
+    pub fn show(&mut self, target: Target, id: usize, online: bool, cx: &mut Context<Preview>) {
         self.last_visible = Instant::now();
         // Start on the first frame instead of waiting for the workspace tick.
         // A recent cached view still observes the normal refresh interval.
         if online && self.workers.is_none() {
-            self.refresh(id, cx);
+            self.refresh(target, id, cx);
         }
     }
 
@@ -142,7 +143,7 @@ impl Plugin {
 
     // Serialize actions with polls: a click during a refresh uses the state
     // from that refresh, not a stale copy. Closing the pane drops the task.
-    pub fn refresh(&mut self, id: usize, cx: &mut Context<Preview>) {
+    pub fn refresh(&mut self, target: Target, id: usize, cx: &mut Context<Preview>) {
         if self.loading.is_some()
             || self.failures >= MAX_FAILURES
             || (self.actions.is_empty()
@@ -152,7 +153,7 @@ impl Plugin {
         {
             return;
         }
-        let workers = self.workers.get_or_insert_with(pool);
+        let workers = self.workers.get_or_insert_with(|| pool(target));
         if workers.is_full() {
             return; // Backpressure: don't allocate a request or pop a click yet.
         }
@@ -188,7 +189,7 @@ impl Plugin {
                 let changed = !matches!(reply, Ok(None)) || plugin.error.is_some();
                 let title = plugin.receive(reply);
                 if !plugin.actions.is_empty() && v.online {
-                    plugin.refresh(id, cx);
+                    plugin.refresh(v.target, id, cx);
                 }
                 if let Some(title) = title {
                     pane.title = title.into();
@@ -287,7 +288,7 @@ impl Plugin {
                             {
                                 p.failures = 0;
                                 p.last = None;
-                                p.refresh(id, cx);
+                                p.refresh(view.target, id, cx);
                                 cx.notify();
                             }
                         })),
@@ -409,7 +410,7 @@ fn styled(node: &Node, index: usize, id: usize, cx: &mut Context<Preview>) -> St
                     && plugin.actions.len() < 8
                 {
                     plugin.actions.push_back(action.clone());
-                    plugin.refresh(id, cx);
+                    plugin.refresh(view.target, id, cx);
                 }
             }));
     }
@@ -434,18 +435,18 @@ fn draw_node(node: &Node, index: usize, id: usize, cx: &mut Context<Preview>) ->
         )
 }
 
-// Keep slow renders off the desktop RPC queue and reuse SSH connections. A
+// Keep slow renders off the desktop RPC queue and reuse host connections. A
 // broken connection fails that request: never replay an action on reconnect.
 type PluginCall = (Value, async_channel::Sender<Reply>);
 
-// A weak handle lets the last hidden/closed pane release both SSH bridges,
-// their buffers and the worker threads. A later open starts a fresh pool.
-fn pool() -> async_channel::Sender<PluginCall> {
+// Each host has its own queue and persistent bridges. Weak handles let the
+// last hidden/closed pane on that host release both bridges and workers.
+fn pool(target: Target) -> async_channel::Sender<PluginCall> {
     thread_local! {
-        static POOL: std::cell::RefCell<Option<async_channel::WeakSender<PluginCall>>> = const { std::cell::RefCell::new(None) };
+        static POOLS: std::cell::RefCell<BTreeMap<Target, async_channel::WeakSender<PluginCall>>> = const { std::cell::RefCell::new(BTreeMap::new()) };
     }
-    POOL.with_borrow_mut(|pool| {
-        if let Some(send) = pool.as_ref().and_then(|p| p.upgrade()) {
+    POOLS.with_borrow_mut(|pools| {
+        if let Some(send) = pools.get(&target).and_then(|p| p.upgrade()) {
             return send;
         }
         let (send, recv) = async_channel::bounded::<PluginCall>(4);
@@ -461,8 +462,9 @@ fn pool() -> async_channel::Sender<PluginCall> {
                         }
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if bridge.is_none() {
-                                bridge =
-                                    Some(remote::Bridge::connect().map_err(|e| e.to_string())?);
+                                bridge = Some(
+                                    remote::Bridge::connect(target).map_err(|e| e.to_string())?,
+                                );
                             }
                             // Allow space for the envelope around a 1 MiB view.
                             bridge
@@ -480,14 +482,14 @@ fn pool() -> async_channel::Sender<PluginCall> {
                     }
                 });
         }
-        *pool = Some(send.downgrade());
+        pools.insert(target, send.downgrade());
         send
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Plugin, Source, Theme, color, decode, entries, json};
+    use super::{Plugin, Source, Target, Theme, color, decode, entries, json, pool};
     use gpui::{ListOffset, px};
     use ply_plugin::{View, column, row, text};
 
@@ -558,11 +560,24 @@ mod tests {
     }
 
     #[test]
+    fn worker_connections_are_shared_only_within_the_same_host() {
+        let cloud = pool(Target::Cloud);
+        let local = pool(Target::ThisMac);
+        assert!(!cloud.same_channel(&local));
+        assert!(cloud.same_channel(&pool(Target::Cloud)));
+        assert!(local.same_channel(&pool(Target::ThisMac)));
+        let old = cloud.downgrade();
+        drop(cloud);
+        assert!(old.upgrade().is_none());
+        assert!(local.same_channel(&pool(Target::ThisMac)));
+    }
+
+    #[test]
     fn hidden_pane_releases_workers_but_reuses_unchanged_view() {
         let mut pane = demo();
         let view = View::new("Test", text("One")).state(json!(42));
         pane.receive(decode(json!({"ok":{"revision":"r1","view":view}})));
-        pane.workers = Some(super::pool());
+        pane.workers = Some(pool(Target::Cloud));
         let pool = pane.workers.as_ref().unwrap().downgrade();
         let last = super::Instant::now();
         pane.last = Some(last);

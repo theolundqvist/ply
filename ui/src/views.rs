@@ -151,7 +151,7 @@ impl Preview {
             let Some(view) = &mut pane.view else { continue };
             let visible = self.rects.iter().any(|&(pane, _)| pane == id);
             match (view, visible) {
-                (View::File(f), true) if self.online => f.load(id, _cx),
+                (View::File(f), true) if self.online => f.load(self.target, id, _cx),
                 (View::Instructions(e), true) if self.online && e.needs_load() => {
                     instructions.push(id);
                 }
@@ -159,7 +159,7 @@ impl Preview {
                 #[cfg(feature = "plugins")]
                 (View::Plugin(p), false) => hidden.push(p),
                 #[cfg(feature = "plugins")]
-                (View::Plugin(p), true) if self.online => p.refresh(id, _cx),
+                (View::Plugin(p), true) if self.online => p.refresh(self.target, id, _cx),
                 _ => {}
             }
         }

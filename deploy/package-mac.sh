@@ -7,7 +7,7 @@ app="$HOME/Applications/Ply.app"
 base="$HOME/Library/Application Support/Ply"
 resources="$app/Contents/Resources"
 helpers="$app/Contents/Helpers"
-local_app="$helpers/Ply Local.app"
+legacy_app="$helpers/Ply Local.app"
 icon="$base/Personal.icns"
 icon_file=Ply.icns
 if [[ -f "$icon" && ! -L "$icon" && -s "$icon" ]]; then
@@ -16,78 +16,66 @@ else
     icon="$PWD/ui/Ply.icns"
 fi
 old_icon=$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist" 2>/dev/null || true)
-# A recent Cloud revision does not imply the old installer shipped Local.
-# Only use the artwork-only fast path for a complete signed installation.
-if [[ -x "$app/Contents/MacOS/Ply" && -x "$app/Contents/MacOS/ply-mcp" &&
-      -x "$helpers/ply" && -x "$local_app/Contents/MacOS/Ply Local" &&
-      -s "$local_app/Contents/Info.plist" && -s "$local_app/Contents/Resources/Ply.icns" &&
-      -f "$local_app/Contents/Resources/revision" && $(<"$local_app/Contents/Resources/revision") == "$rev" &&
-      -f "$resources/revision" && $(<"$resources/revision") == "$rev" ]]; then
+# The old artwork updater could install this revision without the daemon.
+# Replace two-app bundles too, even if the nested app was only partly installed.
+executable() {
+    [[ -f $1 && -s $1 && -x $1 && ! -L $1 ]]
+}
+ui_bin="$app/Contents/MacOS/Ply"
+mcp_bin="$app/Contents/MacOS/ply-mcp"
+cli_bin="$helpers/ply"
+reuse=false
+if [[ -f "$resources/revision" && $(<"$resources/revision") == "$rev" &&
+      ! -e "$legacy_app" && ! -L "$legacy_app" && -n $old_icon ]] &&
+   executable "$ui_bin" && executable "$mcp_bin" && executable "$cli_bin" &&
+   ! grep -q CFBundleURLTypes "$app/Contents/Info.plist"; then
+    # Avoid hashing the binaries every minute. Verify before reusing them for artwork changes.
     if [[ $old_icon == "$icon_file" ]] && cmp -s "$icon" "$resources/$icon_file"; then exit 0; fi
-    codesign --verify --deep --strict "$app"
-    ui_bin="$app/Contents/MacOS/Ply"
-    mcp_bin="$app/Contents/MacOS/ply-mcp"
-    local_bin="$local_app/Contents/MacOS/Ply Local"
-    cli_bin="$helpers/ply"
-else
+    if codesign --verify --deep --strict "$app"; then reuse=true; fi
+fi
+if [[ $reuse == false ]]; then
     export CARGO_TARGET_DIR="$cache/target" PLY_REVISION="$rev"
-    nice -n 12 cargo +1.100.1 build --locked --manifest-path ui/Cargo.toml --bin ply-ui --bin ply-local -j 3
+    nice -n 12 cargo +1.100.1 build --locked --manifest-path ui/Cargo.toml --bin ply-ui -j 3
     nice -n 12 cargo +1.100.1 build --locked --bin ply-mcp --bin ply -j 3
     ui_bin="$cache/target/debug/ply-ui"
     mcp_bin="$cache/target/debug/ply-mcp"
-    local_bin="$cache/target/debug/ply-local"
     cli_bin="$cache/target/debug/ply"
 fi
-cd ui
 stage=$(mktemp -d "$HOME/Applications/.ply.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 bundle="$stage/Ply.app"
 helpers="$bundle/Contents/Helpers"
-mac="$helpers/Ply Local.app"
-mkdir -p "$bundle/Contents/MacOS" "$helpers"
+resources="$bundle/Contents/Resources"
+mkdir -p "$bundle/Contents/MacOS" "$helpers" "$resources"
 # Do not put the CLI beside Ply: APFS is usually case insensitive.
 install -m 755 "$cli_bin" "$helpers/ply"
 install -m 755 "$mcp_bin" "$bundle/Contents/MacOS/ply-mcp"
+install -m 755 "$ui_bin" "$bundle/Contents/MacOS/Ply"
 codesign -fs - "$helpers/ply"
 codesign -fs - "$bundle/Contents/MacOS/ply-mcp"
-
-# Distinct application IDs let Launch Services focus the correct existing
-# workspace, even during a reconnect. Sign nested code before the outer bundle.
-package() {
-    local dest=$1 name=$2 bin=$3 id=$4 scheme=$5 artwork=$6 resource=$7
-    mkdir -p "$dest/Contents/"{MacOS,Resources}
-    install -m 755 "$bin" "$dest/Contents/MacOS/$name"
-    cp LICENSE-GPUI "$dest/Contents/Resources/"
-    install -m 644 "$artwork" "$dest/Contents/Resources/$resource"
-    test -s "$dest/Contents/Resources/$resource"
-    if [[ $resource != Ply.icns ]]; then
-        test "Ply-$(shasum -a 256 "$dest/Contents/Resources/$resource" | cut -c1-16).icns" = "$resource"
-    fi
-    printf '%s\n' "$rev" > "$dest/Contents/Resources/revision"
-    cat > "$dest/Contents/Info.plist" <<PLIST
+cp ui/LICENSE-GPUI "$resources/"
+install -m 644 "$icon" "$resources/$icon_file"
+test -s "$resources/$icon_file"
+if [[ $icon_file != Ply.icns ]]; then
+    test "Ply-$(shasum -a 256 "$resources/$icon_file" | cut -c1-16).icns" = "$icon_file"
+fi
+printf '%s\n' "$rev" > "$resources/revision"
+cat > "$bundle/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>$name</string>
-<key>CFBundleIdentifier</key><string>$id</string>
-<key>CFBundleIconFile</key><string>$resource</string>
-<key>CFBundleName</key><string>$name</string>
-<key>CFBundleDisplayName</key><string>$name</string>
+<key>CFBundleExecutable</key><string>Ply</string>
+<key>CFBundleIdentifier</key><string>com.theolundqvist.ply</string>
+<key>CFBundleIconFile</key><string>$icon_file</string>
+<key>CFBundleName</key><string>Ply</string>
+<key>CFBundleDisplayName</key><string>Ply</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>$(date +%s)</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleURLTypes</key><array><dict>
-<key>CFBundleURLName</key><string>$id.new-chat</string>
-<key>CFBundleURLSchemes</key><array><string>$scheme</string></array>
-</dict></array>
 <key>NSHighResolutionCapable</key><true/>
 <key>LSMultipleInstancesProhibited</key><true/>
 </dict></plist>
 PLIST
-    plutil -lint "$dest/Contents/Info.plist"
-    codesign -fs - "$dest"
-    codesign --verify --strict "$dest"
-}
-package "$mac" 'Ply Local' "$local_bin" com.theolundqvist.ply.local ply-local Ply.icns Ply.icns
-package "$bundle" Ply "$ui_bin" com.theolundqvist.ply ply-cloud "$icon" "$icon_file"
+plutil -lint "$bundle/Contents/Info.plist"
+codesign -fs - "$bundle"
 codesign --verify --deep --strict "$bundle"
 if [[ -e "$app" ]]; then mv "$app" "$stage/previous.app"; fi
 if ! mv "$bundle" "$app"; then
@@ -96,7 +84,7 @@ if ! mv "$bundle" "$app"; then
 fi
 register=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 if [[ -x "$register" ]]; then
-    "$register" -f "$app" "$app/Contents/Helpers/Ply Local.app" || echo 'Could not refresh Ply registration' >&2
+    "$register" -f "$app" || echo 'Could not refresh Ply registration' >&2
 fi
 # Retain the pre-existing Notification Center refresh only on systems that
 # had this exact icon integration. Never enable it on a stock installation.

@@ -1,10 +1,11 @@
-use crate::{attachments::Attachment, startup::Transfer};
+use crate::{attachments::Attachment, startup::Transfer, target::Target};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
+        LazyLock, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -29,12 +30,9 @@ impl Drop for Bridge {
     }
 }
 pub fn host() -> io::Result<Option<String>> {
-    if crate::target::is_mac() {
-        return Ok(None);
-    }
     // Pin the configured alias across reconnects and side channels. SSH
     // remains responsible for resolving and authenticating the remote host.
-    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static HOST: OnceLock<Option<String>> = OnceLock::new();
     if let Some(host) = HOST.get() {
         return Ok(host.clone());
     }
@@ -129,16 +127,16 @@ pub fn disconnect() {
     }
 }
 
-fn host_command(program: &str) -> io::Result<Command> {
+fn host_command(target: Target, program: &str) -> io::Result<Command> {
     // A late reconnect would start another persistent connection.
     if CLOSED.load(Ordering::Relaxed) {
         return Err(io::Error::other("Ply is quitting"));
     }
-    if crate::target::is_mac() {
+    if target.is_mac() {
         if program != "ply" {
             return Err(io::Error::other("This Mac uses the bundled daemon"));
         }
-        return crate::target::local_cli();
+        return target.local_cli();
     }
     if let Some(host) = host()? {
         use std::os::unix::fs::DirBuilderExt;
@@ -171,8 +169,8 @@ fn host_command(program: &str) -> io::Result<Command> {
     }
 }
 
-fn install_daemon(progress: &async_channel::Sender<String>) -> io::Result<()> {
-    let mut child = host_command("python3")?
+fn install_daemon(target: Target, progress: &async_channel::Sender<String>) -> io::Result<()> {
+    let mut child = host_command(target, "python3")?
         .args(["-u", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -198,14 +196,15 @@ fn install_daemon(progress: &async_channel::Sender<String>) -> io::Result<()> {
 
 impl crate::Preview {
     pub(super) fn update_daemon(&mut self, cx: &mut gpui::Context<Self>) {
-        if crate::target::is_mac() || self.daemon_status.is_some() {
+        let target = self.target;
+        if target.is_mac() || self.daemon_status.is_some() {
             return;
         }
         let (send, recv) = async_channel::unbounded();
         if let Err(e) = std::thread::Builder::new()
             .name("daemon-update".into())
             .spawn(move || {
-                if let Err(e) = install_daemon(&send) {
+                if let Err(e) = install_daemon(target, &send) {
                     let _ = send.send_blocking(format!("Daemon update failed · {e}"));
                 }
             })
@@ -234,10 +233,10 @@ impl crate::Preview {
 }
 
 impl Bridge {
-    pub(super) fn connect() -> io::Result<Self> {
-        let mut cmd = host_command("ply")?;
+    pub(super) fn connect(target: Target) -> io::Result<Self> {
+        let mut cmd = host_command(target, "ply")?;
         cmd.arg("bridge");
-        if crate::target::is_mac() {
+        if target.is_mac() {
             cmd.arg("--local");
         }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
@@ -248,10 +247,10 @@ impl Bridge {
             buf: Vec::new(),
         })
     }
-    fn read(bridge: &mut Option<Self>, request: &Value) -> io::Result<Value> {
+    fn read(target: Target, bridge: &mut Option<Self>, request: &Value) -> io::Result<Value> {
         let connection = match bridge {
             Some(connection) => connection,
-            None => bridge.insert(Self::connect()?),
+            None => bridge.insert(Self::connect(target)?),
         };
         let result = connection.call(request);
         if result.is_err() {
@@ -347,8 +346,8 @@ impl Bridge {
     }
 }
 
-pub fn download(path: &str, dest: &mut impl Write, limit: u64) -> io::Result<()> {
-    let mut bridge = Bridge::connect()?;
+pub fn download(target: Target, path: &str, dest: &mut impl Write, limit: u64) -> io::Result<()> {
+    let mut bridge = Bridge::connect(target)?;
     let mut request = json!({"op":"media","path":path,"offset":0});
     let mut offset = 0u64;
     let mut total = None;
@@ -387,8 +386,8 @@ pub fn download(path: &str, dest: &mut impl Write, limit: u64) -> io::Result<()>
     }
 }
 
-fn upload(files: &[Attachment]) -> Result<Vec<Value>, String> {
-    let mut bridge = Bridge::connect().map_err(|e| format!("Upload connection: {e}"))?;
+fn upload(target: Target, files: &[Attachment]) -> Result<Vec<Value>, String> {
+    let mut bridge = Bridge::connect(target).map_err(|e| format!("Upload connection: {e}"))?;
     let mut chunk = vec![0; 384 * 1024];
     files
         .iter()
@@ -401,6 +400,7 @@ fn upload(files: &[Attachment]) -> Result<Vec<Value>, String> {
 }
 
 pub fn send(
+    target: Target,
     tx: &mpsc::Sender<Request>,
     pane: usize,
     mut q: Value,
@@ -416,7 +416,7 @@ pub fn send(
     std::thread::Builder::new()
         .name("upload".into())
         .spawn(move || {
-            match upload(&files) {
+            match upload(target, &files) {
                 Ok(items) => q["attachments"] = Value::Array(items),
                 Err(error) => q["error"] = error.into(),
             }
@@ -426,13 +426,13 @@ pub fn send(
         .map_err(|e| e.to_string())
 }
 
-fn discover(request: &Value) -> io::Result<Value> {
-    Bridge::connect()?.call(request)
+fn discover(target: Target, request: &Value) -> io::Result<Value> {
+    Bridge::connect(target)?.call(request)
 }
 
 type PageRequest = (Value, async_channel::Sender<io::Result<Value>>);
 
-fn page_worker() -> mpsc::Sender<PageRequest> {
+fn page_worker(target: Target) -> mpsc::Sender<PageRequest> {
     let (tx, rx) = mpsc::channel::<PageRequest>();
     std::thread::spawn(move || {
         let mut bridge = None;
@@ -441,21 +441,23 @@ fn page_worker() -> mpsc::Sender<PageRequest> {
                 continue;
             }
             let result = match request["op"].as_str() {
-                Some("account" | "refresh-usage" | "codex-credits") => discover(&request),
-                Some("quota") if bridge.is_some() => match Bridge::read(&mut bridge, &request) {
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::BrokenPipe
-                                | io::ErrorKind::UnexpectedEof
-                                | io::ErrorKind::ConnectionReset
-                        ) =>
-                    {
-                        Bridge::read(&mut bridge, &request)
+                Some("account" | "refresh-usage" | "codex-credits") => discover(target, &request),
+                Some("quota") if bridge.is_some() => {
+                    match Bridge::read(target, &mut bridge, &request) {
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::UnexpectedEof
+                                    | io::ErrorKind::ConnectionReset
+                            ) =>
+                        {
+                            Bridge::read(target, &mut bridge, &request)
+                        }
+                        result => result,
                     }
-                    result => result,
-                },
-                _ => Bridge::read(&mut bridge, &request),
+                }
+                _ => Bridge::read(target, &mut bridge, &request),
             };
             let _ = reply.send_blocking(result);
         }
@@ -463,32 +465,41 @@ fn page_worker() -> mpsc::Sender<PageRequest> {
     tx
 }
 
-pub(super) async fn metadata(request: Value) -> Result<Value, String> {
+// Each queue holds a persistent bridge. Sharing a queue across
+// hosts would route both to the target that initialized it.
+#[derive(Default)]
+struct PageWorkers {
+    analytics: OnceLock<mpsc::Sender<PageRequest>>,
+    quota: OnceLock<mpsc::Sender<PageRequest>>,
+    pages: OnceLock<mpsc::Sender<PageRequest>>,
+}
+
+fn page_queue(target: Target, request: &Value) -> Option<&'static mpsc::Sender<PageRequest>> {
+    static CLOUD: LazyLock<PageWorkers> = LazyLock::new(PageWorkers::default);
+    static MAC: LazyLock<PageWorkers> = LazyLock::new(PageWorkers::default);
+    let workers = match target {
+        Target::Cloud => &CLOUD,
+        Target::ThisMac => &MAC,
+    };
+    let queue = match request["op"].as_str()? {
+        "analytics" => &workers.analytics,
+        "quota" | "account" | "refresh-usage" | "codex-credits" => &workers.quota,
+        "plugin-catalog" => &workers.pages,
+        "transcript" if request["query"].is_null() && request["tool"].is_null() => &workers.pages,
+        _ => return None,
+    };
+    Some(queue.get_or_init(|| page_worker(target)))
+}
+
+pub(super) async fn metadata(target: Target, request: Value) -> Result<Value, String> {
     let (send, recv) = async_channel::bounded(1);
-    if request["op"] == "analytics" {
-        static ANALYTICS: std::sync::LazyLock<mpsc::Sender<PageRequest>> =
-            std::sync::LazyLock::new(page_worker);
-        ANALYTICS.send((request, send)).map_err(|e| e.to_string())?;
-    } else if matches!(
-        request["op"].as_str(),
-        Some("quota" | "account" | "refresh-usage" | "codex-credits")
-    ) {
-        static QUOTA: std::sync::LazyLock<mpsc::Sender<PageRequest>> =
-            std::sync::LazyLock::new(page_worker);
-        QUOTA.send((request, send)).map_err(|e| e.to_string())?;
-    } else if request["op"] == "plugin-catalog"
-        || (request["op"] == "transcript"
-            && request["query"].is_null()
-            && request["tool"].is_null())
-    {
-        static PAGES: std::sync::LazyLock<mpsc::Sender<PageRequest>> =
-            std::sync::LazyLock::new(page_worker);
-        PAGES.send((request, send)).map_err(|e| e.to_string())?;
+    if let Some(queue) = page_queue(target, &request) {
+        queue.send((request, send)).map_err(|e| e.to_string())?;
     } else {
         std::thread::Builder::new()
             .name("discovery".into())
             .spawn(move || {
-                let _ = send.send_blocking(discover(&request));
+                let _ = send.send_blocking(discover(target, &request));
             })
             .map_err(|e| e.to_string())?;
     }
@@ -510,7 +521,7 @@ pub fn key() -> io::Result<String> {
 }
 // Separate persistent bridges keep a slow transcript search from holding up
 // title matches, sends, or polling. Only the newest queued query matters.
-fn search_worker(updates: async_channel::Sender<Update>) -> mpsc::Sender<Value> {
+fn search_worker(target: Target, updates: async_channel::Sender<Update>) -> mpsc::Sender<Value> {
     let (tx, rx) = mpsc::channel::<Value>();
     std::thread::spawn(move || {
         let mut bridge = None;
@@ -528,7 +539,7 @@ fn search_worker(updates: async_channel::Sender<Update>) -> mpsc::Sender<Value> 
                 request["query"] = term.as_str().into();
                 request["messages_only"] = true.into();
             }
-            let mut reply = Bridge::read(&mut bridge, &request)
+            let mut reply = Bridge::read(target, &mut bridge, &request)
                 .unwrap_or_else(|e| json!({"error":e.to_string()}));
             if !reply["error"].is_null() {
                 reply["ok"] = request.clone();
@@ -553,17 +564,34 @@ fn search_worker(updates: async_channel::Sender<Update>) -> mpsc::Sender<Value> 
     tx
 }
 
-pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
+pub fn start(target: Target) -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
     let (tx, rx) = mpsc::channel::<Request>();
     let (send, recv) = async_channel::bounded(16);
     std::thread::spawn(move || {
-        let titles = search_worker(send.clone());
-        let messages = search_worker(send.clone());
+        // This is the single owning connection per host. A Mac with the old
+        // icon-only updater can be missing our CLI; never run one repair per
+        // worker or per reconnect. The package checks and signs the result.
+        #[cfg(target_os = "macos")]
+        if target.is_mac()
+            && let Ok(cli) = target.local_cli()
+            && !std::path::Path::new(cli.get_program()).is_file()
+        {
+            let _ = send.send_blocking(Update::Offline("Installing local tools…".into()));
+            if let Err(e) = crate::workspace::repair_local() {
+                let _ = send.send_blocking(Update::Offline(e.to_string()));
+                // The user can repair the bundle separately without restarting.
+                while !send.is_closed() && !std::path::Path::new(cli.get_program()).is_file() {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+        }
+        let titles = search_worker(target, send.clone());
+        let messages = search_worker(target, send.clone());
         let mut pending = None;
         let mut first_snapshot = true;
         while !send.is_closed() {
             let result = (|| -> io::Result<()> {
-                let mut bridge = Bridge::connect()?;
+                let mut bridge = Bridge::connect(target)?;
                 // Preferences can use 4 MiB. Leave room for models and installed plugin names.
                 let mut hello = bridge.call_bounded(
                     &json!({"op":"hello","preferences":true,"plugins":cfg!(feature = "plugins")}),
@@ -595,7 +623,7 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                                 // Discovery must not block sends, stop requests, or polling.
                                 let updates = send.clone();
                                 std::thread::spawn(move || {
-                                    let reply = discover(&request)
+                                    let reply = discover(target, &request)
                                         .unwrap_or_else(|e| json!({"error":e.to_string()}));
                                     let _ = updates.send_blocking(Update::Reply(id, reply, None));
                                 });
@@ -662,4 +690,27 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
         }
     });
     (tx, recv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_metadata_queues_are_host_specific() {
+        for op in ["analytics", "quota", "plugin-catalog", "transcript"] {
+            let request = json!({"op": op});
+            let cloud = page_queue(Target::Cloud, &request).unwrap();
+            let mac = page_queue(Target::ThisMac, &request).unwrap();
+            assert!(!std::ptr::eq(cloud, mac));
+            assert!(std::ptr::eq(
+                cloud,
+                page_queue(Target::Cloud, &request).unwrap()
+            ));
+            assert!(std::ptr::eq(
+                mac,
+                page_queue(Target::ThisMac, &request).unwrap()
+            ));
+        }
+    }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::target::Target;
 use std::path::{Path, PathBuf};
 
 // Markdown destinations only. Never hand a file URL to the desktop OS.
@@ -89,13 +90,13 @@ impl Document {
         self.content.as_mut()?.as_mut().ok()
     }
 
-    pub fn load(&mut self, id: usize, cx: &mut Context<Preview>) {
+    pub fn load(&mut self, target: Target, id: usize, cx: &mut Context<Preview>) {
         if self.loading.is_some() || self.content.is_some() {
             return;
         }
         let path = self.path.clone();
         self.loading = Some(cx.spawn(async move |view, cx| {
-            let result = remote::metadata(json!({"op":"file-read","path":path})).await;
+            let result = remote::metadata(target, json!({"op":"file-read","path":path})).await;
             let _ = view.update(cx, |v, cx| {
                 let Some(View::File(file)) = v.panes.get_mut(&id).and_then(|p| p.view.as_mut())
                 else {

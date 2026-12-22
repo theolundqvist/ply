@@ -1,6 +1,6 @@
 //! Dock artwork is local to this Mac. Personal.icns is both the saved choice
 //! and the copy a local updater can install for notifications and the Finder.
-use crate::{Preferences, attachments};
+use crate::{attachments, target};
 use gpui::RenderImage;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSImage};
@@ -20,7 +20,7 @@ const BUILT_INS: [(&str, &[u8]); 2] = [("Original", ORIGINAL), ("Puffin", PUFFIN
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 fn personal() -> PathBuf {
-    Preferences::path().with_file_name("Personal.icns")
+    target::support().join("Personal.icns")
 }
 
 fn open(path: &Path) -> Option<(fs::File, usize)> {

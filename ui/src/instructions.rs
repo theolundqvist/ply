@@ -280,8 +280,9 @@ impl Preview {
                 editor.content = Content::Loading(ticket);
             }
         }
+        let host = self.target;
         cx.spawn(async move |view, cx| {
-            let result = remote::metadata(source.request()).await;
+            let result = remote::metadata(host, source.request()).await;
             let _ = view.update(cx, |v, cx| {
                 v.instructions_loaded(ticket, result, cx);
                 cx.notify();
@@ -427,7 +428,6 @@ impl Preview {
         }) else {
             return false;
         };
-        self.workspace.quitting = true;
         self.flush_instruction(id, cx);
         true
     }
@@ -470,8 +470,9 @@ impl Preview {
             editor.error = Some("Bridge stopped".into());
         }
         doc.closing = false;
-        if std::mem::take(&mut self.workspace.quitting) {
-            self.workspace.restarting = false;
+        if self.workspace.quitting {
+            self.error = Some("Review unsaved AGENTS.md changes".into());
+            self.cancel_quit(cx);
             self.apply_name(cx);
             self.panel = None;
             self.viewer = None;
@@ -495,8 +496,8 @@ impl Preview {
             doc.saved = Some(sent);
         }
         self.flush_instruction(id, cx);
-        if std::mem::take(&mut self.workspace.quitting) {
-            self.quit(cx);
+        if self.workspace.quitting {
+            self.save_workspace(cx);
         }
     }
 }

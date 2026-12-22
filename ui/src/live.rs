@@ -439,9 +439,10 @@ fn pair(left: &str, right: &str, show_left: bool, show_right: bool) -> Option<St
     }
 }
 impl Pane {
-    pub(super) fn new(settings: &Preferences, cx: &mut App) -> Self {
+    pub(super) fn new(target: Target, settings: &Preferences, cx: &mut App) -> Self {
         let now = rail::now();
         Self {
+            target,
             term: None,
             view: None,
             parent: None,
@@ -496,7 +497,7 @@ impl Preview {
                 if let Update::Reply(SNAPSHOT,reply,_) = &mut update {
                     let command = reply["ok"]["command"].take();
                     if view.update_in(cx, |v,w,cx| {
-                        v.update_live(update,w.is_window_active() && w.is_visible(),cx);
+                        v.update_live(update,v.foreground && w.is_window_active() && w.is_visible(),cx);
                         if command.is_object() { v.remote_action(command,w,cx); }
                         cx.notify();
                     }).is_err() { break; }
@@ -564,7 +565,7 @@ impl Preview {
                     if v.online {
                         for (id, p) in &mut v.panes {
                             if !p.continuing {
-                                p.outbox.pump(&v.tx, *id, &p.agent);
+                                p.outbox.pump(v.target, &v.tx, *id, &p.agent);
                             }
                             if let Some(t) = &mut p.term
                                 && t.active()
@@ -813,7 +814,7 @@ impl Preview {
                 {
                     p.agent = agent;
                     p.state = "running".into();
-                    p.outbox.pump(&self.tx, id, &p.agent);
+                    p.outbox.pump(self.target, &self.tx, id, &p.agent);
                     // A snapshot already on the wire may not include a new agent.
                     // Coalesce rapid receipts, but never wait for the idle timer.
                     if self.polling.is_some() {
@@ -1040,7 +1041,6 @@ impl Preview {
                     {
                         p.agent = s(&row["id"]).into();
                     }
-                    #[cfg(target_os = "macos")]
                     self.open_requested_chat(cx);
                 }
                 if self.settings.sidebar_mode {
@@ -1112,7 +1112,7 @@ impl Preview {
                                 rows(&data["queued"][&p.agent]),
                                 rows(&data["queue_seqs"][&p.agent]),
                                 (p.state == "running").then(|| rows(&data["events"][&p.agent])),
-                                |seq| Self::load_queued(id, &p.agent, seq, cx),
+                                |seq| Self::load_queued(self.target, id, &p.agent, seq, cx),
                             );
                         }
                         p.parent = row["parent"].as_str().map(|parent| {
@@ -1249,7 +1249,7 @@ impl Preview {
             field.restore(String::new(), 0..0, false, vec![], cx)
         });
         if self.online && !p.continuing {
-            p.outbox.pump(&self.tx, id, &p.agent);
+            p.outbox.pump(self.target, &self.tx, id, &p.agent);
         }
         p.latest(id, cx);
         if self.settings.sidebar_mode {
@@ -1257,10 +1257,10 @@ impl Preview {
         }
         cx.notify();
     }
-    fn load_queued(id: usize, agent: &str, seq: i64, cx: &mut Context<Self>) {
+    fn load_queued(host: Target, id: usize, agent: &str, seq: i64, cx: &mut Context<Self>) {
         let request = json!({"op":"transcript","agent":agent,"message":seq});
         cx.spawn(async move |view, cx| {
-            let result = remote::metadata(request).await;
+            let result = remote::metadata(host, request).await;
             let _ = view.update(cx, |v, cx| {
                 let Some(message) = v
                     .panes
@@ -1315,7 +1315,7 @@ impl Preview {
         let model = self.shown(Field::Model);
         let mut reserve = if override_level.is_some() { 80. } else { 0. };
         if cfg!(target_os = "macos") {
-            reserve += if target::is_mac() { 88. } else { 66. };
+            reserve += if self.target.is_mac() { 88. } else { 66. };
         }
         let remaining = width - reserve;
         let context = self.shown(Field::Context);
@@ -1405,7 +1405,7 @@ impl Preview {
         }
         #[cfg(target_os = "macos")]
         {
-            let here = target::current();
+            let here = self.target;
             details = details.child(
                 div()
                     .id(("execution-host", id))
@@ -1413,7 +1413,7 @@ impl Preview {
                     .cursor_pointer()
                     .px(unit(3. * scale))
                     .rounded(unit(4. * scale))
-                    .when(target::is_mac(), |d| d.text_color(rgb(accent)))
+                    .when(self.target.is_mac(), |d| d.text_color(rgb(accent)))
                     .hover(|d| d.text_color(rgb(FG)).bg(rgb(RULE)))
                     .child(format!("{} ▾", here.label()))
                     .tooltip(|_, cx| {
@@ -1517,8 +1517,9 @@ impl Preview {
         }
         // A pasted link need not belong to this host. Resolve short addresses
         // and reject missing targets before adding a pane to the workspace.
+        let host = self.target;
         cx.spawn_in(w, async move |view, cx| {
-            let result = remote::metadata(json!({"op":"show", "args":[id]})).await;
+            let result = remote::metadata(host, json!({"op":"show", "args":[id]})).await;
             let _ = view.update_in(cx, |v, w, cx| match result {
                 Ok(row) if s(&row["id"]).starts_with(&id) => v.open(s(&row["id"]), w, cx),
                 _ => {

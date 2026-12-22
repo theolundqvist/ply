@@ -1,4 +1,5 @@
 use super::{DIM, FG, Preview, RULE, attachments, chat::MONO, remote, unit};
+use crate::target::Target;
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use gpui::{
     App, Context, Div, RenderImage, SharedString, Stateful, SvgRenderer, SvgSize, WeakEntity,
@@ -8,6 +9,7 @@ use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
 use serde_json::Value;
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     fs::File,
     io::{self, BufReader, Read},
     path::Path,
@@ -21,9 +23,30 @@ const FILE_LIMIT: u64 = 512 * 1024 * 1024;
 const EDGE: u32 = 1600;
 const PREVIEW_HEIGHT: f32 = 320.;
 
+// A completion only redraws the owning Preview. Sharing its limit with another
+// workspace could leave that workspace's visible cards idle indefinitely.
 #[derive(Default)]
-struct LoadingImages(usize);
+struct LoadingImages(BTreeMap<gpui::EntityId, usize>);
 impl gpui::Global for LoadingImages {}
+
+impl LoadingImages {
+    fn start(&mut self, view: gpui::EntityId) -> bool {
+        let active = self.0.entry(view).or_default();
+        if *active >= 3 {
+            return false;
+        }
+        *active += 1;
+        true
+    }
+
+    fn finish(&mut self, view: gpui::EntityId) {
+        let active = self.0.get_mut(&view).unwrap();
+        *active -= 1;
+        if *active == 0 {
+            self.0.remove(&view);
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ImageSlot {
@@ -150,7 +173,7 @@ impl Kind {
 }
 
 enum Source {
-    Remote(String),
+    Remote(Target, String),
     Inline(String),
     Cached(Arc<TempPath>),
 }
@@ -194,7 +217,7 @@ pub struct Artifact {
 }
 
 impl Artifact {
-    pub fn new(data: &Value) -> Self {
+    pub fn new(target: Target, data: &Value) -> Self {
         let path = data["path"].as_str().filter(|s| !s.is_empty());
         let name = data["name"]
             .as_str()
@@ -205,7 +228,7 @@ impl Artifact {
         let source = data["data"]
             .as_str()
             .map(|encoded| Source::Inline(encoded.to_owned()))
-            .or_else(|| path.map(|path| Source::Remote(path.to_owned())))
+            .or_else(|| path.map(|path| Source::Remote(target, path.to_owned())))
             .map(Arc::new);
         let kind = Kind::identify(mime, name.unwrap_or_default());
         let dimension = |key: &str| u32::try_from(data[key].as_u64()?).ok().filter(|n| *n > 0);
@@ -244,11 +267,9 @@ impl Artifact {
         if image {
             // Leave overflow idle. The next completion repaints only the current viewport,
             // so a fling never queues downloads for all the rows it passes.
-            let active = cx.default_global::<LoadingImages>();
-            if active.0 >= 3 {
+            if !cx.default_global::<LoadingImages>().start(view.entity_id()) {
                 return;
             }
-            active.0 += 1;
         }
         let source = source.clone();
         *self.state.borrow_mut() = State::Loading;
@@ -260,7 +281,7 @@ impl Artifact {
         cx.spawn(async move |cx| {
             let result = work.await;
             if image {
-                cx.update(|cx| cx.global_mut::<LoadingImages>().0 -= 1);
+                cx.update(|cx| cx.global_mut::<LoadingImages>().finish(view.entity_id()));
             }
             if let Some(state) = state.upgrade() {
                 #[cfg(target_os = "macos")]
@@ -636,7 +657,7 @@ impl Source {
 
     fn write_to(&self, file: &mut impl io::Write, limit: u64) -> io::Result<()> {
         match self {
-            Source::Remote(path) => remote::download(path, file, limit)?,
+            Source::Remote(target, path) => remote::download(*target, path, file, limit)?,
             Source::Inline(encoded) => {
                 let reader = DecoderReader::new(encoded.as_bytes(), &STANDARD);
                 copy_limited(reader, file, limit)?;
@@ -829,26 +850,60 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn visible_images_in_one_workspace_cannot_starve_the_other() {
+        let mut loading = LoadingImages::default();
+        let cloud = gpui::EntityId::from(1);
+        let local = gpui::EntityId::from(2);
+        for _ in 0..3 {
+            assert!(loading.start(cloud));
+        }
+        assert!(!loading.start(cloud));
+        assert!(loading.start(local));
+        loading.finish(local);
+        assert!(!loading.start(cloud));
+        for _ in 0..3 {
+            loading.finish(cloud);
+        }
+        assert!(loading.0.is_empty());
+    }
+
+    #[test]
+    fn downloads_keep_their_source_host_even_for_identical_paths() {
+        let data = json!({"path":"/tmp/result.bin"});
+        let source = |target| Artifact::new(target, &data).download_source().unwrap();
+        let cloud = source(Target::Cloud);
+        let local = source(Target::ThisMac);
+        assert!(matches!(&*cloud, Source::Remote(Target::Cloud, _)));
+        assert!(matches!(&*local, Source::Remote(Target::ThisMac, _)));
+    }
+
+    #[test]
     fn unpreviewable_file_retains_snapshot_and_original_name() {
-        let artifact = Artifact::new(&json!({
-            "source": "/host/Ply.certSigningRequest",
-            "path": "/media/abc.certSigningRequest",
-            "mime": "application/octet-stream"
-        }));
+        let artifact = Artifact::new(
+            Target::Cloud,
+            &json!({
+                "source": "/host/Ply.certSigningRequest",
+                "path": "/media/abc.certSigningRequest",
+                "mime": "application/octet-stream"
+            }),
+        );
         assert_eq!(artifact.name.as_ref(), "Ply.certSigningRequest");
         assert!(artifact.kind.is_none());
         assert!(
-            matches!(artifact.source.as_deref(), Some(Source::Remote(path)) if path == "/media/abc.certSigningRequest")
+            matches!(artifact.source.as_deref(), Some(Source::Remote(Target::Cloud, path)) if path == "/media/abc.certSigningRequest")
         );
     }
 
     #[test]
     fn video_download_uses_the_playable_file_even_after_the_card_closes() {
-        let artifact = Artifact::new(&json!({
-            "source": "/host/Demo recording.mp4",
-            "path": "/media/removed.mp4",
-            "mime": "video/mp4"
-        }));
+        let artifact = Artifact::new(
+            Target::Cloud,
+            &json!({
+                "source": "/host/Demo recording.mp4",
+                "path": "/media/removed.mp4",
+                "mime": "video/mp4"
+            }),
+        );
         let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         let bytes = b"\0\xfforiginal video";
         std::fs::write(&file, bytes).unwrap();
@@ -890,7 +945,7 @@ mod tests {
     fn download_saves_raw_bytes_and_preserves_existing_file_on_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file.bin");
-        let artifact = Artifact::new(&json!({"name":"file.bin", "data":"AP8B"}));
+        let artifact = Artifact::new(Target::Cloud, &json!({"name":"file.bin", "data":"AP8B"}));
         let source = artifact.source.unwrap();
         source.save(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), [0, 255, 1]);

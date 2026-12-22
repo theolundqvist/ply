@@ -68,9 +68,7 @@ fn target(url: &str, installed: bool) -> Option<String> {
 
 pub(super) fn open(url: &str, _window: &mut Window, cx: &mut App) {
     #[cfg(feature = "plugins")]
-    let installed = _window
-        .root::<Preview>()
-        .flatten()
+    let installed = active_preview(_window, cx)
         .is_some_and(|view| view.read(cx).plugin_catalog.installed("pr-cockpit"));
     #[cfg(not(feature = "plugins"))]
     let installed = false;

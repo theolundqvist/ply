@@ -280,10 +280,13 @@ impl Preview {
         } else if edit.versions.take().is_none() {
             let agent = pane.agent.clone();
             let revision = edit.revision;
+            let host = pane.target;
             cx.spawn(async move |view, cx| {
-                let result =
-                    remote::metadata(json!({"op":"revision-history","agent":agent,"seq":seq}))
-                        .await;
+                let result = remote::metadata(
+                    host,
+                    json!({"op":"revision-history","agent":agent,"seq":seq}),
+                )
+                .await;
                 let _ = view.update(cx, |v, cx| {
                     let Some(pane) = v.chat_pane(id).filter(|p| p.agent == agent) else {
                         return;

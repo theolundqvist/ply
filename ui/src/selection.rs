@@ -6,60 +6,72 @@ use unicode_segmentation::UnicodeSegmentation;
 pub type Key = [usize; 5];
 type PointInText = (Key, usize);
 
+// Pane and message IDs are local to each Preview. List rows are rendered lazily,
+// so bind both the rendered text and its mouse handlers to the owning entity.
 #[derive(Default)]
 pub struct Selection {
-    anchor: Option<PointInText>,
-    end: Option<PointInText>,
-    dragging: bool,
-    word_anchor: Option<Range<usize>>,
-    parts: RefCell<BTreeMap<Key, (SharedString, Range<usize>)>>,
+    spans: BTreeMap<EntityId, Span>,
+    dragging: Option<EntityId>,
 }
 impl Global for Selection {}
 
+struct Span {
+    anchor: PointInText,
+    end: PointInText,
+    word_anchor: Option<Range<usize>>,
+    parts: RefCell<BTreeMap<Key, (SharedString, Range<usize>)>>,
+}
+
 impl Selection {
-    pub fn clear(cx: &mut App) {
-        if cx.global::<Self>().anchor.is_some() {
-            cx.set_global(Self::default());
+    pub fn clear(cx: &mut Context<Preview>) {
+        let owner = cx.entity_id();
+        let selection = cx.global_mut::<Self>();
+        selection.spans.remove(&owner);
+        if selection.dragging == Some(owner) {
+            selection.dragging = None;
         }
     }
     pub fn finish(cx: &mut App) {
-        let s = cx.global_mut::<Self>();
-        if std::mem::take(&mut s.dragging) && s.anchor != s.end {
+        // A drag may end over the other half of the split window.
+        let selection = cx.global_mut::<Self>();
+        if let Some(owner) = selection.dragging.take()
+            && let Some(span) = selection.spans.get(&owner)
+            && span.anchor != span.end
+        {
             cx.stop_propagation();
         }
     }
-    pub fn copy(cx: &mut App) -> bool {
-        let mut text = String::new();
-        let mut previous: Option<Key> = None;
-        for (&key, (part, range)) in cx.global::<Self>().parts.borrow().iter() {
-            if let Some(last) = previous {
-                text.push(if last[..4] == key[..4] { '\t' } else { '\n' });
-            }
-            text.push_str(&part[range.clone()]);
-            previous = Some(key);
-        }
+    pub fn copy(cx: &mut Context<Preview>) -> bool {
+        let Some(span) = cx.global::<Self>().spans.get(&cx.entity_id()) else {
+            return false;
+        };
+        let text = span.text();
         if text.is_empty() {
             return false;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         true
     }
-    pub fn begin_frame(&self) {
-        if let (Some((a, _)), Some((b, _))) = (self.anchor, self.end) {
-            self.parts
+    pub fn begin_frame(cx: &Context<Preview>) {
+        if let Some(span) = cx.global::<Self>().spans.get(&cx.entity_id()) {
+            let (a, b) = (span.anchor.0, span.end.0);
+            span.parts
                 .borrow_mut()
                 .retain(|key, _| (a.min(b)..=a.max(b)).contains(key));
         }
     }
-    pub fn retain_messages(&self, pane: usize, mut keep: impl FnMut(i64) -> bool) {
-        if self.anchor.is_some_and(|(key, _)| key[0] == pane) {
-            self.parts
+    pub fn retain_messages(&self, owner: EntityId, pane: usize, mut keep: impl FnMut(i64) -> bool) {
+        if let Some(span) = self.spans.get(&owner)
+            && span.anchor.0[0] == pane
+        {
+            span.parts
                 .borrow_mut()
                 .retain(|key, _| key[1] == usize::MAX || keep(key[1] as i64));
         }
     }
-    fn range(&self, key: Key, text: &SharedString) -> Option<Range<usize>> {
-        let (a, b) = (self.anchor?, self.end?);
+    fn range(&self, owner: EntityId, key: Key, text: &SharedString) -> Option<Range<usize>> {
+        let span = self.spans.get(&owner)?;
+        let (a, b) = (span.anchor, span.end);
         let ((first, start), (last, end)) = (a.min(b), a.max(b));
         if key < first || key > last {
             return None;
@@ -67,13 +79,28 @@ impl Selection {
         let start = if key == first { start } else { 0 };
         let end = if key == last { end } else { text.len() };
         if start >= end || text.get(start..end).is_none() {
-            self.parts.borrow_mut().remove(&key);
+            span.parts.borrow_mut().remove(&key);
             return None;
         }
-        self.parts
+        span.parts
             .borrow_mut()
             .insert(key, (text.clone(), start..end));
         Some(start..end)
+    }
+}
+
+impl Span {
+    fn text(&self) -> String {
+        let mut text = String::new();
+        let mut previous: Option<Key> = None;
+        for (&key, (part, range)) in self.parts.borrow().iter() {
+            if let Some(last) = previous {
+                text.push(if last[..4] == key[..4] { '\t' } else { '\n' });
+            }
+            text.push_str(&part[range.clone()]);
+            previous = Some(key);
+        }
+        text
     }
 }
 
@@ -101,7 +128,12 @@ pub(super) fn shade(runs: &mut Vec<TextRun>, range: Range<usize>, color: Hsla) {
     }
 }
 
-pub fn styled(key: Key, text: SharedString, mut runs: Vec<TextRun>, cx: &App) -> StyledText {
+pub fn styled(
+    key: Key,
+    text: SharedString,
+    mut runs: Vec<TextRun>,
+    cx: &Context<Preview>,
+) -> StyledText {
     let family = &cx.global::<chat::Typeface>().0;
     if !family.is_empty() {
         for run in &mut runs {
@@ -110,7 +142,7 @@ pub fn styled(key: Key, text: SharedString, mut runs: Vec<TextRun>, cx: &App) ->
             }
         }
     }
-    if let Some(range) = cx.global::<Selection>().range(key, &text) {
+    if let Some(range) = cx.global::<Selection>().range(cx.entity_id(), key, &text) {
         shade(&mut runs, range, rgba(0x519bf578).into());
     }
     StyledText::new(text).with_runs(runs)
@@ -122,7 +154,14 @@ pub fn word_at(text: &str, at: usize) -> Range<usize> {
         .map_or(text.len()..text.len(), |(i, s)| i..i + s.len())
 }
 
-pub fn selectable(key: Key, text: SharedString, layout: TextLayout, body: impl IntoElement) -> Div {
+pub fn selectable(
+    key: Key,
+    text: SharedString,
+    layout: TextLayout,
+    body: impl IntoElement,
+    cx: &Context<Preview>,
+) -> Div {
+    let owner = cx.entity_id();
     let drag = layout.clone();
     let drag_text = text.clone();
     div()
@@ -139,21 +178,26 @@ pub fn selectable(key: Key, text: SharedString, layout: TextLayout, body: impl I
                 2 => word_at(&text, at),
                 _ => 0..text.len(),
             };
-            let s = cx.global_mut::<Selection>();
-            s.parts.get_mut().clear();
-            s.anchor = Some((key, range.start));
-            s.end = Some((key, range.end));
-            s.dragging = event.click_count <= 2;
-            s.word_anchor = (event.click_count == 2).then_some(range);
+            let selection = cx.global_mut::<Selection>();
+            selection.dragging = (event.click_count <= 2).then_some(owner);
+            selection.spans.insert(
+                owner,
+                Span {
+                    anchor: (key, range.start),
+                    end: (key, range.end),
+                    word_anchor: (event.click_count == 2).then_some(range),
+                    parts: RefCell::default(),
+                },
+            );
             w.refresh();
         })
         .on_mouse_move(move |event, w, cx| {
-            let s = cx.global::<Selection>();
             if event.pressed_button == Some(MouseButton::Left)
-                && s.dragging
-                && let Some((origin, start)) = s.anchor
-                && origin[0] == key[0]
+                && cx.global::<Selection>().dragging == Some(owner)
+                && let Some(s) = cx.global_mut::<Selection>().spans.get_mut(&owner)
+                && s.anchor.0[0] == key[0]
             {
+                let (origin, start) = s.anchor;
                 let at = drag
                     .index_for_position(event.position)
                     .unwrap_or_else(|i| i);
@@ -167,12 +211,39 @@ pub fn selectable(key: Key, text: SharedString, layout: TextLayout, body: impl I
                 } else {
                     (start, at)
                 };
-                if s.end != Some((key, end)) || start != anchor {
-                    let s = cx.global_mut::<Selection>();
-                    s.anchor = Some((origin, anchor));
-                    s.end = Some((key, end));
+                if s.end != (key, end) || start != anchor {
+                    s.anchor = (origin, anchor);
+                    s.end = (key, end);
                     w.refresh();
                 }
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EntityId, RefCell, Selection, Span};
+
+    #[test]
+    fn matching_pane_and_message_ids_do_not_share_selection_or_pruning() {
+        let (cloud, mac) = (EntityId::from(1), EntityId::from(2));
+        let key = [7, 42, 0, 0, 0];
+        let span = || Span {
+            anchor: (key, 0),
+            end: (key, 3),
+            word_anchor: None,
+            parts: RefCell::default(),
+        };
+        let mut selections = Selection::default();
+        selections.spans.insert(cloud, span());
+        assert_eq!(selections.range(cloud, key, &"one".into()), Some(0..3));
+        assert_eq!(selections.range(mac, key, &"two".into()), None);
+        selections.spans.insert(mac, span());
+        assert_eq!(selections.range(mac, key, &"two".into()), Some(0..3));
+        assert_eq!(selections.spans[&cloud].text(), "one");
+        assert_eq!(selections.spans[&mac].text(), "two");
+        selections.retain_messages(mac, 7, |_| false);
+        assert_eq!(selections.spans[&mac].text(), "");
+        assert_eq!(selections.spans[&cloud].text(), "one");
+    }
 }
