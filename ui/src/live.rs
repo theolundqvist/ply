@@ -1314,8 +1314,9 @@ impl Preview {
         let override_level = self.settings.chat_visibility.get(&p.agent);
         let model = self.shown(Field::Model);
         let mut reserve = if override_level.is_some() { 80. } else { 0. };
-        if cfg!(target_os = "macos") {
-            reserve += if self.target.is_mac() { 88. } else { 66. };
+        let picker = self.host_tabs && (self.target.is_mac() || p.agent.is_empty());
+        if picker {
+            reserve += 66.;
         }
         let remaining = width - reserve;
         let context = self.shown(Field::Context);
@@ -1404,7 +1405,7 @@ impl Preview {
             );
         }
         #[cfg(target_os = "macos")]
-        {
+        if picker {
             let here = self.target;
             details = details.child(
                 div()

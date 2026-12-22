@@ -10,7 +10,7 @@ I wrote the [harness](src/runtime.rs) and [desktop](ui/) in Rust. [GPUI](https:/
 
 I run the server on Linux and connect from my Mac over SSH. I can close my laptop, leave the agents working and come back to the same tabs, panes and drafts.
 
-On macOS, click **Cloud ▾** next to the model or use **/host** to start a new chat on **This Mac**. Local chats run directly on your Mac without the Linux box. See [choosing a host](#choosing-a-host).
+On macOS, **Settings → Cloud & Local tabs** lets you choose where a new chat runs. Local chats run directly on your Mac without the Linux box. See [choosing a host](#choosing-a-host).
 
 For cloud chats that need the Mac, the optional [Mac worker](ios/README.md#optional-mac-build-worker) can run approved iOS builds. You can also opt into [diagnostics and file pickup](ios/README.md#mac-diagnostics-and-file-pickup) without opening an inbound port.
 
@@ -398,15 +398,17 @@ The companion service (`systemctl --user status ply-codex-credits`) uses OMP’s
 
 ## Choosing a host
 
-**Cloud** and **This Mac** are tabs in the same Ply window. Click the host next to the model, or type **/host** in an empty chat. Select a host to start a new tab or choose **Show Cloud and This Mac side by side**. Switch tabs with ⌘1, ⌘2, … or use the shared sidebar. ⌘T opens a tab on the focused host.
+On macOS, press **⌘,** and turn on **Cloud & Local tabs**. This option is stored only on this Mac, off by default for single-host installations. An existing two-host workspace keeps its tabs. Enabling the picker does not start a chat or connect a second host.
 
-Each chat stays on its original host. Choosing another host never moves a session, draft or pending send. If the server is unreachable, **New chat on This Mac** still works; Ply never switches execution hosts on connection failure.
+Click the host beside the model in a new chat, or use **/host**. Choose **Local** to run on your Mac, **Cloud** for your configured Linux server, or **Show Cloud and Local side by side**. Switch tabs with ⌘1, ⌘2, … or use the shared sidebar. Only local chats have a **Local** label. If the server is unreachable, you can still enable the picker and start a local chat.
+
+Appearance settings are shared between the two workspaces. Local starts with the Cloud look; changes to fonts, colours, spacing, sidebar, status bar and chat display apply to both. Chats, drafts, accounts, projects, model choices and per-chat overrides stay on their original host. Disabling the picker keeps the focused host, hides the other host and does not cancel its work. Only the chosen host opens next time.
 
 - **Cloud:** the Linux server runs Bash and keeps working while your Mac sleeps. Phone pairing, the optional Mac worker and **Update daemon** belong here.
-- **This Mac:** Bash runs as your signed-in Mac user, **without a sandbox**. It can read, change or delete files your account can access, subject to macOS permissions. No incoming SSH, special privacy grants or cloud login are required. Provider requests still use the internet and may include local files and tool results. The Mac must be awake to work.
+- **Local:** Bash runs as your signed-in Mac user, **without a sandbox**. It can read, change or delete files your account can access, subject to macOS permissions. No incoming SSH, special privacy grants or cloud login are required. Provider requests still use the internet and may include local files and tool results. The Mac must be awake to work.
 - **One rule for agents:** Bash, files, `localhost`, jobs, terminals and child agents all use the session host. `ply where` prints its OS, architecture and current working directory. Opening a local chat does not grant cloud agents access to a Mac shell.
 
-In a **This Mac** tab, choose **⌘K → Add account** to sign in on this Mac if needed. Claude and Codex use local OMP (19.8.7 or later). If it’s missing or incompatible, Ply asks before downloading a verified private copy. Antigravity needs the `agy` CLI. Local Claude and Codex responses appear per model step rather than token by token. Accounts are not copied from the server.
+In a **Local** tab, choose **⌘K → Add account** to sign in on this Mac if needed. Claude and Codex use local OMP (19.8.7 or later). If it’s missing or incompatible, Ply asks before downloading a verified private copy. Antigravity needs the `agy` CLI. Local Claude and Codex responses appear per model step rather than token by token. Accounts are not copied from the server.
 
 Local chats, jobs and the daemon socket live under `~/.ply-local`. Desktop caches are separate under `~/Library/Application Support/Ply/Local`. Closing a window does not stop jobs or scheduled work; the local daemon can stay alive between chats. It starts on demand and adopts an updated bundle when idle on reconnect.
 

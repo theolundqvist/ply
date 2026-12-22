@@ -5,9 +5,70 @@ use super::*;
 use Target::{Cloud, ThisMac};
 use std::{fs, time::Instant};
 
+// A per-Mac choice, never part of either daemon's synced settings. Only an
+// explicit choice of the other host opens a second connection. In particular,
+// an SSH failure, an old instance.lock or a new login must not enable Local.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum HostMode {
+    Single(Target),
+    Picker(Target),
+    Together(Target, bool), // focused host, side by side
+}
+impl HostMode {
+    fn parse(value: &str) -> Self {
+        match value.trim() {
+            "only-mac" => Self::Single(ThisMac), // also the --local-only installer
+            "tabs-mac" => Self::Picker(ThisMac),
+            "tabs-cloud" => Self::Picker(Cloud),
+            // Preserve a previously opened two-host workspace on upgrade.
+            "cloud" => Self::Together(Cloud, false),
+            "mac" => Self::Together(ThisMac, false),
+            "split-cloud" => Self::Together(Cloud, true),
+            "split-mac" => Self::Together(ThisMac, true),
+            _ => Self::Single(Cloud),
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Single(Cloud) => "only-cloud",
+            Self::Single(ThisMac) => "only-mac",
+            Self::Picker(Cloud) => "tabs-cloud",
+            Self::Picker(ThisMac) => "tabs-mac",
+            Self::Together(Cloud, false) => "cloud",
+            Self::Together(ThisMac, false) => "mac",
+            Self::Together(Cloud, true) => "split-cloud",
+            Self::Together(ThisMac, true) => "split-mac",
+        }
+    }
+    fn path() -> std::path::PathBuf {
+        target::support().join("window-host")
+    }
+    pub(super) fn load() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::parse(&fs::read_to_string(Self::path()).unwrap_or_default())
+        } else {
+            Self::Single(Cloud)
+        }
+    }
+    pub(super) fn first(self) -> Target {
+        match self {
+            Self::Single(t) | Self::Picker(t) => t,
+            Self::Together(..) => Cloud,
+        }
+    }
+    fn save(self) -> std::io::Result<()> {
+        let path = Self::path();
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        use std::io::Write;
+        file.write_all(self.name().as_bytes())?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
 pub(super) struct Desktop {
-    cloud: Entity<Preview>,
-    local: Option<Entity<Preview>>,
+    views: BTreeMap<Target, Entity<Preview>>,
+    host_tabs: bool,
     // Do not race a previous version of the desktop still saving local chats.
     #[cfg(target_os = "macos")]
     local_lock: Option<fs::File>,
@@ -15,31 +76,8 @@ pub(super) struct Desktop {
     split: bool,
     ratio: f32,
     dragging: bool,
-    chrome: Option<Chrome>,
+    appearance: appearance::Shared,
     pub(super) shutdown: workspace::Shutdown,
-}
-
-// Only layout belongs to the window. Never seed the other daemon with a
-// Preferences object, which also includes folders, projects and agent IDs.
-#[derive(Copy, Clone, PartialEq)]
-struct Chrome {
-    sidebar: bool,
-    width: u16,
-    zoom: i8,
-}
-impl Chrome {
-    fn from(prefs: &Preferences) -> Self {
-        Self {
-            sidebar: prefs.sidebar_mode,
-            width: prefs.sidebar,
-            zoom: prefs.zoom_steps,
-        }
-    }
-    fn apply(self, prefs: &mut Preferences) {
-        prefs.sidebar_mode = self.sidebar;
-        prefs.sidebar = self.width;
-        prefs.zoom_steps = self.zoom;
-    }
 }
 
 pub(super) fn active_preview(window: &Window, cx: &App) -> Option<Entity<Preview>> {
@@ -69,19 +107,30 @@ pub(super) fn open_notification(
 }
 
 impl Desktop {
-    pub(super) fn new(w: &mut Window, cx: &mut Context<Self>, start: Instant) -> Self {
+    pub(super) fn new(
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        start: Instant,
+        mode: HostMode,
+    ) -> Self {
         Self::watch_updates(cx);
-        let cloud = Self::connect(Cloud, w, cx, start);
+        let first = mode.first();
+        let host_tabs = !matches!(mode, HostMode::Single(_));
+        let view = Self::connect(first, w, cx, start);
+        view.update(cx, |v, _| {
+            v.foreground = true;
+            v.host_tabs = host_tabs;
+        });
         let desktop = Self {
-            cloud,
-            local: None,
+            views: BTreeMap::from([(first, view)]),
+            host_tabs,
             #[cfg(target_os = "macos")]
             local_lock: None,
-            active: Cloud,
+            active: first,
             split: false,
             ratio: 0.5,
             dragging: false,
-            chrome: None,
+            appearance: Default::default(),
             shutdown: Default::default(),
         };
         Self::track_quit(w, cx);
@@ -123,7 +172,12 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         let desktop = {
             let mut desktop = desktop;
-            desktop.restore(w, cx);
+            if let HostMode::Together(target, split) = mode
+                && desktop.connect_host(ThisMac, w, cx)
+            {
+                desktop.split = split;
+                desktop.focus(target, w, cx);
+            }
             desktop
         };
         desktop.focused().update(cx, |v, cx| v.refocus(w, cx));
@@ -142,98 +196,104 @@ impl Desktop {
         view
     }
 
+    pub(super) fn connected(&self) -> impl Iterator<Item = (Target, Entity<Preview>)> + use<> {
+        [Cloud, ThisMac]
+            .map(|t| self.views.get(&t).map(|view| (t, view.clone())))
+            .into_iter()
+            .flatten()
+    }
     pub(super) fn hosts(&self) -> impl Iterator<Item = (Target, Entity<Preview>)> + use<> {
-        std::iter::once((Cloud, self.cloud.clone()))
-            .chain(self.local.clone().map(|view| (ThisMac, view)))
+        let (enabled, active) = (self.host_tabs, self.active);
+        self.connected()
+            .filter(move |(t, _)| enabled || *t == active)
     }
     pub(super) fn focused(&self) -> Entity<Preview> {
-        match self.active {
-            Cloud => self.cloud.clone(),
-            ThisMac => self
-                .local
-                .clone()
-                .expect("focus requires a connected workspace"),
-        }
+        self.views[&self.active].clone()
     }
 
-    #[cfg(target_os = "macos")]
-    fn restore(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let state = fs::read_to_string(Self::state_path()).unwrap_or_default();
-        if state.is_empty() && !ThisMac.path().with_file_name("instance.lock").exists() {
-            return;
+    fn mode(&self, cx: &App) -> HostMode {
+        if !self.host_tabs {
+            HostMode::Single(self.active)
+        } else if self.views.len() == 1 || self.views.values().any(|v| v.read(cx).parked) {
+            HostMode::Picker(self.active)
+        } else {
+            HostMode::Together(self.active, self.split)
         }
-        if !self.connect_local(w, cx) {
-            return;
-        }
-        let (target, split, only) = match state.trim() {
-            "split-cloud" => (Cloud, true, false),
-            "split-mac" => (ThisMac, true, false),
-            "only-cloud" => (Cloud, false, true),
-            "only-mac" => (ThisMac, false, true),
-            "mac" => (ThisMac, false, false),
-            _ => (Cloud, false, false),
-        };
-        self.split = split;
-        if only {
-            for (host, view) in self.hosts() {
-                view.update(cx, |v, _| v.parked = host != target);
-            }
-        }
-        self.focus(target, w, cx);
-    }
-    fn state_path() -> std::path::PathBuf {
-        target::support().join("window-host")
     }
     fn remember(&self, cx: &App) {
-        if self.local.is_some() {
-            let prefix = if self.split {
-                "split-"
-            } else if self.hosts().any(|(_, v)| v.read(cx).parked) {
-                "only-"
-            } else {
-                ""
-            };
-            let host = match self.active {
-                Cloud => "cloud",
-                ThisMac => "mac",
-            };
-            let _ = fs::write(Self::state_path(), format!("{prefix}{host}"));
+        if self.host_tabs {
+            let _ = self.mode(cx).save();
         }
     }
 
     #[cfg(target_os = "macos")]
-    fn connect_local(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.local.is_some() {
+    fn toggle_host_tabs(&mut self, cx: &mut Context<Self>) {
+        let next = if self.host_tabs {
+            HostMode::Single(self.active)
+        } else {
+            HostMode::Picker(self.active)
+        };
+        if let Err(e) = next.save() {
+            self.focused().update(cx, |v, cx| {
+                v.error = Some(format!("Could not save tab settings: {e}").into());
+                cx.notify();
+            });
+            return;
+        }
+        // Do not drop a live workspace under pending writes. Hidden work
+        // finishes normally, joins the quit barrier and isn't reopened.
+        self.host_tabs = !self.host_tabs;
+        self.split = false;
+        for view in self.views.values() {
+            view.update(cx, |v, cx| {
+                v.host_tabs = self.host_tabs;
+                if !v.foreground {
+                    if !self.host_tabs {
+                        v.alerts.clear(cx);
+                    }
+                    v.sync_alerts(cx);
+                }
+            });
+        }
+        if self.host_tabs {
+            self.remember(cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn connect_host(&mut self, target: Target, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.host_tabs {
+            return false;
+        }
+        if self.views.contains_key(&target) {
             return true;
         }
-        let lock = match workspace::lock(ThisMac) {
-            Ok(Some(lock)) => lock,
-            result => {
-                let msg = match result {
-                    Err(e) => format!("Cannot open local workspace: {e}"),
-                    _ => "Quit the older local window before opening This Mac".into(),
-                };
-                self.cloud.update(cx, |v, cx| {
-                    v.error = Some(msg.into());
-                    cx.notify();
-                });
-                return false;
-            }
-        };
-        self.local_lock = Some(lock);
-        let view = Self::connect(ThisMac, w, cx, Instant::now());
+        if target.is_mac() {
+            self.local_lock = match workspace::lock(ThisMac) {
+                Ok(Some(lock)) => Some(lock),
+                other => {
+                    let msg = match other {
+                        Err(e) => format!("Cannot open local workspace: {e}"),
+                        _ => "Quit the older local window before opening Local".into(),
+                    };
+                    self.focused().update(cx, |v, cx| {
+                        v.error = Some(msg.into());
+                        cx.notify();
+                    });
+                    return false;
+                }
+            };
+        }
+        let view = Self::connect(target, w, cx, Instant::now());
         view.update(cx, |v, cx| {
-            let cloud = self.cloud.read(cx);
-            v.strip = cloud.strip.clone();
-            v.sidebar = cloud.sidebar.clone();
-            if cloud.workspace.loaded {
-                self.chrome = Some(Chrome::from(&cloud.settings));
-            }
-            if let Some(chrome) = self.chrome {
-                chrome.apply(&mut v.settings);
-            }
+            let front = self.views[&self.active].read(cx);
+            v.foreground = false;
+            v.host_tabs = true;
+            v.strip = front.strip.clone();
+            v.sidebar = front.sidebar.clone();
         });
-        self.local = Some(view);
+        self.views.insert(target, view);
         true
     }
 
@@ -273,8 +333,8 @@ impl Desktop {
 
     #[cfg(target_os = "macos")]
     fn start_on(&mut self, target: Target, w: &mut Window, cx: &mut Context<Self>) {
-        let cold = target == ThisMac && self.local.is_none();
-        if target == ThisMac && !self.connect_local(w, cx) {
+        let cold = !self.views.contains_key(&target);
+        if !self.connect_host(target, w, cx) {
             return;
         }
         let reuse = cold || self.hosts().any(|(t, v)| t == target && v.read(cx).parked);
@@ -432,7 +492,7 @@ impl Preview {
     #[cfg(target_os = "macos")]
     pub(super) fn toggle_hosts(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.navigate(w, cx, |d, w, cx| {
-            if !d.connect_local(w, cx) {
+            if !d.connect_host(Cloud, w, cx) || !d.connect_host(ThisMac, w, cx) {
                 return;
             }
             d.split = !d.split;
@@ -445,6 +505,10 @@ impl Preview {
             cx.notify();
         });
     }
+    #[cfg(target_os = "macos")]
+    pub(super) fn toggle_host_tabs(&self, w: &Window, cx: &mut App) {
+        self.navigate(w, cx, |d, _, cx| d.toggle_host_tabs(cx));
+    }
     pub(super) fn cycle_tabs(&mut self, prev: bool, w: &mut Window, cx: &mut Context<Self>) {
         self.navigate(w, cx, move |d, w, cx| d.cycle(prev, w, cx));
     }
@@ -456,38 +520,20 @@ impl Preview {
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let front = self.focused();
-        let visible = front.read(cx);
-        let chrome = Chrome::from(&visible.settings);
-        if self.local.is_some()
-            && (self.chrome.is_none() || visible.user_layout_changed)
-            && visible.workspace.loaded
+        if self.host_tabs
+            && let (Some(cloud), Some(local)) = (self.views.get(&Cloud), self.views.get(&ThisMac))
         {
-            self.chrome = Some(chrome);
+            self.appearance.sync(cloud, local, cx);
         }
         // An inactive host may finish restoring an actual chat or receive a
         // phone placement. A closed placeholder must never hide real work.
         for (target, view) in self.hosts() {
             let has_peer = self.hosts().any(|(t, v)| t != target && !v.read(cx).parked);
             view.update(cx, |v, cx| {
-                if let Some(chrome) = self.chrome
-                    && Chrome::from(&v.settings) != chrome
-                {
-                    let sidebar_changed = v.settings.sidebar_mode != chrome.sidebar;
-                    if v.settings.zoom_steps != chrome.zoom {
-                        for pane in v.panes.values() {
-                            pane.scroll.remeasure();
-                        }
-                    }
-                    chrome.apply(&mut v.settings);
-                    if sidebar_changed {
-                        v.sync_alerts(cx);
-                    }
-                }
                 if v.parked && !v.sole_blank(cx) {
                     v.parked = false;
                 }
                 v.has_peer = has_peer;
-                v.user_layout_changed = false;
                 v.split_hosts = self.split;
             });
         }
@@ -570,7 +616,27 @@ impl Render for Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{Chrome, Cloud, Preferences, ThisMac, neighbor_tab};
+    use super::{Cloud, ThisMac, neighbor_tab};
+    #[test]
+    fn host_tabs_are_opt_in_and_keep_the_selected_execution_host() {
+        use super::HostMode::{self, *};
+        for value in ["", "broken", "only-cloud"] {
+            assert_eq!(HostMode::parse(value), Single(Cloud));
+        }
+        assert_eq!(HostMode::parse("only-mac\n"), Single(ThisMac));
+        for host in [Cloud, ThisMac] {
+            for mode in [
+                Single(host),
+                Picker(host),
+                Together(host, false),
+                Together(host, true),
+            ] {
+                assert_eq!(HostMode::parse(mode.name()), mode);
+            }
+            assert_eq!(Picker(host).first(), host);
+            assert_eq!(Single(host).first(), host);
+        }
+    }
     #[test]
     fn tab_shortcuts_cross_hosts_without_aliasing_local_indices() {
         let tabs = [(Cloud, 0), (Cloud, 3), (ThisMac, 0), (ThisMac, 2)];
@@ -580,19 +646,5 @@ mod tests {
         assert_eq!(neighbor_tab(&tabs, (Cloud, 0), true), Some((ThisMac, 2)));
         assert_eq!(neighbor_tab(&tabs, (ThisMac, 1), true), Some((ThisMac, 0)));
         assert!(neighbor_tab(&[], (Cloud, 0), true).is_none());
-    }
-    #[test]
-    fn window_layout_does_not_copy_projects_or_provider_choices() {
-        let mut left = Preferences::default();
-        left.folder = "/cloud".into();
-        left.model = "model-cloud".into();
-        left.sidebar_mode = true;
-        let mut right = Preferences::default();
-        right.folder = "/mac".into();
-        right.model = "model-mac".into();
-        Chrome::from(&left).apply(&mut right);
-        assert_eq!(right.folder, "/mac");
-        assert_eq!(&*right.model, "model-mac");
-        assert!(right.sidebar_mode);
     }
 }

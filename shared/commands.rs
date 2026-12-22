@@ -147,7 +147,7 @@ macro_rules! commands {
 commands![
     (New, "New session in a tab", "new", "⌘T"),
     #[cfg(target_os = "macos")]
-    (Show(Location), "New chat on Cloud or This Mac", "host", ""),
+    (Show(Location), "New chat on Cloud or Local", "host", ""),
     (Show(Projects), "Change project", "project", ""),
     (Show(Inbox), "Inbox", "inbox", ""),
     (Show(Sessions), "Open session", "sessions", "⌘S"),

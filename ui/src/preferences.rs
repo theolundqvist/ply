@@ -90,6 +90,7 @@ fn legacy(path: &std::path::Path, projects: &Value) -> io::Result<(Preferences, 
 }
 
 pub struct Sync {
+    pub(super) appearance: appearance::Changes,
     // Canonical desktop values, not the daemon's raw JSON. Unknown fields in
     // a newer daemon are therefore never removed by an older desktop.
     base: Value,
@@ -103,6 +104,7 @@ pub struct Sync {
 impl Sync {
     pub fn new(prefs: &Preferences) -> Self {
         Self {
+            appearance: appearance::Changes::new(prefs),
             base: json!(prefs),
             sent: None,
             ready: false,
@@ -151,11 +153,13 @@ impl Sync {
             wire::apply(&mut next, &patch).map_err(io::Error::other)?;
         }
         *prefs = serde_json::from_value(next)?;
+        self.appearance.receive(prefs);
         self.base = base;
         self.sent = None;
         Ok(())
     }
     pub fn save(&mut self, prefs: &Preferences, tx: &Sender<remote::Request>) -> io::Result<()> {
+        self.appearance.edit(prefs);
         self.pending = true;
         self.flush(prefs, tx, false)
     }

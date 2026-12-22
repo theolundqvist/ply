@@ -1239,14 +1239,14 @@ impl Desktop {
             if !self.shutdown.begin(request, now) {
                 return;
             }
-            for (_, host) in self.hosts() {
+            for (_, host) in self.connected() {
                 host.update(cx, |v, _| v.workspace.quitting = true);
             }
         }
         // Recheck every current snapshot together. A host that already saved
         // may have been edited while waiting for the other host's receipt.
         let hosts = self
-            .hosts()
+            .connected()
             .map(|(target, host)| (target, host.update(cx, Preview::prepare_quit)));
         let error = match self.shutdown.advance(hosts, now) {
             Ok(None) => return,
@@ -1260,7 +1260,7 @@ impl Desktop {
             },
             Err(error) => error,
         };
-        for (_, host) in self.hosts() {
+        for (_, host) in self.connected() {
             host.update(cx, |v, _| v.workspace.quitting = false);
         }
         self.focused().update(cx, |v, cx| {
@@ -1402,7 +1402,7 @@ mod shutdown_tests {
         ];
         assert_eq!(
             shutdown.advance(hosts.into_iter(), now),
-            Err("This Mac · AGENTS.md".into())
+            Err("Local · AGENTS.md".into())
         );
         let hosts = [(Cloud, Flush::Ready), (ThisMac, Flush::Ready)];
         assert_eq!(shutdown.advance(hosts.into_iter(), now), Ok(None));
@@ -1428,7 +1428,7 @@ mod shutdown_tests {
             let warning = shutdown
                 .advance(hosts(draft, Flush::Ready), at)
                 .unwrap_err();
-            assert!(warning.contains("This Mac"));
+            assert!(warning.contains("Local"));
             assert_eq!(warning.contains("quit again"), request == Exit::Quit);
         }
         assert!(shutdown.begin(Exit::Quit, later));

@@ -35,8 +35,7 @@ impl Desktop {
     ) -> impl IntoElement + use<> {
         let accent = Theme::current(cx).accent();
         let sources = self.sidebar_sources(cx);
-        let dual = sources.len() > 1;
-        let row = unit(if dual { 44. } else { ROW + 9. });
+        let row = unit(ROW + 9.);
         let focused = self.focused();
         let reveal = focused.update(cx, |v, _| v.history_index.reveal.take());
         let view = focused.read(cx);
@@ -144,34 +143,23 @@ impl Desktop {
                 .when_some(tab.filter(|t| mixed && t.project), |d, t| {
                     d.child(host.settings.project_tile(&t.cwd, 16.))
                 })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().child(title.clone()))
-                        .when(dual, |d| {
-                            d.line_height(unit(17.)).child(
-                                div()
-                                    .truncate()
-                                    .text_size(unit(11.))
-                                    .text_color(rgb(DIM))
-                                    .child(format!(
-                                        "{} · {}",
-                                        target.label(),
-                                        rail::age(updated, now)
-                                    )),
-                            )
-                        }),
-                )
-                .when(!dual, |d| {
+                .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                .when(target.is_mac(), |d| {
                     d.child(
                         div()
                             .flex_none()
-                            .text_size(unit(12.))
-                            .text_color(rgb(rail::FAINT))
-                            .child(rail::age(updated, now)),
+                            .text_size(unit(11.))
+                            .text_color(rgb(DIM))
+                            .child("Local"),
                     )
-                });
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(unit(12.))
+                        .text_color(rgb(rail::FAINT))
+                        .child(rail::age(updated, now)),
+                );
             let item = match anchor {
                 Some(pane) => item
                     .when(foreground && !active, |d| {

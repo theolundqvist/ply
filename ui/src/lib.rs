@@ -1,5 +1,6 @@
 mod activity;
 mod alerts;
+mod appearance;
 mod attachments;
 mod charts;
 mod cockpit;
@@ -567,11 +568,11 @@ struct Preview {
     target: Target,
     foreground: bool,
     split_hosts: bool,
+    host_tabs: bool,
     has_peer: bool,
     // Each daemon always keeps one placeholder pane. Don't show that empty
     // placeholder after closing the last tab on one of two hosts.
     parked: bool,
-    user_layout_changed: bool,
     bounds: Option<Rect>,
     panes: BTreeMap<usize, Pane>,
     workspace: workspace::Sync,
@@ -656,9 +657,9 @@ impl Preview {
             desktop,
             foreground: !target.is_mac(),
             split_hosts: false,
+            host_tabs: false,
             has_peer: false,
             parked: false,
-            user_layout_changed: false,
             bounds: None,
             tx,
             online: false,
@@ -931,15 +932,25 @@ impl Preview {
             #[cfg(target_os = "macos")]
             {
                 if self.panel.as_ref().is_some_and(|p| {
-                    matches!(p.page, Page::Commands | Page::Slash | Page::Location)
+                    matches!(
+                        p.page,
+                        Page::Commands | Page::Slash | Page::Location | Page::Settings
+                    )
                 }) {
                     return self.palette_key(key, cmd, w, cx);
                 }
-                if let Some(Show(page @ (Page::Commands | Page::Location))) = binding {
+                if let Some(Show(page @ (Page::Commands | Page::Settings | Page::Location))) =
+                    binding
+                    && self.available(Show(page), cx)
+                {
                     self.show(page, cx);
                     return true;
                 }
-                if !cmd && !m.alt && key == "/" && self.panes[&id].input.read(cx).value().is_empty()
+                if self.host_tabs
+                    && !cmd
+                    && !m.alt
+                    && key == "/"
+                    && self.panes[&id].input.read(cx).value().is_empty()
                 {
                     self.show(Page::Slash, cx);
                     return true;
@@ -1088,7 +1099,7 @@ impl Preview {
     }
     fn workspace_status(&self, mut tools: Div, cx: &mut Context<Self>) -> Div {
         #[cfg(target_os = "macos")]
-        if !self.online && !self.target.is_mac() {
+        if self.host_tabs && !self.online && !self.target.is_mac() {
             tools = tools.child(
                 div()
                     .id("offline-local")
@@ -1096,7 +1107,7 @@ impl Preview {
                     .cursor_pointer()
                     .text_color(rgb(Theme::current(cx).accent()))
                     .hover(|d| d.text_color(rgb(FG)))
-                    .child("New chat on This Mac")
+                    .child("New local chat")
                     .on_click(
                         cx.listener(|v, _, w, cx| v.start_on(target::Target::ThisMac, w, cx)),
                     ),
@@ -1248,7 +1259,7 @@ impl Preview {
                         this.drop_tab(drag, i, cx);
                     }))
                     .child(title)
-                    .when(self.has_peer, |d| {
+                    .when(target.is_mac(), |d| {
                         d.child(
                             div()
                                 .text_size(unit(11.))
@@ -1517,7 +1528,6 @@ impl Preview {
                 }
                 if this.sidebar_drag && e.pressed_button == Some(MouseButton::Left) {
                     let width = f32::from(e.position.x) / this.settings.scale();
-                    this.user_layout_changed = true;
                     this.settings.sidebar = width
                         .clamp(*sidebar::WIDTH.start(), *sidebar::WIDTH.end())
                         .round() as u16;
@@ -1676,6 +1686,16 @@ pub fn run() {
     let Some(_lock) = workspace::instance().expect("Open workspace lock") else {
         return;
     };
+    let mode = desktop::HostMode::load();
+    let _local_lock = if mode.first().is_mac() {
+        let Some(lock) = workspace::lock(Target::ThisMac).expect("Open local workspace lock")
+        else {
+            return;
+        };
+        Some(lock)
+    } else {
+        None
+    };
     let mut guard = telemetry::init("desktop", workspace::installed_revision());
     let application = gpui_platform::application();
     application.run(move |cx| {
@@ -1725,7 +1745,7 @@ pub fn run() {
         };
         let opening = cx.open_window(options, move |w, cx| {
             w.set_window_title("Ply");
-            cx.new(|cx| Desktop::new(w, cx, start))
+            cx.new(|cx| Desktop::new(w, cx, start, mode))
         });
         cx.spawn(async move |cx| {
             if let Err(e) = opening.await {

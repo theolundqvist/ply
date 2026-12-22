@@ -2,7 +2,7 @@ use super::*;
 
 const HEIGHT: f32 = 18.;
 
-#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Collapsed {
     subagents: bool,
     tools: bool,

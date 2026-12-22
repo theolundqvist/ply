@@ -52,7 +52,7 @@ impl Target {
     pub(super) fn label(self) -> &'static str {
         match self {
             Cloud => "Cloud",
-            ThisMac => "This Mac",
+            ThisMac => "Local",
         }
     }
 }

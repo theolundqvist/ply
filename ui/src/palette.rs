@@ -128,6 +128,8 @@ enum Pick {
     StartOn(target::Target),
     #[cfg(target_os = "macos")]
     ToggleHosts,
+    #[cfg(target_os = "macos")]
+    ToggleHostTabs,
     Visibility(ToolView),
     InheritVisibility,
     ToggleFinalAnswers,
@@ -493,6 +495,15 @@ impl Preview {
             });
         }));
     }
+    #[cfg(target_os = "macos")]
+    fn host_tabs_setting(&self) -> Entry {
+        Entry::new(
+            "Cloud & Local tabs",
+            if self.host_tabs { "On" } else { "Off" },
+            Pick::ToggleHostTabs,
+        )
+        .detail("Show the host picker and /host for new chats on this Mac.")
+    }
     fn entries(&self, menu: &Palette, cx: &App) -> Vec<Entry> {
         let mut out = vec![];
         let page = menu.page;
@@ -507,12 +518,33 @@ impl Preview {
         };
         let pref = &self.settings;
         #[cfg(target_os = "macos")]
-        if !self.workspace.loaded && self.settings.reopen && matches!(page, Commands | Slash) {
-            let pick = shortcuts::command(Action::Show(Location));
-            return (pick.slash.starts_with(&q) || pick.label.to_lowercase().contains(&q))
-                .then(|| Entry::command(pick, pref))
-                .into_iter()
-                .collect();
+        if !self.workspace.loaded
+            && self.settings.reopen
+            && matches!(page, Commands | Slash | Settings)
+        {
+            // Let the user opt in during an outage without exposing actions
+            // that require a restored workspace or a connected daemon.
+            if page == Settings {
+                out.push(self.host_tabs_setting());
+            } else {
+                if self.host_tabs {
+                    out.push(Entry::command(
+                        shortcuts::command(Action::Show(Location)),
+                        pref,
+                    ));
+                }
+                if page == Commands {
+                    out.push(Entry::command(
+                        shortcuts::command(Action::Show(Settings)),
+                        pref,
+                    ));
+                }
+            }
+            out.retain(|e| {
+                e.title.to_lowercase().contains(&q)
+                    || e.detail.trim_start_matches('/').to_lowercase().contains(&q)
+            });
+            return out;
         }
         if page == Commands
             && let Some(entry) = host_entry(input)
@@ -541,12 +573,19 @@ impl Preview {
                     Pick::Info,
                 )];
             };
+            #[cfg(target_os = "macos")]
+            if action == Action::Show(Location) && !self.host_tabs {
+                return vec![];
+            }
             return vec![Entry::command(shortcuts::command(action), pref)];
         }
         let model_name = |id: &str| self.models.name(id).to_owned();
         match page {
             #[cfg(target_os = "macos")]
             Location => {
+                if !self.host_tabs {
+                    return out;
+                }
                 use target::Target::*;
                 for (host, detail) in [
                     (Cloud, "Linux server · keeps working when this Mac sleeps"),
@@ -568,7 +607,7 @@ impl Preview {
                 let (title, hint) = if self.split_hosts {
                     ("Show only this tab", "End split")
                 } else {
-                    ("Show Cloud and This Mac side by side", "Split")
+                    ("Show Cloud and Local side by side", "Split")
                 };
                 out.push(Entry::new(title, hint, Pick::ToggleHosts));
             }
@@ -596,6 +635,10 @@ impl Preview {
             Commands | Slash => {
                 // Host commands are exact-input only, never fuzzy search results.
                 for c in commands::COMMANDS {
+                    #[cfg(target_os = "macos")]
+                    if c.action == Action::Show(Location) && !self.host_tabs {
+                        continue;
+                    }
                     if (matches!(c.action, Action::Show(Inbox)) && self.ping_inbox.items.is_empty())
                         || (c.action == Action::ToggleNotify && !self.available(c.action, cx))
                         || (page == Slash && c.slash.is_empty())
@@ -727,6 +770,8 @@ impl Preview {
                         }
                     }
                 }
+                #[cfg(target_os = "macos")]
+                out.push(self.host_tabs_setting());
                 out.push(Entry::new(
                     "Sidebar mode",
                     if pref.sidebar_mode { "On" } else { "Off" },
@@ -1344,6 +1389,11 @@ impl Preview {
             Pick::StartOn(target) => self.start_on(target, w, cx),
             #[cfg(target_os = "macos")]
             Pick::ToggleHosts => self.toggle_hosts(w, cx),
+            #[cfg(target_os = "macos")]
+            Pick::ToggleHostTabs => {
+                self.panel = Some(menu);
+                self.toggle_host_tabs(w, cx);
+            }
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
             #[cfg(feature = "plugins")]
             Pick::Install(plugin) => self.install_plugin(plugin.prompt.clone(), cx),

@@ -54,5 +54,5 @@ if [[ -z "$host" ]]; then
     if [[ ! -e "$config/mac-host" && ! -e "$base/window-host" ]]; then
         printf 'only-mac\n' > "$base/window-host"
     fi
-    printf 'Open Ply and choose This Mac: open %q\n' "$HOME/Applications/Ply.app"
+    printf 'Open Ply: open %q\n' "$HOME/Applications/Ply.app"
 fi

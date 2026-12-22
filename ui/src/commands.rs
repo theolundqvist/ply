@@ -120,9 +120,9 @@ pub struct Preferences {
     #[serde(default)]
     pub context_ring: bool,
     #[serde(default)]
-    tool_view: ToolView,
+    pub(super) tool_view: ToolView,
     #[serde(default)]
-    collapse_updates: bool,
+    pub(super) collapse_updates: bool,
     #[serde(default)]
     pub(super) chat_visibility: BTreeMap<String, ToolView>,
     #[serde(default = "default_on")]
@@ -335,6 +335,8 @@ impl Preview {
             DetachTerminal => p.term.as_ref().is_some_and(|t| !t.closing && t.active()),
             UndoClose => !self.closed.is_empty(),
             CheckUpdates => cx.global::<workspace::Updates>().running.is_some(),
+            #[cfg(target_os = "macos")]
+            Show(Location) => self.host_tabs,
             Show(ConnectPhone) => !self.target.is_mac(),
             UpdateDaemon => !self.target.is_mac() && self.online && self.daemon_status.is_none(),
             Switch(_) => self.has_peer || self.visible_tabs().iter().any(|&i| i != self.current),
@@ -375,7 +377,6 @@ impl Preview {
                 if a == ToggleReopen {
                     self.settings.reopen = !self.settings.reopen;
                 } else if a == ToggleSidebar {
-                    self.user_layout_changed = true;
                     self.settings.sidebar_mode = !self.settings.sidebar_mode;
                     self.sync_alerts(cx);
                 } else if a == ToggleLiveActivity {
@@ -442,7 +443,6 @@ impl Preview {
                 }
                 .clamp(-4, 10);
                 if steps != self.settings.zoom_steps {
-                    self.user_layout_changed = true;
                     self.settings.zoom_steps = steps;
                     if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
                         self.error = Some(e.to_string().into());

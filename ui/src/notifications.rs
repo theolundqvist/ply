@@ -68,7 +68,11 @@ pub(super) fn unread_tag(target: Target, agent: &str) -> SharedString {
 }
 
 pub(super) fn title(target: Target, text: &str) -> SharedString {
-    format!("{} · {text}", target.label()).into()
+    if target.is_mac() {
+        format!("Local · {text}").into()
+    } else {
+        text.to_owned().into()
+    }
 }
 
 #[derive(Default)]
@@ -142,7 +146,7 @@ impl Alerts {
 
 impl Preview {
     pub(super) fn notify_waits(&mut self, data: &Value, active: bool, cx: &App) {
-        if !enabled(&self.settings) {
+        if (!self.host_tabs && !self.foreground) || !enabled(&self.settings) {
             return;
         }
         let focus = &self.panes[&self.tabs[self.current].focus];
@@ -385,6 +389,8 @@ mod tests {
             assert_eq!(destination(&unread), Some((host, "aabb", true)));
         }
         assert_ne!(tag(Cloud, "notifications"), tag(ThisMac, "notifications"));
+        assert_eq!(super::title(Cloud, "Build").as_ref(), "Build");
+        assert_eq!(super::title(ThisMac, "Build").as_ref(), "Local · Build");
     }
 
     #[test]

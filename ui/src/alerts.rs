@@ -128,6 +128,11 @@ impl Preview {
     }
 
     pub(super) fn sync_alerts(&mut self, cx: &mut Context<Self>) {
+        if !self.host_tabs && !self.foreground {
+            Center::sync(self.target, 0, cx);
+            self.unread_alerts.dismiss(self.target, cx);
+            return;
+        }
         if !self.settings.sidebar_mode {
             self.history_at = None;
             self.history_requested = false;
