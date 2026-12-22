@@ -20,6 +20,11 @@ struct Message {
 }
 
 impl Message {
+    fn draft(&self) -> (String, Vec<Attachment>) {
+        let text = self.echo.body.as_deref().unwrap_or_default();
+        (text.to_owned(), self.files.clone())
+    }
+
     fn retry(&mut self, error: String) {
         self.error = Some(error);
         self.ready = Some(Instant::now() + self.delay);
@@ -154,7 +159,14 @@ impl Outbox {
             m.request =
                 json!({"op":"send","key":m.request["key"],"args":[agent,"--steer","--",text]});
         }
-        match remote::send(tx, id, m.request.clone(), &m.files) {
+        // A receipt key covers the uploaded paths too. Never upload again once
+        // the complete mutation has reached the daemon.
+        let files = if m.request["attachments"].is_array() {
+            &[]
+        } else {
+            m.files.as_slice()
+        };
+        match remote::send(tx, id, m.request.clone(), files) {
             Ok(()) => m.ready = None,
             Err(e) => m.retry(e),
         }
@@ -184,11 +196,8 @@ impl Outbox {
             queued.push(echo);
             return Some(id.to_owned());
         }
-        // A receipt key covers the uploaded paths too. Never upload again once
-        // the complete mutation has reached the daemon.
         if request["attachments"].is_array() {
             m.request = request;
-            m.files.clear();
         }
         m.retry(
             reply["error"]
@@ -197,6 +206,20 @@ impl Outbox {
                 .to_owned(),
         );
         None
+    }
+
+    // A healthy handoff settles within moments; a failed one may retry forever.
+    pub fn sending(&self) -> bool {
+        self.0.front().is_some_and(|m| m.error.is_none())
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = &Attachment> {
+        self.0.iter().flat_map(|m| &m.files)
+    }
+
+    // Messages the server has not accepted, oldest first.
+    pub fn unsent(&self) -> impl Iterator<Item = (String, Vec<Attachment>)> + '_ {
+        self.0.iter().map(Message::draft)
     }
 
     pub fn status(&self, id: usize, cx: &mut Context<Preview>) -> Option<Div> {
@@ -222,17 +245,25 @@ impl Outbox {
                 .when(m.ready.is_some(), |d| {
                     d.child(
                         div()
-                            .id(("discard-send", id))
+                            .id(("edit-send", id))
                             .flex_none()
                             .cursor_pointer()
                             .text_color(rgb(accent))
-                            .child("Discard first")
+                            .child("Edit message")
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                let queue = &mut v.panes.get_mut(&id).unwrap().outbox.0;
+                                let pane = v.panes.get_mut(&id).unwrap();
+                                let queue = &mut pane.outbox.0;
                                 if queue.front().is_some_and(|head| {
                                     head.ready.is_some() && head.request["key"] == key
                                 }) {
-                                    queue.pop_front();
+                                    let message = queue.pop_front().unwrap();
+                                    pane.input.update(cx, |field, cx| {
+                                        let current = (field.value().into(), field.files.clone());
+                                        let (text, files) =
+                                            attachments::join([message.draft(), current]);
+                                        let end = text.len();
+                                        field.restore(text, end..end, false, files, cx)
+                                    });
                                     cx.notify();
                                 }
                             })),
@@ -244,7 +275,7 @@ impl Outbox {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Instant, Outbox, Queued, json};
+    use super::{Attachment, Duration, Instant, Outbox, Queued, attachments, json, remote};
     use std::sync::mpsc;
 
     #[test]
@@ -325,6 +356,42 @@ mod tests {
         assert!(queued[1].block().is_none());
         Queued::reconcile(&mut queued, &[], &[], None, |_| unreachable!());
         assert!(queued.is_empty());
+    }
+
+    #[test]
+    fn rejected_messages_come_back_whole_with_their_files() {
+        let attach = |body: &str| {
+            let start = body.find("[a.png]").unwrap();
+            let span = start..start + "[a.png]".len();
+            Attachment::recover(remote::key().unwrap(), span, "a.png".into()).unwrap()
+        };
+        let (tx, rx) = mpsc::channel();
+        let mut outbox = Outbox::default();
+        let first = "see [a.png] först";
+        outbox.push(
+            json!({"op":"spawn","key":"a","args":["--",first]}),
+            vec![attach(first)],
+        );
+        outbox.push(
+            json!({"op":"spawn","key":"b","args":["--","second"]}),
+            vec![],
+        );
+        // An uploaded request that the server then refused still owns its files.
+        outbox.0[0].request["attachments"] = json!([{"path":"/x"}]);
+        outbox.pump(&tx, 7, "");
+        let (_, request) = rx.try_recv().unwrap();
+        let refused = json!({"error":"not a working directory: /gone"});
+        assert!(outbox.sending());
+        assert_eq!(outbox.receive(request, refused, &mut vec![]), None);
+        assert!(!outbox.sending(), "a stuck message must not block saving");
+
+        let typed = "then [a.png]";
+        let current = (typed.to_owned(), vec![attach(typed)]);
+        let (text, files) = attachments::join(outbox.unsent().chain([current]));
+        let [a, b] = [files[0].marker(0), files[1].marker(1)];
+        assert_eq!(text, format!("see {a} först\n\nsecond\n\nthen {b}"));
+        assert_eq!(text[files[0].span.clone()], a);
+        assert_eq!(text[files[1].span.clone()], b);
     }
 
     #[test]

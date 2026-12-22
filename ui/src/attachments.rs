@@ -32,6 +32,30 @@ enum Source {
     Raster(Arc<Vec<u8>>),
 }
 
+// Joins drafts into one and renumbers their file markers to match.
+pub fn join(
+    drafts: impl IntoIterator<Item = (String, Vec<Attachment>)>,
+) -> (String, Vec<Attachment>) {
+    let mut text = String::new();
+    let mut files = Vec::new();
+    for (body, attached) in drafts {
+        if !text.is_empty() && !body.is_empty() {
+            text.push_str("\n\n");
+        }
+        let mut copied = 0;
+        for mut file in attached {
+            text.push_str(&body[copied..file.span.start]);
+            copied = file.span.end;
+            let start = text.len();
+            text.push_str(&file.marker(files.len()));
+            file.span = start..text.len();
+            files.push(file);
+        }
+        text.push_str(&body[copied..]);
+    }
+    (text, files)
+}
+
 impl Attachment {
     pub fn marker(&self, index: usize) -> String {
         let ext = Path::new(&self.name)

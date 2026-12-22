@@ -409,8 +409,14 @@ impl Preview {
             }
             New => {
                 let id = self.new_pane(cx);
-                self.tabs
-                    .push(self.tabs[self.current].sibling("New session", id));
+                let tab = &self.tabs[self.current];
+                let title = "New session";
+                let tab = if tab.project {
+                    tab.sibling(title, id)
+                } else {
+                    Tab::new(title, id, self.settings.folder.clone())
+                };
+                self.tabs.push(tab);
                 self.select(self.tabs.len() - 1);
             }
             Switch(prev) => {

@@ -41,6 +41,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+fn user_home() -> Result<String> {
+    Ok(env::var("HOME")?)
+}
+
 fn home() -> PathBuf {
     static HOME: LazyLock<PathBuf> = LazyLock::new(|| {
         env::var_os("PLY_HOME")

@@ -457,7 +457,7 @@ fn request(
     match q["op"].as_str() {
         Some("prepare-update") => Ok(prepare_update()),
         Some("hello") => {
-            let mut info = json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"hard_context":runtime::hard_context(c)?,"jev_status":states::enabled(c),"cwd":env::current_dir()?,"models":agents::handle(c,&json!({"op":"models"}),&[],socket)?});
+            let mut info = json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"hard_context":runtime::hard_context(c)?,"jev_status":states::enabled(c),"cwd":user_home()?,"models":agents::handle(c,&json!({"op":"models"}),&[],socket)?});
             #[cfg(feature = "plugins")]
             if q["plugins"] == true {
                 info["plugins"] = json!(crate::plugins::installed());
@@ -595,7 +595,13 @@ fn request(
                 if q["mobile_children"] == true {
                     q["children"] = opened
                         .as_object()
-                        .map(|m| m.keys().cloned().map(Value::String).collect::<Vec<_>>().into())
+                        .map(|m| {
+                            m.keys()
+                                .cloned()
+                                .map(Value::String)
+                                .collect::<Vec<_>>()
+                                .into()
+                        })
                         .unwrap_or_else(|| json!([]));
                 }
                 q["opened"] = opened;

@@ -279,11 +279,15 @@ Use **⌘K → Font** or `/font` to choose an installed chat and composer font. 
 
 On macOS, open **Settings → App icon** to choose **Puffin** or reset to **Original**. To add your own Dock icons, put `.icns` files in `~/Library/Application Support/Ply/Icons/`. Your choice stays on this Mac.
 
-The daemon saves your keyboard shortcuts, projects and icons, saved filters, model and effort defaults, favorites, working directory, appearance, status bar and session groups. Connect another desktop to the same daemon to load them, even if you’ve turned off reopening tabs.
+The daemon saves your keyboard shortcuts, projects and icons, saved filters, model and effort defaults, favorites, appearance, status bar and session groups. Connect another desktop to the same daemon to load them, even if you’ve turned off reopening tabs.
 
 When upgrading, run **Update daemon** and restart Ply on your usual laptop first. If the daemon has no preferences yet, Ply imports that laptop’s `settings.json` and custom `extensions.json` once. The original files stay untouched. Changes made offline wait in memory until you reconnect.
 
 Drag images, videos or other files from Finder anywhere onto a chat pane to attach them to its draft. Files upload only when you send.
+
+If a message can’t be delivered, Ply keeps retrying and saves it with your drafts. Click **Edit message** to move it, with its attachments, back into the composer.
+
+New chats start in the home folder of the machine that runs the daemon. In a project tab, they start in the project folder.
 
 The SSH host, updater and unsent attachment files stay on the laptop. Draft text follows the workspace. On another laptop, remove or reattach missing files before sending.
 

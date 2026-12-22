@@ -157,6 +157,13 @@ pub struct Closed {
 impl View {
     fn capture(p: &Pane, tab: &Tab, cx: &App) -> Self {
         let input = p.input.read(cx);
+        let (mut draft, mut files) = (input.value().into(), input.files.clone());
+        let mut selection = input.selection();
+        if !p.outbox.is_empty() {
+            // Until the server accepts a message, only the saved draft survives a crash.
+            (draft, files) = attachments::join(p.outbox.unsent().chain([(draft, files)]));
+            selection = (draft.len()..draft.len(), false);
+        }
         Self {
             agent: p.agent.clone(),
             import_source: p.import_source.clone(),
@@ -173,12 +180,11 @@ impl View {
             plugin: p.view.as_ref().and_then(views::View::saved),
             job: p.term.as_ref().map(|t| t.job.clone()),
             owned: p.term.as_ref().is_some_and(|t| t.owned),
-            draft: input.value().into(),
-            selection: input.selection(),
-            files: input
-                .files
-                .iter()
-                .map(|a| (a.token.clone(), a.span.clone(), a.name.clone()))
+            draft,
+            selection,
+            files: files
+                .into_iter()
+                .map(|a| (a.token, a.span, a.name))
                 .collect(),
             offset: p.restore_offset.or_else(|| {
                 (!p.at_bottom() && p.smooth.is_none())
@@ -728,7 +734,9 @@ impl Preview {
             return;
         }
         if self.panes.values().any(|p| {
-            p.pending()
+            // A message stuck on an error is saved as a draft instead of blocking every save.
+            p.continuing
+                || p.outbox.sending()
                 || p.term
                     .as_ref()
                     .is_some_and(|t| t.job.is_empty() || t.closing)
@@ -778,7 +786,7 @@ impl Preview {
         let files = self
             .panes
             .values()
-            .flat_map(|p| p.input.read(cx).files.iter())
+            .flat_map(|p| p.input.read(cx).files.iter().chain(p.outbox.files()))
             .filter(|a| !self.workspace.cached.contains(&a.token))
             .cloned()
             .collect::<Vec<_>>();

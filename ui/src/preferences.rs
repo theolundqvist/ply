@@ -129,9 +129,8 @@ impl Sync {
         mut remote: Preferences,
         cwd: &str,
     ) -> io::Result<()> {
-        if remote.folder.is_empty() {
-            remote.folder = cwd.to_owned();
-        }
+        // New chats always start in the host's home folder.
+        remote.folder = cwd.to_owned();
         // GPUI spells the same platform modifier cmd on Mac and super on Linux.
         for binding in remote.shortcuts.values_mut() {
             if let Ok(keys) = binding
@@ -584,7 +583,7 @@ mod tests {
         assert_eq!(saved["extensions"]["colors"]["done"], "#abcdef");
         assert_eq!(saved["reopen"], false);
         assert_eq!(saved["shortcuts"]["New"], "ctrl-b b");
-        assert_eq!(saved["folder"], "/repo");
+        assert_eq!(saved["folder"], "/home");
     }
 
     #[test]

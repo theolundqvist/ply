@@ -421,12 +421,10 @@ impl Preview {
                 }
                 tab.project = false;
                 tab.cwd.clone_from(&path);
-                self.settings.folder = path;
                 return true;
             }
             Select(path) => path,
         };
-        self.settings.folder.clone_from(&path);
         self.select_project(self.current, path);
         true
     }
@@ -559,11 +557,6 @@ impl Preview {
                         .lookup_project(s(&q["key"]))?
                         .to_string_lossy()
                         .into_owned();
-                    let old = std::mem::replace(&mut self.settings.folder, path.clone());
-                    if let Err(e) = self.preferences.save(&self.settings, &self.tx) {
-                        self.settings.folder = old;
-                        return Err(e.to_string());
-                    }
                     self.select_project(index, path);
                 }
                 "clear" => self.tabs[index].project = false,
