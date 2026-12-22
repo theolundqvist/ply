@@ -47,7 +47,20 @@ fn socket<T>(id: &str, f: impl FnOnce(&str) -> io::Result<T>) -> io::Result<T> {
 pub(super) fn wake_stop(id: &str) -> Result<()> {
     // The durable stop flag is checked after bind. Before that point there may
     // be no socket; after exit the listener may already have gone away.
-    match socket(id, |path| UnixStream::connect(path)?.write_all(&[STOP])) {
+    match socket(id, |path| {
+        let mut stream = UnixStream::connect(path)?;
+        stream.write_all(&[STOP])?;
+        #[cfg(target_os = "macos")]
+        {
+            // Keep the peer connected through accept on Darwin. The supervisor
+            // reads to EOF, then closes the stream as it starts stopping.
+            stream.shutdown(Shutdown::Write)?;
+            // This is a wakeup, not the completion barrier (the log lock is).
+            stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+            let _ = stream.read(&mut [0]);
+        }
+        Ok(())
+    }) {
         Ok(()) => Ok(()),
         Err(e)
             if matches!(
@@ -56,6 +69,7 @@ pub(super) fn wake_stop(id: &str) -> Result<()> {
                     | io::ErrorKind::ConnectionRefused
                     | io::ErrorKind::BrokenPipe
                     | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::NotConnected
             ) =>
         {
             Ok(())
@@ -470,6 +484,7 @@ fn monitor(
         )?)
     };
     let mut deadline = None;
+    let mut escalated = false;
     let mut output = console.output.as_raw_fd();
     let mut buffer = [0; 65536];
     loop {
@@ -481,8 +496,19 @@ fn monitor(
         let timeout = if let Some(limit) = deadline {
             let left = limit.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                session.signal(libc::SIGKILL);
-                -1
+                if !escalated {
+                    session.signal(libc::SIGKILL);
+                    #[cfg(target_os = "macos")]
+                    super::macos::kill_session_groups(session.child.id() as i32);
+                    escalated = true;
+                }
+                // Keep draining PTY output while the leader exits. Darwin has
+                // no pidfd, so don't depend on another SIGCHLD to finish a stop.
+                #[cfg(target_os = "macos")]
+                if session.wait_exited(libc::WNOHANG)? {
+                    break;
+                }
+                if cfg!(target_os = "macos") { 100 } else { -1 }
             } else {
                 left.as_millis() as i32 + 1
             }

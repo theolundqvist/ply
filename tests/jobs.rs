@@ -123,6 +123,22 @@ fn pty_honors_initial_size_resize_and_input() {
 }
 
 #[test]
+fn stop_allows_a_silent_job_to_handle_term() {
+    let home = Home::new();
+    let job = home.job(&[
+        "run",
+        "/bin/bash",
+        "-c",
+        "trap 'exit 42' TERM; (trap '' TERM; echo ready; exec sleep 20) & wait",
+    ]);
+    let id = job["id"].as_str().unwrap();
+    home.wait_for_output(id, "ready");
+    let stopped = home.job(&["stop", id]);
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["code"], 42);
+}
+
+#[test]
 fn stop_escalates_and_cleans_up_separate_terminal_groups() {
     let home = Home::new();
     let job = home.job(&[
@@ -146,7 +162,9 @@ fn stop_escalates_and_cleans_up_separate_terminal_groups() {
     let leader = job["pid"].as_i64().unwrap() as i32;
     assert_eq!(unsafe { libc::getsid(child) }, leader);
     assert_ne!(unsafe { libc::getpgid(child) }, leader);
-    assert_eq!(home.job(&["stop", id])["state"], "stopped");
+    let stopped = home.job(&["stop", id]);
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["code"], 128 + libc::SIGKILL);
     let end = Instant::now() + Duration::from_secs(3);
     while unsafe { libc::kill(child, 0) } == 0 {
         assert!(Instant::now() < end, "job group {child} still alive");
