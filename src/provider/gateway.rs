@@ -158,7 +158,46 @@ fn post_json(path: &str, body: &Value, timeout: &str, cancel: &AtomicBool) -> Re
     Ok(value)
 }
 
-fn history(m: &Value, model: &str, cancel: &AtomicBool) -> Result<Value> {
+// The OMP gateway (Bun's default body limit) answers bodies over 128 MiB with an
+// empty HTTP 413, and the Anthropic API caps requests at 128 MB. Images dominate
+// large requests, so the oldest ones are left out; stored history is unchanged.
+const REQUEST_BUDGET: usize = 100_000_000;
+
+// Assistant history replays verbatim when Ply has the provider's own message.
+fn native(m: &Value) -> Option<&Value> {
+    let native = &m["native"];
+    (m["role"] == "assistant" && native["role"] == "assistant" && native["content"].is_array())
+        .then_some(native)
+}
+
+fn omitted(item: &Value) -> Value {
+    let text = match item["path"].as_str() {
+        Some(path) => format!(
+            "[Image omitted from this request to stay under the provider size limit. Reopen with: ply file inspect {path}]"
+        ),
+        None => "[Image omitted from this request to stay under the provider size limit.]".into(),
+    };
+    json!({"type":"text","text":text})
+}
+
+// Encoded image sizes in request order, from metadata only.
+fn image_sizes(req: &Value) -> Result<Vec<usize>> {
+    let mut sizes = Vec::new();
+    for m in messages(req)?.iter().filter(|m| native(m).is_none()) {
+        for item in m["media"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            sizes.push(match item["data"].as_str() {
+                Some(data) => data.len(),
+                None => item["path"]
+                    .as_str()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .map_or(0, |meta| (meta.len() as usize).div_ceil(3) * 4),
+            });
+        }
+    }
+    Ok(sizes)
+}
+
+fn history(m: &Value, model: &str, omit: &mut usize, cancel: &AtomicBool) -> Result<Value> {
     let role = field(m, "role")?;
     let mut blocks = Vec::new();
     if let Some(text) = m["content"].as_str().filter(|s| !s.is_empty()) {
@@ -166,7 +205,12 @@ fn history(m: &Value, model: &str, cancel: &AtomicBool) -> Result<Value> {
     }
     if let Some(items) = m["media"].as_array() {
         for item in items {
-            blocks.push(media(item, false, cancel)?);
+            blocks.push(if *omit > 0 {
+                *omit -= 1;
+                omitted(item)
+            } else {
+                media(item, false, cancel)?
+            });
         }
     }
     blocks.extend(previous_request(m));
@@ -203,6 +247,58 @@ fn history(m: &Value, model: &str, cancel: &AtomicBool) -> Result<Value> {
 }
 
 fn request(model: &str, req: &Value, cancel: &AtomicBool) -> Result<Vec<u8>> {
+    fit(model, req, REQUEST_BUDGET, cancel)
+}
+
+fn fit(model: &str, req: &Value, budget: usize, cancel: &AtomicBool) -> Result<Vec<u8>> {
+    let sizes = image_sizes(req)?;
+    let images: usize = sizes.iter().sum();
+    let mut buf = Vec::new();
+    if images <= budget && encode(&mut buf, model, req, 0, budget, cancel)? {
+        return Ok(buf);
+    }
+    encode(&mut buf, model, req, sizes.len(), usize::MAX, cancel)?;
+    if buf.len() > budget {
+        // Lets the caller drop older tool exchanges, as for a full context window.
+        return Err(ContextOverflow(format!(
+            "Request is {} bytes even without its {} images, over the {budget} byte provider limit",
+            buf.len(),
+            sizes.len()
+        ))
+        .into());
+    }
+    // Omit the oldest images in whole quarter-budget steps so the omitted prefix,
+    // and the prompt cache behind it, moves only after several more images.
+    let step = budget / 4;
+    let mut target = (buf.len() + images).saturating_sub(budget).div_ceil(step) * step;
+    loop {
+        let mut removed = 0;
+        let omit = sizes
+            .iter()
+            .take_while(|&&size| {
+                let more = removed < target;
+                removed += size;
+                more
+            })
+            .count();
+        // Ends at the latest once every image is omitted, which fits as measured above.
+        if encode(&mut buf, model, req, omit, budget, cancel)? {
+            return Ok(buf);
+        }
+        target += step;
+    }
+}
+
+// Returns false as soon as the request exceeds `limit`, leaving `buf` partial.
+fn encode(
+    buf: &mut Vec<u8>,
+    model: &str,
+    req: &Value,
+    mut omit: usize,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    buf.clear();
     let agent = field(req, "agent")?;
     let mut options = json!({"sessionId":agent,"promptCacheKey":agent});
     if let Some(effort) = req["effort"].as_str() {
@@ -210,16 +306,15 @@ fn request(model: &str, req: &Value, cancel: &AtomicBool) -> Result<Vec<u8>> {
     }
     // Serialize each message independently to avoid cloning native history or retaining
     // a second copy of every attachment while building the request.
-    let mut buf = Vec::new();
     buf.extend_from_slice(br#"{"stream":true,"modelId":"#);
-    to_writer(&mut buf, model)?;
+    to_writer(&mut *buf, model)?;
     buf.extend_from_slice(br#", "options":"#);
-    to_writer(&mut buf, &options)?;
+    to_writer(&mut *buf, &options)?;
     buf.extend_from_slice(br#", "context":{"systemPrompt":["#);
-    to_writer(&mut buf, req["system"].as_str().unwrap_or_default())?;
+    to_writer(&mut *buf, req["system"].as_str().unwrap_or_default())?;
     buf.extend_from_slice(br#"],"tools":"#);
     to_writer(
-        &mut buf,
+        &mut *buf,
         req["tools"]
             .as_array()
             .map(Vec::as_slice)
@@ -231,16 +326,17 @@ fn request(model: &str, req: &Value, cancel: &AtomicBool) -> Result<Vec<u8>> {
         if i != 0 {
             buf.push(b',');
         }
-        let native = &m["native"];
-        if m["role"] == "assistant" && native["role"] == "assistant" && native["content"].is_array()
-        {
-            to_writer(&mut buf, native)?;
+        if let Some(native) = native(m) {
+            to_writer(&mut *buf, native)?;
         } else {
-            to_writer(&mut buf, &history(m, model, cancel)?)?;
+            to_writer(&mut *buf, &history(m, model, &mut omit, cancel)?)?;
+        }
+        if buf.len() > limit {
+            return Ok(false);
         }
     }
     buf.extend_from_slice(b"]}}");
-    Ok(buf)
+    Ok(buf.len() <= limit)
 }
 
 fn failure(event: &Value) -> String {
@@ -443,6 +539,7 @@ pub(super) fn turn(
 
 fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
     let body = request(model, req, cancel)?;
+    let size = body.len();
     let mut cmd = if let Some(socket) = crate::quota::credits::router(model)? {
         // Private local OMP instance. No gateway bearer, proxies or TCP fallback.
         let mut cmd = Command::new("curl");
@@ -499,10 +596,12 @@ fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -
                 .into());
             }
             if code != "200" || exit != "0" || !detail.is_empty() {
-                return Err(format!(
-                    "OMP auth-gateway HTTP {code}: {}",
-                    error.as_deref().unwrap_or(detail)
-                )
+                let detail = error.as_deref().unwrap_or(detail);
+                return Err(if code == "413" && detail.is_empty() {
+                    format!("OMP auth-gateway HTTP 413: request body of {size} bytes is too large")
+                } else {
+                    format!("OMP auth-gateway HTTP {code}: {detail}")
+                }
                 .into());
             }
             continue;
@@ -566,4 +665,123 @@ pub(crate) fn session_title(model: &str, prompt: &str) -> Result<Value> {
     observed("session_title", model, 1, &cancel, || {
         post_json("/v1/chat/completions", &body, "8", &cancel)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODEL: &str = "anthropic/claude-opus-4-5";
+    const IMAGE: usize = 10_000;
+    const BUDGET: usize = 30_000;
+
+    fn image(i: usize) -> Value {
+        let tag = char::from(b'A' + u8::try_from(i).unwrap());
+        json!({"mime":"image/png","path":format!("/media/{i}.png"),"data":tag.to_string().repeat(IMAGE)})
+    }
+
+    fn chat(images: usize) -> Value {
+        let mut messages =
+            vec![json!({"role":"user","content":"compare the slides","media":[image(0)]})];
+        let mut next = 1;
+        while next < images {
+            let id = format!("call{next}");
+            messages.push(json!({"role":"assistant","content":"inspecting","calls":[{"id":id,"name":"bash","arguments":{"cmd":"ply file inspect"}}]}));
+            let media: Vec<Value> = (next..images.min(next + 2)).map(image).collect();
+            next += media.len();
+            messages.push(json!({"role":"tool","id":id,"name":"bash","content":format!("images: {}", media.len()),"media":media}));
+        }
+        // Replayed history always carries timestamps; without one the encoder stamps the current time.
+        for message in &mut messages {
+            message["timestamp"] = 1.into();
+        }
+        json!({"agent":"a1","system":"system prompt","tools":[],"messages":messages})
+    }
+
+    fn texts(body: &[u8]) -> (Vec<String>, Vec<String>) {
+        let body: Value = serde_json::from_slice(body).unwrap();
+        let (mut texts, mut images) = (Vec::new(), Vec::new());
+        for message in body["context"]["messages"].as_array().unwrap() {
+            for block in message["content"].as_array().unwrap() {
+                match block["type"].as_str().unwrap() {
+                    "text" => texts.push(block["text"].as_str().unwrap().to_owned()),
+                    "image" => images.push(block["data"].as_str().unwrap()[..1].to_owned()),
+                    "toolCall" => texts.push(format!("call {}", block["id"].as_str().unwrap())),
+                    other => panic!("unexpected block {other}"),
+                }
+            }
+        }
+        (texts, images)
+    }
+
+    fn unbounded(req: &Value) -> Vec<u8> {
+        let mut buf = Vec::new();
+        assert!(encode(&mut buf, MODEL, req, 0, usize::MAX, &AtomicBool::new(false)).unwrap());
+        buf
+    }
+
+    #[test]
+    fn omits_oldest_images_to_fit_and_keeps_text() {
+        let req = chat(6);
+        let full = unbounded(&req);
+        assert!(full.len() > BUDGET);
+        let body = fit(MODEL, &req, BUDGET, &AtomicBool::new(false)).unwrap();
+        assert!(body.len() <= BUDGET, "{} bytes", body.len());
+
+        let (all_texts, _) = texts(&full);
+        let (kept_texts, kept) = texts(&body);
+        let placeholders: Vec<_> = kept_texts
+            .iter()
+            .filter(|t| t.starts_with("[Image omitted"))
+            .collect();
+        assert!(!kept.is_empty() && !placeholders.is_empty());
+        assert_eq!(
+            kept_texts
+                .iter()
+                .filter(|t| !t.starts_with("[Image omitted"))
+                .collect::<Vec<_>>(),
+            all_texts.iter().collect::<Vec<_>>()
+        );
+        // The newest images stay, each omitted one names its file.
+        let omitted = 6 - kept.len();
+        assert_eq!(
+            kept,
+            (omitted..6)
+                .map(|i| char::from(b'A' + i as u8).to_string())
+                .collect::<Vec<_>>()
+        );
+        for (i, text) in placeholders.iter().enumerate() {
+            assert!(
+                text.ends_with(&format!("ply file inspect /media/{i}.png]")),
+                "{text}"
+            );
+        }
+
+        // One more short turn keeps the same images omitted, so the cached prefix survives.
+        let mut longer = req.clone();
+        longer["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"and now?","timestamp":2}));
+        let next = fit(MODEL, &longer, BUDGET, &AtomicBool::new(false)).unwrap();
+        assert_eq!(texts(&next).1, kept);
+        assert!(next.starts_with(&body[..body.len() - 3]));
+    }
+
+    #[test]
+    fn leaves_requests_within_the_budget_untouched() {
+        let req = chat(2);
+        assert_eq!(
+            fit(MODEL, &req, BUDGET, &AtomicBool::new(false)).unwrap(),
+            unbounded(&req)
+        );
+    }
+
+    #[test]
+    fn rejects_text_over_the_budget_as_context_overflow() {
+        let mut req = chat(1);
+        req["messages"][0]["content"] = "x".repeat(BUDGET).into();
+        let error = fit(MODEL, &req, BUDGET, &AtomicBool::new(false)).unwrap_err();
+        assert!(error.is::<ContextOverflow>(), "{error}");
+    }
 }
