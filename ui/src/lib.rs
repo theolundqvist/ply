@@ -1120,7 +1120,9 @@ impl Preview {
                     })),
             );
         }
-        if let Some(status) = &self.daemon_status {
+        if self.workspace.installing_local {
+            tools = tools.child("Installing This Mac…");
+        } else if let Some(status) = &self.daemon_status {
             tools = tools.child(status.clone());
         } else if let Some(error) = &self.error {
             tools = tools.child(div().text_color(rgb(0xff9285)).child(error.clone()));

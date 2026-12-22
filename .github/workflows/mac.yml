@@ -6,6 +6,8 @@ on:
       - '.github/workflows/mac.yml'
       - 'deploy/*mac.sh'
       - 'deploy/install-updates.sh'
+      - 'deploy/refresh-mac-updater.sh'
+      - 'tests/test_mac_package.py'
       - 'Cargo.*'
       - 'src/local.rs'
       - 'src/main.rs'
@@ -42,6 +44,14 @@ jobs:
           mkdir -p "$HOME/Applications"
           bash deploy/package-mac.sh "$GITHUB_SHA"
           app="$HOME/Applications/Ply.app"
+          # Reproduce an older installer that shipped just Cloud at this revision.
+          mv "$app/Contents/Helpers" "$RUNNER_TEMP/before-repair"
+          mkdir -p "$HOME/Library/Application Support/Ply"
+          cp ui/Puffin.icns "$HOME/Library/Application Support/Ply/Personal.icns"
+          bash deploy/package-mac.sh "$GITHUB_SHA"
+          icon=$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")
+          cmp ui/Puffin.icns "$app/Contents/Resources/$icon"
+          test -x "$app/Contents/Helpers/ply"
           test -x "$app/Contents/Helpers/Ply Local.app/Contents/MacOS/Ply Local"
           codesign --verify --deep --strict "$app"
       - name: Exercise local bridge, jobs and Bash without credentials

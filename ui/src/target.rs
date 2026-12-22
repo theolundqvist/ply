@@ -118,6 +118,60 @@ impl Target {
         }
     }
 
+    fn ready(self, home: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = |path: PathBuf| {
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        let app = self.app(home);
+        app.join("Contents/Info.plist").is_file()
+            && match self {
+                Cloud => executable(app.join("Contents/MacOS/Ply")),
+                ThisMac => {
+                    executable(app.join("Contents/MacOS/Ply Local"))
+                        && executable(Cloud.app(home).join("Contents/Helpers/ply"))
+                }
+            }
+    }
+
+    fn open(
+        self,
+        home: &std::path::Path,
+        repair: impl FnOnce() -> io::Result<()>,
+        mut opener: Command,
+    ) -> io::Result<()> {
+        if self == ThisMac && !self.ready(home) {
+            repair()?;
+        }
+        if !self.ready(home) {
+            return Err(io::Error::other(
+                "The app bundle is still incomplete · see ~/Library/Logs/Ply-update.log",
+            ));
+        }
+        let output = opener
+            .arg("-a")
+            .arg(self.app(home))
+            .arg(self.new_chat_url())
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let reason = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+            let reason = reason.replace(&*home.to_string_lossy(), "~");
+            let detail: String = reason
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(180)
+                .collect();
+            return Err(io::Error::other(if detail.is_empty() {
+                format!("macOS open: {}", output.status)
+            } else {
+                detail
+            }));
+        }
+        Ok(())
+    }
+
     fn accepts(self, url: &str) -> bool {
         url.strip_suffix('/').unwrap_or(url) == self.new_chat_url()
     }
@@ -187,26 +241,30 @@ mod launch {
                 self.run_action(Action::New, w, cx);
                 return;
             }
+            if self.workspace.installing_local {
+                return;
+            }
+            let root = home();
+            self.workspace.installing_local =
+                target == ThisMac && root.as_ref().is_ok_and(|home| !target.ready(home));
+            self.error = None;
+            cx.notify();
             let task = cx.background_executor().spawn(async move {
-                let app = target.app(&home()?);
-                let status = Command::new("/usr/bin/open")
-                    .arg("-a")
-                    .arg(app)
-                    .arg(target.new_chat_url())
-                    .status()?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(io::Error::other("Check the Ply installation"))
-                }
+                target.open(
+                    &root?,
+                    crate::workspace::repair_local,
+                    Command::new("/usr/bin/open"),
+                )
             });
             cx.spawn(async move |view, cx| {
-                if let Err(e) = task.await {
-                    let _ = view.update(cx, |v, cx| {
+                let result = task.await;
+                let _ = view.update(cx, |v, cx| {
+                    v.workspace.installing_local = false;
+                    if let Err(e) = result {
                         v.error = Some(format!("Could not open {}: {e}", target.label()).into());
-                        cx.notify();
-                    });
-                }
+                    }
+                    cx.notify();
+                });
             })
             .detach();
         }
@@ -254,6 +312,51 @@ mod tests {
         );
         assert_eq!(env[std::ffi::OsStr::new("PLY_GATEWAY_URL")], None);
         assert!(local_cli().is_err());
+    }
+
+    #[test]
+    fn legacy_cloud_only_install_repairs_before_opening_a_blank_chat() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("Test User");
+        let helpers = Cloud.app(&home).join("Contents/Helpers");
+        let app = ThisMac.app(&home);
+        let opener = || {
+            let mut open = Command::new("/bin/sh");
+            open.args(["-c", r#"test "$#" = 3 && test "$1" = -a && test "$2" = "$expected" && test "$3" = 'ply-local://new-chat'"#, "open"])
+                .env("expected", &app);
+            open
+        };
+        let failed = ThisMac.open(&home, || Ok(()), opener()).unwrap_err();
+        assert!(failed.to_string().contains("incomplete"));
+        ThisMac
+            .open(
+                &home,
+                || {
+                    std::fs::create_dir_all(app.join("Contents/MacOS"))?;
+                    std::fs::write(app.join("Contents/Info.plist"), "fixture")?;
+                    std::fs::copy("/bin/true", app.join("Contents/MacOS/Ply Local"))?;
+                    assert!(!ThisMac.ready(&home)); // The daemon must ship too.
+                    std::fs::copy("/bin/true", helpers.join("ply"))?;
+                    Ok(())
+                },
+                opener(),
+            )
+            .unwrap();
+        assert!(!Cloud.ready(&home));
+        ThisMac
+            .open(
+                &home,
+                || panic!("a healthy install must not update"),
+                opener(),
+            )
+            .unwrap();
+        let mut failure = Command::new("/bin/sh");
+        failure.args(["-c", r#"echo "Could not open $2" >&2; exit 1"#, "open"]);
+        let error = ThisMac.open(&home, || unreachable!(), failure).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Could not open ~/Applications/Ply.app/Contents/Helpers/Ply Local.app"
+        );
     }
 
     #[test]

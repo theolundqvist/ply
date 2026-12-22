@@ -35,6 +35,67 @@ pub fn installed_revision() -> Option<String> {
     fs::read_to_string(exe.parent()?.parent()?.join("Resources/revision")).ok()
 }
 
+#[cfg(target_os = "macos")]
+fn managed_cloud() -> bool {
+    !target::is_mac()
+        && std::env::current_exe().is_ok_and(|exe| installed_exe().is_ok_and(|p| p == exe))
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_updater() -> io::Result<()> {
+    let status = std::process::Command::new("/bin/bash")
+        .args([
+            "-c",
+            include_str!("../../deploy/refresh-mac-updater.sh"),
+            "refresh-mac-updater",
+            include_str!("../../deploy/update-mac.sh"),
+        ])
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("Could not upgrade the Mac updater"));
+    }
+    Ok(())
+}
+
+fn run_updater() -> io::Result<std::process::Output> {
+    let mut cmd = std::process::Command::new(target::support().join("update-mac.sh"));
+    if let Some(home) = std::env::var_os("HOME")
+        && let Ok(log) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::path::PathBuf::from(home).join("Library/Logs/Ply-update.log"))
+    {
+        cmd.stderr(log);
+    }
+    cmd.output()
+}
+
+// A legacy icon updater could install today's picker without either helper.
+// A picker click may repair a managed install, not run a custom update script.
+#[cfg(target_os = "macos")]
+pub(super) fn repair_local() -> io::Result<()> {
+    if !managed_cloud() {
+        return Err(io::Error::other(
+            "Ply Local is missing from this copy of Ply",
+        ));
+    }
+    refresh_updater()?;
+    let path = target::support().join("update-mac.sh");
+    if path.is_symlink()
+        || !fs::read(path).is_ok_and(|s| s == include_bytes!("../../deploy/update-mac.sh"))
+    {
+        return Err(io::Error::other(
+            "Ply Local is missing · the Mac updater is not the managed version",
+        ));
+    }
+    if !run_updater()?.status.success() {
+        return Err(io::Error::other(
+            "Local build failed · see ~/Library/Logs/Ply-update.log",
+        ));
+    }
+    Ok(())
+}
+
 fn relaunch(cx: &mut App) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -85,6 +146,7 @@ pub struct Sync {
     pub loaded: bool,
     #[cfg(target_os = "macos")]
     pub(super) new_chat: bool,
+    pub(super) installing_local: bool,
     pub agents: Option<Vec<String>>,
     pub placement: i64,
     pub reads: indicator::Reads,
@@ -917,24 +979,11 @@ impl Preview {
     }
 
     pub fn watch_updates(cx: &mut Context<Self>) {
-        // Pre-icon LaunchAgents package newer executables using an old local script.
-        // Only migrate stock copies when running from the managed Ply.app.
         #[cfg(target_os = "macos")]
-        if !target::is_mac()
-            && std::env::current_exe()
-                .ok()
-                .is_some_and(|exe| installed_exe().is_ok_and(|installed| exe == installed))
-        {
+        if managed_cloud() {
             cx.background_executor()
                 .spawn(async {
-                    let _ = std::process::Command::new("/bin/bash")
-                        .args([
-                            "-c",
-                            include_str!("../../deploy/refresh-mac-updater.sh"),
-                            "refresh-mac-updater",
-                            include_str!("../../deploy/update-mac.sh"),
-                        ])
-                        .status();
+                    let _ = refresh_updater();
                 })
                 .detach();
         }
@@ -966,6 +1015,9 @@ impl Preview {
 
     pub fn check_updates(&mut self, cx: &mut Context<Self>) {
         const CHECK: &str = "Checking for updates…";
+        if self.workspace.installing_local {
+            return;
+        }
         if self.update_available {
             self.restart(cx);
             return;
@@ -976,19 +1028,7 @@ impl Preview {
         self.update_status = Some(CHECK.into());
         let running = self.running_revision.clone();
         let work = cx.background_executor().spawn(async move {
-            let script = target::support().join("update-mac.sh");
-            let log = std::env::var_os("HOME").and_then(|h| {
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(std::path::PathBuf::from(h).join("Library/Logs/Ply-update.log"))
-                    .ok()
-            });
-            let mut cmd = std::process::Command::new(script);
-            if let Some(file) = log {
-                cmd.stderr(file);
-            }
-            Some(match cmd.output() {
+            Some(match run_updater() {
                 Ok(out) if out.status.success() => {
                     if installed_revision() != running
                         || String::from_utf8_lossy(&out.stdout).contains("Installed ")
