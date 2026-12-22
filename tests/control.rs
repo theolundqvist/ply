@@ -2383,7 +2383,7 @@ case "$(cat scenario):$(wc -l < requests)" in
     sleep .08
     printf '%s\n' 'data: {"type":"text_delta","delta":"op/>  "}'
     text='<reply>\nLook at `<stop/>` here.\n</reply>\n<stop/>  ' ;;
-  plain:1)
+  plain:1|notice:1)
     printf '%s\n' 'data: {"type":"text_delta","delta":"Ready for review.\n<st"}'
     printf '%s\n' 'data: {"type":"text_delta","delta":"op/>"}'
     text='Ready for review.\n<stop/>' ;;
@@ -2422,6 +2422,7 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
     for (scenario, attempts) in [
         ("marked", 1),
         ("plain", 1),
+        ("notice", 1),
         ("native", 2),
         ("check", 2),
         ("unmarked", 2),
@@ -2438,7 +2439,7 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
         fs::write(host.dir.join("scenario"), scenario).unwrap();
         host.call(
             &["agent", "send", &agent, "start"],
-            matches!(scenario, "silent" | "quiet" | "background").then_some(&peer),
+            matches!(scenario, "silent" | "quiet" | "background" | "notice").then_some(&peer),
         );
         if scenario == "cancel" {
             host.wait_for_file("confirming");
@@ -2500,12 +2501,17 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
                 assert_eq!(bodies("delta").concat(), "Look at `<stop/>` here.\n");
                 assert_eq!(bodies("assistant"), ["Look at `<stop/>` here."]);
             }
-            "plain" => {
+            "plain" | "notice" => {
                 assert_eq!(bodies("delta").concat(), "Ready for review.\n");
                 let page = host.request(&json!({"op":"transcript","agent":agent}));
                 let answer = page["ok"]["events"].as_array().unwrap().last().unwrap();
                 assert_eq!(answer["body"], "Ready for review.");
-                assert_eq!(answer["reply_phase"], "reply");
+                let phase = if scenario == "notice" {
+                    "progress"
+                } else {
+                    "reply"
+                };
+                assert_eq!(answer["reply_phase"], phase);
             }
             "native" => {
                 let page = host.request(&json!({"op":"transcript","agent":agent}));
@@ -2869,7 +2875,7 @@ input=$(cat)
 case "$input" in
   *'finished: idle.'*) echo "$input" >> parent; text='<stop/>' ;;
   *'silent pass'*) text='<stop/>' ;;
-  *'second pass'*) text='<reply>\nsecond finding\n</reply>\n<stop/>' ;;
+  *'second pass'*) text='second finding\n<stop/>' ;;
   *) text='<reply>\nfirst finding\n</reply>\n<stop/>' ;;
 esac
 printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"%s"}],"stopReason":"stop"}}\n' "$text"

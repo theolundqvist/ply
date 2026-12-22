@@ -549,6 +549,7 @@ fn run_loop(
             agent,
             body.as_str().unwrap_or_default(),
             &mut assistant,
+            turn.notification && parent.is_none(),
         )?;
         turn.check_direct &= !published.replied;
         if let Some(group) = published.group

@@ -120,6 +120,7 @@ pub(super) fn publish(
     agent: &str,
     body: &str,
     data: &mut Value,
+    background_wake: bool,
 ) -> Result<Published> {
     let mut parser = Parser::default();
     let mut parts = Vec::new();
@@ -140,7 +141,7 @@ pub(super) fn publish(
         }
     }
     // Only classify a plain final message. Explicit replies keep surrounding progress separate.
-    let plain_answer = parser.stopped && no_calls && parts.len() == 1;
+    let plain_answer = !background_wake && parser.stopped && no_calls && parts.len() == 1;
     let (phase, text) = parts.pop().unwrap_or(("progress", ""));
     data["reply_phase"] = if plain_answer || data["refused"] == true {
         "reply"

@@ -67,7 +67,7 @@ ply join-pane -v  -s D  -t C
 
 The desktop keeps your focused pane and moves open panes with their drafts intact. Requests wait for the desktop if it’s offline. Moving a session doesn't restart it or change its parent.
 
-Chats prefetch about six screens of history beyond the current view. Desktop keeps a bounded local window, so large outputs or heavily collapsed tool runs can shorten the buffer. This doesn't change what the model receives.
+Chats prefetch about ten screens of history beyond the current view. Desktop keeps a bounded local window, so large outputs or heavily collapsed tool runs can shorten the buffer. This doesn't change what the model receives.
 
 Parallel Bash commands return individual results as they finish, with each command’s original index and the number still outstanding. Sequential batches stop on failure and report which command failed and why. Each command runs in a fresh shell. Use `ply agent cwd DIR` to change the starting directory for subsequent commands.
 
@@ -101,7 +101,7 @@ If the gateway refuses a connection or Codex is temporarily at capacity, Ply sho
 
 **Choose tool visibility → 6** (the default for new desktop setups) keeps replies, images, files and tables visible while the agent continues working. The latest work note appears while the agent works and clears on a reply or stop. Choose **5** to keep earlier notes, **4** for expandable tool groups or **1** for full inputs and outputs. The pane header shows context used by this agent and estimated API cost including subagents. Narrow panes omit the context limit. Click the numbers for session usage. With **Context** visible, enable **Settings → Status bar → Context ring** to replace the token counts with a ring. Hover for exact counts or click to open the same usage view.
 
-Agents wrap every answer in `<reply>` and `</reply>` on separate lines, including the final answer after tool calls. Sending `<stop/>` later does not publish earlier text. For compatibility, Ply still accepts a single plain answer and `<stop/>` on separate lines **in the same message**. To show a tag literally, use inline code or a fenced code block. Existing and imported messages keep their original visibility rules.
+Agents wrap every answer in `<reply>` and `</reply>` on separate lines, including the final answer after tool calls. Sending `<stop/>` later does not publish earlier text. In main chats woken by notifications, only marked replies are published. For direct requests and subagent reports, Ply still accepts a single plain answer and `<stop/>` on separate lines **in the same message**. To show a tag literally, use inline code or a fenced code block. Existing and imported messages keep their original visibility rules.
 
 After tool use, Ply privately asks the agent to compare the result with your goal before it stops, even if it already posted an update. If no job, agent watch, running child or schedule is set to wake the chat, Ply points that out. The agent can continue, arrange a follow-up or ask for a decision. This check doesn’t grant permission or automatically retry an action.
 

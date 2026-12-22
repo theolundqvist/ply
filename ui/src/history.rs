@@ -24,9 +24,9 @@ fn visible_reply(body: &str, reply: chat::Reply) -> bool {
     !body.is_empty() && (reply == chat::Reply::Explicit || !SILENT_REPLIES.contains(&body))
 }
 
-const BUFFER_SCREENS: f32 = 6.;
-const WINDOW: usize = 1_000;
-const WINDOW_BYTES: usize = 4 * 1024 * 1024;
+const BUFFER_SCREENS: f32 = 10.;
+const WINDOW: usize = 2_000;
+const WINDOW_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Anchor {

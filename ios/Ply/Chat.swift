@@ -331,7 +331,7 @@ struct Chat: View {
         .contentMargins(.horizontal, 18, for: .scrollContent)
         .scrollPosition($position)
         .onScrollGeometryChange(for: Bool.self) { g in
-            let buffer = g.visibleRect.height * 6
+            let buffer = g.visibleRect.height * 10
             return buffer > 0 && g.contentSize.height > 0 && g.visibleRect.minY < buffer
                 && (!follow || g.contentSize.height < g.visibleRect.height + buffer)
         } action: { _, near in nearTop = near }
