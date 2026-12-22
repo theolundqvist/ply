@@ -472,3 +472,16 @@ To keep launch history in Sentry, configure the desktop with the Ply project’s
 The desktop reconnects automatically. Sessions interrupted by the update continue from saved history, including after a rollback. Stopped sessions stay stopped. A command still running at the deadline can be interrupted after making changes, so agents are asked to check what finished before repeating work. Use `job run` for long commands that must survive a restart. If the health check fails, the updater restores and checks the previous binary. Build logs are in `~/.cache/ply/daemon/update.log` on the host.
 
 The [daemon updater](deploy/update-daemon.py) needs Python 3, Git, Cargo, and a systemd service with `KillMode=process`. **Update daemon** can start a stopped service for the default home. It supports a user service or the system service when connected as root. The binary must be `~/.local/bin/ply` or `/usr/local/bin/ply` (non-interactive sudo required if the latter directory is not writable).
+
+To stop one agent’s builds from taking over the host, set limits in `ply.service` (systemd 254 or later). They apply to all commands an agent has running, together:
+
+```ini
+[Service]
+Delegate=yes
+DelegateSubgroup=ply-daemon
+Environment="PLY_AGENT_CPU_MAX=1000000 100000"
+Environment=PLY_AGENT_MEMORY_MAX=64G
+Environment=PLY_AGENT_SWAP_MAX=0
+```
+
+This allows 10 cores and 64 GB per agent. The values use the cgroup v2 formats of `cpu.max`, `memory.max` and `memory.swap.max`.

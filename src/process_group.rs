@@ -2,23 +2,69 @@
 //! delegated cgroup v2, keep those descendants in the agent's scope too.
 //! Otherwise the normal shell and job supervisor group cleanup still applies.
 use std::{
-    fs,
+    env, fs,
     io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::LazyLock,
     thread,
     time::{Duration, Instant},
 };
 
+// The unit's DelegateSubgroup. A group that limits its children can't hold processes itself.
+const DAEMON: &str = "ply-daemon";
+
+fn current() -> Option<PathBuf> {
+    let groups = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let relative = groups.lines().find_map(|s| s.strip_prefix("0::/"))?;
+    Some(PathBuf::from("/sys/fs/cgroup").join(relative))
+}
+
+// Each agent's commands share one limit, so a runaway build can't starve the host.
+fn limit(dir: &Path) {
+    for (name, file) in [
+        ("PLY_AGENT_CPU_MAX", "cpu.max"),
+        ("PLY_AGENT_MEMORY_MAX", "memory.max"),
+        ("PLY_AGENT_SWAP_MAX", "memory.swap.max"),
+    ] {
+        if let Ok(value) = env::var(name)
+            && let Err(e) = fs::write(dir.join(file), &value)
+        {
+            eprintln!("Could not set {file} to {value} for {}: {e}", dir.display());
+        }
+    }
+}
+
+// Call before any agent command starts. Does nothing without DelegateSubgroup.
+pub fn init() -> io::Result<()> {
+    let Some(daemon) = current().filter(|dir| dir.ends_with(DAEMON)) else {
+        return Ok(());
+    };
+    let base = daemon.parent().unwrap();
+    // Commands left by a daemon that ran without the subgroup.
+    for pid in fs::read_to_string(base.join("cgroup.procs"))?.lines() {
+        let _ = fs::write(daemon.join("cgroup.procs"), pid);
+    }
+    fs::write(base.join("cgroup.subtree_control"), "+cpu +memory")?;
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("ply-agent-")
+        {
+            limit(&entry.path());
+        }
+    }
+    Ok(())
+}
+
 fn path(agent: &str) -> Option<PathBuf> {
     static BASE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
-        let groups = fs::read_to_string("/proc/self/cgroup").ok()?;
-        let relative = groups.lines().find_map(|s| s.strip_prefix("0::/"))?;
-        let mut dir = PathBuf::from("/sys/fs/cgroup").join(relative);
+        let mut dir = current()?;
         // A job supervisor launched from Bash already lives in a scope.
-        if dir.file_name()?.to_str()?.starts_with("ply-agent-") {
+        if dir.ends_with(DAEMON) || dir.file_name()?.to_str()?.starts_with("ply-agent-") {
             dir.pop();
         }
         Some(dir)
@@ -31,7 +77,9 @@ fn path(agent: &str) -> Option<PathBuf> {
 
 pub fn attach(cmd: &mut Command, agent: &str) {
     let Some(dir) = path(agent) else { return };
-    let _ = fs::create_dir(&dir);
+    if fs::create_dir(&dir).is_ok() {
+        limit(&dir);
+    }
     let Ok(procs) = fs::OpenOptions::new()
         .write(true)
         .open(dir.join("cgroup.procs"))

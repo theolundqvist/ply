@@ -774,6 +774,9 @@ pub(crate) fn try_lock(name: &str) -> io::Result<Option<fs::File>> {
 }
 
 pub fn serve() -> Result<()> {
+    if let Err(e) = crate::process_group::init() {
+        eprintln!("Agent limits are off: {e}");
+    }
     let mut c = db()?;
     let upgrade = !c
         .prepare("SELECT 1 FROM sqlite_schema WHERE name='idle_edits'")?
