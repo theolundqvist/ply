@@ -3123,6 +3123,40 @@ echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"
 }
 
 #[test]
+fn a_user_question_during_a_worker_update_needs_a_real_answer() {
+    let host = Host::new("mixed-question");
+    let agent = host.root();
+    let peer = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > input
+if ! test -f working; then
+    touch working
+    while ! test -f release; do sleep .01; done
+    text='<stop/>'
+elif grep -q 'Private check:' input; then
+    text='<reply>\nOffline reading works. Sending is not ready.\n</reply>\n<stop/>'
+else
+    text='The checks are still running.\n<stop/>'
+fi
+printf 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$text"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(&["agent", "send", &agent, "worker update"], Some(&peer));
+    host.wait_for_file("working");
+    host.call(&["agent", "send", &agent, "--steer", "Can I read and send offline?"], None);
+    fs::write(host.dir.join("release"), "").unwrap();
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+    let page = host.request(&json!({"op":"transcript","agent":agent}));
+    let replies: Vec<_> = page["ok"]["events"].as_array().unwrap().iter()
+        .filter(|e| e["reply_phase"] == "reply")
+        .map(|e| e["body"].as_str().unwrap()).collect();
+    assert_eq!(replies, ["Offline reading works. Sending is not ready."]);
+}
+
+#[test]
 fn queued_messages_reach_the_next_model_step_without_interrupting_a_running_tool() {
     let host = Host::new("queued-at-tool");
     let agent = host.root();

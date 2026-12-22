@@ -375,7 +375,7 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, turn: &mut TurnInputs) -
         )?;
         turn.maintenance = false;
         turn.wake |= wake;
-        turn.notification &= !human;
+        turn.notification |= !human;
         turn.check_direct |= human;
     }
     tx.commit()?;
@@ -612,7 +612,8 @@ fn run_loop(
             } else {
                 0
             };
-            let direct = parent.is_some() && std::mem::take(&mut turn.check_direct);
+            let direct =
+                (parent.is_some() || turn.notification) && std::mem::take(&mut turn.check_direct);
             let check = if job != 0 {
                 checked_job = job;
                 JOB_CHECK
@@ -633,7 +634,9 @@ fn run_loop(
                     && assistant["quiet"] != true
                     && assistant["source_text"].is_null()
                 {
-                    if turn.notification && parent.is_none() {
+                    if direct {
+                        ""
+                    } else if turn.notification && parent.is_none() {
                         "Your last message was temporary progress, not a reply. Send only a new result or decision the user needs in <reply>; otherwise stay silent. "
                     } else {
                         PROGRESS_CHECK
@@ -644,7 +647,11 @@ fn run_loop(
             };
             let mut prefix = String::new();
             if direct {
-                prefix.push_str(DIRECT_CHECK);
+                prefix.push_str(if parent.is_some() {
+                    DIRECT_CHECK
+                } else {
+                    "No reply was published for the user’s request. Answer it between <reply> and </reply> on separate lines. For status, say what works, what is missing and any decision needed. Keep internal coordination private. "
+                });
             }
             prefix.push_str(check);
             if no_wake {
