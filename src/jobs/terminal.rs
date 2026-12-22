@@ -6,13 +6,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
-    ffi::CString,
     fs::File,
     io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::FileExt},
-    },
+    os::{fd::AsRawFd, unix::fs::FileExt},
 };
 
 pub(super) fn read(db: &Connection, id: &str, cursor: u64) -> Result<Value> {
@@ -212,7 +208,12 @@ fn sync_size(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn watch(id: &str) -> Result<File> {
+    use std::{
+        ffi::CString,
+        os::{fd::FromRawFd, unix::ffi::OsStrExt},
+    };
     let path = CString::new(log_path(id).as_os_str().as_bytes())?;
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if fd < 0 {
@@ -233,8 +234,11 @@ fn watch(id: &str) -> Result<File> {
 }
 
 pub(super) fn follow(db: &Connection, id: &str, mut cursor: u64, attach: bool) -> Result<Value> {
+    #[cfg(target_os = "linux")]
     let mut events = watch(id)?;
     let log = File::open(log_path(id))?;
+    #[cfg(target_os = "macos")]
+    let events = super::macos::watch(&log)?;
     if cursor > log.metadata()?.len() {
         return Err("job cursor past end of log".into());
     }
@@ -281,7 +285,21 @@ pub(super) fn follow(db: &Connection, id: &str, mut cursor: u64, attach: bool) -
                 libc::POLLIN,
             ),
         ];
-        poll(&mut fds, if n > 0 { 0 } else { -1 })?;
+        // Darwin has no equivalent of IN_CLOSE_WRITE: wake occasionally
+        // at EOF to check the writer lock, even if the job is silent.
+        let idle = if cfg!(target_os = "macos") { 250 } else { -1 };
+        poll(&mut fds, if n > 0 { 0 } else { idle })?;
+        #[cfg(target_os = "macos")]
+        {
+            if fds[0].revents != 0 {
+                super::macos::log_event(&events)?;
+            }
+            if !ended && n == 0 && log.try_lock_shared().is_ok() {
+                reconcile(db, id, false)?;
+                ended = true;
+            }
+        }
+        #[cfg(target_os = "linux")]
         if fds[0].revents != 0 {
             let count = events.read(&mut bytes)?;
             let mut offset = 0;

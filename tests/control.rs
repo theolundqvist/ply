@@ -1409,6 +1409,7 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn desktop_bridge_starts_a_stopped_service_only_for_the_default_home() {
     let mut host = Host::new("autostart");
     host.crash();

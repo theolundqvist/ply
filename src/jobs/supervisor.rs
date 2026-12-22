@@ -1,4 +1,10 @@
-use super::{Result, db, directory, finish, home, log_path, now, status};
+#[cfg(target_os = "linux")]
+use super::directory;
+#[cfg(target_os = "macos")]
+pub(super) use super::macos::Signals;
+#[cfg(target_os = "macos")]
+use super::macos::socket;
+use super::{Result, db, finish, home, log_path, now, status};
 use rusqlite::{Connection, params};
 use std::{
     collections::VecDeque,
@@ -32,6 +38,7 @@ fn check(value: i32) -> io::Result<i32> {
 }
 
 // Resolve relative to the directory descriptor, even for homes longer than sun_path.
+#[cfg(target_os = "linux")]
 fn socket<T>(id: &str, f: impl FnOnce(&str) -> io::Result<T>) -> io::Result<T> {
     let dir = File::open(directory())?;
     f(&format!("/proc/self/fd/{}/{id}.sock", dir.as_raw_fd()))
@@ -93,10 +100,12 @@ pub(super) fn poll(fds: &mut [libc::pollfd], timeout: i32) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) struct Signals {
     pub fd: OwnedFd,
     old: libc::sigset_t,
 }
+#[cfg(target_os = "linux")]
 impl Signals {
     pub fn new(signals: &[i32]) -> io::Result<Self> {
         unsafe {
@@ -138,6 +147,7 @@ impl Signals {
         }
     }
 }
+#[cfg(target_os = "linux")]
 impl Drop for Signals {
     fn drop(&mut self) {
         unsafe {
@@ -172,8 +182,8 @@ fn setup(command: &mut Command, pty: bool, cols: u16, rows: u16) -> io::Result<(
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &winsize(cols, rows),
+                std::ptr::null_mut(),
+                std::ptr::from_mut(&mut winsize(cols, rows)),
             ))?;
             (File::from_raw_fd(master), File::from_raw_fd(slave))
         };
@@ -216,7 +226,7 @@ fn setup(command: &mut Command, pty: bool, cols: u16, rows: u16) -> io::Result<(
 
 // Never reap until the last group signal: the unreaped session leader pins
 // the numeric group ID. Interactive shells can create additional foreground
-// groups; subreaping lets us collect those too, without crossing setsid().
+// groups; we clean those up too, without crossing setsid().
 struct Session {
     child: Child,
     armed: bool,
@@ -229,15 +239,17 @@ impl Session {
             if libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_ERR {
                 return Err(io::Error::last_os_error());
             }
+            #[cfg(target_os = "linux")]
             check(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0))?;
             command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
                 check(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0))?;
                 if libc::getppid() != supervisor {
                     return Err(io::Error::from_raw_os_error(libc::ECHILD));
                 }
                 check(libc::setsid())?;
                 if pty {
-                    check(libc::ioctl(0, libc::TIOCSCTTY, 0))?;
+                    check(libc::ioctl(0, libc::TIOCSCTTY as _, 0))?;
                 }
                 let mut mask = std::mem::zeroed();
                 libc::sigemptyset(&mut mask);
@@ -268,6 +280,7 @@ impl Session {
             libc::killpg(self.child.id() as i32, sig);
         }
     }
+    #[cfg(target_os = "linux")]
     fn reap_adopted(&self, cleanup: bool) {
         let leader = self.child.id() as i32;
         while let Ok(children) = fs::read_to_string("/proc/thread-self/children") {
@@ -300,8 +313,7 @@ impl Session {
             }
         }
     }
-    fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.signal(libc::SIGKILL);
+    fn wait_exited(&self, flags: i32) -> io::Result<bool> {
         let mut result = unsafe { std::mem::zeroed() };
         loop {
             if unsafe {
@@ -309,18 +321,25 @@ impl Session {
                     libc::P_PID,
                     self.child.id(),
                     &mut result,
-                    libc::WEXITED | libc::WNOWAIT,
+                    libc::WEXITED | libc::WNOWAIT | flags,
                 )
             } == 0
             {
-                break;
+                return Ok(unsafe { result.si_pid() } != 0);
             }
             let e = io::Error::last_os_error();
             if e.kind() != io::ErrorKind::Interrupted {
                 return Err(e);
             }
         }
+    }
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.signal(libc::SIGKILL);
+        self.wait_exited(0)?;
+        #[cfg(target_os = "linux")]
         self.reap_adopted(true);
+        #[cfg(target_os = "macos")]
+        super::macos::kill_session_groups(self.child.id() as i32);
         self.armed = false;
         self.child.wait()
     }
@@ -357,6 +376,9 @@ fn reply(mut stream: UnixStream, result: io::Result<()>) {
 impl Console {
     fn accept(&mut self, mut stream: UnixStream) -> io::Result<bool> {
         let mut bytes = Vec::new();
+        // BSD accept inherits O_NONBLOCK from the listener.
+        #[cfg(target_os = "macos")]
+        stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.read_to_end(&mut bytes)?;
         match bytes.as_slice() {
@@ -441,6 +463,7 @@ fn monitor(
     log: &mut File,
     mut stopping: bool,
 ) -> Result<(ExitStatus, bool)> {
+    #[cfg(target_os = "linux")]
     let pidfd = unsafe {
         OwnedFd::from_raw_fd(check(
             libc::syscall(libc::SYS_pidfd_open, session.child.id(), 0) as i32,
@@ -472,7 +495,10 @@ fn monitor(
             console.input.as_ref().unwrap().as_raw_fd()
         };
         let mut fds = [
+            #[cfg(target_os = "linux")]
             poll_fd(pidfd.as_raw_fd(), libc::POLLIN),
+            #[cfg(target_os = "macos")]
+            poll_fd(-1, 0),
             poll_fd(output, libc::POLLIN),
             poll_fd(listener.as_raw_fd(), libc::POLLIN),
             poll_fd(signals.fd.as_raw_fd(), libc::POLLIN),
@@ -501,7 +527,14 @@ fn monitor(
         }
         if fds[3].revents != 0 {
             if signals.take()? == libc::SIGCHLD {
+                #[cfg(target_os = "linux")]
                 session.reap_adopted(false);
+                // The signal watch predates spawn, so even an immediate exit
+                // wakes us. Stops and continues can also produce SIGCHLD.
+                #[cfg(target_os = "macos")]
+                if session.wait_exited(libc::WNOHANG)? {
+                    break;
+                }
             } else {
                 stopping = true;
             }

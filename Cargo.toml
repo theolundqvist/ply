@@ -27,9 +27,12 @@ shlex = "2"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 xmlparser = "0.13"
 
-# Use Apple's TLS-enabled libcurl without requiring a separate OpenSSL install.
+# Use Apple's TLS-enabled libcurl. Sentry also enables curl/ssl, so its
+# openssl-sys dependency still needs OpenSSL headers at build time.
 [target.'cfg(target_os = "macos")'.dependencies]
 curl = { version = "0.4.51", default-features = false, features = ["force-system-lib-on-osx"] }
+# The sessions schema requires FTS5 with the trigram tokenizer.
+rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 curl = { version = "0.4.51", features = ["http2"] }

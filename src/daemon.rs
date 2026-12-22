@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     os::unix::{fs::PermissionsExt, net::UnixListener},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -261,13 +261,30 @@ fn run_turn(agent: String, seq: i64, cancel: Arc<AtomicBool>) {
     ACTIVE.lock().unwrap().turns.remove(&agent);
     dispatch();
 }
+// Cooperate with an upgraded local bridge through the existing socket, not
+// stored PIDs or signals. Keep the idle check atomic with turn registration.
+static REQUESTS: RwLock<()> = RwLock::new(());
+
+pub(crate) fn retire_if_idle() -> bool {
+    let Ok(_exclusive) = REQUESTS.try_write() else {
+        return false;
+    };
+    let active = ACTIVE.lock().unwrap();
+    if !active.turns.is_empty() {
+        return false;
+    }
+    STOP.store(true, Ordering::Release);
+    wake();
+    true
+}
+
 fn register(
     tx: rusqlite::Transaction<'_>,
     agent: &str,
     cleanup: bool,
 ) -> Result<Option<Arc<AtomicBool>>> {
     let mut active = ACTIVE.lock().unwrap();
-    if active.draining() {
+    if STOP.load(Ordering::Acquire) || active.draining() {
         return Ok(None);
     }
     tx.commit()?;
@@ -458,6 +475,7 @@ fn request(
     };
     match q["op"].as_str() {
         Some("prepare-update") => Ok(prepare_update()),
+        Some("local-daemon") => local::status(&q),
         Some("hello") => {
             let mut info = json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"preferred_context":runtime::preferred_context(c)?,"hard_context":runtime::hard_context(c)?,"jev_status":states::enabled(c),"cwd":user_home()?,"models":agents::handle(c,&json!({"op":"models"}),&[],socket)?});
             #[cfg(feature = "plugins")]
@@ -720,12 +738,18 @@ fn connection(s: UnixStream) -> Result<()> {
     let mut line = String::new();
     let mut out = io::BufWriter::new(&s);
     while r.read_line(&mut line)? != 0 {
-        let result = serde_json::from_str(&line)
-            .map_err(Into::into)
-            .and_then(|q| {
-                let _timing = telemetry::Request::start(&q);
-                request(&mut c, &mut client, q, &s)
-            });
+        let parsed = serde_json::from_str::<Value>(&line);
+        // An upgrade must also wait for in-flight RPCs through the reply flush.
+        let _request = (local::managed()
+            && parsed.as_ref().is_ok_and(|q| q["op"] != "local-daemon"))
+        .then(|| REQUESTS.read().unwrap());
+        if _request.is_some() && STOP.load(Ordering::Acquire) {
+            break;
+        }
+        let result = parsed.map_err(Into::into).and_then(|q| {
+            let _timing = telemetry::Request::start(&q);
+            request(&mut c, &mut client, q, &s)
+        });
         serde_json::to_writer(&mut out, &reply(result))?;
         out.write_all(b"\n")?;
         out.flush()?;
@@ -733,10 +757,23 @@ fn connection(s: UnixStream) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn try_lock(name: &str) -> io::Result<Option<fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(home().join(name))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 pub fn serve() -> Result<()> {
-    let lock = fs::File::create(home().join("instance.lock"))?;
-    lock.try_lock()
-        .map_err(|_| "another Ply daemon owns this home")?;
     let mut c = db()?;
     let upgrade = !c
         .prepare("SELECT 1 FROM sqlite_schema WHERE name='idle_edits'")?

@@ -35,6 +35,8 @@ pub(super) struct Usage {
     resetting: bool,
     pub(super) awaiting_sample: Option<String>,
     reset_message: Option<String>,
+    pub(super) sign_in: Option<String>,
+    pub(super) local_login_pending: bool,
     updating_credits: bool,
     credits_error: Option<String>,
 }
@@ -560,7 +562,7 @@ impl Account<'_> {
                 },
             );
         }
-        let login = self.login();
+        let login = self.login().filter(|_| !pool.usage.local_login_pending);
         if login.is_some() {
             about.push(match self.email {
                 Some(email) => format!("Log in as {email}"),
@@ -630,10 +632,10 @@ impl Account<'_> {
                     .rounded(unit(5.))
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(RULE)))
-                    .on_click(cx.listener(move |v, _, _, cx| {
+                    .on_click(cx.listener(move |v, _, w, cx| {
                         // A Codex row with a saved reset is clickable itself.
                         cx.stop_propagation();
-                        v.log_in(command, &account, email.clone(), cx);
+                        v.sign_in(command, Some(account.clone()), email.clone(), w, cx);
                     })),
             );
         }
@@ -976,37 +978,6 @@ impl Preview {
         .detach();
     }
 
-    fn log_in(
-        &mut self,
-        command: &'static str,
-        label: &str,
-        email: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.quota.reset_message = Some(match &email {
-            Some(email) => format!("Log in {label} as {email} in the browser."),
-            None => format!("Log in {label} in the browser."),
-        });
-        cx.notify();
-        let label = label.to_owned();
-        let task = cx
-            .background_executor()
-            .spawn(async move { crate::palette::accounts::sign_in(command, email.as_deref()) });
-        cx.spawn(async move |view, cx| {
-            let message = match task.await {
-                Ok(true) if command == "ply login agy" => return,
-                Ok(true) => format!("{label} is logged in."),
-                Ok(false) => return,
-                Err(e) => format!("{label} login failed: {e}"),
-            };
-            let _ = view.update(cx, |v, cx| {
-                v.quota.reset_message = Some(message);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn confirm_reset(&mut self, id: &str, label: &str, w: &mut Window, cx: &mut Context<Self>) {
         if self.confirming || self.quota.resetting {
             return;
@@ -1126,7 +1097,7 @@ impl Preview {
     fn quota_body(&self, width: f32, cx: &Context<Self>) -> Div {
         let usage = &self.quota;
         let mut content = div().pt(unit(6.)).pb(unit(12.));
-        if let Some(message) = &usage.reset_message {
+        for message in usage.sign_in.iter().chain(&usage.reset_message) {
             content = content.child(label(message.clone(), GOLD).py(unit(6.)));
         }
         let now = Timestamp::now()

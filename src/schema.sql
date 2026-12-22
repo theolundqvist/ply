@@ -154,3 +154,15 @@ CREATE TABLE IF NOT EXISTS ping_inbox(
  id INTEGER PRIMARY KEY, agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
  since INTEGER NOT NULL, message TEXT, seen INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS jobs(
+    id TEXT PRIMARY KEY, owner TEXT, creator TEXT, command TEXT NOT NULL, cwd TEXT NOT NULL,
+    pty INTEGER NOT NULL, detached INTEGER NOT NULL, state TEXT NOT NULL,
+    pid INTEGER, code INTEGER, created INTEGER NOT NULL, started INTEGER, ended INTEGER, error TEXT,
+    stop_requested INTEGER NOT NULL DEFAULT 0, notified INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS jobs_by_owner ON jobs(owner,created DESC);
+CREATE INDEX IF NOT EXISTS jobs_by_creator ON jobs(creator,created DESC);
+CREATE INDEX IF NOT EXISTS jobs_by_creation ON jobs(created DESC);
+CREATE INDEX IF NOT EXISTS live_jobs ON jobs(state) WHERE state IN ('starting','running');
+CREATE INDEX IF NOT EXISTS pending_job_notices ON jobs(notified) WHERE notified=0;

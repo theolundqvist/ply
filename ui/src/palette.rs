@@ -124,6 +124,8 @@ enum Pick {
     #[cfg(feature = "plugins")]
     Install(std::sync::Arc<plugins::Listing>),
     Run(Action),
+    #[cfg(target_os = "macos")]
+    StartOn(target::Target),
     Visibility(ToolView),
     InheritVisibility,
     ToggleFinalAnswers,
@@ -499,6 +501,14 @@ impl Preview {
             q
         };
         let pref = &self.settings;
+        #[cfg(target_os = "macos")]
+        if !self.workspace.loaded && self.settings.reopen && matches!(page, Commands | Slash) {
+            let pick = shortcuts::command(Action::Show(Location));
+            return (pick.slash.starts_with(&q) || pick.label.to_lowercase().contains(&q))
+                .then(|| Entry::command(pick, pref))
+                .into_iter()
+                .collect();
+        }
         if page == Commands
             && let Some(entry) = host_entry(input)
         {
@@ -530,6 +540,27 @@ impl Preview {
         }
         let model_name = |id: &str| self.models.name(id).to_owned();
         match page {
+            #[cfg(target_os = "macos")]
+            Location => {
+                use target::Target::*;
+                for (host, detail) in [
+                    (Cloud, "Linux server · keeps working when this Mac sleeps"),
+                    (
+                        ThisMac,
+                        "Local files and Bash · works without the cloud server",
+                    ),
+                ] {
+                    if host == target::current() && !self.online {
+                        continue;
+                    }
+                    let hint = if host == target::current() {
+                        "This workspace"
+                    } else {
+                        "Separate window"
+                    };
+                    out.push(Entry::new(host.label(), hint, Pick::StartOn(host)).detail(detail));
+                }
+            }
             #[cfg(feature = "plugins")]
             Plugins => match &self.plugin_catalog.entries {
                 None => return vec![Entry::new("Loading plugins…", "", Pick::Info)],
@@ -1184,7 +1215,7 @@ impl Preview {
                 }
             }
             Accounts | AddAccount | EditAccount => {
-                accounts::entries(&self.quota.data, &mut out, page, &menu.account, input)
+                accounts::entries(&self.quota, &mut out, page, &menu.account, input)
             }
             Usage | Import | Analytics | ConnectPhone => {}
             SessionUsage => {
@@ -1293,6 +1324,8 @@ impl Preview {
         }
         let mut save = false;
         match pick {
+            #[cfg(target_os = "macos")]
+            Pick::StartOn(target) => self.start_on(target, w, cx),
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
             #[cfg(feature = "plugins")]
             Pick::Install(plugin) => self.install_plugin(plugin.prompt.clone(), cx),
@@ -1463,19 +1496,8 @@ impl Preview {
                 self.load_mcp(cx);
             }
             Pick::SignIn(command) => {
-                let task = cx
-                    .background_executor()
-                    .spawn(async move { accounts::sign_in(command, None) });
-                cx.spawn(async move |view, cx| {
-                    if let Err(e) = task.await {
-                        let _ = view.update(cx, |v, cx| {
-                            v.error = Some(format!("Sign-in failed: {e}").into());
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
                 self.show(Accounts, cx);
+                self.sign_in(command, None, None, w, cx);
             }
             #[cfg(target_os = "macos")]
             Pick::ShowAppIcons => {

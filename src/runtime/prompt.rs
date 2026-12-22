@@ -82,9 +82,16 @@ fn parts(
     marker: &str,
 ) -> Result<(String, String)> {
     let mut text = format!(
-        "Ply agent {agent} · {} · {}\n{COMMANDS}",
+        "Ply agent {agent} · {} · {}\n\
+         Bash runs here: {} ({}). Files, localhost, jobs and subagents use this host. `ply where` checks it.\n{COMMANDS}",
         meter.model_context(),
-        cwd.display()
+        cwd.display(),
+        match env::consts::OS {
+            "macos" => "This Mac · macOS",
+            "linux" => "Linux",
+            os => os,
+        },
+        env::consts::ARCH
     );
     if let Some(parent) = parent {
         writeln!(

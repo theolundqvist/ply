@@ -29,6 +29,19 @@ impl Drop for Bridge {
     }
 }
 pub fn host() -> io::Result<Option<String>> {
+    if crate::target::is_mac() {
+        return Ok(None);
+    }
+    // Pin the configured alias across reconnects and side channels. SSH
+    // remains responsible for resolving and authenticating the remote host.
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(host) = HOST.get() {
+        return Ok(host.clone());
+    }
+    let host = configured_host()?;
+    Ok(HOST.get_or_init(|| host).clone())
+}
+fn configured_host() -> io::Result<Option<String>> {
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
     let path =
         std::path::PathBuf::from(home)
@@ -121,6 +134,12 @@ fn host_command(program: &str) -> io::Result<Command> {
     if CLOSED.load(Ordering::Relaxed) {
         return Err(io::Error::other("Ply is quitting"));
     }
+    if crate::target::is_mac() {
+        if program != "ply" {
+            return Err(io::Error::other("This Mac uses the bundled daemon"));
+        }
+        return crate::target::local_cli();
+    }
     if let Some(host) = host()? {
         use std::os::unix::fs::DirBuilderExt;
         let socket = control_socket()?;
@@ -179,7 +198,7 @@ fn install_daemon(progress: &async_channel::Sender<String>) -> io::Result<()> {
 
 impl crate::Preview {
     pub(super) fn update_daemon(&mut self, cx: &mut gpui::Context<Self>) {
-        if self.daemon_status.is_some() {
+        if crate::target::is_mac() || self.daemon_status.is_some() {
             return;
         }
         let (send, recv) = async_channel::unbounded();
@@ -216,11 +235,12 @@ impl crate::Preview {
 
 impl Bridge {
     pub(super) fn connect() -> io::Result<Self> {
-        let mut child = host_command("ply")?
-            .arg("bridge")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+        let mut cmd = host_command("ply")?;
+        cmd.arg("bridge");
+        if crate::target::is_mac() {
+            cmd.arg("--local");
+        }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let out = BufReader::new(child.stdout.take().unwrap());
         Ok(Self {
             child,
@@ -549,6 +569,9 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Update>) {
                     &json!({"op":"hello","preferences":true,"plugins":cfg!(feature = "plugins")}),
                     8 * 1024 * 1024,
                 )?;
+                if let Some(reason) = hello["error"].as_str() {
+                    return Err(io::Error::other(reason.to_owned()));
+                }
                 if send
                     .send_blocking(Update::Connected(hello["ok"].take()))
                     .is_err()

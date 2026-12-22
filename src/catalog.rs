@@ -1,5 +1,5 @@
 use crate::{Connection, OptionalExtension, Result, Value, json, now};
-use std::{process::Command, sync::Mutex, thread};
+use std::{sync::Mutex, thread};
 
 pub(crate) const ALIASES: [(&str, &str, &str); 6] = [
     ("neon", "antigravity-cli/gemini-4-neon", "Gemini 4 Neon"),
@@ -92,7 +92,7 @@ fn insert(out: &mut Value, selector: &str, name: &str) {
 
 fn source(program: &str, out: &mut Value) -> Result<()> {
     let mut cmd = if program == "omp" {
-        Command::new(program)
+        crate::provider::omp_command()
     } else {
         crate::provider::agy_command(program)
     };

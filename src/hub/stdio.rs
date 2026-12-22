@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     env,
-    io::{self, BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Write},
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{ChildStdin, ChildStdout, Command, Stdio},
@@ -60,6 +60,7 @@ impl Client {
         }
         #[cfg(target_os = "linux")]
         unsafe {
+            use std::io;
             let parent = libc::getpid();
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {

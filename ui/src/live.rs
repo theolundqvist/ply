@@ -1040,6 +1040,8 @@ impl Preview {
                     {
                         p.agent = s(&row["id"]).into();
                     }
+                    #[cfg(target_os = "macos")]
+                    self.open_requested_chat(cx);
                 }
                 if self.settings.sidebar_mode {
                     if let Value::Array(history) = data["sidebar_history"].take() {
@@ -1311,7 +1313,10 @@ impl Preview {
         let compact = width < 320.;
         let override_level = self.settings.chat_visibility.get(&p.agent);
         let model = self.shown(Field::Model);
-        let reserve = if override_level.is_some() { 80. } else { 0. };
+        let mut reserve = if override_level.is_some() { 80. } else { 0. };
+        if cfg!(target_os = "macos") {
+            reserve += if target::is_mac() { 88. } else { 66. };
+        }
         let remaining = width - reserve;
         let context = self.shown(Field::Context);
         let spend = self.shown(Field::Spend);
@@ -1395,6 +1400,30 @@ impl Preview {
                         v.show(Page::ChatCollapse, cx);
                         v.refocus_needed = true;
                         cx.notify();
+                    })),
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let here = target::current();
+            details = details.child(
+                div()
+                    .id(("execution-host", id))
+                    .flex_none()
+                    .cursor_pointer()
+                    .px(unit(3. * scale))
+                    .rounded(unit(4. * scale))
+                    .when(target::is_mac(), |d| d.text_color(rgb(accent)))
+                    .hover(|d| d.text_color(rgb(FG)).bg(rgb(RULE)))
+                    .child(format!("{} ▾", here.label()))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| quota::Tip("Choose where to start a new chat".into()))
+                            .into()
+                    })
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.tabs[v.current].focus = id;
+                        v.show(Page::Location, cx);
+                        v.refocus(w, cx);
                     })),
             );
         }

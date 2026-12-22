@@ -56,6 +56,11 @@ impl<'a> Pipe<'a> {
         self.one_shot = true;
     }
 
+    pub(super) fn send_line(&mut self, mut line: Vec<u8>) {
+        line.push(b'\n');
+        self.outgoing = line;
+    }
+
     pub fn send(&mut self, packet: &serde_json::Value) -> Result<()> {
         serde_json::to_writer(&mut self.outgoing, packet)?;
         self.outgoing.push(b'\n');
@@ -85,6 +90,8 @@ impl<'a> Pipe<'a> {
                             if self.one_shot {
                                 self.outgoing = Vec::new();
                                 self.child.stdin.take();
+                            } else if self.outgoing.capacity() > 1024 * 1024 {
+                                self.outgoing = Vec::new();
                             } else {
                                 self.outgoing.clear();
                             }

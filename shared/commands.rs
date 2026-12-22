@@ -27,6 +27,8 @@ pub enum Page {
     Inbox,
     Subagents,
     Crons,
+    #[cfg(target_os = "macos")]
+    Location,
     Model,
     Effort,
     Settings,
@@ -144,6 +146,8 @@ macro_rules! commands {
 }
 commands![
     (New, "New session in a tab", "new", "⌘T"),
+    #[cfg(target_os = "macos")]
+    (Show(Location), "New chat on Cloud or This Mac", "host", ""),
     (Show(Projects), "Change project", "project", ""),
     (Show(Inbox), "Inbox", "inbox", ""),
     (Show(Sessions), "Open session", "sessions", "⌘S"),
@@ -342,6 +346,7 @@ macro_rules! host {
 }
 // Executed by the same CLI binary whether launched from a terminal or the palette.
 host! {
+    "ply where" => "Show where Bash runs (OS, architecture and current directory)",
     "ply help" => "[GROUP] [VERB | QUERY | --all]  Find local commands and desktop actions",
     "ply agent spawn" => "-m MODEL -e EFFORT [--title TITLE] [--cwd DIR] [--root] [--notify] [--pane | --right | --down] [--from ID] [--image FILE] [PROMPT]  Starts a hidden background subagent that reports every completion to its parent; --root creates an independent root. Visibility is separate from parentage.",
     "ply agent send" => "ID TEXT [--steer|--interrupt|--queue] [--key KEY] [--image FILE]  Send a message (IPC); reports wake an idle background parent",
@@ -417,6 +422,8 @@ host! {
     "ply split-window" => "[-h|-v] [-b] [-t ID] [ID]  Open a pane beside another",
     #[cfg(feature = "plugins")]
     "ply split-window" => "[-h|-v] [-b] [-t ID] [ID|--plugin NAME]  Open a pane beside another",
+    #[cfg(target_os = "macos")]
+    "ply setup-omp" => "--check|--install  Check or install the local Claude and Codex gateway",
     "ply login" => "agy|claude|codex  Add an account",
     "ply import" => "[all|omp|claude|codex|agy|t3|paseo] [PATH] | paseo --agent ID",
     "ply models" => "[--enable astra,opus,... --default astra]",

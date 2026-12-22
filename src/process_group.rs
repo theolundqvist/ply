@@ -2,11 +2,14 @@
 //! delegated cgroup v2, keep those descendants in the agent's scope too.
 //! Otherwise the normal shell and job supervisor group cleanup still applies.
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::PathBuf,
-    process::Command,
+    process::{Command, Output, Stdio},
     sync::LazyLock,
+    thread,
+    time::{Duration, Instant},
 };
 
 fn path(agent: &str) -> Option<PathBuf> {
@@ -56,4 +59,93 @@ pub fn kill(agent: &str) -> io::Result<()> {
     }
     let _ = fs::remove_dir(dir);
     Ok(())
+}
+
+// Like `timeout -k 2 SECONDS ...`, without requiring GNU coreutils on macOS.
+pub fn output(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
+    fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let mut deadline = Instant::now() + timeout;
+    let mut expired = false;
+    loop {
+        // Keep the leader unreaped while a descendant holds a pipe open: the
+        // group ID remains ours to signal, even if the leader exited first.
+        if stdout.is_finished()
+            && stderr.is_finished()
+            && let Some(status) = child.try_wait()?
+        {
+            if expired {
+                break;
+            }
+            return Ok(Output {
+                status,
+                stdout: stdout.join().unwrap()?,
+                stderr: stderr.join().unwrap()?,
+            });
+        }
+        if Instant::now() >= deadline {
+            let signal = if expired {
+                libc::SIGKILL
+            } else {
+                libc::SIGTERM
+            };
+            unsafe { libc::killpg(child.id() as i32, signal) };
+            if expired {
+                child.wait()?;
+                break;
+            }
+            expired = true;
+            deadline = Instant::now() + Duration::from_secs(2);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captures_both_pipes_and_exit_status() {
+        let cmd = &mut Command::new("sh");
+        cmd.args([
+            "-c",
+            "printf out; dd if=/dev/zero bs=1024 count=256 >&2 2>/dev/null; printf err >&2; exit 7",
+        ]);
+        let result = output(cmd, Duration::from_secs(5)).unwrap();
+        assert_eq!(result.status.code(), Some(7));
+        assert_eq!(result.stdout, b"out");
+        assert_eq!(result.stderr.len(), 256 * 1024 + 3);
+        assert!(result.stderr.ends_with(b"err"));
+    }
+
+    #[test]
+    fn graceful_exit_after_the_deadline_is_still_a_timeout() {
+        let cmd = &mut Command::new("sh");
+        cmd.args(["-c", "trap 'exit 0' TERM; sleep 30"]);
+        let err = output(cmd, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn bounds_inherited_pipes_after_the_leader_exits() {
+        let cmd = &mut Command::new("sh");
+        cmd.args(["-c", "sleep 30 & exit 0"]);
+        let err = output(cmd, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
 }

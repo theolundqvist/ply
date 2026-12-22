@@ -1,0 +1,52 @@
+name: macOS local host
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/mac.yml'
+      - 'deploy/*mac.sh'
+      - 'deploy/install-updates.sh'
+      - 'Cargo.*'
+      - 'src/local.rs'
+      - 'src/main.rs'
+      - 'src/jobs.rs'
+      - 'src/jobs/**'
+      - 'src/runtime/bash.rs'
+      - 'ui/Cargo.*'
+      - 'ui/src/bin/**'
+      - 'ui/src/remote.rs'
+      - 'ui/src/target.rs'
+      - 'tests/jobs.rs'
+      - 'tests/local.rs'
+      - 'tests/smoke_local.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  smoke:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build and verify the signed app and local helpers
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          brew list --versions openssl@3 >/dev/null || brew install openssl@3
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$RUNNER_TEMP/ply-build"
+          mkdir -p "$HOME/Applications"
+          bash deploy/package-mac.sh "$GITHUB_SHA"
+          app="$HOME/Applications/Ply.app"
+          test -x "$app/Contents/Helpers/Ply Local.app/Contents/MacOS/Ply Local"
+          codesign --verify --deep --strict "$app"
+      - name: Exercise local bridge, jobs and Bash without credentials
+        run: python3 tests/smoke_local.py "$RUNNER_TEMP/ply-build/Applications/Ply.app/Contents/Helpers/ply"
+      - name: Test daemon lifecycle and Darwin job control
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ply-build/Library/Caches/Ply/target"
+          cargo +1.100.1 test --locked --test jobs --test local

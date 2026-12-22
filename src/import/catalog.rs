@@ -604,7 +604,7 @@ pub(super) fn task_leases<'a>(items: impl Iterator<Item = &'a Item>) -> Result<H
         .collect();
     let mut busy = HashSet::new();
     for chunk in ids.chunks(512) {
-        let out = std::process::Command::new("omp")
+        let out = crate::provider::omp_command()
             .args(["session", "lease", "--json", "--"])
             .args(chunk)
             .output()?;

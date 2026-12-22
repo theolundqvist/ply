@@ -2,25 +2,25 @@ use super::{Reading, Recorder, Result, Value, thread};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    process::{Command, Stdio},
+    io,
+    time::Duration,
 };
 
 type Sources = Vec<(String, Result<Value, &'static str>)>;
 
 fn usage(name: &str) -> Result<Value, &'static str> {
-    let cmd = if name == "omp" {
-        Command::new(name)
+    let mut cmd = if name == "omp" {
+        crate::provider::omp_command()
     } else {
         crate::provider::agy_command(name)
     };
-    let output = Command::new("timeout")
-        .args(["-k", "2", "30"])
-        .arg(cmd.get_program())
-        .args(cmd.get_args())
-        .args(["usage", "--json"])
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| "could not start")?;
+    let output =
+        crate::process_group::output(cmd.args(["usage", "--json"]), Duration::from_secs(30))
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::TimedOut => "timed out",
+                io::ErrorKind::NotFound => "command not found",
+                _ => "could not start",
+            })?;
     if !output.status.success() {
         return Err(match output.status.code() {
             Some(124 | 137) => "timed out",
@@ -183,21 +183,17 @@ pub fn spend_reset(c: &super::Connection, request: &Value) -> Result<Value> {
         return Err("Account changed. Refresh usage before resetting.".into());
     }
     let (target, _) = available_reset(id, label)?;
-    let result = Command::new("timeout")
-        .args([
-            "-k",
-            "2",
-            "60",
-            "omp",
+    let result = crate::process_group::output(
+        crate::provider::omp_command().args([
             "usage",
             "reset",
             &format!("openai-codex/{target}"),
             "--redact",
-        ])
-        .stdin(Stdio::null())
-        .output()?;
+        ]),
+        Duration::from_secs(60),
+    );
     super::refresh();
-    if !result.status.success() {
+    if !result.is_ok_and(|output| output.status.success()) {
         return Err("Reset not confirmed. Check the account balance before retrying.".into());
     }
     Ok(serde_json::json!({"account":label,"spent":1,"refreshRequested":true}))

@@ -9,15 +9,15 @@ pub const SAVE: usize = usize::MAX - 5;
 
 #[cfg(target_os = "macos")]
 fn installed_app() -> io::Result<std::path::PathBuf> {
-    Ok(std::path::PathBuf::from(
-        std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
-    )
-    .join("Applications/Ply.app"))
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
+    Ok(target::current().app(std::path::Path::new(&home)))
 }
 
 fn installed_exe() -> io::Result<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
-    return Ok(installed_app()?.join("Contents/MacOS/Ply"));
+    return Ok(installed_app()?
+        .join("Contents/MacOS")
+        .join(if target::is_mac() { "Ply Local" } else { "Ply" }));
     #[cfg(not(target_os = "macos"))]
     {
         // After an atomic install Linux appends " (deleted)" to the running executable path.
@@ -83,6 +83,8 @@ pub fn instance() -> io::Result<Option<fs::File>> {
 #[derive(Default)]
 pub struct Sync {
     pub loaded: bool,
+    #[cfg(target_os = "macos")]
+    pub(super) new_chat: bool,
     pub agents: Option<Vec<String>>,
     pub placement: i64,
     pub reads: indicator::Reads,
@@ -864,6 +866,8 @@ impl Preview {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            self.open_requested_chat(cx);
             self.poll_workspace();
         } else if self.workspace.quitting {
             self.save_workspace(cx);
@@ -916,9 +920,10 @@ impl Preview {
         // Pre-icon LaunchAgents package newer executables using an old local script.
         // Only migrate stock copies when running from the managed Ply.app.
         #[cfg(target_os = "macos")]
-        if std::env::current_exe()
-            .ok()
-            .is_some_and(|exe| installed_exe().is_ok_and(|installed| exe == installed))
+        if !target::is_mac()
+            && std::env::current_exe()
+                .ok()
+                .is_some_and(|exe| installed_exe().is_ok_and(|installed| exe == installed))
         {
             cx.background_executor()
                 .spawn(async {
@@ -971,7 +976,7 @@ impl Preview {
         self.update_status = Some(CHECK.into());
         let running = self.running_revision.clone();
         let work = cx.background_executor().spawn(async move {
-            let script = Preferences::path().with_file_name("update-mac.sh");
+            let script = target::support().join("update-mac.sh");
             let log = std::env::var_os("HOME").and_then(|h| {
                 fs::OpenOptions::new()
                     .create(true)

@@ -40,6 +40,7 @@ mod shortcuts;
 mod sidebar;
 mod startup;
 mod subagents;
+mod target;
 use selection::Selection;
 mod revisions;
 mod transcript;
@@ -914,6 +915,26 @@ impl Preview {
             return true;
         }
         if !self.workspace.loaded && self.settings.reopen {
+            // The host picker is entirely local. Keep its keyboard navigation
+            // and the new-chat shortcut available during an SSH outage, but
+            // never run general commands against an unrestored workspace.
+            #[cfg(target_os = "macos")]
+            {
+                if self.panel.as_ref().is_some_and(|p| {
+                    matches!(p.page, Page::Commands | Page::Slash | Page::Location)
+                }) {
+                    return self.palette_key(key, cmd, w, cx);
+                }
+                if let Some(Show(page @ (Page::Commands | Page::Location))) = binding {
+                    self.show(page, cx);
+                    return true;
+                }
+                if !cmd && !m.alt && key == "/" && self.panes[&id].input.read(cx).value().is_empty()
+                {
+                    self.show(Page::Slash, cx);
+                    return true;
+                }
+            }
             if binding == Some(Paste) {
                 self.paste(w, cx);
                 return true;
@@ -1069,6 +1090,36 @@ impl Preview {
         true
     }
     fn workspace_status(&self, mut tools: Div, cx: &mut Context<Self>) -> Div {
+        #[cfg(target_os = "macos")]
+        if !self.online && !target::is_mac() {
+            tools = tools.child(
+                div()
+                    .id("offline-local")
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(rgb(Theme::current(cx).accent()))
+                    .hover(|d| d.text_color(rgb(FG)))
+                    .child("New chat on This Mac")
+                    .on_click(
+                        cx.listener(|v, _, w, cx| v.start_on(target::Target::ThisMac, w, cx)),
+                    ),
+            );
+        }
+        if target::is_mac() && self.online && live::rows(&self.quota.data["accounts"]).is_empty() {
+            tools = tools.child(
+                div()
+                    .id("mac-account")
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(rgb(Theme::current(cx).accent()))
+                    .hover(|d| d.text_color(rgb(FG)))
+                    .child("Add account")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.show(Page::AddAccount, cx);
+                        v.refocus(w, cx);
+                    })),
+            );
+        }
         if let Some(status) = &self.daemon_status {
             tools = tools.child(status.clone());
         } else if let Some(error) = &self.error {
@@ -1579,12 +1630,25 @@ impl Preview {
 }
 
 pub fn run() {
+    run_workspace(target::Target::Cloud);
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_local() {
+    run_workspace(target::Target::ThisMac);
+}
+
+fn run_workspace(here: target::Target) {
+    target::select(here);
     let start = std::time::Instant::now();
     let Some(_lock) = workspace::instance().expect("Open workspace lock") else {
         return;
     };
     let mut guard = telemetry::init("desktop", workspace::installed_revision());
-    gpui_platform::application().run(move |cx| {
+    let application = gpui_platform::application();
+    #[cfg(target_os = "macos")]
+    let requests = target::requests(&application);
+    application.run(move |cx| {
         if guard.is_some() {
             frames::start(cx);
             cx.on_app_quit(move |_| {
@@ -1630,8 +1694,16 @@ pub fn run() {
             ..Default::default()
         };
         let opening = cx.open_window(options, move |w, cx| {
-            w.set_window_title("Ply");
-            cx.new(|cx| Preview::new(w, cx, start))
+            w.set_window_title(if target::is_mac() {
+                "Ply · This Mac"
+            } else {
+                "Ply"
+            });
+            cx.new(|cx| {
+                #[cfg(target_os = "macos")]
+                Preview::listen_for_chats(requests, cx);
+                Preview::new(w, cx, start)
+            })
         });
         cx.spawn(async move |cx| {
             if let Err(e) = opening.await {

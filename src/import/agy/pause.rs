@@ -1,10 +1,9 @@
 use super::*;
-use std::{
-    os::unix::fs::MetadataExt,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 fn owner(path: &Path) -> Result<i32> {
+    use std::os::unix::fs::MetadataExt;
     let file = path.metadata()?;
     let device = format!(
         "{:02x}:{:02x}:{}",
@@ -24,6 +23,13 @@ fn owner(path: &Path) -> Result<i32> {
     Err("No local Antigravity owner for this conversation".into())
 }
 
+// Never send Escape without proving both the lock owner and the foreground tty.
+#[cfg(not(target_os = "linux"))]
+fn foreground(_: &Path) -> Result<(i32, PathBuf)> {
+    Err("Automatic pause requires Linux. Pause the conversation in Antigravity and rescan.".into())
+}
+
+#[cfg(target_os = "linux")]
 fn foreground(lock: &Path) -> Result<(i32, PathBuf)> {
     let pid = owner(lock)?;
     let proc = PathBuf::from(format!("/proc/{pid}"));

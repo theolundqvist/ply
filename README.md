@@ -10,7 +10,9 @@ I wrote the [harness](src/runtime.rs) and [desktop](ui/) in Rust. [GPUI](https:/
 
 I run the server on Linux and connect from my Mac over SSH. I can close my laptop, leave the agents working and come back to the same tabs, panes and drafts.
 
-For work that needs the Mac, the optional [Mac worker](ios/README.md#optional-mac-build-worker) can run approved iOS builds. You can also opt into [diagnostics and file pickup](ios/README.md#mac-diagnostics-and-file-pickup) without opening an inbound port.
+On macOS, click **Cloud ▾** next to the model or use **/host** to start a new chat on **This Mac**. Local chats run directly on your Mac without the Linux box. See [choosing a host](#choosing-a-host).
+
+For cloud chats that need the Mac, the optional [Mac worker](ios/README.md#optional-mac-build-worker) can run approved iOS builds. You can also opt into [diagnostics and file pickup](ios/README.md#mac-diagnostics-and-file-pickup) without opening an inbound port.
 
 ## One shell
 
@@ -394,9 +396,21 @@ The companion service (`systemctl --user status ply-codex-credits`) uses OMP’s
 
 ![Claude, Codex and Antigravity usage history](docs/images/usage.png)
 
+## Choosing a host
+
+**Cloud** is the default. **This Mac** opens a separate **Ply Local** window. Choose a host before writing your prompt; choosing another one starts a new chat there, never moves an existing chat or copies an unsent draft. Both windows can stay open. If the cloud server is unreachable, use **New chat on This Mac**. Nothing falls back to local execution automatically.
+
+- **Cloud:** the Linux server runs Bash and keeps working while your Mac sleeps. Phone pairing, the optional Mac worker and **Update daemon** belong here.
+- **This Mac:** Bash runs as your signed-in Mac user, **without a sandbox**. It can read, change or delete files your account can access, subject to macOS permissions. No incoming SSH, special privacy grants or cloud login are required. Provider requests still use the internet and may include local files and tool results. The Mac must be awake to work.
+- **One rule for agents:** Bash, files, `localhost`, jobs, terminals and child agents all use the session host. `ply where` prints its OS, architecture and current working directory. Opening a local chat does not grant cloud agents access to a Mac shell.
+
+In **Ply Local**, choose **⌘K → Add account** to sign in on this Mac if needed. Claude and Codex use local OMP (19.8.7 or later). If it’s missing or incompatible, Ply asks before downloading a verified private copy. Antigravity needs the `agy` CLI. Local Claude and Codex responses appear per model step rather than token by token. Accounts are not copied from the server.
+
+Local chats, jobs and the daemon socket live under `~/.ply-local`. Desktop caches are separate under `~/Library/Application Support/Ply/Local`. Closing a window does not stop jobs or scheduled work; the local daemon can stay alive between chats. It starts on demand and adopts an updated bundle when idle on reconnect.
+
 ## Running it
 
-The session host runs Linux. Install current stable Rust, Git, Bash, curl, pkg-config, SQLite with FTS5 and the SQLite and libcurl development packages. On Debian or Ubuntu:
+For a Linux session host, install current stable Rust, Git, Bash, curl, pkg-config, SQLite with FTS5 and the SQLite and libcurl development packages. On Debian or Ubuntu:
 
 ```sh
 sudo apt install build-essential git curl pkg-config sqlite3 libsqlite3-dev libcurl4-openssl-dev libssl-dev
@@ -420,7 +434,14 @@ Bulk imports yield between journals so messages and jobs can be saved while hist
 
 For a local Linux desktop, run `cargo run --locked --manifest-path ui/Cargo.toml` in another shell with `ply` on `PATH`.
 
-On macOS, use a trusted SSH alias or `user@host`. With rustup on the Mac and Rust on the Linux host, this installs a missing server over SSH, checks the connection, builds the Mac app and enables updates. On Debian and Ubuntu the host installer uses apt for missing system packages (root or passwordless sudo required).
+For a Mac-only installation, install Xcode Command Line Tools, rustup and OpenSSL development files (`brew install openssl@3`), then run the following in a trusted Ply checkout. This installs the normal desktop updater without configuring SSH or installing anything on Linux:
+
+```sh
+./deploy/install-updates.sh --local-only
+open "$HOME/Applications/Ply.app/Contents/Helpers/Ply Local.app"
+```
+
+For both workspaces, use the same Mac prerequisites and a trusted SSH alias or `user@host`. With rustup on the Mac and Rust on the Linux host, this installs a missing server over SSH, checks the connection, builds the Mac app and enables updates. On Debian and Ubuntu the host installer uses apt for missing system packages (root or passwordless sudo required).
 
 ```sh
 ./deploy/install-updates.sh --host my-linux-host

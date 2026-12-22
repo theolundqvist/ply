@@ -1,4 +1,6 @@
-use super::{Emit, Result, check, field, media, messages, pipe::Pipe, previous_request, usage};
+use super::{
+    Emit, Result, check, field, media, messages, omp::stdio, pipe::Pipe, previous_request, usage,
+};
 use serde_json::{Value, json, to_writer};
 use std::{
     collections::HashSet,
@@ -9,6 +11,10 @@ use std::{
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
+
+fn local() -> bool {
+    cfg!(target_os = "macos") && env::var_os("PLY_GATEWAY_URL").is_none()
+}
 
 // The gateway owns provider auth and wire translation. curl expands only the gateway
 // bearer from its file: neither the request JSON nor the process arguments contain it.
@@ -130,23 +136,38 @@ fn observed(
 
 pub(crate) fn judge(purpose: &'static str, body: &Value, cancel: &AtomicBool) -> Result<Value> {
     let response = observed(purpose, "typesafe/jev-latest", 1, cancel, || {
-        post_json("/v1/systemone", body, "2", cancel)
+        post_json("/v1/systemone", body, 2, cancel)
     });
     crate::costs::jev(purpose, response.as_ref().ok());
     response
 }
 
-fn post_json(path: &str, body: &Value, timeout: &str, cancel: &AtomicBool) -> Result<Value> {
-    let mut cmd = gateway(path, "Accept: application/json")?;
-    cmd.args(["--fail", "--max-time", timeout, "--max-filesize", "65536"]);
-    let mut pipe = Pipe::spawn(&mut cmd, cancel)?;
-    pipe.post(serde_json::to_vec(body)?);
-    let mut response = Vec::new();
-    while let Some(line) = pipe.line()? {
-        response.extend_from_slice(line);
-    }
-    pipe.finish(path)?;
-    let value: Value = serde_json::from_slice(&response)?;
+fn post_json(path: &str, body: &Value, timeout: u64, cancel: &AtomicBool) -> Result<Value> {
+    let value: Value = if local() {
+        let frame = serde_json::to_vec(&json!({"id":1,"path":path,"body":body}))?;
+        stdio::post(
+            frame,
+            cancel,
+            stdio::Request::Auxiliary(Duration::from_secs(timeout)),
+        )?
+    } else {
+        let mut cmd = gateway(path, "Accept: application/json")?;
+        cmd.args([
+            "--fail",
+            "--max-time",
+            &timeout.to_string(),
+            "--max-filesize",
+            "65536",
+        ]);
+        let mut pipe = Pipe::spawn(&mut cmd, cancel)?;
+        pipe.post(serde_json::to_vec(body)?);
+        let mut response = Vec::new();
+        while let Some(line) = pipe.line()? {
+            response.extend_from_slice(line);
+        }
+        pipe.finish(path)?;
+        serde_json::from_slice(&response)?
+    };
     if !value["error"].is_null() {
         return Err("gateway returned an error".into());
     }
@@ -246,18 +267,26 @@ fn history(m: &Value, model: &str, omit: &mut usize, cancel: &AtomicBool) -> Res
     Ok(message)
 }
 
-fn request(model: &str, req: &Value, cancel: &AtomicBool) -> Result<Vec<u8>> {
-    fit(model, req, REQUEST_BUDGET, cancel)
+#[derive(Clone, Copy)]
+enum Wire {
+    Http,
+    Stdio,
 }
 
-fn fit(model: &str, req: &Value, budget: usize, cancel: &AtomicBool) -> Result<Vec<u8>> {
+fn fit(
+    model: &str,
+    req: &Value,
+    budget: usize,
+    cancel: &AtomicBool,
+    wire: Wire,
+) -> Result<Vec<u8>> {
     let sizes = image_sizes(req)?;
     let images: usize = sizes.iter().sum();
     let mut buf = Vec::new();
-    if images <= budget && encode(&mut buf, model, req, 0, budget, cancel)? {
+    if images <= budget && encode(&mut buf, model, req, 0, budget, cancel, wire)? {
         return Ok(buf);
     }
-    encode(&mut buf, model, req, sizes.len(), usize::MAX, cancel)?;
+    encode(&mut buf, model, req, sizes.len(), usize::MAX, cancel, wire)?;
     if buf.len() > budget {
         // Lets the caller drop older tool exchanges, as for a full context window.
         return Err(ContextOverflow(format!(
@@ -282,7 +311,7 @@ fn fit(model: &str, req: &Value, budget: usize, cancel: &AtomicBool) -> Result<V
             })
             .count();
         // Ends at the latest once every image is omitted, which fits as measured above.
-        if encode(&mut buf, model, req, omit, budget, cancel)? {
+        if encode(&mut buf, model, req, omit, budget, cancel, wire)? {
             return Ok(buf);
         }
         target += step;
@@ -297,6 +326,7 @@ fn encode(
     mut omit: usize,
     limit: usize,
     cancel: &AtomicBool,
+    wire: Wire,
 ) -> Result<bool> {
     buf.clear();
     let agent = field(req, "agent")?;
@@ -306,7 +336,12 @@ fn encode(
     }
     // Serialize each message independently to avoid cloning native history or retaining
     // a second copy of every attachment while building the request.
-    buf.extend_from_slice(br#"{"stream":true,"modelId":"#);
+    // Stdio routes a string `model` (not `modelId`) and buffers a whole reply.
+    // Ask for one native message rather than buffering the quadratic SSE transcript.
+    buf.extend_from_slice(match wire {
+        Wire::Http => br#"{"stream":true,"modelId":"#,
+        Wire::Stdio => br#"{"id":1,"path":"/v1/pi/stream","body":{"stream":false,"model":"#,
+    });
     to_writer(&mut *buf, model)?;
     buf.extend_from_slice(br#", "options":"#);
     to_writer(&mut *buf, &options)?;
@@ -336,10 +371,13 @@ fn encode(
         }
     }
     buf.extend_from_slice(b"]}}");
+    if matches!(wire, Wire::Stdio) {
+        buf.push(b'}');
+    }
     Ok(buf.len() <= limit)
 }
 
-fn failure(event: &Value) -> String {
+pub(super) fn failure(event: &Value) -> String {
     let err = &event["error"];
     [
         &err["errorMessage"],
@@ -538,9 +576,15 @@ pub(super) fn turn(
 }
 
 fn attempt(model: &str, req: &Value, cancel: &AtomicBool, emit: &mut Emit<'_>) -> Result<Value> {
-    let body = request(model, req, cancel)?;
+    let socket = crate::quota::credits::router(model)?;
+    if socket.is_none() && local() {
+        let frame = fit(model, req, REQUEST_BUDGET, cancel, Wire::Stdio)?;
+        let mut result = stdio::post(frame, cancel, stdio::Request::Turn)?;
+        return answer(result["message"].take(), 0, emit);
+    }
+    let body = fit(model, req, REQUEST_BUDGET, cancel, Wire::Http)?;
     let size = body.len();
-    let mut cmd = if let Some(socket) = crate::quota::credits::router(model)? {
+    let mut cmd = if let Some(socket) = socket {
         // Private local OMP instance. No gateway bearer, proxies or TCP fallback.
         let mut cmd = Command::new("curl");
         cmd.args([
@@ -663,7 +707,7 @@ pub(crate) fn session_title(model: &str, prompt: &str) -> Result<Value> {
     ]});
     let cancel = AtomicBool::new(false);
     observed("session_title", model, 1, &cancel, || {
-        post_json("/v1/chat/completions", &body, "8", &cancel)
+        post_json("/v1/chat/completions", &body, 8, &cancel)
     })
 }
 
@@ -716,8 +760,38 @@ mod tests {
 
     fn unbounded(req: &Value) -> Vec<u8> {
         let mut buf = Vec::new();
-        assert!(encode(&mut buf, MODEL, req, 0, usize::MAX, &AtomicBool::new(false)).unwrap());
+        assert!(
+            encode(
+                &mut buf,
+                MODEL,
+                req,
+                0,
+                usize::MAX,
+                &AtomicBool::new(false),
+                Wire::Http
+            )
+            .unwrap()
+        );
         buf
+    }
+
+    #[test]
+    fn local_native_frame_has_the_same_history_and_options_as_http() {
+        let cancel = AtomicBool::new(false);
+        let req = chat(3);
+        let local: Value = serde_json::from_slice(
+            &fit(MODEL, &req, REQUEST_BUDGET, &cancel, Wire::Stdio).unwrap(),
+        )
+        .unwrap();
+        let http: Value = serde_json::from_slice(&unbounded(&req)).unwrap();
+        assert_eq!(local["id"], 1);
+        assert_eq!(local["path"], "/v1/pi/stream");
+        assert_eq!(local["body"]["model"], MODEL);
+        assert_eq!(local["body"]["stream"], false);
+        assert_eq!(http["modelId"], MODEL);
+        assert_eq!(http["stream"], true);
+        assert_eq!(local["body"]["context"], http["context"]);
+        assert_eq!(local["body"]["options"], http["options"]);
     }
 
     #[test]
@@ -725,7 +799,7 @@ mod tests {
         let req = chat(6);
         let full = unbounded(&req);
         assert!(full.len() > BUDGET);
-        let body = fit(MODEL, &req, BUDGET, &AtomicBool::new(false)).unwrap();
+        let body = fit(MODEL, &req, BUDGET, &AtomicBool::new(false), Wire::Http).unwrap();
         assert!(body.len() <= BUDGET, "{} bytes", body.len());
 
         let (all_texts, _) = texts(&full);
@@ -763,7 +837,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"role":"user","content":"and now?","timestamp":2}));
-        let next = fit(MODEL, &longer, BUDGET, &AtomicBool::new(false)).unwrap();
+        let next = fit(MODEL, &longer, BUDGET, &AtomicBool::new(false), Wire::Http).unwrap();
         assert_eq!(texts(&next).1, kept);
         assert!(next.starts_with(&body[..body.len() - 3]));
     }
@@ -772,7 +846,7 @@ mod tests {
     fn leaves_requests_within_the_budget_untouched() {
         let req = chat(2);
         assert_eq!(
-            fit(MODEL, &req, BUDGET, &AtomicBool::new(false)).unwrap(),
+            fit(MODEL, &req, BUDGET, &AtomicBool::new(false), Wire::Http).unwrap(),
             unbounded(&req)
         );
     }
@@ -781,7 +855,7 @@ mod tests {
     fn rejects_text_over_the_budget_as_context_overflow() {
         let mut req = chat(1);
         req["messages"][0]["content"] = "x".repeat(BUDGET).into();
-        let error = fit(MODEL, &req, BUDGET, &AtomicBool::new(false)).unwrap_err();
+        let error = fit(MODEL, &req, BUDGET, &AtomicBool::new(false), Wire::Http).unwrap_err();
         assert!(error.is::<ContextOverflow>(), "{error}");
     }
 }

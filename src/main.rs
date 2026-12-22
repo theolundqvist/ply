@@ -12,6 +12,7 @@ use ply::{Result, hub, id};
 mod import;
 mod jobs;
 mod lifetime;
+mod local;
 mod media;
 mod panes;
 #[cfg(feature = "plugins")]
@@ -111,7 +112,7 @@ fn init_schema(c: &Connection) -> Result<()> {
         c.execute_batch("ALTER TABLE agent_pings ADD COLUMN message TEXT")?;
     }
     c.execute_batch(quota::SCHEMA)?;
-    jobs::init(c)
+    jobs::ensure_directory()
 }
 fn emit(c: &Connection, agent: &str, kind: &str, body: &str, data: Option<&Value>) -> Result<i64> {
     let tx = if c.is_autocommit() {
@@ -246,7 +247,10 @@ fn connect_bridge() -> io::Result<UnixStream> {
         )
     };
     match UnixStream::connect(&path) {
-        Err(e) if unavailable(&e) && env::var_os("PLY_HOME").is_none() => {}
+        Err(e)
+            if cfg!(target_os = "linux")
+                && unavailable(&e)
+                && env::var_os("PLY_HOME").is_none() => {}
         result => return result,
     }
 
@@ -549,11 +553,28 @@ fn run() -> Result<Value> {
 
 fn execute(op: &str, rest: &[String]) -> Result<Value> {
     match op {
+        "where" if rest.is_empty() => Ok(json!({
+            "os": env::consts::OS, "arch": env::consts::ARCH, "cwd": env::current_dir()?,
+        })),
+        "where" => Err("usage: ply where".into()),
         "init" => {
             init()?;
             Ok(json!({"home":home(),"bin":home().join("bin")}))
         }
+        "serve" | "bridge" if !rest.is_empty() && rest != ["--local"] => {
+            Err(format!("usage: ply {op} [--local]").into())
+        }
         "serve" => {
+            if rest == ["--local"] {
+                local::init_daemon()?;
+            }
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(home())?;
+            // A losing daemon must not redirect children's bin/ply symlink.
+            let _instance =
+                daemon::try_lock("instance.lock")?.ok_or("another Ply daemon owns this home")?;
             init_home()?;
             let paths = env::var_os("PATH").unwrap_or_default();
             let path = env::join_paths(
@@ -569,14 +590,34 @@ fn execute(op: &str, rest: &[String]) -> Result<Value> {
             Ok(Value::Null)
         }
         "bridge" => {
-            let mut socket = connect_bridge()?;
-            let mut reader = BufReader::new(socket.try_clone()?);
+            let (socket, mut retry) = if rest == ["--local"] {
+                match local::connect() {
+                    Ok(connection) => connection,
+                    Err(e) => {
+                        // The desktop reads the first reply, not the bridge's stderr.
+                        if io::stdin().lock().lines().next().is_some() {
+                            println!("{}", json!({"error":format!("Local Ply: {e}")}));
+                        }
+                        return Err(e);
+                    }
+                }
+            } else {
+                (connect_bridge()?, None)
+            };
+            let mut reader = BufReader::new(socket);
             let mut out = io::stdout().lock();
             let mut reply = Vec::new();
             for line in io::stdin().lock().lines() {
                 let mut request = line?;
                 request.push('\n');
-                socket.write_all(request.as_bytes())?;
+                if retry.is_some_and(|t| std::time::Instant::now() >= t) {
+                    let (next, later) = local::connect()?;
+                    if later.is_none() {
+                        reader = BufReader::new(next);
+                    }
+                    retry = later;
+                }
+                reader.get_mut().write_all(request.as_bytes())?;
                 reply.clear();
                 if reader.read_until(b'\n', &mut reply)? == 0 {
                     return Err("daemon disconnected".into());
@@ -599,26 +640,15 @@ fn execute(op: &str, rest: &[String]) -> Result<Value> {
         "quota" if rest.first().is_some_and(|s| s == "reset") => quota::reset(&rest[1..]),
         "states" => states::run(rest),
         "shell" => runtime::shell(rest),
+        #[cfg(target_os = "macos")]
+        "setup-omp" => provider::omp::setup(rest),
         "login" => {
             let [name] = rest else {
                 return Err("usage: ply login claude|codex|agy".into());
             };
             match name.as_str() {
                 "agy" => provider::login_agy()?,
-                "claude" | "codex" => {
-                    let provider = if name == "claude" {
-                        "anthropic"
-                    } else {
-                        "openai-codex"
-                    };
-                    if !std::process::Command::new("omp")
-                        .args(["login", provider])
-                        .status()?
-                        .success()
-                    {
-                        return Err(format!("{name} login did not complete").into());
-                    }
-                }
+                "claude" | "codex" => provider::omp::login(name)?,
                 _ => return Err("usage: ply login claude|codex|agy".into()),
             }
             db()?.execute("DELETE FROM settings WHERE key='catalog'", [])?;

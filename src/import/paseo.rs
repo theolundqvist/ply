@@ -252,14 +252,16 @@ fn journal(
 
 fn cli(args: &[&str]) -> Result<Value> {
     let (_, home) = roots(None)?;
-    let out = Command::new("timeout")
-        .args(["-k", "2", "25", "paseo", "agent"])
-        .args(args)
-        .arg("--json")
-        .arg("--home")
-        .arg(home)
-        .env_remove("PASEO_HOST")
-        .output()?;
+    let out = crate::process_group::output(
+        Command::new("paseo")
+            .arg("agent")
+            .args(args)
+            .arg("--json")
+            .arg("--home")
+            .arg(home)
+            .env_remove("PASEO_HOST"),
+        Duration::from_secs(25),
+    )?;
     if !out.status.success() {
         return Err(format!(
             "Paseo agent {} failed: {}",

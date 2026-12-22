@@ -27,6 +27,8 @@ impl Page {
             Sessions => "Sessions",
             Subagents => "Subagents",
             Crons => "Crons",
+            #[cfg(target_os = "macos")]
+            Location => "New chat on…",
             Model => "Session model",
             Effort => "Reasoning effort",
             StatusBar => "Status bar",
@@ -246,13 +248,7 @@ impl Preferences {
         1. + f32::from(self.zoom_steps.clamp(-4, 10)) / 10.
     }
     pub(super) fn path() -> PathBuf {
-        PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-            .join(if cfg!(target_os = "macos") {
-                "Library/Application Support/Ply"
-            } else {
-                ".config/ply"
-            })
-            .join("settings.json")
+        target::current().settings(target::support())
     }
 }
 impl Default for Preferences {
@@ -336,13 +332,26 @@ impl Preview {
             DetachTerminal => p.term.as_ref().is_some_and(|t| !t.closing && t.active()),
             UndoClose => !self.closed.is_empty(),
             CheckUpdates => self.running_revision.is_some(),
-            UpdateDaemon => self.online && self.daemon_status.is_none(),
+            Show(ConnectPhone) => !target::is_mac(),
+            UpdateDaemon => !target::is_mac() && self.online && self.daemon_status.is_none(),
             Switch(_) => self.visible_tabs().iter().any(|&i| i != self.current),
             Jump(_) | Bottom | Show(Find) => {
                 !p.blocks.is_empty() || p.history.older || p.history.newer
             }
             _ => true,
         }
+    }
+    pub(super) fn new_chat(&mut self, cx: &mut App) {
+        let id = self.new_pane(cx);
+        let tab = &self.tabs[self.current];
+        let title = "New session";
+        let tab = if tab.project {
+            tab.sibling(title, id)
+        } else {
+            Tab::new(title, id, self.settings.folder.clone())
+        };
+        self.tabs.push(tab);
+        self.select(self.tabs.len() - 1);
     }
     pub fn run_action(&mut self, a: Action, w: &mut Window, cx: &mut Context<Self>) {
         let focus = self.tabs[self.current].focus;
@@ -407,18 +416,7 @@ impl Preview {
             Paste => {
                 self.paste(w, cx);
             }
-            New => {
-                let id = self.new_pane(cx);
-                let tab = &self.tabs[self.current];
-                let title = "New session";
-                let tab = if tab.project {
-                    tab.sibling(title, id)
-                } else {
-                    Tab::new(title, id, self.settings.folder.clone())
-                };
-                self.tabs.push(tab);
-                self.select(self.tabs.len() - 1);
-            }
+            New => self.new_chat(cx),
             Switch(prev) => {
                 if let Some(i) = self.next_visible(prev) {
                     self.select(i);
