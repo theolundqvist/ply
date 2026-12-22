@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS quota_identities(
  signed_out INTEGER, reason TEXT
 );
 CREATE TABLE IF NOT EXISTS quota_ticks(time INTEGER PRIMARY KEY, errors TEXT);
+CREATE TABLE IF NOT EXISTS quota_sign_outs(
+ account INTEGER NOT NULL REFERENCES quota_accounts(num), signed_out INTEGER NOT NULL,
+ until INTEGER NOT NULL REFERENCES quota_ticks(time) ON DELETE CASCADE,
+ PRIMARY KEY(account,signed_out)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS quota_readings(
  time INTEGER NOT NULL REFERENCES quota_ticks(time) ON DELETE CASCADE,
  kind INTEGER NOT NULL, account INTEGER NOT NULL REFERENCES quota_accounts(num),
@@ -39,7 +44,9 @@ CREATE TABLE IF NOT EXISTS quota_readings(
  PRIMARY KEY(time,kind,account)
 ) WITHOUT ROWID;";
 
-const INTERVAL: i64 = 300_000;
+#[path = "../shared/quota.rs"]
+mod freshness;
+use freshness::INTERVAL;
 const WEEK: i64 = 7 * 86_400_000;
 
 // Persisted indices; the first three also match Paseo's daily files.

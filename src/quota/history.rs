@@ -1,10 +1,9 @@
 use super::{
     BTreeMap, Connection, INTERVAL, PathBuf, Reading, Recorder, Result, Value, WEEK, WINDOWS, env,
+    freshness::{MAX_GAP, expired, stale},
     json,
 };
 use std::{collections::BTreeSet, fs, io};
-
-const MAX_GAP: i64 = 3 * INTERVAL;
 
 fn millis(value: &Value) -> Option<i64> {
     value
@@ -87,16 +86,7 @@ struct Curve {
     points: Vec<Value>,
     resets: BTreeSet<i64>,
     signed_out: BTreeMap<i64, i64>,
-}
-
-impl Reading {
-    fn expired(&self, now: i64) -> bool {
-        self.reset.is_some_and(|t| self.fetched < t && t <= now)
-    }
-
-    fn stale(&self, now: i64) -> bool {
-        now - self.fetched > MAX_GAP || self.expired(now)
-    }
+    previous: Vec<(i64, std::ops::Range<i64>)>,
 }
 
 impl Curve {
@@ -108,7 +98,7 @@ impl Curve {
             if let Some(reset) = before.reset
                 && reading.fetched > before.fetched
             {
-                if before.expired(reading.fetched) {
+                if expired(before.fetched, before.reset, reading.fetched) {
                     self.resets.insert(reset);
                 } else if reading.fetched < reset
                     && before.left.is_some()
@@ -131,9 +121,17 @@ impl Curve {
             if r.disabled {
                 continue;
             }
-            let Some(left) = r.left.filter(|_| *t == time && !r.stale(time)) else {
+            let Some(left) = r
+                .left
+                .filter(|_| *t == time && !stale(r.fetched, r.reset, time))
+            else {
                 // A signed-out account leaves the total instead of ending the curve.
-                if self.signed_out.get(num).is_some_and(|&t| t <= time) {
+                if self.signed_out.get(num).is_some_and(|&t| t <= time)
+                    || self
+                        .previous
+                        .iter()
+                        .any(|(id, span)| id == num && span.contains(&time))
+                {
                     continue;
                 }
                 total = None;
@@ -164,14 +162,14 @@ impl Curve {
         let mut accounts = Vec::with_capacity(self.latest.len());
         for (num, (time, r)) in self.latest {
             if let Some(reset) = r.reset
-                && r.expired(now)
+                && expired(r.fetched, r.reset, now)
             {
                 self.resets.insert(reset);
             }
             let fetched = if r.fetched > 0 { r.fetched } else { time };
             accounts.push(
                 json!({"id":active[&num],"left":r.left,"reset":r.reset,"weight":r.weight,"fetched":fetched,
-                "resetCredits":self.credits.get(&num),"disabled":r.disabled,"stale":time != sampled || r.stale(now)}),
+                "resetCredits":self.credits.get(&num),"disabled":r.disabled,"stale":time != sampled || stale(r.fetched, r.reset, now)}),
             );
         }
         self.resets.retain(|&t| (now - WEEK..=now).contains(&t));
@@ -192,12 +190,20 @@ pub(super) fn series(
         return Ok(Vec::new());
     }
     let mut curves: [Curve; WINDOWS.len()] = Default::default();
-    let mut query =
-        c.prepare("SELECT account,signed_out FROM quota_identities WHERE signed_out IS NOT NULL")?;
+    let mut query = c.prepare(
+        "SELECT account,signed_out,NULL FROM quota_identities WHERE signed_out IS NOT NULL
+         UNION ALL SELECT s.account,s.signed_out,s.until FROM quota_sign_outs s
+         JOIN quota_identities i ON i.account=s.account WHERE i.signed_out IS NOT s.signed_out",
+    )?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
+        let (num, start) = (row.get(0)?, row.get(1)?);
         for curve in &mut curves {
-            curve.signed_out.insert(row.get(0)?, row.get(1)?);
+            if let Some(end) = row.get(2)? {
+                curve.previous.push((num, start..end));
+            } else {
+                curve.signed_out.insert(num, start);
+            }
         }
     }
     let mut stmt = c.prepare(

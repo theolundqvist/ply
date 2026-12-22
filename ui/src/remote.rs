@@ -420,7 +420,24 @@ fn page_worker() -> mpsc::Sender<PageRequest> {
             if reply.is_closed() {
                 continue;
             }
-            let _ = reply.send_blocking(Bridge::read(&mut bridge, &request));
+            let result = match request["op"].as_str() {
+                Some("account" | "refresh-usage" | "codex-credits") => discover(&request),
+                Some("quota") if bridge.is_some() => match Bridge::read(&mut bridge, &request) {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        Bridge::read(&mut bridge, &request)
+                    }
+                    result => result,
+                },
+                _ => Bridge::read(&mut bridge, &request),
+            };
+            let _ = reply.send_blocking(result);
         }
     });
     tx
@@ -432,6 +449,13 @@ pub(super) async fn metadata(request: Value) -> Result<Value, String> {
         static ANALYTICS: std::sync::LazyLock<mpsc::Sender<PageRequest>> =
             std::sync::LazyLock::new(page_worker);
         ANALYTICS.send((request, send)).map_err(|e| e.to_string())?;
+    } else if matches!(
+        request["op"].as_str(),
+        Some("quota" | "account" | "refresh-usage" | "codex-credits")
+    ) {
+        static QUOTA: std::sync::LazyLock<mpsc::Sender<PageRequest>> =
+            std::sync::LazyLock::new(page_worker);
+        QUOTA.send((request, send)).map_err(|e| e.to_string())?;
     } else if request["op"] == "plugin-catalog"
         || (request["op"] == "transcript"
             && request["query"].is_null()

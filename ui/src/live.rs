@@ -80,7 +80,6 @@ pub(super) const SNAPSHOT: usize = usize::MAX;
 pub const FORK: usize = usize::MAX - 1;
 pub const JOBS: usize = usize::MAX - 2;
 pub const SESSIONS: usize = usize::MAX - 7;
-pub const QUOTA: usize = usize::MAX - 8;
 pub const CATALOG: usize = usize::MAX - 6;
 pub const CONTEXT_LIMIT: usize = usize::MAX - 12;
 pub const JEV_STATUS: usize = usize::MAX - 15;
@@ -547,10 +546,10 @@ impl Preview {
                                 )
                         {
                             quota_check = tick;
-                            let _ = v.tx.send((
-                                QUOTA,
+                            v.request_quota(
                                 json!({"op":"quota","after":v.quota.data["sampled"]}),
-                            ));
+                                cx,
+                            );
                         }
                         if v.pr_refresh
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(20))
@@ -757,6 +756,9 @@ impl Preview {
                     launch.mark("connected");
                 }
                 self.online = true;
+                if self.quota.needs_sample() {
+                    self.request_quota(json!({"op":"quota"}), cx);
+                }
                 self.ping_inbox = Default::default();
                 self.report_activity = false;
                 self.workspace.agents = None;
@@ -940,22 +942,6 @@ impl Preview {
                         } else {
                             self.preferred_context = n as u16;
                         }
-                    }
-                    return;
-                }
-                if id == QUOTA {
-                    if data.is_object() {
-                        if self.quota.data["accounts"].is_array()
-                            && rows(&data["accounts"]).len()
-                                > rows(&self.quota.data["accounts"]).len()
-                        {
-                            self.models.request(&self.tx);
-                        }
-                        if data["sampled"] != self.quota.data["sampled"] {
-                            self.quota.awaiting_sample = None;
-                        }
-                        self.quota.data = data.take();
-                        self.quota.remember(cx);
                     }
                     return;
                 }

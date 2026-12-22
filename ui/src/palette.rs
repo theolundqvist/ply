@@ -359,7 +359,7 @@ impl Preview {
             self.filter_models(cx);
         }
         if matches!(page, Usage | Accounts | AddAccount) {
-            let _ = self.tx.send((live::QUOTA, json!({"op":"quota"})));
+            self.request_quota(json!({"op":"quota"}), cx);
         }
         if page == Sessions {
             self.visible_sessions.clear();
@@ -1447,14 +1447,14 @@ impl Preview {
                 child.parent = Some(Box::new(menu));
             }
             Pick::AccountUpdate(request) => {
-                let _ = self.tx.send((live::QUOTA, request));
+                self.request_quota(request, cx);
                 self.panel = menu.parent.map(|p| *p);
                 if self.panel.is_none() {
                     self.show(Accounts, cx);
                 }
             }
             Pick::RefreshAccounts => {
-                let _ = self.tx.send((live::QUOTA, json!({"op":"refresh-usage"})));
+                self.request_quota(json!({"op":"refresh-usage"}), cx);
                 self.panel = Some(menu);
             }
             Pick::Mcp(i) => self.open_mcp(menu, i, cx),

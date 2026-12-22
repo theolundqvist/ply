@@ -54,6 +54,12 @@ pub(super) fn save(
     sources: Sources,
     errors: &mut Vec<String>,
 ) -> Result<()> {
+    // A successful login clears the live identity, not its absence from earlier samples.
+    recorder.c.execute(
+        "INSERT OR REPLACE INTO quota_sign_outs(account,signed_out,until)
+         SELECT account,signed_out,?1 FROM quota_identities WHERE signed_out<?1",
+        [time],
+    )?;
     // Credits are a snapshot, not part of the historical capacity curve.
     recorder.c.execute("DELETE FROM quota_reset_credits", [])?;
     for (name, source) in sources {
@@ -598,12 +604,25 @@ mod tests {
         );
         let accounts: i64 = c.query_row("SELECT count(*) FROM quota_accounts", [], |r| r.get(0))?;
         assert_eq!(accounts, 3);
+        let active = c
+            .prepare("SELECT num,id FROM quota_accounts")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let points = |at| -> Result<Value> {
+            Ok(crate::quota::history::series(&c, &active, at, at)?[0]["points"].take())
+        };
+        let before = points(200)?;
+        assert!(before[1][1].is_number());
         sample(300, json!({"reports":[report(&healthy)]}))?;
         assert_eq!(state(expired.clone())?, signed_out);
         sample(
             400,
             json!({"reports":[report(&expired)],"disabledCredentials":[]}),
         )?;
+        assert_eq!(
+            &points(400)?.as_array().unwrap()[..2],
+            before.as_array().unwrap()
+        );
         assert_eq!(
             state(expired)?,
             (email("expired@example.test"), None, None, None)

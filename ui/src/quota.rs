@@ -1,8 +1,11 @@
 use super::*;
 use jiff::{Timestamp, tz::TimeZone};
 use live::{rows, s};
+use std::sync::Arc;
 
 mod chart;
+#[path = "../../shared/quota.rs"]
+mod freshness;
 mod jev;
 
 const DAY: i64 = 86_400_000;
@@ -22,7 +25,8 @@ enum Sort {
 
 #[derive(Default)]
 pub(super) struct Usage {
-    pub(super) data: Value,
+    pub(super) data: Arc<Value>,
+    loading: bool,
     pub(super) window: usize,
     sort: Sort,
     descending: bool,
@@ -40,33 +44,79 @@ fn cache() -> std::path::PathBuf {
 }
 
 impl Usage {
-    // Startup loads every open chat before the first usage reply; show the last one until then.
     pub(super) fn cached() -> Self {
         let mut usage = Self::default();
         if let Some(data) = std::fs::read(cache())
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         {
-            usage.data = data;
+            usage.data = Arc::new(data);
         }
         usage
     }
 
-    pub(super) fn remember(&self, cx: &Context<Preview>) {
+    pub(super) fn needs_sample(&self) -> bool {
+        let now = Timestamp::now().as_millisecond();
+        self.data["sampled"]
+            .as_i64()
+            .is_none_or(|t| now - t >= freshness::INTERVAL)
+    }
+
+    fn receive(&mut self, data: Value, cx: &Context<Preview>) {
+        if data["sampled"] != self.data["sampled"] {
+            self.awaiting_sample = None;
+        }
+        self.data = Arc::new(data);
         let data = self.data.clone();
         cx.background_executor()
             .spawn(async move {
-                let path = cache();
-                let new = path.with_extension("json.new");
-                if let Err(e) = serde_json::to_vec(&data)
-                    .map_err(std::io::Error::from)
-                    .and_then(|bytes| std::fs::write(&new, bytes))
-                    .and_then(|()| std::fs::rename(&new, &path))
-                {
+                if let Err(e) = save(&data) {
                     eprintln!("saving usage: {e}");
                 }
             })
             .detach();
+    }
+}
+
+fn save(data: &Value) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = cache();
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(&serde_json::to_vec(data)?)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+impl Preview {
+    pub(super) fn request_quota(&mut self, request: Value, cx: &mut Context<Self>) {
+        let read = request["op"] == "quota";
+        if read && std::mem::replace(&mut self.quota.loading, true) {
+            return;
+        }
+        cx.spawn(async move |view, cx| {
+            let result = remote::metadata(request).await;
+            let _ = view.update(cx, |v, cx| {
+                if read {
+                    v.quota.loading = false;
+                }
+                match result {
+                    Ok(data) if data.is_object() => {
+                        if v.quota.data["accounts"].is_array()
+                            && rows(&data["accounts"]).len() > rows(&v.quota.data["accounts"]).len()
+                        {
+                            v.models.request(&v.tx);
+                        }
+                        v.quota.receive(data, cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => v.error = Some(error.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -565,7 +615,7 @@ impl Account<'_> {
                 )
                 .child(
                     label(status, if status == "Stale" { GOLD } else { DIM }).text_size(unit(13.)),
-            );
+                );
         }
         if let Some(command) = login {
             let account = self.label.to_owned();
@@ -703,9 +753,14 @@ impl Usage {
                         .unwrap_or("Sign-in stopped working"),
                 )
             });
+            let fetched = bucket["fetched"].as_i64();
+            let reset = bucket["reset"].as_i64().filter(|_| !disabled);
             let status = if disabled {
                 Some("Disabled")
-            } else if bucket["stale"] == true || signed_out.is_some() {
+            } else if bucket["stale"] == true
+                || signed_out.is_some()
+                || fetched.is_some_and(|t| freshness::stale(t, reset, now))
+            {
                 Some("Stale")
             } else if fraction.is_none() {
                 Some("Not reported")
@@ -725,7 +780,7 @@ impl Usage {
                 provider,
                 email: profile["email"].as_str(),
                 org: profile["org"].as_str(),
-                fetched: bucket["fetched"].as_i64(),
+                fetched,
                 signed_out,
                 remaining: fraction,
                 credits: bucket["resetCredits"]
@@ -736,7 +791,7 @@ impl Usage {
                             && self.awaiting_sample.as_deref() != profile["id"].as_str()
                     })
                     .unwrap_or_default(),
-                reset: bucket["reset"].as_i64().filter(|_| !disabled),
+                reset,
                 status,
             });
         }
@@ -901,13 +956,14 @@ impl Preview {
                     return;
                 }
             }
-            // One dedicated bridge, no replay on reconnect.
             let request = json!({"op":"codex-credits","enabled":enabled,"confirm":true});
             let result = remote::metadata(request).await;
             let _ = view.update_in(cx, |v, _, cx| {
                 v.quota.updating_credits = false;
                 match result {
-                    Ok(data) if data["codexCredits"]["enabled"] == enabled => v.quota.data = data,
+                    Ok(data) if data["codexCredits"]["enabled"] == enabled => {
+                        v.quota.receive(data, cx)
+                    }
                     Ok(_) => {
                         v.quota.credits_error =
                             Some("Refresh Usage to check the credit setting.".into())
