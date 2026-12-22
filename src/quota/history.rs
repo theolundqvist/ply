@@ -163,8 +163,9 @@ impl Curve {
             {
                 self.resets.insert(reset);
             }
+            let fetched = if r.fetched > 0 { r.fetched } else { time };
             accounts.push(
-                json!({"id":active[&num],"left":r.left,"reset":r.reset,"weight":r.weight,
+                json!({"id":active[&num],"left":r.left,"reset":r.reset,"weight":r.weight,"fetched":fetched,
                 "resetCredits":self.credits.get(&num),"disabled":r.disabled,"stale":time != sampled || r.stale(now)}),
             );
         }

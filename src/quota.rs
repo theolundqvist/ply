@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS quota_reset_credits(
  account INTEGER NOT NULL REFERENCES quota_accounts(num), kind INTEGER NOT NULL,
  available INTEGER NOT NULL, PRIMARY KEY(account,kind)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS quota_identities(
+ account INTEGER PRIMARY KEY REFERENCES quota_accounts(num), email TEXT, org TEXT,
+ signed_out INTEGER, reason TEXT
+);
 CREATE TABLE IF NOT EXISTS quota_ticks(time INTEGER PRIMARY KEY, errors TEXT);
 CREATE TABLE IF NOT EXISTS quota_readings(
  time INTEGER NOT NULL REFERENCES quota_ticks(time) ON DELETE CASCADE,
@@ -210,14 +214,25 @@ pub fn report(c: &Connection) -> Result<Value> {
     };
     let mut accounts = Vec::new();
     let mut active = BTreeMap::new();
-    let mut stmt =
-        c.prepare("SELECT num,id,provider,label,enabled FROM quota_accounts ORDER BY num")?;
+    let mut stmt = c.prepare(
+        "SELECT num,id,provider,label,enabled,email,org,signed_out,reason
+         FROM quota_accounts LEFT JOIN quota_identities ON account=num ORDER BY num",
+    )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let id = row.get::<_, String>(1)?;
         let enabled = row.get::<_, bool>(4)?;
-        accounts.push(json!({"id":id,"provider":row.get::<_,String>(2)?,
-            "label":row.get::<_,String>(3)?,"enabled":enabled}));
+        let mut account = json!({"id":id,"provider":row.get::<_,String>(2)?,
+            "label":row.get::<_,String>(3)?,"enabled":enabled});
+        for (index, key) in [(5, "email"), (6, "org"), (8, "reason")] {
+            if let Some(text) = row.get::<_, Option<String>>(index)? {
+                account[key] = text.into();
+            }
+        }
+        if let Some(time) = row.get::<_, Option<i64>>(7)? {
+            account["signedOut"] = time.into();
+        }
+        accounts.push(account);
         if enabled {
             active.insert(row.get::<_, i64>(0)?, id);
         }

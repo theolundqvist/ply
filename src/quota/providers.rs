@@ -1,7 +1,7 @@
 use super::{Reading, Recorder, Result, Value, thread};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     process::{Command, Stdio},
 };
 
@@ -242,8 +242,85 @@ fn reset_credits(provider: &str, report: &Value, limit: &Value) -> u32 {
         .fold(0, u32::saturating_add)
 }
 
+// Plain words only: the provider's error text never leaves the sampler.
+fn sign_out_reason(cause: &str) -> &'static str {
+    let cause = cause.to_ascii_lowercase();
+    if cause.contains("expired") || cause.contains("invalid_grant") {
+        "Sign-in expired"
+    } else if cause.contains("revoked") {
+        "Access revoked"
+    } else {
+        "Sign-in stopped working"
+    }
+}
+
+fn who<'a>(meta: &'a Value, key: &str) -> Option<&'a str> {
+    meta[key].as_str().filter(|s| !s.is_empty())
+}
+
+// An account is signed out when every credential for it was disabled; one working
+// credential for the same account, by identity or email, keeps it signed in.
+fn sign_outs(
+    rec: &mut Recorder<'_>,
+    time: i64,
+    source: &Value,
+    working: &BTreeSet<String>,
+    emails: &BTreeSet<(&str, String)>,
+) -> Result<()> {
+    let Some(disabled) = source["disabledCredentials"].as_array() else {
+        return Ok(());
+    };
+    rec.c.execute(
+        "UPDATE quota_identities SET signed_out=NULL,reason=NULL",
+        [],
+    )?;
+    let mut latest = BTreeMap::new();
+    for entry in disabled {
+        let vendor = match entry["provider"].as_str() {
+            Some(v @ ("anthropic" | "openai-codex")) => v,
+            _ => continue,
+        };
+        if entry["type"].as_str().is_some_and(|t| t != "oauth") {
+            continue;
+        }
+        let email = who(entry, "email");
+        let Some(id) = identity(vendor, entry).filter(|id| {
+            !working.contains(id)
+                && email.is_none_or(|e| !emails.contains(&(vendor, e.to_lowercase())))
+        }) else {
+            continue;
+        };
+        let Some(&num) = rec.accounts.get(&id) else {
+            continue;
+        };
+        let at = entry["disabledAtMs"]
+            .as_i64()
+            .filter(|&t| t > 0)
+            .unwrap_or(time);
+        if latest.get(&num).is_none_or(|(t, _)| at > *t) {
+            latest.insert(num, (at, entry));
+        }
+    }
+    for (num, (at, entry)) in latest {
+        rec.c.execute(
+            "INSERT INTO quota_identities(account,email,org,signed_out,reason) VALUES(?,?,?,?,?)
+             ON CONFLICT(account) DO UPDATE SET email=coalesce(excluded.email,email),
+             org=coalesce(excluded.org,org),signed_out=excluded.signed_out,reason=excluded.reason",
+            (
+                num,
+                who(entry, "email"),
+                who(entry, "orgName"),
+                at,
+                sign_out_reason(entry["cause"].as_str().unwrap_or_default()),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 fn omp(rec: &mut Recorder<'_>, time: i64, source: &Value) -> Result<bool> {
     let mut profiles = BTreeMap::new();
+    let mut emails = BTreeSet::new();
     let mut complete = source["reports"].is_array();
     for key in ["reports", "accountsWithoutUsage"] {
         for entry in source[key].as_array().into_iter().flatten() {
@@ -263,18 +340,31 @@ fn omp(rec: &mut Recorder<'_>, time: i64, source: &Value) -> Result<bool> {
                 complete = false;
                 continue;
             };
+            if let Some(email) = who(meta, "email") {
+                emails.insert((vendor, email.to_lowercase()));
+            }
             let fetched = entry["fetchedAt"].as_i64().unwrap_or(0);
-            let profile = profiles.entry(id).or_insert((provider, fetched, entry));
+            let profile = profiles
+                .entry(id)
+                .or_insert((provider, fetched, entry, meta));
             if fetched > profile.1 {
-                *profile = (provider, fetched, entry);
+                *profile = (provider, fetched, entry, meta);
             }
         }
     }
+    let working = profiles.keys().cloned().collect();
+    sign_outs(rec, time, source, &working, &emails)?;
     if profiles.is_empty() {
         return Ok(false);
     }
-    for (id, (provider, fetched, entry)) in profiles {
+    for (id, (provider, fetched, entry, meta)) in profiles {
         let num = rec.account(provider, &id)?;
+        rec.c.execute(
+            "INSERT INTO quota_identities(account,email,org) VALUES(?,?,?)
+             ON CONFLICT(account) DO UPDATE SET email=coalesce(excluded.email,email),
+             org=coalesce(excluded.org,org),signed_out=NULL,reason=NULL",
+            (num, who(meta, "email"), who(meta, "orgName")),
+        )?;
         let mut limits = [None; 5];
         for limit in entry["limits"].as_array().into_iter().flatten() {
             if let Some(kind) = omp_kind(provider, limit) {
@@ -440,6 +530,84 @@ mod tests {
             assert_eq!(counts, expected);
             report["reports"][0]["resetCredits"] = Value::Null;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn accounts_are_signed_out_only_without_a_working_credential() -> Result<()> {
+        type State = (Option<String>, Option<String>, Option<i64>, Option<String>);
+        let c = rusqlite::Connection::open_in_memory()?;
+        c.execute_batch(crate::quota::SCHEMA)?;
+        let mut recorder = Recorder::new(&c)?;
+        let limits = json!([{"id":"anthropic:7d","amount":{"remainingFraction":0.5}}]);
+        let healthy = json!({"accountId":"a","email":"healthy@example.test"});
+        let expired = json!({"accountId":"b","email":"expired@example.test"});
+        let report = |meta: &Value| json!({"provider":"anthropic","metadata":meta,"fetchedAt":100,"limits":limits});
+        let mut sample = |time: i64, source: Value| -> Result<()> {
+            c.execute("INSERT INTO quota_ticks(time) VALUES(?)", [time])?;
+            save(
+                &mut recorder,
+                time,
+                vec![("omp".into(), Ok(source))],
+                &mut vec![],
+            )
+        };
+        sample(
+            100,
+            json!({"reports":[report(&healthy),report(&expired),report(&json!({"credentialId":9}))]}),
+        )?;
+        let gone = json!({"reports":[report(&healthy)],"disabledCredentials":[
+            {"id":1,"provider":"anthropic","type":"oauth","accountId":"a","email":"healthy@example.test",
+             "cause":"oauth refresh failed: Refresh token expired","disabledAtMs":120},
+            {"id":2,"provider":"anthropic","type":"oauth","accountId":"b","email":"expired@example.test",
+             "cause":"oauth refresh failed: 400 invalid_grant Refresh token expired","disabledAtMs":150},
+            {"id":9,"provider":"anthropic","type":"oauth","orgName":"Example Org",
+             "cause":"token revoked by provider","disabledAtMs":160},
+            {"id":3,"provider":"anthropic","type":"oauth","accountId":"z","email":"unknown@example.test",
+             "cause":"expired","disabledAtMs":170}
+        ]});
+        sample(200, gone)?;
+        let state = |meta: Value| -> Result<State> {
+            Ok(c.query_row(
+                "SELECT email,org,signed_out,reason FROM quota_accounts
+                 LEFT JOIN quota_identities ON account=num WHERE id=?",
+                [identity("anthropic", &meta).unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        };
+        let email = |s: &str| Some(s.to_owned());
+        assert_eq!(
+            state(healthy.clone())?,
+            (email("healthy@example.test"), None, None, None)
+        );
+        let signed_out = (
+            email("expired@example.test"),
+            None,
+            Some(150),
+            email("Sign-in expired"),
+        );
+        assert_eq!(state(expired.clone())?, signed_out);
+        assert_eq!(
+            state(json!({"credentialId":9}))?,
+            (
+                None,
+                email("Example Org"),
+                Some(160),
+                email("Access revoked")
+            )
+        );
+        let accounts: i64 = c.query_row("SELECT count(*) FROM quota_accounts", [], |r| r.get(0))?;
+        assert_eq!(accounts, 3);
+        sample(300, json!({"reports":[report(&healthy)]}))?;
+        assert_eq!(state(expired.clone())?, signed_out);
+        sample(
+            400,
+            json!({"reports":[report(&expired)],"disabledCredentials":[]}),
+        )?;
+        assert_eq!(
+            state(expired)?,
+            (email("expired@example.test"), None, None, None)
+        );
         Ok(())
     }
 }
