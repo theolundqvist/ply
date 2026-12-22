@@ -417,10 +417,11 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     let parent = req["directory_parent"].as_str();
     reply["sessions"] = rows(
         &tx,
-        "SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.updated,
+        &format!("SELECT a.id,a.title,a.state,a.model,a.effort,a.resolved_effort,a.parent,a.cwd,a.updated,
             h.target handoff,h.effort handoff_effort,h.seq handoff_seq,
             (SELECT title FROM agents WHERE id=a.parent) parent_title,
-            CASE WHEN a.state='idle' THEN coalesce((SELECT min(next) FROM automations WHERE target=a.id AND enabled=1 AND next IS NOT NULL),0) END next_check,
+            CASE WHEN a.state='idle' THEN coalesce((SELECT min(next) FROM automations WHERE target=a.id AND enabled=1 AND next IS NOT NULL),
+                CASE WHEN NOT ({}) THEN 0 END) END next_check,
             CASE WHEN h.seq IS NOT NULL THEN a.updated WHEN a.state='running' THEN coalesce(d.time,a.updated) END started,
             CASE WHEN a.state='running' THEN coalesce((
                 SELECT CASE
@@ -449,7 +450,7 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
          ) END
          WHERE a.id IN (SELECT key FROM json_each(?1) UNION SELECT id FROM agents
              WHERE ?2 AND source IS NULL AND (NOT ?4 OR (parent IS NOT NULL AND (?5 IS NULL OR parent=?5))))
-         ORDER BY a.updated DESC",
+         ORDER BY a.updated DESC", crate::runtime::EVENT_WAKE),
         (&ids, directory, crate::now(), children_only, parent),
     )?;
     if directory {

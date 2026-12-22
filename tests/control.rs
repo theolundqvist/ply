@@ -2587,13 +2587,54 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
                         .db()
                         .query_row("SELECT id FROM jobs WHERE owner=?", [&agent], |r| r.get(0))
                         .unwrap();
+                    let follow_up = || {
+                        let page = host.request(&json!({"op":"desktop","opened":{(&agent):0},"usage":false}));
+                        page["ok"]["sessions"][0]["next_check"].clone()
+                    };
+                    assert!(follow_up().is_null());
                     host.call(&["job", "mute", &job], Some(&agent));
+                    assert_eq!(follow_up(), 0);
                     host.call(&["job", "stop", &job], Some(&agent));
                 }
             }
             _ => {}
         }
     }
+}
+
+#[test]
+fn last_job_notice_checks_the_goal_even_without_a_tool_call() {
+    let host = Host::new("last-wake");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > input
+if grep -q 'No active wake' input; then
+    echo checked >> checks
+    text='<reply>\nDelivery confirmed.\n</reply>\n<stop/>'
+else
+    echo noticed >> notices
+    text='<stop/>'
+fi
+printf 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$text"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let pending = host.call(&["job", "run", "sleep 60"], Some(&agent));
+    host.call(&["job", "run", "true"], Some(&agent));
+    host.wait_for_file("notices");
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+    assert!(!host.dir.join("checks").exists());
+    fs::remove_file(host.dir.join("notices")).unwrap();
+    host.call(&["job", "stop", pending["id"].as_str().unwrap()], Some(&agent));
+    host.wait_for_file("notices");
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+    assert_eq!(fs::read_to_string(host.dir.join("checks")).unwrap(), "checked\n");
+    let page = host.request(&json!({"op":"transcript","agent":agent}));
+    let answer = page["ok"]["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(answer["reply_phase"], "reply");
+    assert_eq!(answer["body"], "Delivery confirmed.");
 }
 
 #[test]

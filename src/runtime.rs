@@ -102,7 +102,11 @@ impl Drop for DisplayFile {
     }
 }
 
-const STOP_CHECK: &str = "Private check: compare each outstanding user goal with the actual result, including after a wake. A progress report or handoff doesn't finish the goal. Continue unfinished work now, choosing safe next steps within your authority. Never bypass approvals. If only the user can unblock you, make the exact decision visible here once. For external waits, verify what will wake this chat for that dependency or arrange a wake before stopping. End with <stop/> on its own line, alone if already reported.";
+pub(crate) const EVENT_WAKE: &str = "EXISTS(SELECT 1 FROM jobs INDEXED BY pending_job_notices WHERE owner=a.id AND notified=0
+    UNION ALL SELECT 1 FROM subscriptions s JOIN agents t ON t.id=s.target WHERE s.owner=a.id AND t.state='running'
+    UNION ALL SELECT 1 FROM agents WHERE parent=a.id AND state='running')";
+
+const STOP_CHECK: &str = "Private check: compare each outstanding user goal with the actual result, including after a wake. A progress report or handoff doesn't finish the goal. Continue unfinished work now, choosing safe next steps within your authority. Never bypass approvals. If only the user can unblock you, make the exact decision visible here once. For each wait, check that its wake tracks the actual dependency, not just a timer or unrelated job. Fix stale checks now. End with <stop/> alone on its line. For routine updates and unchanged waits, send nothing else.";
 const NO_WAKE_CHECK: &str =
     "No active wake from a job, agent watch, running child or schedule targets this chat. ";
 const PROGRESS_CHECK: &str = "Your last message was temporary progress. If it contained an undelivered answer or question, send just that inside <reply> and </reply>, each tag on its own line. Keep prior replies and work notes out. ";
@@ -308,7 +312,16 @@ enum Drain {
     AfterTools,
 }
 
+fn automatic_wake(key: &str) -> bool {
+    matches!(
+        key.split_once(':'),
+        Some(("job" | "finish" | "cron" | "killed" | "cockpit", _))
+    )
+}
+
 struct TurnInputs {
+    maintenance: bool,
+    wake: bool,
     notification: bool,
     // One reminder per unanswered batch, even if the check itself runs tools.
     check_direct: bool,
@@ -325,7 +338,7 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, turn: &mut TurnInputs) -
     }
     let inputs = tx
         .prepare_cached(
-            "SELECT i.seq, i.mode='steer', json_extract(e.data,'$.sender') IS NULL, e.time
+            "SELECT i.seq, json_extract(e.data,'$.sender') IS NULL, e.time, coalesce(e.key,'')
          FROM inbox i JOIN events e ON e.seq=i.seq
          WHERE i.agent=?1 AND i.state='pending' AND (
              (i.mode='steer' AND ?2) OR
@@ -344,13 +357,13 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, turn: &mut TurnInputs) -
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, bool>(1)?,
-                    r.get::<_, bool>(2)?,
-                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(2)?,
+                    automatic_wake(r.get_ref(3)?.as_str()?),
                 ))
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for &(seq, steer, human, sent) in &inputs {
+    for &(seq, human, sent, wake) in &inputs {
         tx.prepare_cached("UPDATE inbox SET state='done' WHERE seq=?")?
             .execute([seq])?;
         emit(
@@ -360,7 +373,9 @@ fn drain(db: &mut Connection, agent: &str, when: Drain, turn: &mut TurnInputs) -
             "",
             Some(&json!({"seq":seq,"sent":sent})),
         )?;
-        turn.notification &= !steer && !human;
+        turn.maintenance = false;
+        turn.wake |= wake;
+        turn.notification &= !human;
         turn.check_direct |= human;
     }
     tx.commit()?;
@@ -392,18 +407,22 @@ fn run_loop(
     } else {
         crate::catalog::thinking(&db, &history.model)?
     };
-    let (soft, maintenance, started, mut turn) = db.query_row(
+    let (soft, started, mut turn) = db.query_row(
         "SELECT json_extract(data,'$.compact') IS 'soft',json_extract(data,'$.compact') IS 'maintenance',time,
             json_extract(data,'$.mode')='queue' AND (json_extract(data,'$.compact') IS NULL OR json_extract(data,'$.compact')='maintenance')
          AND json_extract(data,'$.sender') IS NOT NULL,
-         json_extract(data,'$.sender') IS NULL AND json_extract(data,'$.compact') IS NULL
+         json_extract(data,'$.sender') IS NULL AND json_extract(data,'$.compact') IS NULL,coalesce(key,'')
          FROM events WHERE seq=?",
         [seq],
         |r| Ok((
             r.get::<_, bool>(0)?,
-            r.get::<_, bool>(1)?,
             r.get::<_, i64>(2)?,
-            TurnInputs { notification: r.get(3)?, check_direct: r.get(4)? },
+            TurnInputs {
+                maintenance: r.get(1)?,
+                notification: r.get(3)?,
+                check_direct: r.get(4)?,
+                wake: automatic_wake(r.get_ref(5)?.as_str()?),
+            },
         )),
     )?;
     emit(
@@ -574,11 +593,16 @@ fn run_loop(
         fresh = drain(&mut db, agent, when, &mut turn)?;
         if answered && !completed && fresh == 0 && tools.idle() {
             if assistant["refused"] == true
-                || (maintenance && turn.notification)
+                || turn.maintenance
                 || (checking.is_some() && !observed)
             {
                 return Ok(());
             }
+            let check_wake = turn.wake && parent.is_none() && !checked_work;
+            let no_wake = (worked || check_wake) && !db.prepare_cached(&format!(
+                "SELECT 1 FROM agents a WHERE a.id=?1 AND ({EVENT_WAKE} OR EXISTS(
+                    SELECT 1 FROM automations WHERE target=a.id AND enabled=1 AND next IS NOT NULL))"
+            ))?.exists([agent])?;
             let job = if worked {
                 db.prepare_cached(
                     "SELECT coalesce(max(rowid),0) FROM jobs WHERE creator=? AND created>=?
@@ -597,7 +621,10 @@ fn run_loop(
             } else {
                 // A visible update can mask unfinished work, especially after
                 // the last wake expired. Check once even with nothing pending.
-                if !direct && assistant["explicit_stop"] == true && (!worked || checked_work) {
+                if !direct
+                    && assistant["explicit_stop"] == true
+                    && (checked_work || (!worked && !no_wake))
+                {
                     return Ok(());
                 }
                 // A separate stop cannot publish the previous message. Mixed
@@ -606,7 +633,11 @@ fn run_loop(
                     && assistant["quiet"] != true
                     && assistant["source_text"].is_null()
                 {
-                    PROGRESS_CHECK
+                    if turn.notification && parent.is_none() {
+                        "Your last message was temporary progress, not a reply. Send only a new result or decision the user needs in <reply>; otherwise stay silent. "
+                    } else {
+                        PROGRESS_CHECK
+                    }
                 } else {
                     ""
                 }
@@ -616,12 +647,7 @@ fn run_loop(
                 prefix.push_str(DIRECT_CHECK);
             }
             prefix.push_str(check);
-            if worked && !db.prepare_cached(
-                "SELECT 1 FROM jobs INDEXED BY pending_job_notices WHERE owner=?1 AND notified=0 AND ended IS NULL
-                 UNION ALL SELECT 1 FROM subscriptions WHERE owner=?1
-                 UNION ALL SELECT 1 FROM agents WHERE parent=?1 AND state='running'
-                 UNION ALL SELECT 1 FROM automations WHERE target=?1 AND enabled=1 AND next IS NOT NULL LIMIT 1",
-            )?.exists([agent])? {
+            if no_wake {
                 prefix.push_str(NO_WAKE_CHECK);
             }
             checking = Some(prefix);

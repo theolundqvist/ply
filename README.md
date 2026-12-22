@@ -103,7 +103,7 @@ If the gateway refuses a connection or Codex is temporarily at capacity, Ply sho
 
 Agents wrap every answer in `<reply>` and `</reply>` on separate lines, including the final answer after tool calls. Sending `<stop/>` later does not publish earlier text. In main chats woken by notifications, only marked replies are published. For direct requests and subagent reports, Ply still accepts a single plain answer and `<stop/>` on separate lines **in the same message**. To show a tag literally, use inline code or a fenced code block. Existing and imported messages keep their original visibility rules.
 
-After tool use, Ply privately asks the agent to compare the result with your goal before it stops, even if it already posted an update. If no job, agent watch, running child or schedule is set to wake the chat, Ply points that out. The agent can continue, arrange a follow-up or ask for a decision. This check doesn’t grant permission or automatically retry an action.
+After tool use, Ply privately asks the agent to compare the result with your goal before it stops, even if it already posted an update. When the last job, child, watch or timer wakes a main chat, Ply also checks before stopping without tools. The idle label accounts for these wake-ups, not just timers. The agent can continue, arrange a follow-up or ask for a decision. This check doesn’t grant permission or automatically retry an action.
 
 During a model switch, messages wait for the next working turn. Private preparation stays out of the conversation.
 
