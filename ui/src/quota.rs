@@ -539,6 +539,8 @@ impl Account<'_> {
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(RULE)))
                     .on_click(cx.listener(move |v, _, _, cx| {
+                        // A Codex row with a saved reset is clickable itself.
+                        cx.stop_propagation();
                         v.log_in(command, &account, email.clone(), cx);
                     })),
             );
