@@ -146,6 +146,7 @@ final class Workspace {
         path.append(.pullRequest(key))
     }
     var settings = false
+    private(set) var disconnected = UserDefaults.standard.bool(forKey: "disconnected")
     struct ClosedChat {
         let agent: String
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -184,10 +185,22 @@ final class Workspace {
         bridge = SSHBridge(server: server)
         self.launch = launch
         transcripts = TranscriptCache(disk: launch.chats)
-        guard let info = launch.hello else { return }
+        guard !disconnected, let info = launch.hello else { return }
         adopt(info)
         desktop = launch.desktop
         staleHello = true
+    }
+
+    func disconnect() {
+        disconnected = true
+        UserDefaults.standard.set(true, forKey: "disconnected")
+        bridge.disconnect()
+        bridge = SSHBridge(server: bridge.server)
+        settings = false
+        path = []
+        hello = nil
+        desktop = nil
+        tabsLoaded = false
     }
 
     func connect(_ server: Server) async throws {
@@ -216,6 +229,8 @@ final class Workspace {
             openPR(key)
         }
         UserDefaults.standard.set(try JSONEncoder().encode(server), forKey: "server")
+        disconnected = false
+        UserDefaults.standard.removeObject(forKey: "disconnected")
         launch.save(info, as: "hello.json")
     }
 
@@ -317,18 +332,21 @@ struct Setup: View {
                 if let error { Text(error).font(.callout).foregroundStyle(.orange) }
                 switch step {
                 case .setup:
-                    AppearanceSettings()
-                    if workspace.hello != nil { WaitingAlertSettings() }
-                    ToolVisibilitySettings()
                     if !advanced && workspace.bridge.server.valid {
                         Section {
                             LabeledContent("Server", value: workspace.bridge.server.address)
-                            if workspace.hello == nil {
-                                Button("Connect") { connect(.ssh(workspace.bridge.server)) }.disabled(identity == nil)
+                            Button(workspace.hello == nil && !workspace.disconnected ? "Connect" : "Reconnect") {
+                                connect(.ssh(workspace.bridge.server))
+                            }.disabled(identity == nil)
+                            if workspace.hello != nil {
+                                Button("Disconnect") { workspace.disconnect() }
                             }
                         }
                     }
                     setup
+                    AppearanceSettings()
+                    if workspace.hello != nil { WaitingAlertSettings() }
+                    ToolVisibilitySettings()
                 case .approval(let pairing):
                     if let identity { approval(pairing, identity: identity) }
                 case .ssh(let target):
@@ -368,7 +386,7 @@ struct Setup: View {
                     let key = try await Identity.prepare()
                     guard !Task.isCancelled else { return }
                     identity = key
-                    if workspace.hello == nil && server.valid { connect(.ssh(server)) }
+                    if workspace.hello == nil && !workspace.disconnected && server.valid { connect(.ssh(server)) }
                 } catch { self.error = error.localizedDescription }
             }
             .task(id: copied) {

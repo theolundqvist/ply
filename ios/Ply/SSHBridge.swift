@@ -160,7 +160,7 @@ private final class Replies: ChannelInboundHandler {
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
-        pending?.fail(Problem("SSH disconnected. Check that ply bridge is installed."))
+        pending?.fail(Problem("SSH disconnected. Reconnect or scan a new QR code in Settings."))
         pending = nil
     }
 }

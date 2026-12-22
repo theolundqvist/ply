@@ -74,7 +74,12 @@ final class WaitingAlerts {
     private(set) var error: String?
 
     func attach(_ workspace: Workspace) {
-        guard workspace.hello != nil else { return }
+        guard workspace.hello != nil else {
+            self.workspace = nil
+            attachedBridge = nil
+            registering?.cancel()
+            return
+        }
         if attachedBridge === workspace.bridge {
             if workspace.tabsLoaded { refresh() }
             return
