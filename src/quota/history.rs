@@ -86,6 +86,7 @@ struct Curve {
     latest: BTreeMap<i64, (i64, Reading)>,
     points: Vec<Value>,
     resets: BTreeSet<i64>,
+    signed_out: BTreeMap<i64, i64>,
 }
 
 impl Reading {
@@ -126,11 +127,15 @@ impl Curve {
 
     fn point(&mut self, time: i64) {
         let mut total = None;
-        for (t, r) in self.latest.values() {
+        for (num, (t, r)) in &self.latest {
             if r.disabled {
                 continue;
             }
             let Some(left) = r.left.filter(|_| *t == time && !r.stale(time)) else {
+                // A signed-out account leaves the total instead of ending the curve.
+                if self.signed_out.get(num).is_some_and(|&t| t <= time) {
+                    continue;
+                }
                 total = None;
                 break;
             };
@@ -187,6 +192,14 @@ pub(super) fn series(
         return Ok(Vec::new());
     }
     let mut curves: [Curve; WINDOWS.len()] = Default::default();
+    let mut query =
+        c.prepare("SELECT account,signed_out FROM quota_identities WHERE signed_out IS NOT NULL")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        for curve in &mut curves {
+            curve.signed_out.insert(row.get(0)?, row.get(1)?);
+        }
+    }
     let mut stmt = c.prepare(
         "SELECT t.time,r.kind,r.account,r.fetched,r.remaining,r.reset,r.weight,r.disabled
          FROM quota_ticks t LEFT JOIN quota_readings r ON r.time=t.time AND r.kind<?1
@@ -240,4 +253,33 @@ pub(super) fn series(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_signed_out_account_leaves_the_total() {
+        let total = |signed_out: Option<i64>| {
+            let mut curve = Curve::default();
+            curve.signed_out.extend(signed_out.map(|t| (2, t)));
+            for (time, accounts) in [(INTERVAL, 2), (2 * INTERVAL, 1)] {
+                for num in 1..=accounts {
+                    let reading = Reading {
+                        fetched: time,
+                        left: Some(0.5),
+                        reset: None,
+                        weight: 1,
+                        disabled: false,
+                    };
+                    curve.observe(time, num, reading);
+                }
+                curve.point(time);
+            }
+            curve.points.iter().map(|p| p[1].as_f64()).collect::<Vec<_>>()
+        };
+        assert_eq!(total(Some(2 * INTERVAL)), [Some(1.0), Some(0.5)]);
+        assert_eq!(total(None), [Some(1.0), None]);
+    }
 }
