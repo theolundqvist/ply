@@ -521,8 +521,15 @@ impl Account<'_> {
                 }));
         }
         if let Some(status) = self.status {
-            line = line.child(space()).child(
-                label(status, if status == "Stale" { GOLD } else { DIM }).text_size(unit(13.)),
+            let who = login.and(self.email).unwrap_or_default().to_owned();
+            line = line
+                .child(
+                    space()
+                        .min_w_0()
+                        .child(label(who, SOFT).text_size(unit(13.)).truncate()),
+                )
+                .child(
+                    label(status, if status == "Stale" { GOLD } else { DIM }).text_size(unit(13.)),
             );
         }
         if let Some(command) = login {
@@ -671,7 +678,7 @@ impl Usage {
                 None
             };
             let weight = bucket["weight"].as_f64().unwrap_or_default();
-            if !disabled && weight > 0. {
+            if !disabled && signed_out.is_none() && weight > 0. {
                 capacity += weight;
                 remaining = remaining
                     .zip(fraction.filter(|_| status.is_none()))
@@ -886,22 +893,25 @@ impl Preview {
         cx: &mut Context<Self>,
     ) {
         self.quota.reset_message = Some(match &email {
-            Some(email) => {
-                format!("Logging in {label} in Terminal. Choose {email} in the browser.")
-            }
-            None => format!("Logging in {label} in Terminal."),
+            Some(email) => format!("Log in {label} as {email} in the browser."),
+            None => format!("Log in {label} in the browser."),
         });
         cx.notify();
+        let label = label.to_owned();
         let task = cx
             .background_executor()
             .spawn(async move { crate::palette::accounts::sign_in(command, email.as_deref()) });
         cx.spawn(async move |view, cx| {
-            if let Err(e) = task.await {
-                let _ = view.update(cx, |v, cx| {
-                    v.quota.reset_message = Some(format!("Login failed: {e}"));
-                    cx.notify();
-                });
-            }
+            let message = match task.await {
+                Ok(true) if command == "ply login agy" => return,
+                Ok(true) => format!("{label} is logged in."),
+                Ok(false) => return,
+                Err(e) => format!("{label} login failed: {e}"),
+            };
+            let _ = view.update(cx, |v, cx| {
+                v.quota.reset_message = Some(message);
+                cx.notify();
+            });
         })
         .detach();
     }
