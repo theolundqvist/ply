@@ -83,7 +83,7 @@ impl Stream {
         started: Option<u64>,
     ) -> impl Iterator<Item = Row> + '_ {
         let parts = 0..=self.earlier.len();
-        let latest = if view == ToolView::Answers && in_turn(started, self.time) {
+        let latest = if view.folds_updates() && in_turn(started, self.time) {
             parts.clone().rfind(|&i| self.part(i).visible(automated))
         } else {
             None
@@ -91,7 +91,7 @@ impl Stream {
         parts.filter_map(move |i| {
             let part = self.part(i);
             (latest == Some(i)
-                || (view != ToolView::Answers || part.reply != chat::Reply::Progress)
+                || (!view.folds_updates() || part.reply != chat::Reply::Progress)
                     && part.visible(automated))
             .then_some(Row::Stream(i))
         })
@@ -163,6 +163,7 @@ pub(super) enum Row {
         start: usize,
         end: usize,
         calls: usize,
+        updates: usize,
         open: bool,
     },
 }
@@ -199,11 +200,14 @@ fn work_duration(blocks: &[Block], start: usize, end: usize) -> Option<String> {
 }
 
 impl ToolView {
+    fn folds_updates(self) -> bool {
+        matches!(self, Self::Quiet | Self::Answers)
+    }
+
     pub(super) fn folds(self, block: &Block) -> bool {
         block.work
-            || block.background
-                && (self == Self::Quiet || self == Self::Answers && !block.is_output())
-            || self == Self::Answers && block.reply == chat::Reply::Progress
+            || self.folds_updates()
+                && (block.reply == chat::Reply::Progress || block.background && !block.is_output())
     }
 }
 
@@ -222,29 +226,28 @@ fn transcript_rows<'a>(
         let folded = |b: &Block| view.folds(b);
         let output = |b: &Block| match view {
             ToolView::Grouped => b.is_media(),
-            ToolView::Answers => b.is_output(),
+            ToolView::Quiet | ToolView::Answers => b.is_output(),
             _ => false,
         };
         // Keep output rows in order even when their surrounding work is hidden.
-        if view.grouped()
-            && i >= end
-            && (folded(block) || view == ToolView::Answers && output(block))
-        {
+        if view.grouped() && i >= end && (folded(block) || view.folds_updates() && output(block)) {
             end = i;
             let mut work = false;
             let mut calls = 0;
             let mut active = false;
+            let mut updates = 0;
+            progress = None;
             while let Some(b) = blocks.get(end) {
                 if folded(b) {
                     work = true;
                     if b.is_tool() {
                         calls += 1;
                         active |= in_turn(started, b.time);
-                    } else if !streaming
-                        && b.reply == chat::Reply::Progress
-                        && in_turn(started, b.time)
-                    {
-                        progress = Some(end);
+                    } else if b.reply == chat::Reply::Progress {
+                        updates += 1;
+                        if !streaming && in_turn(started, b.time) {
+                            progress = Some(end);
+                        }
                     }
                 } else if !output(b) {
                     break;
@@ -256,11 +259,21 @@ fn transcript_rows<'a>(
                     .range(block.seq..=blocks[end - 1].seq)
                     .next()
                     .is_none();
-            if work && (!hidden || view == ToolView::Grouped || active && end == blocks.len()) {
+            // The live note is already visible. Only offer a disclosure for older notes.
+            if end == blocks.len() && progress.is_some() {
+                updates -= 1;
+            }
+            if work
+                && (!hidden
+                    || view == ToolView::Grouped
+                    || view == ToolView::Quiet && updates > 0
+                    || active && end == blocks.len())
+            {
                 header = Some(Row::Work {
                     start: i,
                     end,
                     calls,
+                    updates,
                     open: !hidden,
                 });
             }
@@ -676,6 +689,7 @@ impl Pane {
                 start,
                 end,
                 calls,
+                updates,
                 open,
             } => {
                 let first = self.blocks[start].seq;
@@ -686,6 +700,11 @@ impl Pane {
                     .filter(|_| self.state == "running" && !self.history.newer);
                 let label = if open {
                     Block::activity_label(group, turn)
+                } else if self.tool_view == ToolView::Quiet && updates > 0 {
+                    format!(
+                        "{updates} progress update{}",
+                        if updates == 1 { "" } else { "s" }
+                    )
                 } else {
                     let duration = work_duration(&self.blocks, start, end);
                     if calls == 0 {
@@ -888,11 +907,69 @@ mod tests {
         let open = rows(ToolView::Answers, [blocks[4].seq].into());
         assert_eq!(open.len(), blocks.len() + 1);
         assert!(matches!(open[2], Row::Work { open: true, .. }));
-        assert!(
-            rows(ToolView::Quiet, Default::default())
-                .iter()
-                .any(|r| matches!(r, Row::Block(4)))
-        );
+        let quiet = rows(ToolView::Quiet, Default::default());
+        assert!(matches!(
+            quiet[2],
+            Row::Work {
+                start: 2,
+                end: 8,
+                open: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            quiet[3..],
+            [
+                Row::Block(3),
+                Row::Block(6),
+                Row::Block(8),
+                Row::Block(9),
+                Row::Block(10)
+            ]
+        ));
+        let open = rows(ToolView::Quiet, [blocks[2].seq].into());
+        assert_eq!(open.len(), blocks.len() + 1);
+        assert!(matches!(open[2], Row::Work { open: true, .. }));
+    }
+
+    #[test]
+    fn quiet_folds_the_live_note_when_the_answer_arrives_or_work_stops() {
+        // A temporary update may be repeated verbatim as the published answer.
+        let mut blocks = [
+            Block::new("assistant", "Found it"),
+            Block::new("assistant", "Found it"),
+        ];
+        blocks[0].seq = 1;
+        blocks[0].time = Some(10);
+        blocks[0].reply = Reply::Progress;
+        blocks[1].seq = 2;
+        blocks[1].time = Some(11);
+        blocks[1].reply = Reply::Explicit;
+        let rows = |n, started, streaming, expanded| {
+            transcript_rows(&blocks[..n], ToolView::Quiet, &expanded, started, streaming)
+                .collect::<Vec<_>>()
+        };
+        let live = Some(10);
+        assert!(matches!(
+            rows(1, live, false, Default::default()).as_slice(),
+            [Row::Block(0)]
+        ));
+        for (start, streaming) in [(live, true), (None, false), (Some(12), false)] {
+            assert!(matches!(
+                rows(1, start, streaming, Default::default()).as_slice(),
+                [Row::Work { open: false, .. }]
+            ));
+        }
+        for start in [live, None] {
+            assert!(matches!(
+                rows(2, start, false, Default::default()).as_slice(),
+                [Row::Work { open: false, .. }, Row::Block(1)]
+            ));
+            assert!(matches!(
+                rows(2, start, false, [1].into()).as_slice(),
+                [Row::Work { open: true, .. }, Row::Block(0), Row::Block(1)]
+            ));
+        }
     }
 
     #[test]
@@ -910,6 +987,26 @@ mod tests {
         blocks[0].reply = Reply::Progress;
         blocks[1].reply = Reply::Progress;
         blocks[3].reply = Reply::Explicit;
+        let quiet = transcript_rows(
+            &blocks[..3],
+            ToolView::Quiet,
+            &Default::default(),
+            Some(10),
+            false,
+        )
+        .collect::<Vec<_>>();
+        assert!(matches!(
+            quiet.as_slice(),
+            [
+                Row::Work {
+                    updates: 1,
+                    calls: 1,
+                    open: false,
+                    ..
+                },
+                Row::Block(1)
+            ]
+        ));
         let notes = |n, start, streaming| {
             transcript_rows(
                 &blocks[..n],
@@ -953,7 +1050,15 @@ mod tests {
                 .as_slice(),
             [Row::Stream(1)]
         ));
-        assert_eq!(stream.rows(false, ToolView::Quiet, None).count(), 3);
+        assert!(matches!(
+            stream
+                .rows(false, ToolView::Quiet, Some(10))
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [Row::Stream(1), Row::Stream(2)]
+        ));
+        assert_eq!(stream.rows(false, ToolView::Quiet, None).count(), 1);
+        assert_eq!(stream.rows(false, ToolView::Grouped, None).count(), 3);
         stream.clear();
         stream.push_str("NO_RE");
         assert_eq!(stream.rows(true, ToolView::Quiet, Some(10)).count(), 0);

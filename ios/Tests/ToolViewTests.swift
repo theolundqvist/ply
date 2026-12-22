@@ -32,7 +32,7 @@ final class ToolViewTests: XCTestCase {
             XCTAssertEqual(shape(t.rows(view)), [[1], [2], [3], [4], [5], [6], [7], [8], [9], [11]])
         }
         XCTAssertEqual(shape(t.rows(.grouped)), [[1], [2], [3, 5], [4], [6], [7], [8], [9], [11]])
-        XCTAssertEqual(shape(t.rows(.quiet)), [[1], [2], [3], [4], [5, 6], [7], [8], [9], [11]])
+        XCTAssertEqual(shape(t.rows(.quiet)), [[1], [2, 3, 5, 6, 7, 8], [4], [9], [11]])
         let answers = t.rows(.answers)
         XCTAssertEqual(shape(answers), [[1], [2, 3, 5, 6, 7, 8], [4], [9], [11]])
         XCTAssertEqual(answers[1].summary, "3 tool calls · 2 updates · 1 job wake")
@@ -42,8 +42,8 @@ final class ToolViewTests: XCTestCase {
         var t = Transcript()
         try apply(turn.prefix(5) + [#"{"seq":6,"kind":"user","body":"Review done","sender":"Build review"}"#], to: &t)
         let rows = t.rows(.quiet)
-        XCTAssertEqual(shape(rows), [[1], [2], [3], [4], [5, 6]])
-        XCTAssertEqual(rows[4].summary, "1 tool call · 1 agent message")
+        XCTAssertEqual(shape(rows), [[1], [2, 3, 5, 6], [4]])
+        XCTAssertEqual(rows[1].summary, "2 tool calls · 1 update · 1 agent message")
     }
 
     func testLiveNoteBelongsToCurrentRunAndClearsOnReply() throws {
@@ -58,7 +58,7 @@ final class ToolViewTests: XCTestCase {
             #"{"seq":2,"kind":"shell","time":11,"body":"test"}"#
         ], to: &t)
         XCTAssertEqual(t.liveProgress(.answers, session: active)?.body, "Checking")
-        XCTAssertNil(t.liveProgress(.quiet, session: active))
+        XCTAssertEqual(t.liveProgress(.quiet, session: active)?.body, "Checking")
         XCTAssertNil(t.liveProgress(.answers, session: try session("idle", 10)))
         XCTAssertNil(t.liveProgress(.answers, session: try session("running", 12)))
         try apply([#"{"seq":3,"time":12,"kind":"delta","body":"Testing","reply_phase":"progress"}"#], to: &t)
@@ -66,6 +66,24 @@ final class ToolViewTests: XCTestCase {
         try apply([#"{"seq":4,"time":13,"kind":"delta","body":"Done","reply_phase":"reply"}"#], to: &t)
         XCTAssertNil(t.liveProgress(.answers, session: active))
         XCTAssertEqual(t.visibleStream(.answers).map(\.body), ["Done"])
+    }
+
+    func testQuietFoldsProgressOnlyOnceItLeavesTheLiveSlot() throws {
+        let session = Session.livePlaceholder(id: "a", title: "A", cwd: "/", started: 10, parent: nil)
+        var t = Transcript()
+        let rows = Transcript.Rows()
+        try apply([#"{"seq":1,"time":10,"kind":"assistant","body":"Found it","reply_phase":"progress"}"#], to: &t)
+        let live = t.liveProgress(.quiet, session: session)
+        XCTAssertEqual(live?.body, "Found it")
+        XCTAssertTrue(rows(t, .quiet, live: live?.seq).isEmpty)
+        // Stopping without another event must invalidate the rows cache too.
+        XCTAssertEqual(rows(t, .quiet, live: nil).first?.work.map(\.seq), [1])
+        try apply([#"{"seq":2,"time":11,"kind":"assistant","body":"Found it","reply_phase":"reply"}"#], to: &t)
+        XCTAssertNil(t.liveProgress(.quiet, session: session))
+        let finished = rows(t, .quiet, live: nil)
+        XCTAssertEqual(finished.first?.work.map(\.seq), [1])
+        XCTAssertEqual(finished.filter { $0.work.isEmpty }.map(\.event.seq), [2])
+        XCTAssertEqual(shape(t.rows(.answers)), [[2]])
     }
 
     func testReplySurvivesContinuedWorkAndMixedStreaming() throws {
@@ -77,7 +95,8 @@ final class ToolViewTests: XCTestCase {
             #"{"seq":4,"kind":"delta","body":"Testing","reply_phase":"progress"}"#
         ], to: &t)
         XCTAssertEqual(t.visibleStream(.answers).map(\.body), ["It is online."])
-        XCTAssertEqual(t.visibleStream(.quiet).map(\.body), ["Looking", "It is online.", "Testing"])
+        XCTAssertEqual(t.visibleStream(.quiet).map(\.body), ["It is online."])
+        XCTAssertEqual(t.visibleStream(.grouped).map(\.body), ["Looking", "It is online.", "Testing"])
         try apply([
             #"{"seq":5,"kind":"assistant","body":"It is online.","calls":1,"reply_phase":"reply"}"#,
             #"{"seq":6,"kind":"shell","body":"test"}"#,

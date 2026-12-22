@@ -946,10 +946,7 @@ impl Preview {
                     (ToolView::Inputs, "2   Show inputs only"),
                     (ToolView::Calls, "3   One row per tool call"),
                     (ToolView::Grouped, "4   Group tool calls into one row"),
-                    (
-                        ToolView::Quiet,
-                        "5   Hide calls, agent messages and job wakes",
-                    ),
+                    (ToolView::Quiet, "5   Fold past progress into one row"),
                     (
                         ToolView::Answers,
                         "6   Show answers and the latest live update",

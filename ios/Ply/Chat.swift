@@ -289,9 +289,10 @@ struct Chat: View {
     }
 
     private var history: some View {
-        ScrollView {
+        let note = transcript.liveProgress(level, session: current)
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 15) {
-                ForEach(rows(transcript, level)) { row in
+                ForEach(rows(transcript, level, live: note?.seq)) { row in
                     readingRow(row.id) {
                         TranscriptRow(row: row, view: level, agent: agent ?? "", bridge: bridge, open: openAttachment)
                     }
@@ -299,7 +300,7 @@ struct Chat: View {
                 ForEach(transcript.visibleStream(level)) { part in
                     readingRow(part.id) { part.richText }
                 }
-                if let note = transcript.liveProgress(level, session: current) { note.richText }
+                if let note { note.richText }
                 if running || current?.handoff != nil {
                     HStack {
                         ProgressView().controlSize(.small)
@@ -637,7 +638,8 @@ struct Chat: View {
                 guard self.agent == agent else { return }
                 pages.forEach { transcript.prepend($0) }
                 follow = false
-                if let row = rows(transcript, level).last(where: { $0.id <= seq }) {
+                let note = transcript.liveProgress(level, session: current)
+                if let row = rows(transcript, level, live: note?.seq).last(where: { $0.id <= seq }) {
                     position.scrollTo(id: row.id, anchor: .center)
                 }
             } catch { self.error = error.localizedDescription }

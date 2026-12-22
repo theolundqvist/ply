@@ -10,22 +10,23 @@ enum ToolView: Int, CaseIterable, Identifiable {
         case .inputs: "Show inputs only"
         case .calls: "One row per tool call"
         case .grouped: "Group tool calls into one row"
-        case .quiet: "Group calls, agent messages and job wakes together"
+        case .quiet: "Fold past progress with tool calls"
         case .answers: "Show replies and live progress"
         }
         return "\(rawValue). \(text)"
     }
 
+    var foldsUpdates: Bool { self == .quiet || self == .answers }
+
     func folds(_ event: Event) -> Bool {
         if event.tool { return rawValue >= ToolView.grouped.rawValue }
-        if event.background { return self == .quiet || self == .answers && !event.output }
-        return self == .answers && event.progress
+        return foldsUpdates && (event.progress || event.background && !event.output)
     }
 
     func keeps(_ event: Event) -> Bool {
         switch self {
         case .grouped: event.kind == "media"
-        case .answers: event.output
+        case .quiet, .answers: event.output
         default: false
         }
     }
@@ -93,7 +94,7 @@ extension Transcript {
     }
 
     func liveProgress(_ view: ToolView, session: Session?) -> Event? {
-        guard view == .answers, let session, session.running, let started = session.started else { return nil }
+        guard view.foldsUpdates, let session, session.running, let started = session.started else { return nil }
         let latest = stream.last { !$0.silent } ?? events.last { $0.kind == "assistant" || $0.kind == "error" }
         guard let latest, latest.progress, let time = latest.time, time >= started else { return nil }
         return latest
@@ -108,21 +109,22 @@ extension Transcript {
     }
 
     final class Rows {
-        private var key: (UUID, ToolView)?
+        private var key: (UUID, ToolView, Int64?)?
         private var value: [Row] = []
 
-        func callAsFunction(_ transcript: Transcript, _ view: ToolView) -> [Row] {
-            if let key, key == (transcript.version, view) { return value }
-            key = (transcript.version, view)
-            value = transcript.rows(view)
+        func callAsFunction(_ transcript: Transcript, _ view: ToolView, live: Int64?) -> [Row] {
+            if let key, key == (transcript.version, view, live) { return value }
+            key = (transcript.version, view, live)
+            value = transcript.rows(view, live: live)
             return value
         }
     }
 
-    func rows(_ view: ToolView) -> [Row] {
+    func rows(_ view: ToolView, live: Int64? = nil) -> [Row] {
         var result: [Row] = []
         var group: Int?
-        for event in events {
+        // The current note renders below the stream, not a second time inside the disclosure.
+        for event in events where event.seq != live {
             guard view.folds(event) else {
                 if !view.keeps(event) { group = nil }
                 result.append(Row(id: event.seq, event: event, work: []))
