@@ -70,13 +70,24 @@ pub(super) fn entries(data: &Value, out: &mut Vec<Entry>, page: Page, id: &str, 
 }
 
 // Keep interactive sign-in out of saved job logs and chat history.
-pub(super) fn sign_in(command: &'static str) -> std::io::Result<()> {
+// The browser may offer another signed-in account, so name the one to pick first.
+pub(crate) fn sign_in(command: &'static str, email: Option<&str>) -> std::io::Result<()> {
     use std::process::Command;
-    let line = if let Some(host) = crate::remote::host()? {
-        format!("exec /usr/bin/ssh -t {host} '~/.local/bin/{command}'")
-    } else {
-        format!("exec {command}")
+    let mut line = match email {
+        Some(email) => {
+            let note = format!("Log in as {email} in the browser.");
+            let note = shlex::try_quote(&note).map_err(std::io::Error::other)?;
+            format!("printf '%s\\n\\n' {note}; ")
+        }
+        None => String::new(),
     };
+    if let Some(host) = crate::remote::host()? {
+        line.push_str(&format!(
+            "exec /usr/bin/ssh -t {host} '~/.local/bin/{command}'"
+        ));
+    } else {
+        line.push_str(&format!("exec {command}"));
+    }
     if cfg!(target_os = "macos") {
         use std::{fs, os::unix::fs::PermissionsExt};
         let script = Preferences::path().with_file_name(format!("Sign in · {command}.command"));

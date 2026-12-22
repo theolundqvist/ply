@@ -415,13 +415,30 @@ impl Render for Tip {
 struct Account<'a> {
     id: &'a str,
     label: &'a str,
+    provider: &'a str,
+    email: Option<&'a str>,
+    org: Option<&'a str>,
     remaining: Option<f64>,
     reset: Option<i64>,
+    fetched: Option<i64>,
+    signed_out: Option<(i64, &'a str)>,
     credits: u32,
     status: Option<&'static str>,
 }
 
 impl Account<'_> {
+    // Stale rows offer a one-click login, whether or not the daemon reports a sign-out.
+    fn login(&self) -> Option<&'static str> {
+        if self.status != Some("Stale") {
+            return None;
+        }
+        match self.provider {
+            "claude" => Some("ply login claude"),
+            "codex" => Some("ply login codex"),
+            p if registry::agy_profile(p) => Some("ply login agy"),
+            _ => None,
+        }
+    }
     fn row(
         &self,
         index: usize,
@@ -439,29 +456,56 @@ impl Account<'_> {
         let relative_time = pool.usage.relative;
         let muted = self.status.is_some() || self.remaining == Some(0.);
         let name = SharedString::from(self.label.to_owned());
+        let mut about = vec![self.label.to_owned()];
+        about.extend(self.email.or(self.org).map(str::to_owned));
+        if let Some(t) = self.fetched {
+            about.push(format!("Last reading {}", stamp(t, "%a %-d %b %H:%M")));
+        }
+        if let Some((t, reason)) = self.signed_out {
+            about.push(format!(
+                "Signed out {}: {reason}",
+                stamp(t, "%a %-d %b %H:%M")
+            ));
+        } else if self.status == Some("Stale") {
+            about.push(
+                if reset.is_some_and(|t| t <= now && self.fetched.is_some_and(|f| f < t)) {
+                    "Stale: the limit has reset since this reading".into()
+                } else {
+                    "Stale: the latest usage check returned no fresh reading".into()
+                },
+            );
+        }
+        let login = self.login();
+        if login.is_some() {
+            about.push(match self.email {
+                Some(email) => format!("Log in as {email}"),
+                None => "Log in to refresh this account".into(),
+            });
+        }
+        let about = about.join("\n");
         let mut line = row()
             .id(("quota-account", index))
             .h(unit(25.))
             .gap(unit(if width < 360. { 6. } else { 10. }))
             .hover(|d| d.bg(rgb(0x2a2a2a)))
             .child(
-                label(name.clone(), if muted { DIM } else { FG })
+                label(name, if muted { DIM } else { FG })
                     .w(unit((width * 0.18).clamp(74., 115.)))
                     .truncate(),
             )
             .tooltip(move |_, cx| {
                 cx.new(|_| {
-                    let mut text = name.to_string();
+                    let mut text = about.clone();
                     if credits > 0 {
                         let noun = if credits == 1 { "reset" } else { "resets" };
-                        text.push_str(&format!("  ·  {credits} saved {noun} available"));
+                        text.push_str(&format!("\n{credits} saved {noun} available"));
                     }
                     if clickable {
-                        text.push_str("  ·  Click to use a saved reset");
+                        text.push_str("\nClick to use a saved reset");
                     }
                     if let Some(t) = reset {
                         let time = reset_time(t, now, relative_time, "%a %-d %b %H:%M %Z");
-                        text.push_str(&format!("  ·  Scheduled reset {time}"));
+                        text.push_str(&format!("\nScheduled reset {time}"));
                     }
                     Tip(text.into())
                 })
@@ -479,6 +523,24 @@ impl Account<'_> {
         if let Some(status) = self.status {
             line = line.child(space()).child(
                 label(status, if status == "Stale" { GOLD } else { DIM }).text_size(unit(13.)),
+            );
+        }
+        if let Some(command) = login {
+            let account = self.label.to_owned();
+            let email = self.email.map(str::to_owned);
+            line = line.child(
+                label("Log in", FG)
+                    .id(("quota-log-in", index))
+                    .text_size(unit(13.))
+                    .px(unit(8.))
+                    .py(unit(2.))
+                    .bg(rgb(0x323232))
+                    .rounded(unit(5.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(RULE)))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.log_in(command, &account, email.clone(), cx);
+                    })),
             );
         }
         if let Some(remaining) = self.remaining {
@@ -589,9 +651,17 @@ impl Usage {
             }
             let disabled = bucket["disabled"] == true;
             let fraction = bucket["left"].as_f64().filter(|_| !disabled);
+            let signed_out = profile["signedOut"].as_i64().filter(|_| !agy).map(|t| {
+                (
+                    t,
+                    profile["reason"]
+                        .as_str()
+                        .unwrap_or("Sign-in stopped working"),
+                )
+            });
             let status = if disabled {
                 Some("Disabled")
-            } else if bucket["stale"] == true {
+            } else if bucket["stale"] == true || signed_out.is_some() {
                 Some("Stale")
             } else if fraction.is_none() {
                 Some("Not reported")
@@ -608,6 +678,11 @@ impl Usage {
             accounts.push(Account {
                 id: s(&profile["id"]),
                 label: s(&profile["label"]),
+                provider,
+                email: profile["email"].as_str(),
+                org: profile["org"].as_str(),
+                fetched: bucket["fetched"].as_i64(),
+                signed_out,
                 remaining: fraction,
                 credits: bucket["resetCredits"]
                     .as_u64()
@@ -797,6 +872,34 @@ impl Preview {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn log_in(
+        &mut self,
+        command: &'static str,
+        label: &str,
+        email: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.quota.reset_message = Some(match &email {
+            Some(email) => {
+                format!("Logging in {label} in Terminal. Choose {email} in the browser.")
+            }
+            None => format!("Logging in {label} in Terminal."),
+        });
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::palette::accounts::sign_in(command, email.as_deref()) });
+        cx.spawn(async move |view, cx| {
+            if let Err(e) = task.await {
+                let _ = view.update(cx, |v, cx| {
+                    v.quota.reset_message = Some(format!("Login failed: {e}"));
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }

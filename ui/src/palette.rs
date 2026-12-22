@@ -2,7 +2,7 @@ use super::*;
 use commands::Page::*;
 use live::{rows, s, usage};
 
-mod accounts;
+pub(crate) mod accounts;
 pub(super) mod analytics;
 mod filters;
 mod mcp;
@@ -1465,7 +1465,7 @@ impl Preview {
             Pick::SignIn(command) => {
                 let task = cx
                     .background_executor()
-                    .spawn(async move { accounts::sign_in(command) });
+                    .spawn(async move { accounts::sign_in(command, None) });
                 cx.spawn(async move |view, cx| {
                     if let Err(e) = task.await {
                         let _ = view.update(cx, |v, cx| {
