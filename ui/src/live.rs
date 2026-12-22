@@ -753,6 +753,10 @@ impl Preview {
     fn update_live(&mut self, u: Update, active: bool, cx: &mut Context<Self>) {
         match u {
             Update::Connected(mut info) => {
+                #[cfg(target_os = "macos")]
+                if !self.target.is_mac() {
+                    cloud_bash::connected(cx);
+                }
                 if let Some(launch) = &mut self.startup {
                     launch.mark("connected");
                 }

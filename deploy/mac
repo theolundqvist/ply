@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+# Ply Mac Bash v1
+"""Linux client and per-SSH-session relay for Ply's opt-in Mac Bash setting."""
+import argparse
+import asyncio
+import base64
+import fcntl
+import json
+import os
+from pathlib import Path
+import secrets
+import shlex
+import socket
+import stat
+import struct
+import sys
+
+
+STATE = Path.home() / '.local/state/ply-mac'
+SOCKET = STATE / 'bash.sock'
+MAX_LINE = 128 * 1024
+MAX_COMMAND = 32 * 1024
+OFFLINE = 'Mac not connected. Check Ply Settings → Allow Cloud to run Bash on this Mac.'
+
+
+def encode(message):
+    line = json.dumps(message, ensure_ascii=False, separators=(',', ':')).encode() + b'\n'
+    if len(line) > MAX_LINE:
+        raise ValueError('message too long')
+    return line
+
+
+async def receive(reader):
+    line = await reader.readline()
+    if not line:
+        raise ConnectionError('connection closed')
+    if len(line) > MAX_LINE or not line.endswith(b'\n'):
+        raise ValueError('invalid message size')
+    message = json.loads(line.decode())
+    if not isinstance(message, dict):
+        raise ValueError('expected JSON object')
+    return message
+
+
+def validate_run(command, timeout):
+    if (not isinstance(command, str) or not command or '\0' in command or
+            len(command.encode()) > MAX_COMMAND):
+        raise ValueError('expected a nonempty command of at most 32 KiB')
+    if type(timeout) is not int or not 1 <= timeout <= 3600:
+        raise ValueError('timeout must be 1–3600 seconds')
+
+
+def private_directory():
+    info = STATE.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError(f'{STATE} must be a private directory owned by this user')
+
+
+def same_user(writer):
+    sock = writer.get_extra_info('socket')
+    _, uid, _ = struct.unpack('iII', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    return uid == os.getuid()
+
+
+class Relay:
+    """One Mac and at most one command. Never queue a command across connections."""
+    def __init__(self, output):
+        self.output = output
+        self.probe = asyncio.Event()
+        self.pong = asyncio.get_running_loop().create_future()
+        self.job = None
+        self.client = None
+
+    def send(self, **message):
+        self.output.write(encode(message))
+
+    async def accept(self, reader, writer):
+        try:
+            if not same_user(writer):
+                return
+            request = await asyncio.wait_for(receive(reader), 5)
+            if request == {'op': 'ping'}:
+                self.probe.set()
+                await asyncio.shield(self.pong)
+                writer.write(encode({'name': self.name}))
+                return
+            if request.get('op') != 'run' or reader.at_eof():
+                return
+            command, timeout = request.get('command'), request.get('timeout')
+            validate_run(command, timeout)
+            if self.job is not None:
+                writer.write(encode({'error': 'Mac busy; another command is running'}))
+                return
+            job = secrets.token_hex(16)
+            self.send(op='run', id=job, command=command, timeout=timeout)
+            self.job, self.client = job, writer
+            # No stdin channel. EOF (including a killed CLI) cancels the command.
+            await reader.read(1)
+        except (OSError, ValueError, RecursionError, asyncio.TimeoutError):
+            pass
+        finally:
+            writer.close()
+            if self.client is writer:
+                self.client = None
+                self.send(op='cancel', id=self.job)
+                # Remain busy until the Mac acknowledges termination with an exit.
+
+    async def heartbeat(self):
+        # A sleeping laptop may leave the SSH process (and our lock) alive.
+        # Coalesce simultaneous status requests; never cache a successful pong.
+        while True:
+            try:
+                await asyncio.wait_for(self.probe.wait(), 30)
+            except asyncio.TimeoutError:
+                pass
+            self.probe.set()
+            self.send(op='ping')
+            await asyncio.wait_for(self.pong, 5)
+
+    async def listen(self, reader):
+        self.send(op='hello', v=1)
+        hello = await asyncio.wait_for(receive(reader), 10)
+        self.name = hello.get('name')
+        if (type(hello.get('ready')) is not int or hello['ready'] != 1 or
+                not isinstance(self.name, str) or not self.name.isprintable() or
+                not 1 <= len(self.name) <= 256):
+            raise ValueError('invalid Mac handshake')
+        server = await asyncio.start_unix_server(self.accept, path=SOCKET, limit=MAX_LINE)
+        try:
+            await asyncio.gather(self.forward(reader), self.heartbeat())
+        finally:
+            # Don't wait_closed() here: uncompleted clients need the EOF from
+            # asyncio.run() cancelling their handlers when the Mac goes away.
+            server.close()
+            self.client = None
+            SOCKET.unlink(missing_ok=True)
+
+    async def forward(self, reader):
+        while True:
+            message = await receive(reader)
+            if message == {'pong': 1} and type(message['pong']) is int and self.probe.is_set():
+                self.probe.clear()
+                self.pong.set_result(None)
+                self.pong = asyncio.get_running_loop().create_future()
+                continue
+            if not self.job or message.pop('id', None) != self.job:
+                raise ValueError('unexpected command response')
+            if message.keys() == {'exit'}:
+                code = message['exit']
+                if type(code) is not int or not 0 <= code <= 255:
+                    raise ValueError('invalid command exit')
+                if self.client:
+                    self.client.write(encode(message))
+                    self.client.close()
+                self.job = self.client = None
+            elif message.keys() in ({'stdout'}, {'stderr'}):
+                client = self.client
+                if client:
+                    client.write(encode(message))
+                    try:
+                        await asyncio.wait_for(client.drain(), 3)
+                    except (ConnectionError, asyncio.TimeoutError):
+                        # Trigger cancellation rather than wedging every future request.
+                        client.transport.abort()
+            else:
+                raise ValueError('invalid command response')
+
+
+async def serve():
+    os.umask(0o077)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_directory()
+    with (STATE / 'bash.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('a Mac relay is already connected') from None
+        os.umask(0o177)  # 0600 for the socket itself
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader(limit=MAX_LINE)
+        await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+        output, _ = await loop.connect_write_pipe(asyncio.BaseProtocol, sys.stdout.buffer)
+        await Relay(output).listen(reader)
+
+
+async def client(request):
+    try:
+        private_directory()
+        reader, writer = await asyncio.open_unix_connection(SOCKET, limit=MAX_LINE)
+    except (FileNotFoundError, ConnectionRefusedError):
+        raise ConnectionError(OFFLINE) from None
+    try:
+        if not same_user(writer):
+            raise PermissionError('Mac relay belongs to another user')
+        writer.write(encode(request))
+        await writer.drain()
+        while True:
+            message = await receive(reader)
+            if 'error' in message:
+                raise ConnectionError(message['error'])
+            if request['op'] == 'ping':
+                print(f"Connected to {message['name']}")
+                return 0
+            if 'exit' in message:
+                return message['exit']
+            stream = sys.stdout if 'stdout' in message else sys.stderr
+            data = message.get('stdout', message.get('stderr'))
+            if not isinstance(data, str):
+                raise ValueError('invalid command output')
+            stream.buffer.write(base64.b64decode(data, validate=True))
+            stream.buffer.flush()
+    finally:
+        writer.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Run one Bash command on your connected Mac. A single argument is raw Bash; '
+                    'multiple arguments are shell-quoted individually.', allow_abbrev=False,
+        epilog='Exit: remote command status (124 on timeout), 2 usage, 130 interrupted, '
+               '255 busy/offline/relay error. A lost connection does not imply the command failed.')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--serve', action='store_true', help=argparse.SUPPRESS)
+    modes.add_argument('--status', action='store_true', help='check live connection and show Mac name')
+    modes.add_argument('--timeout', type=int, metavar='N', help='seconds, 1–3600 (default 300)')
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if sys.platform != 'linux':
+        parser.error('run this on the Linux session host')
+    if args.status or args.serve:
+        if args.command:
+            parser.error('unexpected command')
+        if args.serve:
+            return asyncio.run(serve())
+        request = {'op': 'ping'}
+        deadline = 6
+    else:
+        words = args.command
+        if words[:1] == ['--']:
+            words = words[1:]
+        command = words[0] if len(words) == 1 else shlex.join(words)
+        timeout = 300 if args.timeout is None else args.timeout
+        request = {'op': 'run', 'command': command, 'timeout': timeout}
+        try:
+            validate_run(command, timeout)
+            encode(dict(request, id='0' * 32))  # Include JSON escaping in the wire limit.
+        except ValueError as exc:
+            parser.error(str(exc))
+        deadline = timeout + 10
+    return asyncio.run(asyncio.wait_for(client(request), deadline))
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except asyncio.TimeoutError:
+        print('mac: relay timed out', file=sys.stderr)
+        sys.exit(255)
+    except (OSError, ValueError, RecursionError) as error:
+        print(f'mac: {error}', file=sys.stderr)
+        sys.exit(255)

@@ -5,7 +5,7 @@ use quota::{GOLD, SOFT, bold, card, label, row, rule, space};
 use sha2::{Digest, Sha256};
 use std::{io, sync::Arc};
 
-mod ssh;
+pub(crate) mod ssh;
 
 pub(crate) enum Pairing {
     Preparing,

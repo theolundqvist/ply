@@ -1,9 +1,11 @@
 ---
 name: ply-mac
-description: Check `ply-mac status` for a connected Mac worker before asking the user to run Mac commands. Supports approved iOS builds and installs, Electron and Xcode diagnostics, and Mac file pickup even without a `mac` shell command.
+description: On Linux, check `mac --status` for approved Mac Bash, or `ply-mac status` for limited iOS builds, diagnostics and file pickup. Check these before asking the user to run Mac commands.
 ---
 
-Run `ply-mac status` on the Linux session host. The Mac polls over outbound SSH, normally every 30 seconds. This is **not** a remote shell. A successful old job is not proof of current connectivity, an installed app, or permission to start another job. Inspect `last_seen_seconds_ago`, `projects`, `ios_enabled`, `access.scopes`, and `job.state`. Null settings can mean a legacy worker. Only one job runs at a time; while building the worker won't send heartbeats. Don't cancel or replace another session's job.
+Bash runs on the chat host. For a Mac-side task from Linux, use `mac --status` to verify the connected Mac before running `mac 'command'` or `mac zsh -lc 'command'`. The desktop owner must enable **Allow Cloud to run Bash on this Mac** in Mac Settings. The connection is full user access, not permission to do anything outside the request. Never switch hosts silently, treat Linux results as Mac results, bypass a disabled switch, or retry ambiguous side effects. One command runs at a time, in a fresh noninteractive Bash starting in the Mac home directory. Default timeout: 300 seconds; `mac --timeout 900 'command'` to override. Explicitly `cd` on the Mac; no automatic upload of Linux files.
+
+For limited tasks or when that switch is off, run `ply-mac status` on the Linux session host. The Mac polls over outbound SSH, normally every 30 seconds. This is **not** a remote shell. A successful old job is not proof of current connectivity, an installed app, or permission to start another job. Inspect `last_seen_seconds_ago`, `projects`, `ios_enabled`, `access.scopes`, and `job.state`. Null settings can mean a legacy worker. Only one job runs at a time; while building the worker won't send heartbeats. Don't cancel or replace another session's job.
 
 Use the smallest operation appropriate to the user's request:
 

@@ -412,6 +412,22 @@ In a **Local** tab, choose **⌘K → Add account** to sign in on this Mac if ne
 
 Local chats, jobs and the daemon socket live under `~/.ply-local`. Desktop caches are separate under `~/Library/Application Support/Ply/Local`. Closing a window does not stop jobs or scheduled work; the local daemon can stay alive between chats. It starts on demand and adopts an updated bundle when idle on reconnect.
 
+### Optional Mac Bash from Cloud
+
+In the Mac app, press **⌘,** and choose **Allow Cloud to run Bash on this Mac**. Confirm the displayed SSH account and host. This setting is off by default, stored on this Mac, and independent of **Cloud & Local tabs** and the `ply-mac` build worker. No Mac Remote Login, new key or public listener is needed. The Linux client comes with **Update daemon** and the Linux installer; neither grants access.
+
+**Every agent and process running under the approved Linux account can run arbitrary commands as your Mac user** without further prompts. They can read, modify and delete your files subject to macOS permissions. Enable this only for an account you trust. When you use Cloud, Ply reconnects over a dedicated outbound SSH channel pinned to the approved account, endpoint and Ed25519 host key. A second Mac cannot take over an active connection. The Mac must be awake with Ply running.
+
+```sh
+mac --status                   # Check which Mac is connected
+mac 'uname -s; pwd'            # Fresh noninteractive Bash in the Mac home directory
+mac 'open -a Messages'         # Bring an app forward
+```
+
+Bash in Cloud still runs on Linux unless you explicitly use `mac`. One command at a time; no stdin, queue or automatic retry. Output streams and exit status are separate. Use `mac --timeout 900 '…'` for longer commands (default 300 seconds, maximum 3600). A broken connection can leave the outcome unknown.
+
+Turn the same setting off to revoke access, even if Cloud is offline. Disabling it or quitting Ply closes the connection and cancels the foreground command group. This cannot undo changes or stop apps or processes that detached. Quitting does not forget your approval.
+
 ## Running it
 
 For a Linux session host, install current stable Rust, Git, Bash, curl, pkg-config, SQLite with FTS5 and the SQLite and libcurl development packages. On Debian or Ubuntu:

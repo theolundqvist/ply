@@ -130,6 +130,8 @@ enum Pick {
     ToggleHosts,
     #[cfg(target_os = "macos")]
     ToggleHostTabs,
+    #[cfg(target_os = "macos")]
+    ToggleCloudBash,
     Visibility(ToolView),
     InheritVisibility,
     ToggleFinalAnswers,
@@ -496,13 +498,24 @@ impl Preview {
         }));
     }
     #[cfg(target_os = "macos")]
-    fn host_tabs_setting(&self) -> Entry {
-        Entry::new(
-            "Cloud & Local tabs",
-            if self.host_tabs { "On" } else { "Off" },
-            Pick::ToggleHostTabs,
-        )
-        .detail("Show the host picker and /host for new chats on this Mac.")
+    fn mac_settings(&self, out: &mut Vec<Entry>, cx: &App) {
+        out.push(
+            Entry::new(
+                "Cloud & Local tabs",
+                if self.host_tabs { "On" } else { "Off" },
+                Pick::ToggleHostTabs,
+            )
+            .detail("Show the host picker and /host for new chats on this Mac."),
+        );
+        let (status, detail) = cx.global::<cloud_bash::Access>().row();
+        out.push(
+            Entry::new(
+                "Allow Cloud to run Bash on this Mac",
+                status,
+                Pick::ToggleCloudBash,
+            )
+            .detail(detail),
+        );
     }
     fn entries(&self, menu: &Palette, cx: &App) -> Vec<Entry> {
         let mut out = vec![];
@@ -525,7 +538,7 @@ impl Preview {
             // Let the user opt in during an outage without exposing actions
             // that require a restored workspace or a connected daemon.
             if page == Settings {
-                out.push(self.host_tabs_setting());
+                self.mac_settings(&mut out, cx);
             } else {
                 if self.host_tabs {
                     out.push(Entry::command(
@@ -771,7 +784,7 @@ impl Preview {
                     }
                 }
                 #[cfg(target_os = "macos")]
-                out.push(self.host_tabs_setting());
+                self.mac_settings(&mut out, cx);
                 out.push(Entry::new(
                     "Sidebar mode",
                     if pref.sidebar_mode { "On" } else { "Off" },
@@ -1393,6 +1406,11 @@ impl Preview {
             Pick::ToggleHostTabs => {
                 self.panel = Some(menu);
                 self.toggle_host_tabs(w, cx);
+            }
+            #[cfg(target_os = "macos")]
+            Pick::ToggleCloudBash => {
+                self.panel = Some(menu);
+                self.toggle_cloud_bash(w, cx);
             }
             Pick::Host(cmd, argv) => self.host_command(cmd, argv, cx),
             #[cfg(feature = "plugins")]
@@ -2589,6 +2607,10 @@ impl Preview {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|v, _, w, cx| {
+                            // A click in a modal confirmation isn't a click outside Settings.
+                            if v.confirming || w.has_active_prompt() {
+                                return;
+                            }
                             if !v.background_sessions() {
                                 v.panel = None;
                             }

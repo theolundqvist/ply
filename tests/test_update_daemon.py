@@ -28,6 +28,26 @@ class UpdateTest(unittest.TestCase):
             CREATE TABLE events(seq INTEGER PRIMARY KEY);
             INSERT INTO events VALUES(11);''')
 
+    def test_mac_client_only_upgrades_its_own_install(self):
+        root = self.binary.parent
+        client = root / '.local/bin/mac'
+        repo = Path(__file__).resolve().parents[1]
+        with patch.object(updater, 'home', root):
+            updater.sync_mac_client(repo)
+            self.assertEqual(client.read_bytes(), (repo / 'deploy/mac').read_bytes())
+            self.assertEqual(client.stat().st_mode & 0o777, 0o700)
+            client.write_bytes(b'#!/usr/bin/env python3\n# Ply Mac Bash v1\nold')
+            updater.sync_mac_client(repo)
+            self.assertEqual(client.read_bytes(), (repo / 'deploy/mac').read_bytes())
+            client.write_bytes(b'custom')
+            updater.sync_mac_client(repo)
+            self.assertEqual(client.read_bytes(), b'custom')
+            client.unlink()
+            client.symlink_to(self.binary)
+            updater.sync_mac_client(repo)
+            self.assertTrue(client.is_symlink())
+            self.assertEqual(self.binary.read_bytes(), b'old')
+
     def test_waits_until_parked(self):
         replies = [{'ok': {'busy': n}} for n in (2, 1, 0)]
         with patch.object(updater, 'request', side_effect=replies), patch.object(updater.time, 'sleep') as sleep:

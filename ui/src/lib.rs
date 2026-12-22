@@ -3,6 +3,8 @@ mod alerts;
 mod appearance;
 mod attachments;
 mod charts;
+#[cfg(any(target_os = "macos", test))]
+mod cloud_bash;
 mod cockpit;
 mod colours;
 #[path = "../../shared/commands.rs"]
@@ -1717,6 +1719,8 @@ pub fn run() {
         .detach();
         #[cfg(target_os = "macos")]
         app_icon::install();
+        #[cfg(target_os = "macos")]
+        cloud_bash::install(cx);
         cx.text_system()
             .add_fonts(vec![Cow::Borrowed(
                 include_bytes!("../fonts/JetBrainsMono.ttf").as_slice(),

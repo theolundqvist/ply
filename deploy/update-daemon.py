@@ -162,6 +162,28 @@ def install(binary, built, pid, original):
         run(*admin, 'rmdir', stage)
 
 
+def sync_mac_client(checkout):
+    # The CLI is inert until the desktop user grants access. Never replace an
+    # unrelated mac command, including a symlink, on an existing Linux host.
+    source = checkout / 'deploy/mac'
+    dest = home / '.local/bin/mac'
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    marker = b'#!/usr/bin/env python3\n# Ply Mac Bash v1\n'
+    if not source.is_file() or source.is_symlink() or not source.read_bytes().startswith(marker):
+        raise SystemExit('Missing Ply mac client in the checkout')
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        return
+    if dest.exists():
+        with dest.open('rb') as current:
+            if current.read(len(marker)) != marker:
+                return
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        built = Path(tmp) / 'mac'
+        shutil.copyfile(source, built)
+        built.chmod(0o700)
+        built.replace(dest)
+
+
 def sync_plugins(checkout):
     def ignore(path, names):
         return [name for name in names if name in ('.git', 'target') or (Path(path) / name).is_symlink()]
@@ -217,6 +239,7 @@ def update():
         run('git', 'clone', '--quiet', '--depth=1', '--branch=main', repo, source, timeout=90)
         rev = run('git', '-C', source, 'rev-parse', 'HEAD')
         sync_plugins(Path(source))
+        sync_mac_client(Path(source))
         receipt = cache / 'installed'
         if (receipt.exists() and os.path.samefile(f'/proc/{pid}/exe', binary)
                 and receipt.read_text() == rev + ':' + hashlib.sha256(binary.read_bytes()).hexdigest()):
@@ -244,6 +267,7 @@ if __name__ == '__main__':
         if sys.argv[1:] == ['--sync-plugins']:
             fcntl.flock(guard, fcntl.LOCK_EX)
             sync_plugins(Path.cwd())
+            sync_mac_client(Path.cwd())
             raise SystemExit(0)
         try:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)

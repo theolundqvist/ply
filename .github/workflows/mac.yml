@@ -18,6 +18,9 @@ on:
       - 'ui/src/bin/**'
       - 'ui/src/lib.rs'
       - 'ui/src/desktop.rs'
+      - 'ui/src/cloud_bash.rs'
+      - 'ui/src/cloud_bash/**'
+      - 'tests/test_mac_bash.py'
       - 'ui/src/workspace.rs'
       - 'ui/src/remote.rs'
       - 'ui/src/target.rs'
@@ -45,7 +48,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Test bundle and updater migrations
-        run: python3 tests/test_mac_package.py
+        run: |
+          python3 tests/test_mac_package.py
+          python3 tests/test_mac_bash.py
       - name: Build and verify the signed app and native daemon
         run: |
           rustup toolchain install 1.100.1 --profile minimal

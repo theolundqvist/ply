@@ -47,7 +47,7 @@ fn ssh() -> Command {
 }
 
 impl Server {
-    pub(super) fn current() -> io::Result<Self> {
+    pub(crate) fn current() -> io::Result<Self> {
         let alias = remote::host()?.ok_or_else(|| {
             io::Error::other("Set PLY_HOST to a trusted SSH alias to pair a phone. Local mode has no SSH target.")
         })?;
@@ -112,7 +112,7 @@ impl Server {
         })
     }
 
-    pub(super) fn destination(&self) -> String {
+    pub(crate) fn destination(&self) -> String {
         format!("{}@{}:{}", self.user, self.host, self.port)
     }
 

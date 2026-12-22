@@ -93,6 +93,14 @@ fn parts(
         },
         env::consts::ARCH
     );
+    #[cfg(target_os = "linux")]
+    if let Some(home) = env::var_os("HOME")
+        && Path::new(&home)
+            .join(".local/state/ply-mac/bash.sock")
+            .exists()
+    {
+        text.push_str("For requested Mac work, verify `mac --status`, then `mac 'command'` runs Bash on the approved Mac from its home directory. Otherwise Bash stays on Linux.\n");
+    }
     if let Some(parent) = parent {
         writeln!(
             text,
