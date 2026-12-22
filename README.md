@@ -10,6 +10,8 @@ I wrote the [harness](src/runtime.rs) and [desktop](ui/) in Rust. [GPUI](https:/
 
 I run the server on Linux and connect from my Mac over SSH. I can close my laptop, leave the agents working and come back to the same tabs, panes and drafts.
 
+For work that needs the Mac, the optional [Mac worker](ios/README.md#optional-mac-build-worker) can run approved iOS builds. You can also opt into [diagnostics and file pickup](ios/README.md#mac-diagnostics-and-file-pickup) without opening an inbound port.
+
 ## One shell
 
 Use `ply --help` to explore eight groups: `agent`, `job`, `schedule`, `reply`, `context`, `ui`, `file` and `mcp`. `ply help host` lists host administration commands.

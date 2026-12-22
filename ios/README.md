@@ -73,6 +73,8 @@ On the Linux host, from the repository root:
 
 ```sh
 install -Dm755 deploy/ply-mac.py ~/.local/bin/ply-mac
+# Optional: make the worker discoverable to new agents.
+install -Dm600 deploy/ply-mac-skill.md "${PLY_HOME:-$HOME/.ply}/skills/ply-mac/SKILL.md"
 ```
 
 On the Mac, use a trusted checkout, Xcode, XcodeGen, Python 3.9+, and an SSH alias already configured for Ply. Set `TEAM`, `BUNDLE`, `PHONE` and `SIM` to your signing team ID, app bundle ID, paired device UDID and installed simulator UUID (`xcrun devicectl list devices` and `xcrun simctl list devices available`). Use the existing bundle ID to update in place. The Mac must already be able to fetch the upstream repository and sign for this phone.
@@ -85,6 +87,8 @@ python3 deploy/ply-mac.py setup --host my-linux-host --team "$TEAM" \
 This authorizes **any process running as your Linux user**, including agents, to request the following operations for Ply. Only enable it if you trust that user and the repository's `main`: building and testing runs code from `main` on the Mac. The worker fetches from the fixed upstream on the Mac. It does not accept a branch, command, source URL, signing settings or device IDs from the queue. It does not request provisioning changes, launch the app, or change SSH access.
 
 On Linux, `ply-mac build` builds unsigned for iOS, `ply-mac test` runs simulator tests, and `ply-mac install` builds and installs the latest main using existing signing. `ply-mac status` reports the last contact and latest task. `ply-mac cancel` cancels a queued task only. Tasks expire after one hour in the queue or 45 minutes after claim. A lost claim is never automatically retried; check the device before queuing another install. Only a short error summary returns to the host. Full build output is in `~/Library/Application Support/Ply/iOS-worker/build.log`; connection errors go to `worker.log` there.
+
+Add `--wait` to `build`, `test`, `install` or `run` on Linux to print the job ID to stderr and wait for that exact result. `ply-mac wait JOB_ID` attaches later or reads a recent result even if a different task has started. Non-success exits nonzero. Interrupting a wait does not cancel a build or install. Only one task runs at once; a busy Mac can go quiet for the duration of a build. `ios_enabled` is the worker’s reported Ply configuration, not device reachability; `null` means unknown.
 
 To stop and unregister the worker on the Mac:
 
@@ -176,7 +180,7 @@ ply-mac run example test --sha FULL_40_CHARACTER_COMMIT_SHA
 ```
 
 The queue remains single-flight across Ply and all projects. The status includes
-approved project/task names, not local paths. Execution rechecks the Mac's current
+approved project/task names, not project checkout paths. Execution rechecks the Mac's current
 approval and script hashes. Re-approving a project replaces its tasks and approval
 version; revoking or changing approval invalidates queued requests. Old workers
 cannot claim project jobs. Upgrading or changing profiles never replays an
@@ -228,3 +232,37 @@ accepted installation into a retryable failure. Inspect that log before retrying
 any failed or ambiguous install. A successful launch does not prove a crash-free
 session or a tested email-send flow. Scape's simulator tests are not implicitly enrolled; approve a
 reviewed test script separately when needed.
+
+### Mac diagnostics and file pickup
+
+Optional and off by default. Update the Linux command first. On an **already enrolled Mac**, run this from a trusted checkout of Ply. Omit any scope you don’t want. The command replaces the installed worker script and optional permissions together after confirmation. It leaves project approvals, signing settings, phone enrollment and the LaunchAgent schedule alone. It does not build, launch or install an app.
+
+```sh
+python3 deploy/ply-mac.py enable diagnostics files scape-errors
+```
+
+This grants **every process running as the configured Linux user** repeat access to the selected data until revoked. Only enable this for a trusted host. The worker does not accept a shell command or an arbitrary file path. Existing build scripts still run as your Mac user; these controls are not a sandbox for code you approve.
+
+On Linux, check `ply-mac status` after the next heartbeat, then use:
+
+```sh
+ply-mac diagnose electron
+ply-mac diagnose ios
+ply-mac files
+ply-mac get 'Build Notes.txt' ./notes-from-mac.txt
+ply-mac run scape build --sha FULL_40_CHARACTER_COMMIT_SHA --wait
+```
+
+- `diagnostics` reports up to 12 of your running Electron main processes, elapsed time, working directory and launcher names/PIDs, not arguments or environment. The iOS report checks Xcode, tools and availability of the configured owner phone and simulator without sending device identifiers. A null result means unknown. These are snapshots, not a process history.
+- `files` creates `~/Ply Share` on the Mac. **Place copies there deliberately.** Only directly contained, visible, single-link regular files owned by you and at most 16 MiB qualify. No nested paths, symbolic links, colon, backslash, control characters or leading/trailing whitespace. `files` is a bounded list; `get` takes one exact filename and a new Linux output path. File data travels separately over SSH, not through the jobs database. It is staged privately until the client exits, with abandoned staging cleaned on polls after ten minutes. The original stays on the Mac. Remove it to stop sharing it.
+- `scape-errors` requires the existing `scape` project approval. Failed builds or installs can include a recognized reason, up to six Xcode error categories and selected source basenames/positions. Full logs stay on the Mac. This grant stops applying when Scape is reapproved.
+
+Read requests wait automatically. The normal worker poll interval is 30 seconds. Unclaimed reads expire after 90 seconds; claimed reads after 150 seconds. The Linux queue retains recent results, including file names, diagnostics and error summaries. Revoking doesn’t recall copies already transferred.
+
+Re-run `enable` with a different set of scopes to replace optional access. To disable all three locally **without disabling builds**:
+
+```sh
+python3 "$HOME/Library/Application Support/Ply/iOS-worker/worker.py" disable
+```
+
+Enabling or replacing permissions requires an idle worker. Disabling also works during a build. Queued reads under the previous approval are invalidated at the next poll. The Mac rechecks permission before sending data or retrying pending reports. Transfers already in flight may finish. To stop the worker entirely, use `uninstall` as described above.
