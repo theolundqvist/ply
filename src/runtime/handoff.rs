@@ -2,14 +2,18 @@ use super::{History, bash, history, infer, prompt, tools::Tools};
 use crate::{Connection, Result, Value, catalog, emit, json, provider};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(crate) fn cache_minutes(model: &str, usage: &Value) -> Option<i64> {
-    match catalog::route(model).split_once('/')? {
+pub(crate) fn cache_window(usage: &Value, time: i64) -> Option<(i64, i64)> {
+    let minutes = match catalog::route(usage["model"].as_str()?).split_once('/')? {
         ("anthropic", _) if usage["cttl"]["ephemeral1h"].as_u64().unwrap_or(0) > 0 => Some(60),
         ("anthropic", _) => Some(5),
         ("openai-codex" | "openai", id) if id.starts_with("gpt-6") => Some(30),
         _ if usage["cached"].as_u64().unwrap_or(0) > 0 => Some(5),
         _ => None,
-    }
+    }?;
+    let started = time - usage["request_ms"].as_i64().unwrap_or_default();
+    let expires = started + minutes * 60_000;
+    let lead = if minutes <= 5 { 60_000 } else { 5 * 60_000 };
+    Some((expires - lead, expires))
 }
 
 #[derive(Clone, Copy)]
@@ -53,10 +57,21 @@ pub(crate) fn prepare_context(
     // A private ACP session cannot reuse the working session's native cache.
     let indexed = acp && matches!(preparation, Preparation::Idle { .. });
     history.refresh(&tx, agent, indexed)?;
-    if matches!(preparation, Preparation::Switch { .. })
-        && super::context_input(&history.meter.last).is_some_and(|input| input < 80_000)
+    if let Preparation::Switch { .. } = preparation
+        && let Some(input) = super::context_input(&history.meter.last)
     {
-        return Ok(None);
+        if input < 80_000 {
+            return Ok(None);
+        }
+        if !acp
+            && history.meter.last["model"] == history.model
+            && history.meter.last["failed"] != true
+            && let Some((usage, expires)) = history.cache
+            && crate::now() < expires
+            && !history::changed(&tx, agent, usage)?
+        {
+            crate::daemon::handoff::compacting(agent, seq);
+        }
     }
     let cursor = history.cursor;
     let (effort, resolved, cwd): (String, Option<String>, String) = tx.query_row(

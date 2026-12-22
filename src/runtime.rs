@@ -9,7 +9,7 @@ mod tools;
 
 use crate::{Result, db, emit, home, id, provider};
 use bash::Batch;
-pub(crate) use handoff::{Preparation, apply_handoff, cache_minutes, prepare_context};
+pub(crate) use handoff::{Preparation, apply_handoff, cache_window, prepare_context};
 use history::History;
 pub use history::{context, fork};
 pub(crate) use history::{full_messages, replay_start};

@@ -453,6 +453,13 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
          ORDER BY a.updated DESC", crate::runtime::EVENT_WAKE),
         (&ids, directory, crate::now(), children_only, parent),
     )?;
+    for row in reply["sessions"].as_array_mut().unwrap() {
+        if let Some(seq) = row["handoff_seq"].as_i64()
+            && crate::daemon::handoff::warm_handoff(row["id"].as_str().unwrap(), seq)
+        {
+            row["activity"] = "Compacting from warm cache".into();
+        }
+    }
     if directory {
         reply["crons"] = crate::schedule::list(&tx, None)?;
     }

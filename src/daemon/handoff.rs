@@ -24,6 +24,25 @@ fn finish(db: &mut Connection, agent: &str, seq: i64, prepared: Option<i64>) -> 
     Ok(())
 }
 
+pub(crate) fn compacting(agent: &str, seq: i64) {
+    ACTIVE
+        .lock()
+        .unwrap()
+        .turns
+        .get_mut(agent)
+        .unwrap()
+        .warm_handoff = Some(seq);
+}
+
+pub(crate) fn warm_handoff(agent: &str, seq: i64) -> bool {
+    ACTIVE
+        .lock()
+        .unwrap()
+        .turns
+        .get(agent)
+        .is_some_and(|turn| turn.warm_handoff == Some(seq))
+}
+
 pub(crate) fn cancel_preparation(agent: &str) {
     if let Some(cancel) = ACTIVE
         .lock()

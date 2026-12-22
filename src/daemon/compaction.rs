@@ -13,7 +13,7 @@ pub(super) fn arm(db: &Connection, agent: &str, turn: i64, end: i64) -> Result<(
     let Some(model) = usage["model"].as_str() else {
         return Ok(());
     };
-    let Some(minutes) = runtime::cache_minutes(model, &usage) else {
+    let Some((due, expires)) = runtime::cache_window(&usage, time) else {
         return Ok(());
     };
     let Some(input) = runtime::context_input(&usage) else {
@@ -22,13 +22,10 @@ pub(super) fn arm(db: &Connection, agent: &str, turn: i64, end: i64) -> Result<(
     let window = usage["context_window"]
         .as_u64()
         .or_else(|| runtime::capacity(model));
-    let started = time - usage["request_ms"].as_i64().unwrap_or_default();
-    let expires = started + minutes * MINUTE;
-    let lead = if minutes <= 5 { MINUTE } else { 5 * MINUTE };
     let due = if input >= runtime::hard_limit(db, window)? {
         time
     } else {
-        expires - lead
+        due
     };
     if now() < expires {
         db.execute("INSERT OR REPLACE INTO context_wakes(agent,after_seq,model,input,capacity,due,expires) VALUES(?,?,?,?,?,?,?)",params![agent,end,model,input,window,due,expires])?;

@@ -303,7 +303,8 @@ struct Chat: View {
                 if running || current?.handoff != nil {
                     HStack {
                         ProgressView().controlSize(.small)
-                        Text(liveActivity?.waitingText ?? current?.activity ?? "Working")
+                        let waiting = current?.handoff == nil ? liveActivity?.waitingText : nil
+                        Text(waiting ?? current?.activity ?? "Working")
                         if let session = current, session.handoff != nil { Text(session.date, style: .timer) }
                     }.font(.footnote).foregroundStyle(.secondary)
                 } else if let idleStatus, queued.isEmpty, !transcript.events.isEmpty {

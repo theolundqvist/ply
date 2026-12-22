@@ -454,6 +454,7 @@ impl Pane {
             return Some((waiting.clone(), false));
         }
         let label = match (status.state, self.activity.as_str()) {
+            (_, "Compacting from warm cache") => self.activity.as_str(),
             _ if self.handoff.is_some() => "Working",
             ("waiting_user" | "waiting_other", _) => status.label,
             (_, "Running tool" | "Background tool") => "Working",

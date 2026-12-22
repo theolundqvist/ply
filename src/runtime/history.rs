@@ -218,6 +218,7 @@ pub(super) struct History {
     pending_feedback: bool,
     recent_turn: Option<(i64, usize)>,
     pub(super) handoff: Option<i64>,
+    pub(super) cache: Option<(i64, i64)>,
     pub(super) cursor: i64,
     edits: Edits,
     entries: Vec<Entry>,
@@ -371,6 +372,7 @@ impl History {
             pending_feedback: false,
             recent_turn: None,
             handoff: None,
+            cache: None,
         })
     }
 
@@ -585,6 +587,10 @@ impl History {
                 "usage" => {
                     self.pending_feedback =
                         data["request_ms"].is_u64() || data["agy_turn_ms"].is_u64();
+                    if self.handoff.is_some() {
+                        self.cache = super::cache_window(&data, row.get(5)?)
+                            .map(|(_, expires)| (cursor, expires));
+                    }
                     self.meter.record(data);
                     continue;
                 }

@@ -20,6 +20,7 @@ struct Turn {
     cancel: Arc<AtomicBool>,
     cleanup: bool,
     preparation: Option<Arc<AtomicBool>>,
+    warm_handoff: Option<i64>,
     background: HashMap<String, i64>,
     parked: bool,
 }
@@ -277,6 +278,7 @@ fn register(
             cancel: cancel.clone(),
             cleanup,
             preparation: None,
+            warm_handoff: None,
             background: HashMap::new(),
             parked: false,
         },
