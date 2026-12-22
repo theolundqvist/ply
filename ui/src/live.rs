@@ -955,6 +955,7 @@ impl Preview {
                             self.quota.awaiting_sample = None;
                         }
                         self.quota.data = data.take();
+                        self.quota.remember(cx);
                     }
                     return;
                 }

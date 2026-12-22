@@ -35,6 +35,41 @@ pub(super) struct Usage {
     credits_error: Option<String>,
 }
 
+fn cache() -> std::path::PathBuf {
+    crate::Preferences::path().with_file_name("usage.json")
+}
+
+impl Usage {
+    // Startup loads every open chat before the first usage reply; show the last one until then.
+    pub(super) fn cached() -> Self {
+        let mut usage = Self::default();
+        if let Some(data) = std::fs::read(cache())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            usage.data = data;
+        }
+        usage
+    }
+
+    pub(super) fn remember(&self, cx: &Context<Preview>) {
+        let data = self.data.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let path = cache();
+                let new = path.with_extension("json.new");
+                if let Err(e) = serde_json::to_vec(&data)
+                    .map_err(std::io::Error::from)
+                    .and_then(|bytes| std::fs::write(&new, bytes))
+                    .and_then(|()| std::fs::rename(&new, &path))
+                {
+                    eprintln!("saving usage: {e}");
+                }
+            })
+            .detach();
+    }
+}
+
 fn credit_amount(amount: f64) -> String {
     if amount > 0. && amount < 0.01 {
         return "<0.01".into();

@@ -670,7 +670,7 @@ impl Preview {
             table_drag: None,
             error: None,
             models: Default::default(),
-            quota: Default::default(),
+            quota: quota::Usage::cached(),
             imports: Default::default(),
             sessions: Value::Null,
             crons: Value::Null,
