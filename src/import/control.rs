@@ -927,7 +927,7 @@ fn check_available(tx: &Connection, agent: &str) -> Result<()> {
             "SELECT 1 FROM ply.agents WHERE id=?1 AND (state!='idle'
         OR EXISTS(SELECT 1 FROM ply.inbox WHERE agent=?1)
         OR EXISTS(SELECT 1 FROM ply.import_moves WHERE agent=?1)
-        OR EXISTS(SELECT 1 FROM ply.events WHERE agent=?1 AND key IS NULL))",
+        OR EXISTS(SELECT 1 FROM ply.events WHERE agent=?1 AND +key IS NULL))",
         )?
         .exists([agent])?
     {

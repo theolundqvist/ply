@@ -422,12 +422,13 @@ impl Store {
     }
 }
 fn available(db: &Connection, agent: &str) -> Result<()> {
+    // +key keeps SQLite on the agent index; the key index walks every unkeyed event.
     if db
         .prepare_cached(
             "SELECT 1 FROM agents WHERE id=?1 AND (state!='idle'
         OR EXISTS(SELECT 1 FROM inbox WHERE agent=?1)
         OR EXISTS(SELECT 1 FROM import_moves WHERE agent=?1)
-        OR EXISTS(SELECT 1 FROM events WHERE agent=?1 AND key IS NULL))",
+        OR EXISTS(SELECT 1 FROM events WHERE agent=?1 AND +key IS NULL))",
         )?
         .exists([agent])?
     {
