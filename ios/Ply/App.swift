@@ -36,6 +36,8 @@ struct PlyApp: App {
                                 case .pullRequest(let key): PullRequestView(key: key).id(key)
                                 case .diff(let key, let path):
                                     if let path { PullRequestPatch(key: key, path: path) } else { PullRequestFiles(key: key) }
+                                case .preview(let url):
+                                    PreviewView(url: url, server: workspace.bridge.server).id(url)
                                 case .installed(let name, let resource):
                                     PluginPane(source: PluginSource(installed: name, resource: resource), server: workspace.bridge.server).id(route)
                                 case .plugin(let id):
@@ -88,6 +90,10 @@ struct PlyApp: App {
                     workspace.path.append(.installed(name, resource))
                     return .handled
                 }
+                if let preview = PreviewLink.target(url) {
+                    workspace.path.append(.preview(preview))
+                    return .handled
+                }
                 let cockpit = workspace.hello?.plugins?.contains("pr-cockpit") == true
                 guard let key = PullRequestLink.key(from: url, allowGitHub: cockpit) else { return .systemAction }
                 workspace.openPR(key)
@@ -121,6 +127,7 @@ enum Route: Hashable {
     case cleared(ClearedChat)
     case children(String)
     case analytics(AnalyticsTarget)
+    case preview(URL)
 }
 
 @MainActor @Observable

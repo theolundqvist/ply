@@ -30,7 +30,7 @@ enum PullRequestLink {
 
     // Keep original targets in cached Markdown. The connected host can change before a tap.
     private static let candidate = try! NSRegularExpression(
-        pattern: #"(?i)(?<![\w+./-])(?:prcockpit://|pr://|https?://github\.com/)[^\s<>"'`|\[\](){}\\]+"#
+        pattern: #"(?i)(?<![\w+./-])(?:prcockpit://|pr://|https?://github\.com/|https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?![\w.-]))[^\s<>"'`|\[\](){}\\]*"#
     )
 
     static func bare(in text: String) -> [(Range<String.Index>, URL)] {
@@ -39,7 +39,7 @@ enum PullRequestLink {
             guard let range = Range(match.range, in: text) else { return nil }
             var token = text[range]
             while let last = token.last, ".,:;!?*".contains(last) { token.removeLast() }
-            guard let url = URL(string: String(token)), key(from: url, allowGitHub: true) != nil else { return nil }
+            guard let url = URL(string: String(token)), key(from: url, allowGitHub: true) != nil || PreviewLink.target(url) != nil else { return nil }
             return (token.startIndex..<token.endIndex, url)
         }
     }

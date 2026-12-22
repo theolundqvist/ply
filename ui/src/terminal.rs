@@ -378,10 +378,11 @@ impl Terminal {
             let body = if spans.is_empty() {
                 body.into_any_element()
             } else {
+                let view = cx.entity();
                 InteractiveText::new(("terminal-link", usize::from(row)), body)
                     .on_click(spans, move |i, window, cx| {
                         cx.stop_propagation();
-                        chat::open_link(&targets[i], window, cx);
+                        chat::open_link(&view, &targets[i], window, cx);
                     })
                     .into_any_element()
             };

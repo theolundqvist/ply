@@ -37,4 +37,15 @@ final class PullRequestLinkTests: XCTestCase {
         XCTAssertEqual(block.text.runs.compactMap { $0.link?.absoluteString }, ["https://example.org"])
         XCTAssertTrue(PullRequestLink.bare(in: "notprcockpit://pr/org/app/1 prcockpit://pr/org/app/0").isEmpty)
     }
+
+    func testLocalhostLinksOpenPreviewsAndLookalikesDoNot() throws {
+        let source = "Open http://localhost:5173/a?b=1#c, `http://127.0.0.1:80` or http://[::1]:3000/x."
+        let block = try XCTUnwrap(MarkdownBlock.parse(source).first)
+        let links = block.text.runs.compactMap(\.link)
+        XCTAssertEqual(links.map(\.absoluteString), ["http://localhost:5173/a?b=1#c", "http://127.0.0.1:80", "http://[::1]:3000/x"])
+        XCTAssertEqual(links.compactMap(PreviewLink.target).map(\.absoluteString),
+                       ["http://localhost:5173/a?b=1#c", "http://127.0.0.1:80", "http://localhost:3000/x"])
+        XCTAssertTrue(PullRequestLink.bare(in: "http://localhost.evil.com http://localhost-x/").isEmpty)
+        XCTAssertNil(PreviewLink.target(try XCTUnwrap(URL(string: "http://localhost@evil.com/"))))
+    }
 }

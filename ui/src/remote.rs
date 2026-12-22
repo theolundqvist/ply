@@ -3,9 +3,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
-        LazyLock, OnceLock,
+        LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -167,6 +168,77 @@ fn host_command(target: Target, program: &str) -> io::Result<Command> {
     } else {
         Ok(Command::new(program))
     }
+}
+
+pub(super) fn loopback(url: &str) -> Option<url::Url> {
+    let url = url::Url::parse(url).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str()?, "localhost" | "127.0.0.1" | "[::1]"))
+    .then_some(url)
+}
+
+pub(super) fn forward(link: String) -> io::Result<String> {
+    static FORWARDING: Mutex<()> = Mutex::new(());
+    let (Some(mut url), Some(host)) = (loopback(&link), host()?) else {
+        return Ok(link);
+    };
+    let remote = url.host_str().unwrap().to_owned();
+    let port = url.port_or_known_default().unwrap();
+    let addresses: &[IpAddr] = match remote.as_str() {
+        "127.0.0.1" => &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        "[::1]" => &[IpAddr::V6(Ipv6Addr::LOCALHOST)],
+        _ => &[
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ],
+    };
+    let _guard = FORWARDING.lock().unwrap();
+    let config = Command::new("/usr/bin/ssh")
+        .arg("-S")
+        .arg(control_socket()?)
+        .args(["-G", &host])
+        .output()?;
+    let config = String::from_utf8_lossy(&config.stdout);
+    let socket = config
+        .lines()
+        .find_map(|line| line.strip_prefix("controlpath "))
+        .ok_or_else(|| io::Error::other("Missing SSH control path"))?;
+    // -O also applies LocalForward entries from the user's SSH config.
+    let control = |operation: &str, local: Option<u16>| -> io::Result<bool> {
+        let mut cmd = Command::new("/usr/bin/ssh");
+        cmd.args(["-F", "none", "-S", socket, "-O", operation]);
+        for &address in addresses {
+            if let Some(local) = local {
+                let bind = SocketAddr::new(address, local);
+                cmd.args(["-L", &format!("{bind}:{remote}:{port}")]);
+            }
+        }
+        Ok(cmd.arg(&host).output()?.status.success())
+    };
+    if !control("check", None)? {
+        return Err(io::Error::other("Cloud is offline"));
+    }
+    let fallback = 49152 + port % 16376;
+    for local in std::iter::once(port).chain(fallback..fallback + 8) {
+        control("cancel", Some(local))?;
+        // macOS lets a loopback bind shadow another app's wildcard listener.
+        let occupied = addresses.iter().any(|&address| {
+            let address = SocketAddr::new(address, local);
+            TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok()
+        });
+        if occupied {
+            continue;
+        }
+        if control("forward", Some(local))? {
+            if local == port {
+                return Ok(link);
+            }
+            let _ = url.set_port(Some(local));
+            return Ok(url.into());
+        }
+        control("cancel", Some(local))?;
+    }
+    Err(io::Error::other("No free local port"))
 }
 
 fn install_daemon(target: Target, progress: &async_channel::Sender<String>) -> io::Result<()> {

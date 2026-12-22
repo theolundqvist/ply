@@ -80,10 +80,6 @@ pub(super) struct Desktop {
     pub(super) shutdown: workspace::Shutdown,
 }
 
-pub(super) fn active_preview(window: &Window, cx: &App) -> Option<Entity<Preview>> {
-    Some(window.root::<Desktop>().flatten()?.read(cx).focused())
-}
-
 pub(super) fn open_notification(
     handle: AnyWindowHandle,
     target: Target,

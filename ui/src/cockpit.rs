@@ -66,10 +66,29 @@ fn target(url: &str, installed: bool) -> Option<String> {
     Some(format!("prcockpit://pr/{o}/{r}/{n}{tail}"))
 }
 
-pub(super) fn open(url: &str, _window: &mut Window, cx: &mut App) {
+pub(super) fn open(view: &Entity<Preview>, url: &str, cx: &mut App) {
+    if !view.read(cx).target.is_mac() && remote::loopback(url).is_some() {
+        let url = url.to_owned();
+        let work = cx
+            .background_executor()
+            .spawn(async move { remote::forward(url) });
+        view.update(cx, |_, cx| {
+            cx.spawn(async move |view, cx| {
+                let result = work.await;
+                let _ = view.update(cx, |v, cx| match result {
+                    Ok(url) => cx.open_url(&url),
+                    Err(e) => {
+                        v.error = Some(format!("Could not open link: {e}").into());
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        });
+        return;
+    }
     #[cfg(feature = "plugins")]
-    let installed = active_preview(_window, cx)
-        .is_some_and(|view| view.read(cx).plugin_catalog.installed("pr-cockpit"));
+    let installed = view.read(cx).plugin_catalog.installed("pr-cockpit");
     #[cfg(not(feature = "plugins"))]
     let installed = false;
     cx.open_url(target(url, installed).as_deref().unwrap_or(url));

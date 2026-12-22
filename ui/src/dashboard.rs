@@ -285,7 +285,7 @@ fn summary(text: &SharedString) -> Div {
 }
 
 impl Row {
-    fn draw(&self, index: usize, cx: &App) -> AnyElement {
+    fn draw(&self, index: usize, cx: &Context<Preview>) -> AnyElement {
         let ink = match self.tone.as_str() {
             "success" => 0x7bdb9b,
             "warning" => 0xf3c375,
@@ -341,10 +341,11 @@ impl Row {
             row = row.child(summary(&self.summary).mt(unit(2.)));
         }
         if let Some(url) = self.url.clone() {
+            let view = cx.entity();
             row = row
                 .cursor_pointer()
                 .hover(|d| d.bg(rgba(0xffffff09)))
-                .on_click(move |_, window, cx| cockpit::open(&url, window, cx));
+                .on_click(move |_, _, cx| cockpit::open(&view, &url, cx));
         }
         row.into_any_element()
     }

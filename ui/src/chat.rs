@@ -38,17 +38,11 @@ pub(super) fn chat_target(url: &str) -> Option<&str> {
     ((8..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
 }
 
-pub(super) fn open_link(url: &str, window: &mut Window, cx: &mut App) {
-    open_link_in(crate::active_preview(window, cx), url, window, cx);
-}
-
-fn open_link_in(view: Option<Entity<Preview>>, url: &str, window: &mut Window, cx: &mut App) {
+pub(super) fn open_link(view: &Entity<Preview>, url: &str, window: &mut Window, cx: &mut App) {
     if let Some(id) = chat_target(url) {
-        if let Some(view) = view {
-            view.update(cx, |v, cx| v.open_chat_link(id, window, cx));
-        }
+        view.update(cx, |v, cx| v.open_chat_link(id, window, cx));
     } else {
-        cockpit::open(url, window, cx);
+        cockpit::open(view, url, cx);
     }
 }
 
@@ -77,12 +71,22 @@ fn bare_links(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
     text.match_indices("://").filter_map(move |(colon, _)| {
         let scheme = bare_scheme(&text[..colon])?;
         let start = colon - scheme.len();
-        let url = text[start..]
-            .split(|c: char| c.is_whitespace() || "<>\"'`|[](){}\\".contains(c))
-            .next()?
-            .trim_end_matches(['.', ',', ':', ';', '!', '?', '*']);
-        (cockpit::is_pr(url) || chat_target(url).is_some() || plugin_link(url))
-            .then(|| (start..start + url.len(), url.to_owned()))
+        let rest = &text[start..];
+        let host = scheme.len() + 3;
+        let from = if rest[host..].starts_with("[::1]") {
+            host + 5
+        } else {
+            host
+        };
+        let end = rest[from..]
+            .find(|c: char| c.is_whitespace() || "<>\"'`|[](){}\\".contains(c))
+            .map_or(rest.len(), |end| from + end);
+        let url = rest[..end].trim_end_matches(['.', ',', ':', ';', '!', '?', '*']);
+        (cockpit::is_pr(url)
+            || chat_target(url).is_some()
+            || plugin_link(url)
+            || crate::remote::loopback(url).is_some())
+        .then(|| (start..start + url.len(), url.to_owned()))
     })
 }
 
@@ -253,8 +257,8 @@ impl Rich {
                     if let Some(view) = origin.upgrade() {
                         view.update(cx, |v, cx| v.open_file(key[0], path, window, cx));
                     }
-                } else {
-                    open_link_in(origin.upgrade(), url, window, cx);
+                } else if let Some(view) = origin.upgrade() {
+                    open_link(&view, url, window, cx);
                 }
             },
         );

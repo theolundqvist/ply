@@ -45,7 +45,7 @@ mod sidebar;
 mod startup;
 mod subagents;
 mod target;
-use desktop::{Desktop, active_preview, open_notification};
+use desktop::{Desktop, open_notification};
 use selection::Selection;
 use target::Target;
 mod revisions;

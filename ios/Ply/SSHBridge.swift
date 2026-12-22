@@ -33,7 +33,7 @@ struct Server: Codable, Equatable {
 }
 
 // SSH non-interactive shells need not include the user install directory in PATH.
-private let bridgeCommand = "~/.local/bin/ply bridge"
+let bridgeCommand = "~/.local/bin/ply bridge"
 
 struct Identity {
     let publicKey: String
@@ -89,7 +89,7 @@ struct Identity {
     }
 }
 
-private final class Authentication: NIOSSHClientUserAuthenticationDelegate, NIOSSHClientServerAuthenticationDelegate {
+final class Authentication: NIOSSHClientUserAuthenticationDelegate, NIOSSHClientServerAuthenticationDelegate {
     private let expected: NIOSSHPublicKey
     private var offer: NIOSSHUserAuthenticationOffer?
     // All delegate callbacks are on this connection's single event loop.
@@ -123,7 +123,7 @@ private final class Authentication: NIOSSHClientUserAuthenticationDelegate, NIOS
     }
 }
 
-private final class CloseOnError: ChannelInboundHandler {
+final class CloseOnError: ChannelInboundHandler {
     typealias InboundIn = Any
     func errorCaught(context: ChannelHandlerContext, error: Error) { context.close(promise: nil) }
 }
@@ -171,25 +171,31 @@ protocol BridgeLink: AnyObject {
     func close()
 }
 
+let sshGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+
+func dialSSH(_ server: Server) throws -> (Channel, Authentication) {
+    let auth = try Authentication(server: server)
+    let socket = try ClientBootstrap(group: sshGroup).connectTimeout(.seconds(8))
+        .channelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)
+        .channelInitializer { channel in
+            channel.eventLoop.makeCompletedFuture {
+                let config = SSHClientConfiguration(userAuthDelegate: auth, serverAuthDelegate: auth)
+                let ssh = NIOSSHHandler(role: .client(config), allocator: channel.allocator,
+                                       inboundChildChannelInitializer: nil)
+                try channel.pipeline.syncOperations.addHandler(ssh)
+                try channel.pipeline.syncOperations.addHandler(CloseOnError())
+            }
+        }.connect(host: server.host, port: server.port).wait()
+    return (socket, auth)
+}
+
 private final class Connection: BridgeLink {
-    private static let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
     let socket: Channel
     let session: Channel
     private let replies: Replies
 
     init(_ server: Server) throws {
-        let auth = try Authentication(server: server)
-        let socket = try ClientBootstrap(group: Self.group).connectTimeout(.seconds(8))
-            .channelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)
-            .channelInitializer { channel in
-                channel.eventLoop.makeCompletedFuture {
-                    let config = SSHClientConfiguration(userAuthDelegate: auth, serverAuthDelegate: auth)
-                    let ssh = NIOSSHHandler(role: .client(config), allocator: channel.allocator,
-                                           inboundChildChannelInitializer: nil)
-                    try channel.pipeline.syncOperations.addHandler(ssh)
-                    try channel.pipeline.syncOperations.addHandler(CloseOnError())
-                }
-            }.connect(host: server.host, port: server.port).wait()
+        let (socket, auth) = try dialSSH(server)
         self.socket = socket
         let loop = socket.eventLoop
         let timeout = loop.scheduleTask(in: .seconds(12)) { socket.close(promise: nil) }
