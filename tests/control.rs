@@ -5190,6 +5190,28 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"old de
 }
 
 #[test]
+fn imported_agent_stop_chunks_are_not_messages() {
+    let host = Host::new("imported-stop");
+    let agent = host.root();
+    let db = host.db();
+    for (n, body) in ["Result", "\n\n<stop/>", "`<stop/>`", "<stop/>\r\n"].iter().enumerate() {
+        db.execute(
+            r#"INSERT INTO events(agent,kind,body,time,key,data) VALUES(?,'assistant',?,0,?,'{"sessionUpdate":"agent_message_chunk"}')"#,
+            (&agent, body, format!("i:{agent}:{n}")),
+        ).unwrap();
+    }
+    let page = host.request(&json!({"op":"transcript","agent":agent}));
+    let rows = page["ok"]["events"].as_array().unwrap();
+    let texts: Vec<_> = rows.iter().map(|e| e["body"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["Result", "`<stop/>`"]);
+}
+
+#[test]
+fn model_handoff_keeps_short_context_without_a_private_request() {
+    check_model_handoff("short");
+}
+
+#[test]
 fn model_handoff_preserves_the_prefix_and_delivers_new_work_to_the_destination() {
     check_model_handoff("idle");
 }
@@ -5318,7 +5340,9 @@ elif ! test -f kept; then
 elif ! test -f latest; then
     cp request latest
     if [ "$(cat mode)" != idle ] && [ "$(cat mode)" != restart ]; then
-        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"operation","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo once >> effect; while [ ! -f release ]; do sleep .01; done; printf CHECKPOINT","timeout":8}]}}],"usage":{"input":5000,"cacheRead":195000,"cacheWrite":0,"output":100}}}'
+        cached=75000
+        if [ "$(cat mode)" = short ]; then cached=74999; fi
+        echo 'data: {"type":"done","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"operation","name":"shell","arguments":{"parallel":false,"commands":[{"command":"echo once >> effect; while [ ! -f release ]; do sleep .01; done; printf CHECKPOINT","timeout":8}]}}],"usage":{"input":5000,"cacheRead":'"$cached"',"cacheWrite":0,"output":100}}}'
         exit
     fi
     text='Route checked.'
@@ -5367,6 +5391,16 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     if !matches!(mode, "idle" | "restart") {
         assert!(!host.dir.join("preparing").exists());
         fs::write(host.dir.join("release"), "").unwrap();
+    }
+    if mode == "short" {
+        fs::write(host.dir.join("proceed"), "").unwrap();
+        assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+        assert!(!host.dir.join("preparing").exists());
+        let next: Value = serde_json::from_slice(&fs::read(host.dir.join("request")).unwrap()).unwrap();
+        assert_eq!(next["modelId"], "anthropic/claude-opus-5-6");
+        let replay = next["context"]["messages"].to_string();
+        assert!(replay.contains("obsolete track data") && replay.contains("CHECKPOINT"));
+        return;
     }
     host.wait_for_file("preparing");
     if mode == "removed" {

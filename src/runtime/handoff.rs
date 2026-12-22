@@ -53,6 +53,11 @@ pub(crate) fn prepare_context(
     // A private ACP session cannot reuse the working session's native cache.
     let indexed = acp && matches!(preparation, Preparation::Idle { .. });
     history.refresh(&tx, agent, indexed)?;
+    if matches!(preparation, Preparation::Switch { .. })
+        && super::context_input(&history.meter.last).is_some_and(|input| input < 80_000)
+    {
+        return Ok(None);
+    }
     let cursor = history.cursor;
     let (effort, resolved, cwd): (String, Option<String>, String) = tx.query_row(
         "SELECT effort,resolved_effort,cwd FROM agents WHERE id=?",
