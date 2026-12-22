@@ -27,6 +27,7 @@ mod registry;
 mod runtime;
 mod schedule;
 mod states;
+mod tunnel;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -590,6 +591,14 @@ fn execute(op: &str, rest: &[String]) -> Result<Value> {
             Ok(Value::Null)
         }
         "bridge" => {
+            let mut first = String::new();
+            if rest.is_empty() {
+                io::stdin().lock().read_line(&mut first)?;
+                if let Some(port) = tunnel::port(&first) {
+                    tunnel::run(port)?;
+                    return Ok(Value::Null);
+                }
+            }
             let (socket, mut retry) = if rest == ["--local"] {
                 match local::connect() {
                     Ok(connection) => connection,
@@ -607,7 +616,8 @@ fn execute(op: &str, rest: &[String]) -> Result<Value> {
             let mut reader = BufReader::new(socket);
             let mut out = io::stdout().lock();
             let mut reply = Vec::new();
-            for line in io::stdin().lock().lines() {
+            let first = (!first.is_empty()).then(|| Ok(first.trim_end().to_owned()));
+            for line in first.into_iter().chain(io::stdin().lock().lines()) {
                 let mut request = line?;
                 request.push('\n');
                 if retry.is_some_and(|t| std::time::Instant::now() >= t) {

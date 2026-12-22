@@ -1446,6 +1446,58 @@ fn desktop_bridge_starts_a_stopped_service_only_for_the_default_home() {
 }
 
 #[test]
+fn bridge_tunnels_raw_bytes_to_loopback_without_a_daemon() {
+    use std::io::Read;
+    let mut host = Host::new("tunnel");
+    host.crash();
+    let open = |port: u16| {
+        let mut bridge = host
+            .cmd()
+            .arg("bridge")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = bridge.stdin.take().unwrap();
+        // The first bytes can share a packet with the request.
+        let mut head = json!({"op":"tunnel","port":port}).to_string().into_bytes();
+        head.extend(b"\nGET \0\xff\n");
+        input.write_all(&head).unwrap();
+        (bridge, input)
+    };
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        let listener = std::net::TcpListener::bind(address).unwrap();
+        let (bridge, mut input) = open(listener.local_addr().unwrap().port());
+        let (mut server, _) = listener.accept().unwrap();
+        let mut head = [0; 7];
+        server.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"GET \0\xff\n");
+        input.write_all(b"rest").unwrap();
+        let mut rest = [0; 4];
+        server.read_exact(&mut rest).unwrap();
+        assert_eq!(&rest, b"rest");
+        let body = vec![0xfe; 1 << 20];
+        let sent = body.clone();
+        std::thread::spawn(move || server.write_all(&sent).unwrap());
+        let result = bridge.wait_with_output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, [b"{\"ok\":true}\n".as_slice(), &body].concat());
+        // A closed phone connection must not leave the bridge waiting on the server.
+        let (bridge, input) = open(listener.local_addr().unwrap().port());
+        let _held = listener.accept().unwrap();
+        drop(input);
+        assert!(bridge.wait_with_output().unwrap().status.success());
+    }
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = unused.local_addr().unwrap().port();
+    drop(unused);
+    let (bridge, _input) = open(port);
+    let result = bridge.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(reply["error"].as_str().unwrap().contains(&port.to_string()));
+}
+
+#[test]
 fn bridge_pages_history_when_the_running_daemon_predates_transcript() {
     let mut host = Host::new("legacy");
     let id = host.root();
