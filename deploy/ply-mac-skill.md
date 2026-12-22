@@ -1,9 +1,13 @@
 ---
 name: ply-mac
-description: On Linux, check `mac --status` for approved Mac Bash, or `ply-mac status` for limited iOS builds, diagnostics and file pickup. Check these before asking the user to run Mac commands.
+description: On Linux, use `mac --status` for approved Mac Bash, source sync and local Terminal previews, or `ply-mac status` for limited iOS builds, diagnostics and file pickup. Check these before asking the user to run Mac commands.
 ---
 
 Bash runs on the chat host. For a Mac-side task from Linux, use `mac --status` to verify the connected Mac before running `mac 'command'` or `mac zsh -lc 'command'`. The desktop owner must enable **Allow Cloud to run Bash on this Mac** in Mac Settings. The connection is full user access, not permission to do anything outside the request. Never switch hosts silently, treat Linux results as Mac results, bypass a disabled switch, or retry ambiguous side effects. One command runs at a time, in a fresh noninteractive Bash starting in the Mac home directory. Default timeout: 300 seconds; `mac --timeout 900 'command'` to override. Explicitly `cd` on the Mac; no automatic upload of Linux files.
+
+For requested local previews, check `mac --status` first. From the trusted Linux Git worktree use `mac sync . NAME` once, or `ply job run -- mac sync --watch . NAME` for one-way live sync. Check `ply job logs ID` for the initial sync before launching. Use a fresh name per simultaneous preview. The destination is a dedicated `~/Previews/NAME` on the Mac (not the user's working checkout). Mirrored source can be overwritten and removed; Mac-only files stay local. Includes uncommitted changes and non-ignored new files; excludes `.git`, `node_modules` and `.env*` except `.env.example`. The mirror is not itself a Git checkout. Set up Mac dependencies there as needed; don't assume Linux binaries work on macOS.
+
+`mac terminal 'cd ~/Previews/NAME && npm run dev'` opens a real Mac Terminal; substitute the actual project's launch command. A successful open does not prove readiness. Verify on the Mac. Use the app's own reloader or rebuild when necessary. Ctrl+C in Terminal stops the app, not the Linux watcher; stop that with `ply job stop ID`. After a session change check the Mac again before restarting sync. Only mirror trusted projects: watch updates can execute via local reloaders.
 
 For limited tasks or when that switch is off, run `ply-mac status` on the Linux session host. The Mac polls over outbound SSH, normally every 30 seconds. This is **not** a remote shell. A successful old job is not proof of current connectivity, an installed app, or permission to start another job. Inspect `last_seen_seconds_ago`, `projects`, `ios_enabled`, `access.scopes`, and `job.state`. Null settings can mean a legacy worker. Only one job runs at a time; while building the worker won't send heartbeats. Don't cancel or replace another session's job.
 

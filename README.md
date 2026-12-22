@@ -428,6 +428,23 @@ Bash in Cloud still runs on Linux unless you explicitly use `mac`. One command a
 
 Turn the same setting off to revoke access, even if Cloud is offline. Disabling it or quitting Ply closes the connection and cancels the foreground command group. This cannot undo changes or stop apps or processes that detached. Quitting does not forget your approval.
 
+### Run cloud work on your Mac
+
+With Mac Bash enabled, run these from the **Linux** worktree:
+
+```sh
+mac --status
+mac sync --watch . demo                # leave running; Ctrl+C stops the mirror
+# In another Linux shell, after the first sync:
+mac terminal 'cd ~/Previews/demo && npm run dev'
+```
+
+`mac sync SOURCE NAME` copies source once to a dedicated `~/Previews/NAME`. `--watch` also mirrors subsequent saves, additions and deletions. The Linux watcher uses inotify and periodically checks for missed changes. The Mac pulls each batch with rsync over SSH from the approved Linux account. No Mac listener, extra service, Git push or public URL. Use a different name for each simultaneous preview. If the connection changes, verify the Mac and restart the watcher.
+
+Git selects tracked and non-ignored untracked files from the actual working directory. `.git`, `node_modules` and `.env*` (except `.env.example`) stay out. This is a **one-way source mirror**: changes to mirrored files on the Mac can be overwritten or deleted. Unrelated Mac files stay local. Use a new folder, not a checkout you edit. Only preview trusted code: a local dev server may execute changes as they arrive. Set up Mac dependencies in the preview once, and update them when the project requires it.
+
+`mac terminal COMMAND` opens a real Mac Terminal via Launch Services. It returns when macOS accepts the launch, **not** when the app is ready. Use the project's own dev command and reloader. Stop the app there with Ctrl+C; stop sync separately on Linux. Disabling Mac Bash stops new syncs, not an already opened Terminal. Use `mac -- sync` for the literal macOS `sync` command.
+
 ## Running it
 
 For a Linux session host, install current stable Rust, Git, Bash, curl, pkg-config, SQLite with FTS5 and the SQLite and libcurl development packages. On Debian or Ubuntu:

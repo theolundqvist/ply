@@ -4,16 +4,23 @@
 import argparse
 import asyncio
 import base64
+import ctypes
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import select
 import shlex
+import signal
 import socket
 import stat
 import struct
+import subprocess
 import sys
+import tempfile
+import time
 
 
 STATE = Path.home() / '.local/state/ply-mac'
@@ -183,7 +190,7 @@ async def serve():
         await Relay(output).listen(reader)
 
 
-async def client(request):
+async def client(request, relay=None):
     try:
         private_directory()
         reader, writer = await asyncio.open_unix_connection(SOCKET, limit=MAX_LINE)
@@ -192,6 +199,8 @@ async def client(request):
     try:
         if not same_user(writer):
             raise PermissionError('Mac relay belongs to another user')
+        if relay is not None and SOCKET.stat().st_ctime_ns != relay:
+            raise ConnectionError('Mac session changed. Check mac --status and restart sync.')
         writer.write(encode(request))
         await writer.drain()
         while True:
@@ -213,10 +222,273 @@ async def client(request):
         writer.close()
 
 
+# The Linux installer ships this single file. Run the receiver as a *foreground*
+# Mac Bash command, not a second service. Idle watches don't hold the relay.
+MAC_PULL = r'''
+import json, os, re, shlex, subprocess as sp, sys, tempfile, unicodedata
+from pathlib import Path
+
+name, folder, batch = sys.argv[1:]
+os.umask(0o077)
+home = Path.home()
+root = home / 'Previews' / name
+marker = root / '.ply-sync.json'
+if root.parent.is_symlink() or root.is_symlink() or marker.is_symlink():
+    sys.exit('Refusing to sync through a symlink')
+root.mkdir(mode=0o700, parents=True, exist_ok=True)
+if not marker.exists() and any(root.iterdir()):
+    sys.exit(f'{root} is not a Ply preview. Choose a new name.')
+prior = json.loads(marker.read_text()) if marker.exists() else {'files': []}
+old = set(prior['files'])
+
+# Use the Mac owner's approved SSH destination and public host key. The Mac
+# initiates the pull; neither Remote Login nor a listener on the Mac is needed.
+grant = json.loads((home / 'Library/Application Support/Ply/cloud-bash.json').read_text())
+server, alias = grant['server'], grant['alias']
+if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.@-]*', alias):
+    sys.exit('Preview sync requires a normal SSH alias')
+with tempfile.TemporaryDirectory(dir='/tmp', prefix='ply-sync-') as tmp:
+    pin = Path(tmp) / 'known_hosts'
+    pin.write_text('ply-approved ' + server['hostKey'] + '\n')
+    ssh = ['/usr/bin/ssh', '-T', '-Snone', '-oBatchMode=yes', '-oControlMaster=no',
+           '-oStrictHostKeyChecking=yes', '-oUpdateHostKeys=no', '-oCheckHostIP=no',
+           '-oVerifyHostKeyDNS=no', '-oKnownHostsCommand=none', '-oHostKeyAlias=ply-approved',
+           '-oHostKeyAlgorithms=ssh-ed25519', '-oGlobalKnownHostsFile=/dev/null',
+           '-oUserKnownHostsFile=' + str(pin), '-oClearAllForwardings=yes',
+           '-oForwardAgent=no', '-oForwardX11=no', '-oPermitLocalCommand=no',
+           '-oConnectTimeout=6', '-oServerAliveInterval=5', '-oServerAliveCountMax=2',
+           '-oHostname=' + server['host'], '-l', server['user'], '-p', str(server['port'])]
+    if not batch:
+        batch = sp.check_output([*ssh, alias, 'cat ' + folder + '/batch'])
+    change = json.loads(batch)
+    if not change['full'] and prior.get('id') != folder:
+        sys.exit('Preview changed. Start a fresh sync.')
+    copy = set(change['copy'])
+    new = copy if change['full'] else (old - set(change['remove'])) | copy
+    remove = old - new
+    # A default Mac filesystem aliases both case and Unicode normalization.
+    # Never let two Linux paths become one Mac file (including the manifest).
+    seen = {}
+    for path in old | new:
+        key = unicodedata.normalize('NFD', path.casefold())
+        if (seen.setdefault(key, path) != path or '\n' in path or '\r' in path or '\0' in path or
+                any(p in ('', '.', '..', '.git', '.ply-sync.json', 'node_modules', '.env')
+                    for p in key.split('/'))):
+            sys.exit(f'Invalid or conflicting Mac preview path: {path!r}')
+    # Stage before touching local files. Network failures cannot claim paths,
+    # delete anything or leave half-written source in the running dev server.
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix='.pull-') as stage:
+        if copy:
+            paths = ''.join('./' + p + '\n' for p in sorted(copy)).encode()
+            result = sp.run(['/usr/bin/rsync', '-clpt', '--safe-links', '--files-from=-',
+                             '--compare-dest=' + str(root), '-e', shlex.join(ssh),
+                             alias + ':' + folder + '/src/', stage + '/'], input=paths)
+            if result.returncode:
+                sys.exit('rsync failed; fix the reported error and start sync again')
+        # Never adopt unrelated files or follow a local symlink out of the
+        # preview. Only prune previously mirrored files and empty parents.
+        checked = {root}
+        for path in copy | remove:
+            target = root / path
+            parent = target.parent
+            while parent not in checked:
+                if parent.is_symlink():
+                    sys.exit(f'Refusing to follow {parent}')
+                checked.add(parent)
+                parent = parent.parent
+            if path not in old and os.path.lexists(target) and not target.is_dir():
+                sys.exit(f'Local file would be overwritten: {target}')
+        for path in remove:
+            target = root / path
+            target.unlink(missing_ok=True)
+            parent = target.parent
+            while parent != root:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        for path in copy:
+            source, target = Path(stage) / path, root / path
+            if not os.path.lexists(source):  # --compare-dest found identical contents
+                if not os.path.lexists(target):
+                    sys.exit(f'rsync did not deliver {path!r}')
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, target)
+        if change['full'] or old != new:
+            with tempfile.NamedTemporaryFile('w', dir=stage, delete=False) as out:
+                json.dump({'id': folder, 'files': sorted(new)}, out)
+            os.replace(out.name, marker)
+    print(f'{root}: synced {len(copy)}, removed {len(remove)}', flush=True)
+'''
+
+
+def preview_name(value):
+    # Unquoted ~/Previews/foo has already been expanded by the Linux shell.
+    for prefix in ('~/Previews/', str(Path.home() / 'Previews') + '/'):
+        if value.startswith(prefix):
+            value = value[len(prefix):]
+            break
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}', value):
+        raise argparse.ArgumentTypeError('use a name or ~/Previews/NAME, not an arbitrary Mac folder')
+    return value
+
+
+def snapshot(root, watch=None):
+    # Only use Git as a file selector. Read the working files, not HEAD or the
+    # index contents. In particular include uncommitted additions and deletions.
+    root = root.resolve(strict=True)
+    files = subprocess.run(['git', 'ls-files', '-z', '-co', '--exclude-standard', '--', '.'],
+                           cwd=root, stdout=subprocess.PIPE)
+    if files.returncode:
+        raise ValueError('sync from a directory in a Git worktree')
+    result, parents = {}, {str(root)}
+    if watch:
+        watch(root)
+    for entry in files.stdout.split(b'\0'):
+        if not entry or entry.endswith(b'/'):
+            continue
+        path = entry.decode()
+        if path.startswith('/') or '..' in path.split('/'):
+            raise ValueError('expected a relative Git worktree path')
+        if any(p in ('.git', 'node_modules', '.ply-sync.json') or
+               (p.startswith('.env') and p != '.env.example') for p in path.casefold().split('/')):
+            continue
+        if '\n' in path or '\r' in path:
+            raise ValueError('rsync does not support newlines in preview filenames')
+        file = os.path.join(root, path)
+        try:
+            parent = os.path.dirname(file)
+            while parent not in parents:
+                if os.path.islink(parent):
+                    raise ValueError(f'not a real source directory: {parent}')
+                parents.add(parent)
+                if watch:
+                    watch(parent)
+                parent = os.path.dirname(parent)
+            info = os.lstat(file)
+            if stat.S_ISLNK(info.st_mode):
+                if os.path.isabs(os.readlink(file)) or not Path(file).resolve().is_relative_to(root):
+                    raise ValueError(f'not a relative, internal symlink: {file}')
+            elif not stat.S_ISREG(info.st_mode):
+                continue
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        result[path] = (info.st_ctime_ns, info.st_mtime_ns, info.st_size, info.st_mode, info.st_ino)
+    return result
+
+
+def sync_command(name, folder, old, files):
+    batch = json.dumps({'full': old is None,
+                        'copy': [p for p, stamp in files.items() if not old or old.get(p) != stamp],
+                        'remove': list((old or {}).keys() - files.keys())}, separators=(',', ':'))
+    # Ordinary edits fit in a single request. Big manifests travel over the
+    # same approved SSH route, never as an unbounded Bash argument.
+    if len(batch) > 8192:
+        (folder / 'batch').write_text(batch)
+        batch = ''
+    return shlex.join(['python3', '-I', '-c', MAC_PULL, name, str(folder.relative_to(Path.home())), batch])
+
+
+def snapshots(root, watch):
+    if not watch:
+        yield snapshot(root)
+        return
+    # inotify is only a wake-up hint: rescan the Git selection after a burst
+    # and periodically reconcile new directories or missed events. No daemons.
+    libc = ctypes.CDLL(None)
+    while True:
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        complete = fd >= 0
+
+        def observe(directory):
+            nonlocal complete
+            # ATTRIB, CLOSE_WRITE, MOVED_FROM/TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF.
+            if complete and libc.inotify_add_watch(fd, os.fsencode(directory), 0xFCC) < 0:
+                complete = False
+        try:
+            yield snapshot(root, observe)
+            if complete:
+                select.select([fd], [], [], 10)
+                time.sleep(0.12)
+            else:
+                time.sleep(1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+
+def sync(args, timeout):
+    root = args.source.resolve(strict=True)
+    if not SOCKET.is_socket():
+        raise ConnectionError(OFFLINE)
+    private_directory()
+    relay = SOCKET.stat().st_ctime_ns
+    # Let stopped background jobs unwind the temporary manifest directory.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    lock = STATE / ('preview-' + args.name.lower() + '.lock')
+    with lock.open('a') as owner, tempfile.TemporaryDirectory(dir=STATE, prefix='pull-') as tmp:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('this preview is already syncing; stop its watcher or choose another name') from None
+        folder = Path(tmp)
+        (folder / 'src').symlink_to(root)
+        old = None
+        for files in snapshots(root, args.watch):
+            if not SOCKET.is_socket() or SOCKET.stat().st_ctime_ns != relay:
+                raise ConnectionError('Mac session changed. Check mac --status and restart sync.')
+            if old == files:
+                continue
+            command = sync_command(args.name, folder, old, files)
+            while True:
+                try:
+                    code = run_command(command, timeout, relay)
+                    break
+                except ConnectionError as error:
+                    # Only retry a request explicitly refused *before* dispatch.
+                    if not args.watch or str(error) != 'Mac busy; another command is running':
+                        raise
+                    time.sleep(1)
+            if code or not args.watch:
+                return code
+            if old is None:
+                print(f'Watching {root} → ~/Previews/{args.name} (Ctrl+C to stop)', flush=True)
+            old = files
+
+
+def terminal_command(command):
+    # Launch Services opens a real interactive Terminal without Apple Events or
+    # typing into the user's focused window. Remove the private launcher on use.
+    script = '''#!/bin/bash
+rm -f -- "$0"
+rmdir -- "${0%/*}"
+cd "$HOME" || exit 1
+trap 'exec "${SHELL:-/bin/zsh}" -i' INT
+''' + command + '\nexec "${SHELL:-/bin/zsh}" -i\n'
+    return '''umask 077
+d=$(mktemp -d "${TMPDIR:-/tmp}/ply-terminal.XXXXXXXX")
+f="$d/Ply.command"
+trap 'rm -f -- "$f"; rmdir -- "$d"' EXIT
+printf %s ''' + shlex.quote(script) + ''' > "$f"
+chmod 700 "$f"
+/usr/bin/open -a Terminal "$f"
+trap - EXIT'''
+
+
+def run_command(command, timeout, relay=None):
+    request = {'op': 'run', 'command': command, 'timeout': timeout}
+    validate_run(command, timeout)
+    encode(dict(request, id='0' * 32))
+    return asyncio.run(asyncio.wait_for(client(request, relay), timeout + 10))
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Run one Bash command on your connected Mac. A single argument is raw Bash; '
-                    'multiple arguments are shell-quoted individually.', allow_abbrev=False,
+                    'multiple arguments are shell-quoted individually. Also: mac sync [--watch] SOURCE NAME; '
+                    'mac terminal COMMAND. Use mac -- to pass a literal command.', allow_abbrev=False,
         epilog='Exit: remote command status (124 on timeout), 2 usage, 130 interrupted, '
                '255 busy/offline/relay error. A lost connection does not imply the command failed.')
     modes = parser.add_mutually_exclusive_group()
@@ -232,22 +504,31 @@ def main():
             parser.error('unexpected command')
         if args.serve:
             return asyncio.run(serve())
-        request = {'op': 'ping'}
-        deadline = 6
-    else:
-        words = args.command
-        if words[:1] == ['--']:
-            words = words[1:]
-        command = words[0] if len(words) == 1 else shlex.join(words)
-        timeout = 300 if args.timeout is None else args.timeout
-        request = {'op': 'run', 'command': command, 'timeout': timeout}
-        try:
-            validate_run(command, timeout)
-            encode(dict(request, id='0' * 32))  # Include JSON escaping in the wire limit.
-        except ValueError as exc:
-            parser.error(str(exc))
-        deadline = timeout + 10
-    return asyncio.run(asyncio.wait_for(client(request), deadline))
+        return asyncio.run(asyncio.wait_for(client({'op': 'ping'}), 6))
+    words = args.command
+    timeout = 300 if args.timeout is None else args.timeout
+    if not 1 <= timeout <= 3600:
+        parser.error('timeout must be 1–3600 seconds')
+    if words[:1] == ['sync']:
+        sub = argparse.ArgumentParser(prog='mac sync', allow_abbrev=False,
+            description='Mirror Git worktree source one way to a dedicated ~/Previews/NAME on the approved Mac.')
+        sub.add_argument('--watch', action='store_true', help='keep syncing edits until stopped')
+        sub.add_argument('source', type=Path)
+        sub.add_argument('name', type=preview_name)
+        return sync(sub.parse_args(words[1:]), timeout)
+    terminal = words[:1] == ['terminal']
+    if terminal or words[:1] == ['--']:
+        words = words[1:]
+    if terminal and words == ['--help']:
+        print('mac terminal COMMAND   Open a new Mac Terminal window. Returns on open, not on command exit.')
+        return 0
+    command = words[0] if len(words) == 1 else shlex.join(words)
+    if not command:
+        parser.error('expected a nonempty command')
+    try:
+        return run_command(terminal_command(command) if terminal else command, timeout)
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == '__main__':
