@@ -105,6 +105,33 @@ impl Drop for Host {
 }
 
 #[test]
+fn chats_from_a_tab_whose_folder_is_gone_start_at_home() {
+    let host = Host::new("tab-folder-gone");
+    let spawn = |key: &str, app: bool| {
+        let mut request = json!({"op":"spawn","key":key,"cwd":"/gone","args":["--title",key]});
+        if app {
+            request["desktop_pane"] = true.into();
+        }
+        host.request(&request)
+    };
+    let home = host.dir.canonicalize().unwrap();
+    assert_eq!(
+        host.request(&json!({"op":"hello"}))["ok"]["cwd"],
+        json!(home)
+    );
+    let id = spawn("app", true)["ok"]["id"].as_str().unwrap().to_owned();
+    let cwd: String = host
+        .db()
+        .query_row("SELECT cwd FROM agents WHERE id=?", [id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cwd, home.to_str().unwrap());
+    assert_eq!(
+        spawn("cli", false)["error"],
+        "not a working directory: /gone"
+    );
+}
+
+#[test]
 fn cancel_upload_only_removes_unfinished_bytes() {
     let h = Host::new("cancel-upload");
     let start = || {

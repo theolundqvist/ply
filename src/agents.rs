@@ -838,6 +838,14 @@ pub fn handle(
             }
             let (model, effort) = selection(c, &a, caller.is_some())?;
             let root = caller.is_none() || a.has("root") || a.has("detach");
+            // An app tab can outlive its folder. Start at home instead of refusing the message.
+            let app = req["desktop_pane"] == true || req.get("mobile_tab").is_some();
+            let home = user_home()?;
+            let cwd = if app && !std::path::Path::new(cwd).is_dir() {
+                &home
+            } else {
+                cwd
+            };
             let id = create(c, caller, cwd, &model, &effort, a.get("title"), root)?;
             if let Some(target) = req.get("mobile_tab") {
                 let split = &target["split"];
