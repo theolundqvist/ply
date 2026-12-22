@@ -258,7 +258,8 @@ const SUCCESSFUL_END: &str = "kind='end' AND json_extract(data,'$.state')='idle'
 pub(crate) const PUBLIC_EVENT: &str = "CASE
     WHEN events.kind='assistant' AND events.key GLOB 'i:*'
          AND json_extract(events.data,'$.sessionUpdate')='agent_message_chunk'
-         AND trim(events.body,char(10)||char(13))='<stop/>' THEN 0
+         AND instr(events.body,'<stop/>')>0
+         AND trim(replace(events.body,'<stop/>',''),char(10)||char(13))='' THEN 0
     WHEN events.kind='assistant' THEN json_extract(events.data,'$.handoff') IS NULL
     WHEN events.kind IN ('shell','output','shell_end') AND events.key IS NULL THEN
         (SELECT json_extract(a.data,'$.handoff') FROM events a

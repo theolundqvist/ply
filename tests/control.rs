@@ -5297,7 +5297,7 @@ fn imported_agent_stop_chunks_are_not_messages() {
     let host = Host::new("imported-stop");
     let agent = host.root();
     let db = host.db();
-    for (n, body) in ["Result", "\n\n<stop/>", "`<stop/>`", "<stop/>\r\n"].iter().enumerate() {
+    for (n, body) in ["Result", "\n\n<stop/>", "`<stop/>`", "<stop/>\r\n", "<stop/><stop/>"].iter().enumerate() {
         db.execute(
             r#"INSERT INTO events(agent,kind,body,time,key,data) VALUES(?,'assistant',?,0,?,'{"sessionUpdate":"agent_message_chunk"}')"#,
             (&agent, body, format!("i:{agent}:{n}")),

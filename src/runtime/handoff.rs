@@ -139,7 +139,7 @@ pub(crate) fn prepare_context(
             }
             if answer["calls"].as_array().is_none_or(Vec::is_empty) {
                 let text = answer["content"].as_str().unwrap_or_default().trim();
-                if text == "<stop/>" {
+                if super::reply::stops(text) {
                     return Ok(Some(cursor));
                 }
                 if !acp || text.is_empty() {

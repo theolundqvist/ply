@@ -4,6 +4,10 @@ const OPEN: &str = "<reply>";
 const CLOSE: &str = "</reply>";
 const STOP: &str = "<stop/>";
 
+pub(super) fn stops(text: &str) -> bool {
+    !text.is_empty() && text.trim_start_matches(STOP).is_empty()
+}
+
 #[derive(Default)]
 pub(super) struct Parser {
     reply: bool,
@@ -39,7 +43,7 @@ impl Parser {
         match code {
             OPEN if !self.reply => self.reply = true,
             CLOSE if self.reply => self.reply = false,
-            STOP => self.stopped = true,
+            _ if stops(code) => self.stopped = true,
             _ => return false,
         }
         true
@@ -78,7 +82,8 @@ impl Parser {
                     let rest = line.trim_start_matches(' ');
                     if line.len() - rest.len() <= 3
                         && (rest.starts_with(['`', '~'])
-                            || [OPEN, CLOSE, STOP]
+                            || STOP.starts_with(rest.trim_end().trim_start_matches(STOP))
+                            || [OPEN, CLOSE]
                                 .iter()
                                 .any(|tag| tag.starts_with(rest.trim_end())))
                     {
@@ -235,7 +240,7 @@ mod tests {
     fn streamed_controls_survive_every_split_and_preserve_markdown() {
         let reply = "Literal `<stop/>` and `</reply>`.\n\n````xml\n```\n<stop/>\n</reply>\n````\n~~~\n<reply>\n~~~\n    <stop/>\n";
         let input = format!(
-            "Looking\n<reply>\r\n{reply}</reply>\nTesting\n<reply>\nDone\n</reply>\n<stop/>"
+            "Looking\n<reply>\r\n{reply}</reply>\nTesting\n<reply>\nDone\n</reply>\n<stop/><stop/>"
         );
         for (split, _) in input.char_indices() {
             let mut parser = Parser::default();
@@ -271,6 +276,7 @@ mod tests {
             "```\n<stop/>\n```",
             "~~~xml\n<stop/>\n~~~",
             "<stop/> now",
+            "<stop/><stop/> example",
         ] {
             let mut parser = Parser::default();
             let mut displayed = String::new();
