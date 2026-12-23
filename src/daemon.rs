@@ -733,6 +733,7 @@ fn request(
 }
 fn connection(s: UnixStream) -> Result<()> {
     let mut c = db()?;
+    metrics::watch(&c);
     let mut client = desktop::Client::default();
     let mut r = BufReader::new(&s);
     let mut line = String::new();
@@ -748,7 +749,14 @@ fn connection(s: UnixStream) -> Result<()> {
         }
         let result = parsed.map_err(Into::into).and_then(|q| {
             let _timing = telemetry::Request::start(&q);
-            request(&mut c, &mut client, q, &s)
+            // Waiting requests measure the event they wait for, not the server.
+            let op = (q["wait"] != true).then(|| q["op"].as_str().map(str::to_owned));
+            let start = Instant::now();
+            let result = request(&mut c, &mut client, q, &s);
+            if let Some(op) = op.flatten() {
+                metrics::request(&op, start.elapsed());
+            }
+            result
         });
         serde_json::to_writer(&mut out, &reply(result))?;
         out.write_all(b"\n")?;

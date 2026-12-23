@@ -14,6 +14,7 @@ mod jobs;
 mod lifetime;
 mod local;
 mod media;
+mod metrics;
 mod panes;
 #[cfg(feature = "plugins")]
 mod plugins;
