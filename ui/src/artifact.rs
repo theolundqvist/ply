@@ -176,9 +176,11 @@ enum Source {
     Remote(Target, String),
     Inline(String),
     Cached(Arc<TempPath>),
+    Original(Arc<remote::Original>),
 }
 
 enum Content {
+    Preview(Arc<RenderImage>, Arc<remote::Original>),
     Image(Arc<RenderImage>),
     Csv(SharedString),
     Native,
@@ -263,8 +265,11 @@ impl Artifact {
         let (Some(source), Some(kind)) = (self.source.as_ref(), self.kind) else {
             return;
         };
-        let image = matches!(kind, Kind::Image(_));
-        if image {
+        let preview = matches!(&**source, Source::Remote(Target::Cloud, _))
+            && (matches!(kind, Kind::Image("png" | "jpg"))
+                || cfg!(target_os = "macos") && matches!(kind, Kind::Video("mp4" | "mov")));
+        let visual = matches!(kind, Kind::Image(_)) || preview;
+        if visual {
             // Leave overflow idle. The next completion repaints only the current viewport,
             // so a fling never queues downloads for all the rows it passes.
             if !cx.default_global::<LoadingImages>().start(view.entity_id()) {
@@ -277,10 +282,10 @@ impl Artifact {
         let svg = cx.svg_renderer();
         let work = cx
             .background_executor()
-            .spawn(async move { source.load(kind, svg, edge) });
+            .spawn(async move { source.load(kind, svg, edge, preview) });
         cx.spawn(async move |cx| {
             let result = work.await;
-            if image {
+            if visual {
                 cx.update(|cx| cx.global_mut::<LoadingImages>().finish(view.entity_id()));
             }
             if let Some(state) = state.upgrade() {
@@ -308,7 +313,7 @@ impl Artifact {
                         let _ = view.update(cx, |_, cx| cx.notify());
                     }
                 }
-            } else if image {
+            } else if visual {
                 let _ = view.update(cx, |_, cx| cx.notify());
             }
         })
@@ -318,7 +323,10 @@ impl Artifact {
     fn download_source(&self) -> Option<Arc<Source>> {
         // Keep the exact file being played alive even if the card closes during Save As.
         match &*self.state.borrow() {
-            State::Ready(loaded) => Some(Arc::new(Source::Cached(loaded.file.clone()))),
+            State::Ready(loaded) => Some(Arc::new(match &loaded.content {
+                Content::Preview(_, original) => Source::Original(original.clone()),
+                _ => Source::Cached(loaded.file.clone()),
+            })),
             _ => self.source.clone(),
         }
     }
@@ -530,6 +538,10 @@ impl Artifact {
                         }
                         use super::viewer::Viewer;
                         let viewer = match (&loaded.content, kind) {
+                            #[cfg(target_os = "macos")]
+                            (Content::Preview(_, original), Kind::Video(_)) => {
+                                Viewer::stream(artifact.name.clone(), original.clone(), w, cx)
+                            }
                             (_, Kind::Video(_) | Kind::Audio(_)) => Viewer::play(
                                 artifact.name.clone(),
                                 loaded.file.clone(),
@@ -537,14 +549,16 @@ impl Artifact {
                                 w,
                                 cx,
                             ),
-                            (Content::Image(image), Kind::Image(format)) => {
+                            (Content::Preview(image, _), Kind::Image(format))
+                            | (Content::Image(image), Kind::Image(format)) => {
                                 let size = image.size(0);
-                                if edge < EDGE
-                                    && (vector
-                                        || i32::from(size.width).max(i32::from(size.height))
-                                            >= edge as i32)
+                                if matches!(loaded.content, Content::Preview(..))
+                                    || edge < EDGE
+                                        && (vector
+                                            || i32::from(size.width).max(i32::from(size.height))
+                                                >= edge as i32)
                                 {
-                                    enlarge(loaded.file.clone(), format, image.clone(), cx);
+                                    enlarge(artifact.clone(), format, image.clone(), cx);
                                 }
                                 Ok(Viewer::Image(image.clone(), Default::default()))
                             }
@@ -560,7 +574,7 @@ impl Artifact {
                         cx.notify();
                     }));
                 card = match &loaded.content {
-                    Content::Image(image) => {
+                    Content::Image(image) | Content::Preview(image, _) => {
                         let slot = slot.unwrap_or_else(|| {
                             let size = image.size(0);
                             ImageSlot::new((size.width.into(), size.height.into()), false, false)
@@ -657,7 +671,10 @@ impl Source {
 
     fn write_to(&self, file: &mut impl io::Write, limit: u64) -> io::Result<()> {
         match self {
-            Source::Remote(target, path) => remote::download(*target, path, file, limit)?,
+            Source::Remote(target, path) => {
+                remote::media(*target, path, file, limit, false, None)?;
+            }
+            Source::Original(original) => original.send(0, original.size, file)?,
             Source::Inline(encoded) => {
                 let reader = DecoderReader::new(encoded.as_bytes(), &STANDARD);
                 copy_limited(reader, file, limit)?;
@@ -667,7 +684,7 @@ impl Source {
         Ok(())
     }
 
-    fn load(&self, kind: Kind, svg: SvgRenderer, edge: u32) -> io::Result<Loaded> {
+    fn load(&self, kind: Kind, svg: SvgRenderer, edge: u32, preview: bool) -> io::Result<Loaded> {
         let mut file = tempfile::Builder::new()
             .prefix("ply-")
             .suffix(&format!(".{}", kind.extension()))
@@ -677,7 +694,22 @@ impl Source {
             Kind::Image(_) => 96 * 1024 * 1024,
             _ => FILE_LIMIT,
         };
-        self.write_to(&mut file, limit)?;
+        if preview
+            && let Source::Remote(Target::Cloud, path) = self
+            && remote::host()?.is_some()
+        {
+            if let Some(original) =
+                remote::media(Target::Cloud, path, &mut file, limit, true, None)?
+            {
+                let image = decode(file.path(), "webp", svg, edge)?;
+                return Ok(Loaded {
+                    file: Arc::new(file.into_temp_path()),
+                    content: Content::Preview(image, Arc::new(original)),
+                });
+            }
+        } else {
+            self.write_to(&mut file, limit)?;
+        }
         let file = file.into_temp_path();
         let content = match kind {
             Kind::Image(format) => Content::Image(decode(&file, format, svg, edge)?),
@@ -711,15 +743,25 @@ fn copy_limited(reader: impl Read, file: &mut impl io::Write, limit: u64) -> io:
 }
 
 fn enlarge(
-    file: Arc<TempPath>,
+    artifact: Artifact,
     format: &'static str,
     preview: Arc<RenderImage>,
     cx: &mut Context<Preview>,
 ) {
     let svg = cx.svg_renderer();
-    let work = cx
-        .background_executor()
-        .spawn(async move { decode(&file, format, svg, EDGE) });
+    let Some(source) = artifact.download_source() else {
+        return;
+    };
+    let work = cx.background_executor().spawn(async move {
+        if let Source::Cached(file) = &*source {
+            Ok(Loaded {
+                file: file.clone(),
+                content: Content::Image(decode(file, format, svg, EDGE)?),
+            })
+        } else {
+            source.load(Kind::Image(format), svg, EDGE, false)
+        }
+    });
     cx.spawn(async move |view, cx| {
         let result = work.await;
         let _ = view.update(cx, |v, cx| {
@@ -727,7 +769,12 @@ fn enlarge(
                 && Arc::ptr_eq(current, &preview)
             {
                 match result {
-                    Ok(image) => *current = image,
+                    Ok(loaded) => {
+                        if let Content::Image(image) = &loaded.content {
+                            *current = image.clone();
+                            *artifact.state.borrow_mut() = State::Ready(loaded);
+                        }
+                    }
                     Err(error) => v.error = Some(error.to_string().into()),
                 }
                 cx.notify();

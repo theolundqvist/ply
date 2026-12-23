@@ -69,6 +69,18 @@ impl Viewer {
             playback::Player::new(file, video, w, cx)?,
         ))
     }
+    #[cfg(target_os = "macos")]
+    pub fn stream(
+        name: SharedString,
+        original: Arc<remote::Original>,
+        w: &mut Window,
+        cx: &mut Context<Preview>,
+    ) -> io::Result<Self> {
+        Ok(Self::Player(
+            name,
+            playback::Player::stream(original, w, cx)?,
+        ))
+    }
     pub fn draw(&self, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
         let overlay = div().absolute().inset_0().occlude();
         let (name, content) = match self {
@@ -188,17 +200,131 @@ impl Viewer {
 #[cfg(target_os = "macos")]
 mod playback {
     use super::*;
-    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
-    use objc2_foundation::NSURL;
-    use std::ptr::NonNull;
+    use objc2::{
+        AnyThread, DefinedClass, Message, class, define_class, msg_send,
+        rc::{Retained, autoreleasepool},
+        runtime::{AnyObject, NSObject},
+    };
+    use objc2_foundation::{NSData, NSString, NSURL};
+    use std::{any::Any, ptr::NonNull};
     #[link(name = "AVFoundation", kind = "framework")]
-    unsafe extern "C" {}
+    unsafe extern "C" {
+        static AVURLAssetReferenceRestrictionsKey: &'static NSString;
+    }
     #[link(name = "AVKit", kind = "framework")]
     unsafe extern "C" {}
+    unsafe extern "C" {
+        fn dispatch_get_global_queue(id: isize, flags: usize) -> *mut AnyObject;
+    }
+
+    #[derive(Clone)]
+    struct Source {
+        original: Arc<remote::Original>,
+        errors: async_channel::Sender<String>,
+    }
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "PlyMediaLoader"]
+        #[ivars = Source]
+        struct Loader;
+        impl Loader {
+            #[unsafe(method(resourceLoader:shouldWaitForLoadingOfRequestedResource:))]
+            fn load(&self, _: &AnyObject, request: &AnyObject) -> bool {
+                self.ivars().clone().load(request);
+                true
+            }
+        }
+    );
+    impl Source {
+        fn load(self, request: &AnyObject) {
+            let (response, start, len) = unsafe {
+                let info: Option<Retained<AnyObject>> =
+                    msg_send![request, contentInformationRequest];
+                if let Some(info) = info {
+                    let kind = if self.original.path.to_ascii_lowercase().ends_with(".mov") {
+                        "com.apple.quicktime-movie"
+                    } else {
+                        "public.mpeg-4"
+                    };
+                    let _: () = msg_send![&*info, setContentType: &*NSString::from_str(kind)];
+                    let _: () = msg_send![&*info, setContentLength: self.original.size as i64];
+                    let _: () = msg_send![&*info, setByteRangeAccessSupported: true];
+                }
+                let data: Option<Retained<AnyObject>> = msg_send![request, dataRequest];
+                let Some(data) = data else {
+                    let _: () = msg_send![request, finishLoading];
+                    return;
+                };
+                let start: i64 = msg_send![&*data, requestedOffset];
+                let len: isize = msg_send![&*data, requestedLength];
+                let to_end: bool = msg_send![&*data, requestsAllDataToEndOfResource];
+                let start = (start as u64).min(self.original.size);
+                let rest = self.original.size - start;
+                let len = if to_end { rest } else { rest.min(len as u64) };
+                let response = Response {
+                    request: request.retain(),
+                    data,
+                    errors: self.errors.clone(),
+                };
+                (response, start, len)
+            };
+            std::thread::spawn(move || {
+                let mut response = response;
+                let result = self.original.send(start, start + len, &mut response);
+                response.finish(result);
+            });
+        }
+    }
+    struct Response {
+        request: Retained<AnyObject>,
+        data: Retained<AnyObject>,
+        errors: async_channel::Sender<String>,
+    }
+    // AVFoundation accepts loading responses from any thread; only the worker uses this one.
+    unsafe impl Send for Response {}
+    impl Response {
+        fn cancelled(&self) -> bool {
+            self.errors.is_closed() || unsafe { msg_send![&*self.request, isCancelled] }
+        }
+        fn finish(self, result: io::Result<()>) {
+            if self.cancelled() {
+                return;
+            }
+            unsafe {
+                match result {
+                    Ok(()) => {
+                        let _: () = msg_send![&*self.request, finishLoading];
+                    }
+                    Err(error) => {
+                        let _ = self.errors.try_send(error.to_string());
+                        let _: () = msg_send![
+                            &*self.request,
+                            finishLoadingWithError: None::<&AnyObject>
+                        ];
+                    }
+                }
+            }
+        }
+    }
+    impl io::Write for Response {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.cancelled() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            autoreleasepool(|_| unsafe {
+                let _: () = msg_send![&*self.data, respondWithData: &*NSData::with_bytes(bytes)];
+            });
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     pub struct Player {
         view: NativeView,
         player: Retained<AnyObject>,
-        _file: Arc<TempPath>,
+        _source: Box<dyn Any>,
     }
     impl Player {
         pub fn new(
@@ -209,9 +335,63 @@ mod playback {
         ) -> io::Result<Self> {
             let url = NSURL::from_file_path(&**file)
                 .ok_or_else(|| io::Error::other("Invalid local media URL"))?;
+            let player = unsafe { msg_send![class!(AVPlayer), playerWithURL: &*url] };
+            Self::open(player, Box::new(file), video, w, cx)
+        }
+        pub fn stream(
+            original: Arc<remote::Original>,
+            w: &mut Window,
+            cx: &mut Context<Preview>,
+        ) -> io::Result<Self> {
+            let (errors, failed) = async_channel::bounded(1);
+            let loader = Loader::alloc().set_ivars(Source { original, errors });
+            // Dropping this task closes the channel, which stops the outstanding transfers.
+            let failure = cx.spawn_in(w, async move |view, cx| {
+                if let Ok(error) = failed.recv().await {
+                    let _ = view.update_in(cx, |v, w, cx| {
+                        v.viewer = None;
+                        v.error = Some(error.into());
+                        v.refocus(w, cx);
+                        cx.notify();
+                    });
+                }
+            });
+            let url = NSURL::URLWithString(&NSString::from_str("ply-media://media")).unwrap();
+            unsafe {
+                let loader: Retained<Loader> = msg_send![super(loader), init];
+                // An untrusted movie may reference other files or URLs; forbid all of them.
+                let forbid_all: Retained<AnyObject> =
+                    msg_send![class!(NSNumber), numberWithUnsignedInteger: 0xffff_usize];
+                let options: Retained<AnyObject> = msg_send![
+                    class!(NSDictionary),
+                    dictionaryWithObject: &*forbid_all,
+                    forKey: AVURLAssetReferenceRestrictionsKey
+                ];
+                let asset: Retained<AnyObject> =
+                    msg_send![class!(AVURLAsset), URLAssetWithURL: &*url, options: &*options];
+                let resources: Retained<AnyObject> = msg_send![&*asset, resourceLoader];
+                // AVFoundation can block the main thread on the loader, so never answer there.
+                let _: () = msg_send![
+                    &*resources,
+                    setDelegate: &*loader,
+                    queue: dispatch_get_global_queue(0, 0)
+                ];
+                let item: Retained<AnyObject> =
+                    msg_send![class!(AVPlayerItem), playerItemWithAsset: &*asset];
+                let _: () = msg_send![&*item, setPreferredForwardBufferDuration: 1.0_f64];
+                let player = msg_send![class!(AVPlayer), playerWithPlayerItem: &*item];
+                Self::open(player, Box::new((loader, failure)), true, w, cx)
+            }
+        }
+        fn open(
+            player: Retained<AnyObject>,
+            source: Box<dyn Any>,
+            video: bool,
+            w: &mut Window,
+            cx: &mut Context<Preview>,
+        ) -> io::Result<Self> {
             // GPUI retains the unattached AVPlayerView and manages its frame on the main thread.
             unsafe {
-                let player: Retained<AnyObject> = msg_send![class!(AVPlayer),playerWithURL:&*url];
                 let native: Retained<AnyObject> = msg_send![class!(AVPlayerView), new];
                 let _: () = msg_send![&*native,setPlayer:&*player];
                 if !video {
@@ -224,7 +404,7 @@ mod playback {
                 Ok(Self {
                     view,
                     player,
-                    _file: file,
+                    _source: source,
                 })
             }
         }

@@ -419,14 +419,60 @@ impl Bridge {
     }
 }
 
-pub fn download(target: Target, path: &str, dest: &mut impl Write, limit: u64) -> io::Result<()> {
+pub(super) struct Original {
+    pub size: u64,
+    target: Target,
+    pub path: String,
+    edges: [Vec<u8>; 2],
+}
+
+impl Original {
+    pub(super) fn send(&self, mut at: u64, end: u64, out: &mut impl io::Write) -> io::Result<()> {
+        let [head, tail] = &self.edges;
+        let first = head.len() as u64;
+        let last = self.size - tail.len() as u64;
+        if at < first {
+            let stop = end.min(first);
+            out.write_all(&head[at as usize..stop as usize])?;
+            at = stop;
+        }
+        if at < end.min(last) {
+            let stop = end.min(last);
+            media(
+                self.target,
+                &self.path,
+                out,
+                self.size,
+                false,
+                Some((at, stop - at)),
+            )?;
+            at = stop;
+        }
+        if at < end {
+            out.write_all(&tail[(at - last) as usize..(end - last) as usize])?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn media(
+    target: Target,
+    path: &str,
+    dest: &mut impl Write,
+    limit: u64,
+    preview: bool,
+    range: Option<(u64, u64)>,
+) -> io::Result<Option<Original>> {
     let mut bridge = Bridge::connect(target)?;
-    let mut request = json!({"op":"media","path":path,"offset":0});
-    let mut offset = 0u64;
+    let mut offset = range.map_or(0, |(start, _)| start);
+    let mut request = json!({"op":"media","path":path,"offset":offset,"stream":true,"limit":limit,"preview":preview});
+    if let Some((_, len)) = range {
+        request["length"] = len.into();
+    }
     let mut total = None;
     let mut bytes = Vec::new();
     loop {
-        let reply = bridge.call(&request)?;
+        let reply = bridge.call_bounded(&request, 1024 * 1024)?;
         if let Some(error) = reply["error"].as_str() {
             return Err(io::Error::other(error.to_owned()));
         }
@@ -434,10 +480,50 @@ pub fn download(target: Target, path: &str, dest: &mut impl Write, limit: u64) -
         let size = chunk["size"]
             .as_u64()
             .ok_or_else(|| io::Error::other("Missing media size"))?;
+        if range.is_some() && size != limit {
+            return Err(io::Error::other("Media changed since preview"));
+        }
         if size > limit {
             return Err(io::Error::other("File exceeds size limit"));
         }
-        if *total.get_or_insert(size) != size {
+        if let Some(len) = chunk["stream"].as_u64() {
+            let reduced = chunk["preview"] == true;
+            let valid = if reduced {
+                preview && len < size
+            } else {
+                len == range.map_or(size, |(_, n)| n) && offset.saturating_add(len) <= size
+            };
+            if !valid {
+                return Err(io::Error::other("Invalid media range"));
+            }
+            if io::copy(&mut bridge.out.by_ref().take(len), dest)? != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Incomplete media transfer",
+                ));
+            }
+            if !reduced {
+                return Ok(None);
+            }
+            let edges = {
+                let n = chunk["edge"].as_u64().unwrap_or_default();
+                if n > 64 * 1024 || 2 * n > size {
+                    return Err(io::Error::other("Invalid video range"));
+                }
+                let mut edges = [vec![0; n as usize], vec![0; n as usize]];
+                for bytes in &mut edges {
+                    bridge.out.read_exact(bytes)?;
+                }
+                edges
+            };
+            return Ok(Some(Original {
+                size,
+                target,
+                path: path.to_owned(),
+                edges,
+            }));
+        }
+        if range.is_some() || *total.get_or_insert(size) != size {
             return Err(io::Error::other("Media changed during download"));
         }
         let encoded = chunk["base64"]
@@ -453,7 +539,7 @@ pub fn download(target: Target, path: &str, dest: &mut impl Write, limit: u64) -
         }
         dest.write_all(&bytes)?;
         if offset == size {
-            return Ok(());
+            return Ok(None);
         }
         request["offset"] = offset.into();
     }
