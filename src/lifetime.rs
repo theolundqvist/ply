@@ -1,6 +1,6 @@
 //! The desktop owns the set of open panes, not a connection lease. Going
 //! offline or quitting with the workspace intact must not close anything.
-use crate::{Connection, Result, Value, agents, daemon, now};
+use crate::{Connection, Result, Value, agents, daemon, now, process_group};
 use rusqlite::TransactionBehavior;
 
 const UNDO_MS: i64 = 30_000;
@@ -36,6 +36,11 @@ pub(super) fn close_idle_subagents(c: &mut Connection) -> Result<()> {
         tx.execute("DELETE FROM subscriptions WHERE EXISTS (SELECT 1 FROM agents WHERE id=owner AND state='killed')", [])?;
     }
     tx.commit()?;
+    for id in &closed {
+        if let Err(e) = process_group::kill(id) {
+            eprintln!("stopping processes of closed agent {id}: {e}");
+        }
+    }
     if !closed.is_empty() {
         daemon::wake();
     }
