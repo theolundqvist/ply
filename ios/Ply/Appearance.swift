@@ -71,9 +71,18 @@ protocol AppIconDriver {
 @MainActor
 private struct SystemAppIconDriver: AppIconDriver {
     var supportsAlternateIcons: Bool { UIApplication.shared.supportsAlternateIcons }
-    var alternateIconName: String? { UIApplication.shared.alternateIconName }
+    // A build may ship another catalog icon as its primary, which UIKit reports as nil.
+    private var primary: String {
+        let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any]
+        return (icons?["CFBundlePrimaryIcon"] as? [String: Any])?["CFBundleIconName"] as? String ?? "AppIcon"
+    }
+    var alternateIconName: String? {
+        let name = UIApplication.shared.alternateIconName ?? primary
+        return name == "AppIcon" ? nil : name
+    }
     func setAlternateIconName(_ name: String?) async throws {
-        try await UIApplication.shared.setAlternateIconName(name)
+        let name = name ?? "AppIcon"
+        try await UIApplication.shared.setAlternateIconName(name == primary ? nil : name)
     }
 }
 
