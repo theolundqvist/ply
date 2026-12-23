@@ -1,5 +1,5 @@
 use super::DisplayFile;
-use crate::{Result, emit, home};
+use crate::{Result, emit, home, process_group};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -312,11 +312,11 @@ impl Running {
                     "Only direct ply context commands are available during a model switch".into(),
                 );
             }
-            let mut cmd = Command::new(std::env::current_exe()?);
+            let mut cmd = process_group::command(batch.agent, std::env::current_exe()?);
             cmd.args(&words[1..]).env("PLY_HANDOFF", seq.to_string());
             cmd
         } else {
-            let mut cmd = Command::new("bash");
+            let mut cmd = process_group::command(batch.agent, "bash");
             cmd.args(["-eo", "pipefail", "-c", command]);
             cmd
         };
@@ -349,20 +349,6 @@ impl Running {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(target_os = "linux")]
-        unsafe {
-            let parent = libc::getpid();
-            cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::getppid() != parent {
-                    return Err(io::Error::from(io::ErrorKind::Interrupted));
-                }
-                Ok(())
-            });
-        }
-        crate::process_group::attach(&mut cmd, batch.agent);
         let mut process = Process(cmd.spawn()?);
         let streams = [
             Stream::open(process.0.stdout.take().unwrap(), limit)?,

@@ -2,7 +2,9 @@
 //! delegated cgroup v2, keep those descendants in the agent's scope too.
 //! Otherwise the normal shell and job supervisor group cleanup still applies.
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
@@ -14,6 +16,8 @@ use std::{
 
 // The unit's DelegateSubgroup. A group that limits its children can't hold processes itself.
 const DAEMON: &str = "ply-daemon";
+#[cfg(target_os = "linux")]
+const EXEC: &str = "__exec";
 
 fn current() -> Option<PathBuf> {
     let groups = fs::read_to_string("/proc/self/cgroup").ok()?;
@@ -77,15 +81,63 @@ fn path(agent: &str) -> Option<PathBuf> {
     Some(BASE.as_ref()?.join(format!("ply-agent-{agent}")))
 }
 
-pub fn attach(cmd: &mut Command, agent: &str) {
-    let Some(dir) = path(agent) else { return };
+fn create(agent: &str) -> Option<PathBuf> {
+    let dir = path(agent)?;
     if fs::create_dir(&dir).is_ok() {
         limit(&dir);
     }
-    let Ok(procs) = fs::OpenOptions::new()
-        .write(true)
-        .open(dir.join("cgroup.procs"))
-    else {
+    Some(dir.join("cgroup.procs"))
+}
+
+/// Runs `program` in the agent's group, killed when the calling thread dies. `pre_exec` would make
+/// std fork, copying the daemon's page tables while every other thread waits on its memory lock,
+/// so `exec` does the setup after a posix_spawn instead.
+#[cfg(target_os = "linux")]
+pub fn command(agent: &str, program: impl AsRef<OsStr>) -> Command {
+    // Unlike current_exe, this link still runs after an update replaced the binary.
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg(EXEC)
+        .arg(std::process::id().to_string())
+        .arg(create(agent).unwrap_or_default())
+        .arg(program);
+    cmd
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn command(_agent: &str, program: impl AsRef<OsStr>) -> Command {
+    Command::new(program)
+}
+
+/// Child side of `command`; returns only when `args` is not such a launch.
+#[cfg(target_os = "linux")]
+pub fn exec(mut args: env::ArgsOs) {
+    if args.nth(1).is_none_or(|arg| arg != EXEC) {
+        return;
+    }
+    let mut run = || -> io::Result<()> {
+        let mut next = || args.next().ok_or(io::ErrorKind::InvalidInput);
+        let parent = next()?;
+        let procs = next()?;
+        let program = next()?;
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if parent != *unsafe { libc::getppid() }.to_string() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        // Some hosts refuse migration; the inherited group and normal supervision still apply.
+        let _ = fs::write(procs, "0");
+        Err(Command::new(program).args(args.by_ref()).exec())
+    };
+    if let Err(e) = run() {
+        eprintln!("ply: could not start command: {e}");
+    }
+    std::process::exit(127)
+}
+
+pub fn attach(cmd: &mut Command, agent: &str) {
+    let Some(procs) = create(agent) else { return };
+    let Ok(procs) = fs::OpenOptions::new().write(true).open(procs) else {
         return;
     };
     // Move only the child, before it can fork. No allocation after fork.

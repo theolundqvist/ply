@@ -747,6 +747,8 @@ fn execute(op: &str, rest: &[String]) -> Result<Value> {
     }
 }
 fn main() {
+    #[cfg(target_os = "linux")]
+    process_group::exec(env::args_os());
     match run() {
         Ok(Value::Null) => {}
         Ok(Value::String(s)) => println!("{s}"),
