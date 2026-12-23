@@ -68,6 +68,7 @@ fn db() -> Result<Connection> {
     let c = Connection::open(home().join("sessions.db"))?;
     c.busy_handler(Some(daemon::wait_for_writer))?;
     c.execute_batch("PRAGMA foreign_keys=ON;PRAGMA synchronous=FULL;PRAGMA temp_store=MEMORY;")?;
+    metrics::watch(&c);
     Ok(c)
 }
 fn init() -> Result<()> {

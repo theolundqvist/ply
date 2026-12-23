@@ -2,6 +2,7 @@
 use crate::{Connection, Value, home, json, now};
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs,
     io::Write,
@@ -46,16 +47,43 @@ pub fn watch(c: &Connection) {
     c.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(statement));
 }
 
+thread_local! {
+    // When this thread took the write lock, and the first statement it ran.
+    static WRITING: RefCell<Option<(Instant, String)>> = const { RefCell::new(None) };
+}
+
+// The original text leaves out bound values.
+fn brief(sql: &str) -> String {
+    let mut sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    sql.truncate(sql.floor_char_boundary(600));
+    sql
+}
+
 fn statement(event: TraceEvent<'_>) {
-    if let TraceEvent::Profile(statement, elapsed) = event
-        && elapsed >= SLOW
-    {
-        // The original text leaves out bound values.
-        let sql = statement.sql();
-        let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-        append(&json!({"time":now(),"ms":elapsed.as_millis() as u64,
-            "sql":&sql[..sql.floor_char_boundary(600)]}));
+    let TraceEvent::Profile(statement, elapsed) = event else {
+        return;
+    };
+    let sql = statement.sql();
+    if elapsed >= SLOW {
+        append(&json!({"time":now(),"ms":elapsed.as_millis() as u64,"sql":brief(&sql)}));
     }
+    WRITING.with_borrow_mut(|writing| {
+        if sql == "BEGIN IMMEDIATE" {
+            *writing = Some((Instant::now(), String::new()));
+        } else if sql == "COMMIT" || sql == "ROLLBACK" {
+            if let Some((start, first)) = writing.take()
+                && start.elapsed() >= SLOW
+            {
+                let held = start.elapsed().as_millis() as u64;
+                append(&json!({"time":now(),"held_ms":held,
+                    "commit_ms":elapsed.as_millis() as u64,"first":first}));
+            }
+        } else if let Some((_, first)) = writing
+            && first.is_empty()
+        {
+            *first = brief(&sql);
+        }
+    });
 }
 
 pub fn request(op: &str, elapsed: Duration) {

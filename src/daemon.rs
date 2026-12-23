@@ -733,7 +733,6 @@ fn request(
 }
 fn connection(s: UnixStream) -> Result<()> {
     let mut c = db()?;
-    metrics::watch(&c);
     let mut client = desktop::Client::default();
     let mut r = BufReader::new(&s);
     let mut line = String::new();
