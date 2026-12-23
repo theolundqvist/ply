@@ -1,22 +1,12 @@
 //! Raw TCP over `ply bridge`, so a phone can open the host's localhost previews.
 use crate::Result;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     fs::File,
     io::{self, Read, Write},
     net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpStream},
     os::fd::AsFd,
 };
-
-pub(crate) fn port(line: &str) -> Option<u16> {
-    let request: Value = serde_json::from_str(line).ok()?;
-    (request["op"] == "tunnel").then(|| {
-        request["port"]
-            .as_u64()
-            .and_then(|port| port.try_into().ok())
-            .unwrap_or(0)
-    })
-}
 
 // io::copy splices, which locks the pipe while the socket is idle and freezes sshd.
 fn copy(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {

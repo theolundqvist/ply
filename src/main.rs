@@ -596,9 +596,18 @@ fn execute(op: &str, rest: &[String]) -> Result<Value> {
             let mut first = String::new();
             if rest.is_empty() {
                 io::stdin().lock().read_line(&mut first)?;
-                if let Some(port) = tunnel::port(&first) {
-                    tunnel::run(port)?;
-                    return Ok(Value::Null);
+                if let Ok(q) = serde_json::from_str::<Value>(&first) {
+                    if q["op"] == "tunnel" {
+                        let port = q["port"]
+                            .as_u64()
+                            .and_then(|n| n.try_into().ok())
+                            .unwrap_or(0);
+                        tunnel::run(port)?;
+                        return Ok(Value::Null);
+                    }
+                    if q["op"] == "media" && q["stream"] == true {
+                        return media::stream(&q);
+                    }
                 }
             }
             let (socket, mut retry) = if rest == ["--local"] {

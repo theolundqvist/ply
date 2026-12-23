@@ -357,3 +357,82 @@ pub fn transfer(q: &Value) -> Result<Value> {
         json!({"offset":offset+data.len() as u64,"size":size,"base64":STANDARD.encode(&data),"mime":mime(path)}),
     )
 }
+
+pub(crate) fn stream(q: &Value) -> Result<Value> {
+    use std::{io, os::unix::fs::OpenOptionsExt};
+    let path = Path::new(q["path"].as_str().ok_or("missing media path")?);
+    let open = || -> io::Result<_> {
+        let file = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > q["limit"].as_u64().unwrap_or_default() {
+            return Err(io::Error::other("Not a file or exceeds size limit"));
+        }
+        Ok((file, meta.len()))
+    };
+    let (mut file, size) = match open() {
+        Ok(opened) => opened,
+        Err(e) => return Ok(json!({"error":e.to_string()})),
+    };
+    let offset = q["offset"].as_u64().unwrap_or_default();
+    let len = q["length"].as_u64().unwrap_or(size);
+    if offset > size || len > size - offset {
+        return Ok(json!({"error":"Invalid media range"}));
+    }
+    let mut out = io::stdout().lock();
+    if q["preview"] == true
+        && len == size
+        && path.parent() == Some(home().join("media").as_path())
+        && let Some((bytes, edge)) = preview(&file, path, size)
+    {
+        writeln!(
+            out,
+            "{}",
+            json!({"ok":{"size":size,"stream":bytes.len(),"preview":true,"edge":edge}})
+        )?;
+        out.write_all(&bytes)?;
+        if edge > 0 {
+            for start in [0, size - edge] {
+                file.seek(SeekFrom::Start(start))?;
+                io::copy(&mut (&mut file).take(edge), &mut out)?;
+            }
+        }
+    } else {
+        file.seek(SeekFrom::Start(offset))?;
+        writeln!(out, "{}", json!({"ok":{"size":size,"stream":len}}))?;
+        io::copy(&mut file.take(len), &mut out)?;
+    }
+    Ok(Value::Null)
+}
+
+fn preview(file: &fs::File, path: &Path, size: u64) -> Option<(Vec<u8>, u64)> {
+    use std::process::Command;
+    if size <= 192 * 1024 {
+        return None;
+    }
+    let (format, edge) = match mime(path) {
+        "image/png" => ("png_pipe", 0),
+        "image/jpeg" => ("jpeg_pipe", 0),
+        "video/mp4" | "video/quicktime" => ("mov", 64 * 1024),
+        _ => return None,
+    };
+    // Force the demuxer: a disguised playlist must never open other files or URLs.
+    let output = Command::new("/usr/bin/timeout")
+        .args(["-s", "KILL", "3", "/usr/bin/ffmpeg"])
+        .args(["-nostdin", "-v", "quiet", "-protocol_whitelist", "file"])
+        .args(["-max_alloc", "134217728", "-max_pixels", "25165824"])
+        .args(["-threads", "1", "-filter_threads", "1", "-f", format])
+        .args(["-i", "/dev/stdin", "-frames:v", "1", "-vf"])
+        .arg("scale='min(iw,1600)':'min(ih,640)':force_original_aspect_ratio=decrease")
+        .args(["-threads", "1", "-quality", "83", "-compression_level", "1"])
+        .args(["-f", "webp", "-"])
+        .stdin(file.try_clone().ok()?)
+        .output()
+        .ok()?;
+    (output.status.success()
+        && !output.stdout.is_empty()
+        && output.stdout.len() as u64 + 2 * edge < size)
+        .then_some((output.stdout, edge))
+}

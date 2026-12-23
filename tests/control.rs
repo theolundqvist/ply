@@ -1446,6 +1446,52 @@ fn desktop_bridge_starts_a_stopped_service_only_for_the_default_home() {
 }
 
 #[test]
+fn bridge_streams_an_original_and_exact_ranges_without_chunk_round_trips() {
+    let host = Host::new("media-stream");
+    let path = host.dir.join("clip with spaces.mp4");
+    let bytes: Vec<u8> = (0..=255).cycle().take(900_000).collect();
+    fs::write(&path, &bytes).unwrap();
+    let read = |mut request: Value| {
+        request["op"] = "media".into();
+        request["path"] = json!(path);
+        request["stream"] = true.into();
+        let mut child = host
+            .cmd()
+            .arg("bridge")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let mut parts = output.stdout.splitn(2, |b| *b == b'\n');
+        let header: Value = serde_json::from_slice(parts.next().unwrap()).unwrap();
+        let data = parts.next().unwrap();
+        if !data.is_empty() {
+            assert_eq!(header["ok"]["stream"], data.len());
+            assert_eq!(header["ok"]["size"], bytes.len());
+        }
+        (header, data.to_vec())
+    };
+    assert_eq!(read(json!({"limit":bytes.len()})).1, bytes);
+    assert_eq!(
+        read(json!({"limit":bytes.len(),"offset":833333,"length":65000})).1,
+        bytes[833333..898333]
+    );
+    for request in [
+        json!({"limit":bytes.len()-1}),
+        json!({"limit":bytes.len(),"offset":898000,"length":2001}),
+    ] {
+        let (header, data) = read(request);
+        assert!(header["error"].is_string() && data.is_empty());
+    }
+    fs::remove_file(&path).unwrap();
+    let (header, data) = read(json!({"limit":bytes.len()}));
+    assert!(header["error"].is_string() && data.is_empty());
+}
+
+#[test]
 fn bridge_tunnels_raw_bytes_to_loopback_without_a_daemon() {
     use std::io::Read;
     let mut host = Host::new("tunnel");
