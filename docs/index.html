@@ -56,7 +56,7 @@
         <p>I wanted to be able to ask an agent to build me a UI in the middle of a conversation. Here’s a demo of that.</p>
         <figure>
           <a href="images/trail.webp"><img loading="lazy" src="images/trail.webp" width="1344" height="848" alt="A map of Pine Lake beside a custom pane showing the forecast and walking times."></a>
-          <figcaption>The pane on the right is a <a href="https://github.com/theolundqvist/ply#plugin-panes">Rust plugin</a> running in Ply. The hike, forecast and chat are made up.</figcaption>
+          <figcaption>The pane on the right is a <a href="https://github.com/theolundqvist/ply/blob/main/docs/panes.md#plugin-panes">Rust plugin</a> running in Ply. The hike, forecast and chat are made up.</figcaption>
         </figure>
         <p>I can keep the pane for next weekend without adding a hiking planner to your copy of Ply.</p>
       </section>
@@ -164,7 +164,7 @@ cd ply
 ./deploy/install-updates.sh --host my-linux-host</code></pre>
         </figure>
         <figure>
-          <figcaption>On Debian or Ubuntu with systemd, install the <a href="https://github.com/theolundqvist/ply#running-it">host dependencies</a> first. The desktop uses X11.</figcaption>
+          <figcaption>On Debian or Ubuntu with systemd, install the <a href="https://github.com/theolundqvist/ply#install">host dependencies</a> first. The desktop uses X11.</figcaption>
           <pre><code>git clone https://github.com/theolundqvist/ply.git
 cd ply
 sudo apt install libxcb1-dev libxkbcommon-x11-dev
@@ -173,7 +173,7 @@ export PATH="$HOME/.local/bin:$PATH"
 cargo run --locked --manifest-path ui/Cargo.toml</code></pre>
         </figure>
       </fieldset>
-      <p><a href="https://github.com/theolundqvist/ply#running-it">Connect a model provider</a> or <a href="https://github.com/theolundqvist/ply/tree/main/ios#build-and-pair">pair your phone</a>.</p>
+      <p><a href="https://github.com/theolundqvist/ply#install">Connect a model provider</a> or <a href="https://github.com/theolundqvist/ply/tree/main/ios#build-and-pair">pair your phone</a>.</p>
     </section>
   </main>
 </body>

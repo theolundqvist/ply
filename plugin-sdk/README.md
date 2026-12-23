@@ -1,6 +1,6 @@
 # Rust pane plugins
 
-Start with [the sessions plugin](../examples/sessions-plugin.rs). For a separate Cargo project add `ply-plugin = { path = "/path/to/ply/plugin-sdk" }` under `[dependencies]`. Compile for the host, then [install by name](../README.md#plugin-panes).
+Start with [the sessions plugin](../examples/sessions-plugin.rs). For a separate Cargo project add `ply-plugin = { path = "/path/to/ply/plugin-sdk" }` under `[dependencies]`. Compile for the host, then [install by name](../docs/panes.md#plugin-panes).
 
 `serve` reads one `Request` from stdin and writes one `View` or error to stdout. Each visible refresh (about every two seconds) and each click launches a fresh process. The host runs it in a private `PLY_HOME/plugin-data/NAME` directory with `ply` on `PATH`, without an inherited agent, job or display target. Relative files are shared by instances of that plugin, not by other plugins or the daemon. If upgrading a plugin that wrote files relative to `PLY_HOME`, move those files into its data directory or use explicit paths. This working directory is not a sandbox. Use `std::process::Command::output` to capture child output. A plugin that reads `~/.local/share/pr-triage/snapshot.json`, for example, should resolve `HOME` itself. Reserve stdout for the SDK.
 
