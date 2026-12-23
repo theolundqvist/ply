@@ -25,7 +25,7 @@ fn visible_reply(body: &str, reply: chat::Reply) -> bool {
 }
 
 const BUFFER_SCREENS: f32 = 10.;
-const WINDOW: usize = 2_000;
+const WINDOW: usize = 10_000;
 const WINDOW_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -56,6 +56,7 @@ pub(super) struct History {
     pub unread: Unread,
     pub automated: bool,
     pub loading: Option<Task<()>>,
+    deepened: bool,
     pub error: Option<(String, Fetch)>,
     pub restore: Option<Anchor>,
     pub anchor: Cell<Option<(usize, Pixels)>>,
@@ -639,7 +640,10 @@ impl Pane {
         }
         let mut q = self.query(id);
         match fetch {
-            Older | Earlier if self.history.older => q["before"] = self.history.first.into(),
+            Older | Earlier if self.history.older => {
+                q["before"] = self.history.first.into();
+                q["dense"] = self.tool_view.previews().into();
+            }
             Newer if self.history.newer => q["after"] = self.history.last.into(),
             Older | Earlier | Newer => return,
             Latest => (),
@@ -894,6 +898,17 @@ impl Pane {
             cx.notify();
         }
         self.prefetch(id, down, cx);
+    }
+
+    // Hidden tabs have no viewport to measure, so load one dense page ahead.
+    pub(super) fn deepen(&mut self, id: usize, cx: &mut Context<Preview>) -> bool {
+        let h = &self.history;
+        if h.deepened || !h.received || !h.older || h.newer || h.loading.is_some() {
+            return false;
+        }
+        self.history.deepened = true;
+        self.request(id, Older, cx);
+        true
     }
 
     fn prefetch(&mut self, id: usize, down: bool, cx: &mut Context<Preview>) {

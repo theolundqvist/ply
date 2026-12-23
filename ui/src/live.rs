@@ -1156,6 +1156,14 @@ impl Preview {
                     self.refocus_needed = true;
                 }
                 if !visible_batch {
+                    // One at a time, so history never delays the chat being read.
+                    if !self.panes.values().any(|p| p.history.loading.is_some()) {
+                        for (&id, p) in &mut self.panes {
+                            if p.is_chat() && p.deepen(id, cx) {
+                                break;
+                            }
+                        }
+                    }
                     self.notify_waits(data, active, cx);
                     if self.settings.sidebar_mode {
                         self.unread_alerts.active = active;

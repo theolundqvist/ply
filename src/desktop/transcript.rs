@@ -6,7 +6,10 @@ use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 
 const PAGE: usize = 100;
-const PREVIEW: usize = 600;
+const PREVIEW: usize = 200;
+// Collapsed chats can hide hundreds of events between two messages.
+const DENSE: usize = 1500;
+const DENSE_MESSAGES: usize = 30;
 const VISIBLE: &str = "(kind IN ('user','shell','error','tool_call','media') OR (kind='assistant' AND body<>'') OR seq=?3)";
 
 pub(crate) fn transcript(db: &Connection, req: &Value) -> Result<Value> {
@@ -84,8 +87,9 @@ fn slice(
     let mut out: Vec<Value> = Vec::new();
     let mut more = false;
     let mut bytes = 0;
+    let mut messages = 0;
     while let Some(row) = rows.next()? {
-        if out.len() >= limit {
+        if out.len() >= limit || limit == DENSE && messages >= DENSE_MESSAGES {
             more = true;
             break;
         }
@@ -145,6 +149,11 @@ fn slice(
                 }
             }
         }
+        messages += usize::from(match event["kind"].as_str() {
+            Some("user") => event["sender"].is_null(),
+            Some("assistant") => event["reply_phase"] != "progress",
+            _ => false,
+        });
         out.push(event);
     }
     if back {
@@ -209,7 +218,8 @@ pub(super) fn page(db: &Connection, id: &str, req: &Value) -> Result<Value> {
         let (events, newer) = slice(db, id, seq, false, PAGE, delta)?;
         (events, seq > 0, newer)
     } else {
-        let (events, older) = slice(db, id, before.unwrap_or(i64::MAX), true, PAGE, delta)?;
+        let limit = if req["dense"] == true { DENSE } else { PAGE };
+        let (events, older) = slice(db, id, before.unwrap_or(i64::MAX), true, limit, delta)?;
         (events, older, before.is_some_and(|seq| seq <= head))
     };
     let mut reply = json!({"older":older,"newer":newer,"head":head});

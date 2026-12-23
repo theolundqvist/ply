@@ -696,7 +696,7 @@ mod tests {
         let read = |req| super::transcript(&db, &req).unwrap();
         let page = read(json!({"agent":"a","tool_previews":true}));
         let events = page["events"].as_array().unwrap();
-        assert!(events[0]["body"].as_str().unwrap().len() <= 600);
+        assert!(events[0]["body"].as_str().unwrap().len() <= 200);
         assert_eq!(events[0]["clipped"], true);
         assert_eq!(events[1]["body"], linked);
         assert_eq!(events[2]["body"], "ls");
@@ -705,6 +705,26 @@ mod tests {
         assert_eq!(whole["events"][0]["body"], long);
         let tool = read(json!({"agent":"a","tool":events[0]["seq"]}));
         assert_eq!(tool["input"], long);
+    }
+
+    #[test]
+    fn dense_pages_reach_messages_hidden_behind_many_tool_calls() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            "INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','','',1,1);
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<1999)
+             INSERT INTO events(agent,kind,body,time) SELECT 'a',iif(i%40=0,'user','shell'),'x',1 FROM n;",
+        )
+        .unwrap();
+        let users = |req| {
+            let page = super::transcript(&db, &req).unwrap();
+            assert_eq!(page["older"], true);
+            let events = page["events"].as_array().unwrap();
+            events.iter().filter(|e| e["kind"] == "user").count()
+        };
+        assert!(users(json!({"agent":"a"})) <= 3);
+        assert_eq!(users(json!({"agent":"a","dense":true})), 30);
     }
 
     #[test]

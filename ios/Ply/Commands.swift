@@ -155,7 +155,7 @@ extension SSHBridge {
     func history(_ agent: String, before: Int64?, through seq: Int64) async throws -> [History] {
         var pages: [History] = [], cursor = before
         while let before = cursor, before > seq {
-            let page: History = try await call(["op": "transcript", "agent": agent, "before": before, "tool_previews": true], retryStale: true, fastResume: true)
+            let page: History = try await call(["op": "transcript", "agent": agent, "before": before, "tool_previews": true, "dense": true], retryStale: true, fastResume: true)
             pages.append(page)
             cursor = page.older == true ? page.events.first?.seq : nil
         }

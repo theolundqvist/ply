@@ -343,7 +343,7 @@ struct Chat: View {
             loadingBefore = before
             defer { if loadingBefore == before { loadingBefore = nil } }
             do {
-                let page: History = try await bridge.call(["op": "transcript", "agent": agent, "before": before, "tool_previews": true], retryStale: true)
+                let page: History = try await bridge.call(["op": "transcript", "agent": agent, "before": before, "tool_previews": true, "dense": true], retryStale: true)
                 guard !Task.isCancelled, self.agent == agent, transcript.before == before else { return }
                 earlier = page
             } catch {
