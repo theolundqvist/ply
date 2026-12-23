@@ -516,11 +516,9 @@ struct Account<'a> {
 }
 
 impl Account<'_> {
-    // Stale rows offer a one-click login, whether or not the daemon reports a sign-out.
+    // A reading can go stale while the account still works, so only a real sign-out offers a login.
     fn login(&self) -> Option<&'static str> {
-        if self.status != Some("Stale") {
-            return None;
-        }
+        self.signed_out?;
         match self.provider {
             "claude" => Some("ply login claude"),
             "codex" => Some("ply login codex"),
