@@ -725,6 +725,7 @@ mod tests {
         };
         assert!(users(json!({"agent":"a"})) <= 3);
         assert_eq!(users(json!({"agent":"a","dense":true})), 30);
+        assert_eq!(users(json!({"agent":"a","after":5,"dense":true})), 30);
     }
 
     #[test]

@@ -202,6 +202,7 @@ pub(super) fn page(db: &Connection, id: &str, req: &Value) -> Result<Value> {
     // Final answers supersede streaming deltas. Only replay the unfinished suffix.
     let delta:i64=db.query_row("SELECT coalesce(max(seq),0) FROM events WHERE agent=?1 AND kind='delta'
         AND seq>coalesce((SELECT max(seq) FROM events WHERE agent=?1 AND kind IN ('assistant','error','end')),0)",[id],|r|r.get(0))?;
+    let limit = if req["dense"] == true { DENSE } else { PAGE };
     let (events, older, newer) = if let Some(seq) = around {
         let (mut prev, older) = slice(db, id, seq, true, PAGE / 2, delta)?;
         let (next, newer) = slice(
@@ -215,10 +216,9 @@ pub(super) fn page(db: &Connection, id: &str, req: &Value) -> Result<Value> {
         prev.extend(next);
         (prev, older, newer)
     } else if let Some(seq) = after {
-        let (events, newer) = slice(db, id, seq, false, PAGE, delta)?;
+        let (events, newer) = slice(db, id, seq, false, limit, delta)?;
         (events, seq > 0, newer)
     } else {
-        let limit = if req["dense"] == true { DENSE } else { PAGE };
         let (events, older) = slice(db, id, before.unwrap_or(i64::MAX), true, limit, delta)?;
         (events, older, before.is_some_and(|seq| seq <= head))
     };

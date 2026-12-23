@@ -364,6 +364,15 @@ impl Pane {
             if let Some(pane) = view.chat_pane(id)
                 && pane.history.edge_pending.is_none()
             {
+                // Reach the latest message before filling in older ones. Half the
+                // window stays free so neither direction evicts the other.
+                if pane.history.newer
+                    && pane.blocks.len() < WINDOW / 2
+                    && pane.history.bytes < WINDOW_BYTES / 2
+                {
+                    pane.request(id, Newer, cx);
+                    return;
+                }
                 pane.prefetch(id, down, cx);
                 if pane.history.loading.is_none() {
                     pane.prefetch(id, !down, cx);
@@ -635,6 +644,7 @@ impl Pane {
             if let Some(a) = anchor {
                 self.place(a);
             }
+            self.history.prefill.set(Some(true));
             cx.notify();
             return;
         }
@@ -644,11 +654,17 @@ impl Pane {
                 q["before"] = self.history.first.into();
                 q["dense"] = self.tool_view.previews().into();
             }
-            Newer if self.history.newer => q["after"] = self.history.last.into(),
+            Newer if self.history.newer => {
+                q["after"] = self.history.last.into();
+                q["dense"] = self.tool_view.previews().into();
+            }
             Older | Earlier | Newer => return,
             Latest => (),
             Around(seq) => q["around"] = seq.into(),
-            UnreadFrom(after) => q["after"] = after.into(),
+            UnreadFrom(after) => {
+                q["after"] = after.into();
+                q["dense"] = self.tool_view.previews().into();
+            }
             Restore(a) => q["around"] = a.seq.into(),
             Prompt(next) => {
                 q["prompt"] = true.into();
