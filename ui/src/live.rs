@@ -808,7 +808,6 @@ impl Preview {
                 self.online = false;
                 self.preferences.offline();
                 for pane in self.panes.values_mut() {
-                    pane.live = Default::default();
                     if let Some(dashboard) = pane.dashboard_mut() {
                         dashboard.offline();
                     }
