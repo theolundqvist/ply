@@ -36,6 +36,7 @@ struct Chat: View {
     @State private var position = ScrollPosition(idType: Int64.self)
     @State private var scrolling = false
     @State private var nearBottom = true
+    @State private var bottomInset: CGFloat = 0
     @State private var nearTop = false
     @State private var historyError = false
     @State private var earlier: History?
@@ -81,6 +82,9 @@ struct Chat: View {
                     }
                     composer(draft)
                 }
+                .padding(.bottom, -Self.composerDrop(bottomInset: bottomInset))
+                // Reach the screen edge, also behind the keyboard's rounded corners.
+                .background { Color.canvas.padding(.bottom, -bottomInset) }
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top in
                     anchors.composerTop = top
                     updateLatest()
@@ -94,6 +98,7 @@ struct Chat: View {
         }
         // Paint behind the keyboard's rounded corners, not just the safe content rect.
         .background { Color.canvas.ignoresSafeArea() }
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottomInset = $0 }
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(busy || upload.active)
         .toolbar {
@@ -388,6 +393,11 @@ struct Chat: View {
 
     nonisolated static func isNearLatest(transcriptBottom: CGFloat, composerTop: CGFloat) -> Bool {
         transcriptBottom - composerTop <= 52
+    }
+
+    // The home indicator needs only part of its safe area; a keyboard inset is far taller.
+    nonisolated static func composerDrop(bottomInset: CGFloat) -> CGFloat {
+        bottomInset < 60 ? max(0, bottomInset - 14) : 0
     }
 
     private static let latestDiameter: CGFloat = 38

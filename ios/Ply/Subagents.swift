@@ -52,7 +52,6 @@ struct LiveActivityPanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 18)
             .padding(.top, 4)
-            .background(Color.canvas)
         }
     }
 
