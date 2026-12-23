@@ -431,6 +431,7 @@ impl Preview {
             }
             New => self.new_chat(cx),
             Switch(prev) => self.cycle_tabs(prev, w, cx),
+            Recent(back) => self.cycle_recent(back, w, cx),
             Rename => self.rename(cx),
             Split(right) => {
                 self.split_pane(right, cx);

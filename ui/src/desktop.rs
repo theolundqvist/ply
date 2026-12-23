@@ -78,6 +78,29 @@ pub(super) struct Desktop {
     dragging: bool,
     appearance: appearance::Shared,
     pub(super) shutdown: workspace::Shutdown,
+    recent: Recent,
+}
+
+// Panes by last visit, newest last. Like an app switcher, the order holds still
+// while the shortcut's modifier is down, so each press reaches one pane further.
+#[derive(Default)]
+struct Recent {
+    order: Vec<(Target, usize)>,
+    held: bool,
+}
+impl Recent {
+    fn visit(&mut self, here: (Target, usize)) {
+        if !self.held && self.order.last() != Some(&here) {
+            self.order.retain(|p| *p != here);
+            self.order.push(here);
+        }
+    }
+    fn step(&self, here: (Target, usize), back: bool) -> Option<(Target, usize)> {
+        let count = self.order.len();
+        let at = self.order.iter().position(|p| *p == here)?;
+        let next = self.order[(at + if back { count - 1 } else { 1 }) % count];
+        (next != here).then_some(next)
+    }
 }
 
 pub(super) fn open_notification(
@@ -128,11 +151,13 @@ impl Desktop {
             dragging: false,
             appearance: Default::default(),
             shutdown: Default::default(),
+            recent: Default::default(),
         };
         Self::track_quit(w, cx);
         let handle = w.window_handle();
         notifications::listen(handle, cx);
         cx.observe_window_activation(w, |d, w, cx| {
+            d.recent.held = false;
             d.focused().update(cx, |v, cx| {
                 v.unread_alerts.active = w.is_window_active() && w.is_visible();
                 if w.is_window_active()
@@ -417,6 +442,31 @@ impl Desktop {
             });
         }
     }
+    fn viewing(&self, cx: &App) -> (Target, usize) {
+        let view = self.focused();
+        let v = view.read(cx);
+        (self.active, v.tabs[v.current].focus)
+    }
+    fn recent(&mut self, back: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let here = self.viewing(cx);
+        self.recent.visit(here);
+        let hosts: Vec<_> = self.hosts().collect();
+        self.recent.order.retain(|(host, id)| {
+            hosts.iter().any(|(h, v)| {
+                let v = v.read(cx);
+                h == host && !v.parked && v.tabs.iter().any(|t| t.tree.contains(*id))
+            })
+        });
+        let Some((host, id)) = self.recent.step(here, back) else {
+            return;
+        };
+        self.recent.held = w.modifiers().modified();
+        self.focus(host, w, cx);
+        self.focused().update(cx, |v, cx| {
+            v.focus_existing(id);
+            v.refocus(w, cx);
+        });
+    }
 }
 fn neighbor_tab(
     tabs: &[(Target, usize)],
@@ -508,6 +558,9 @@ impl Preview {
     pub(super) fn cycle_tabs(&mut self, prev: bool, w: &mut Window, cx: &mut Context<Self>) {
         self.navigate(w, cx, move |d, w, cx| d.cycle(prev, w, cx));
     }
+    pub(super) fn cycle_recent(&mut self, back: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(w, cx, move |d, w, cx| d.recent(back, w, cx));
+    }
     pub(super) fn jump_tab(&mut self, number: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.navigate(w, cx, move |d, w, cx| d.jump(number, w, cx));
     }
@@ -515,6 +568,8 @@ impl Preview {
 
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let here = self.viewing(cx);
+        self.recent.visit(here);
         let front = self.focused();
         if self.host_tabs
             && let (Some(cloud), Some(local)) = (self.views.get(&Cloud), self.views.get(&ThisMac))
@@ -606,13 +661,41 @@ impl Render for Desktop {
         } else {
             root.child(self.strip(w, cx))
         };
+        let root = root.on_modifiers_changed(cx.listener(|d, e: &ModifiersChangedEvent, _, cx| {
+            if d.recent.held && !e.modifiers.modified() {
+                d.recent.held = false;
+                cx.notify();
+            }
+        }));
         front.update(cx, |v, cx| v.overlays(root, w, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Cloud, ThisMac, neighbor_tab};
+    use super::{Cloud, Recent, ThisMac, neighbor_tab};
+    #[test]
+    fn recent_panes_toggle_on_a_tap_and_go_further_back_while_held() {
+        let (a, b, c) = ((Cloud, 1), (ThisMac, 1), (Cloud, 2));
+        let mut recent = Recent::default();
+        [a, b, c, c].into_iter().for_each(|p| recent.visit(p));
+        // Separate taps alternate between the last two.
+        assert_eq!(recent.step(c, true), Some(b));
+        recent.visit(b);
+        assert_eq!(recent.step(b, true), Some(c));
+        recent.visit(c);
+        // Rendering each stop while held must not reorder the list.
+        recent.held = true;
+        recent.visit(b);
+        assert_eq!(recent.step(b, true), Some(a));
+        recent.visit(a);
+        assert_eq!(recent.step(a, true), Some(c));
+        assert_eq!(recent.step(a, false), Some(b));
+        // Letting go makes the chosen pane the newest.
+        recent.held = false;
+        recent.visit(a);
+        assert_eq!(recent.order, [b, c, a]);
+    }
     #[test]
     fn host_tabs_are_opt_in_and_keep_the_selected_execution_host() {
         use super::HostMode::{self, *};

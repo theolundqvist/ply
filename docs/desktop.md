@@ -30,6 +30,8 @@ The SSH host, updater and unsent attachment files stay on the laptop. Draft text
 
 `ply ui --help [QUERY]` lists desktop actions without running them. `ply ui run session-usage` opens the usage panel; `ply ui run balance` rearranges panes. Actions target the caller’s open pane, or the focused pane outside an agent. Use `ply ui run --agent ID NAME` to target another pane. Sensitive actions such as sending a draft, using the clipboard or quitting require desktop confirmation. These actions require a connected desktop and never replay after reconnecting.
 
+Press **Ctrl+Tab** to go back to the pane you last viewed, in any tab. Keep **Ctrl** down and press **Tab** again to go further back, or add **Shift** to go forward.
+
 To look up a shortcut, press **⌘K** and type `cmd+u` or `cmd+shift+t`. Ply shows the assigned command, including any custom binding.
 
 Search **⌘K** for **system prompt** or **AGENTS.md**. One tab shows Ply’s generated instructions in a read-only pane and each instruction file in its own editable pane. File edits autosave on the host. Existing chats receive changes to instruction files and built-in guidance as a diff at the end of the conversation. New chats start with the latest instructions.

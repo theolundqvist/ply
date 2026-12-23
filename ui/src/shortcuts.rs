@@ -223,6 +223,7 @@ fn default_action(sidebar_mode: bool, prefix: Option<&Keystroke>, s: &Keystroke)
         "0" if cmd && m.shift => ResetZoom,
         _ if cmd && s.key_char.as_deref() == Some("+") => ZoomIn,
         "h" | "l" if m.control && m.shift => Switch(key == "h"),
+        "tab" if m.control => Recent(!m.shift),
         "t" if cmd && m.shift => Terminal,
         "t" if cmd => New,
         "w" if plain_cmd => Close,
