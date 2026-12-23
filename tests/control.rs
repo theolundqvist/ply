@@ -1488,6 +1488,22 @@ fn bridge_tunnels_raw_bytes_to_loopback_without_a_daemon() {
         drop(input);
         assert!(bridge.wait_with_output().unwrap().status.success());
     }
+    // sshd must be able to close its pipe while the server is silent.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut bridge, _input) = open(silent.local_addr().unwrap().port());
+    let mut output = bridge.stdout.take().unwrap();
+    output.read_exact(&mut [0; 12]).unwrap();
+    let _held = silent.accept().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let (closed, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(output);
+        closed.send(()).unwrap();
+    });
+    let result = wait.recv_timeout(Duration::from_secs(3));
+    bridge.kill().unwrap();
+    bridge.wait().unwrap();
+    result.unwrap();
     let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = unused.local_addr().unwrap().port();
     drop(unused);

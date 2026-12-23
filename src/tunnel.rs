@@ -3,7 +3,7 @@ use crate::Result;
 use serde_json::{Value, json};
 use std::{
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpStream},
     os::fd::AsFd,
 };
@@ -16,6 +16,19 @@ pub(crate) fn port(line: &str) -> Option<u16> {
             .and_then(|port| port.try_into().ok())
             .unwrap_or(0)
     })
+}
+
+// io::copy splices, which locks the pipe while the socket is idle and freezes sshd.
+fn copy(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
+    let mut buffer = vec![0; 64 << 10];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => to.write_all(&buffer[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 pub(crate) fn run(port: u16) -> Result<()> {
@@ -33,9 +46,9 @@ pub(crate) fn run(port: u16) -> Result<()> {
     writeln!(out, "{}", json!({"ok":true}))?;
     let mut upload = socket.try_clone()?;
     std::thread::spawn(move || {
-        let _ = io::copy(&mut io::stdin().lock(), &mut upload);
+        let _ = copy(&mut io::stdin().lock(), &mut upload);
         let _ = upload.shutdown(Shutdown::Both);
     });
-    let _ = io::copy(&mut socket, &mut out);
+    let _ = copy(&mut socket, &mut out);
     Ok(())
 }
