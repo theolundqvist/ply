@@ -14,6 +14,7 @@ struct Message: View {
     let open: (FileRef) -> Void
     @State private var expanded: Bool
     @State private var output: String?
+    @State private var input: String?
     @State private var showVersions = false
     @State private var versions: [Version] = []
     @State private var versionError: String?
@@ -33,22 +34,23 @@ struct Message: View {
             if event.tool {
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 8) {
-                        if view != .inputs { Text(event.body).foregroundStyle(Color(rgb: 0x00ff88)) }
+                        if view != .inputs { Text(input ?? event.body).foregroundStyle(Color(rgb: 0x00ff88)) }
                         Text(output ?? "Loading output…")
                     }.font(.caption.monospaced()).textSelection(.enabled)
                 } label: {
                     HStack {
                         Image(systemName: "terminal")
-                        if view == .inputs { Text(event.body) } else { Text(event.body.prefix(120)).lineLimit(1) }
+                        if view == .inputs { Text(input ?? event.body) } else { Text(event.body.prefix(120)).lineLimit(1) }
                         Spacer()
                         if let ms = event.tool_ms { Text("\(ms)ms") }
                     }.font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
                 .onChange(of: view) { _, level in expanded = level == .full }
-                .task(id: "\(expanded)-\(event.tool_ms ?? -1)") {
-                    guard expanded else { return }
+                .task(id: "\(expanded)-\(view == .inputs)-\(event.tool_ms ?? -1)") {
+                    guard expanded || view == .inputs && event.clipped == true && input == nil else { return }
                     do {
-                        let result: History = try await bridge.call(["op": "transcript", "agent": agent, "tool": event.seq])
+                        let result = try await tool()
+                        if event.clipped == true { input = result.input }
                         let body = result.events.map(\.body).joined()
                         output = body.isEmpty ? "No output" : body
                     } catch { output = error.localizedDescription }
@@ -76,9 +78,19 @@ struct Message: View {
             }
         }.frame(maxWidth: .infinity, alignment: .leading).contextMenu {
             if !event.body.isEmpty {
-                Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = event.body }
+                Button("Copy", systemImage: "doc.on.doc") {
+                    guard event.clipped == true && input == nil else {
+                        UIPasteboard.general.string = input ?? event.body
+                        return
+                    }
+                    Task { UIPasteboard.general.string = (try? await tool().input) ?? event.body }
+                }
             }
         }
+    }
+
+    private func tool() async throws -> History {
+        try await bridge.call(["op": "transcript", "agent": agent, "tool": event.seq])
     }
 
     @ViewBuilder private var revisedContents: some View {

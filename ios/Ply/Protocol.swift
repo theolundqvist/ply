@@ -144,6 +144,7 @@ struct Event: Codable, Identifiable {
     let tool_index: Int?
     let tool_started: Int64?
     var tool_ms: Int?
+    var clipped: Bool?
     let data: Media?
     var id: Int64 { seq }
     var tool: Bool { kind == "shell" || kind == "tool_call" }
@@ -220,6 +221,7 @@ struct History: Decodable {
     let events: [Event]
     let edit_head: Int64?
     let older: Bool?
+    let input: String?
 }
 
 struct Transcript: Codable {
@@ -379,7 +381,7 @@ extension SSHBridge {
     }
 
     func snapshot(_ id: String, after cursor: Int64, editHead: Int64? = nil) async throws -> Snapshot {
-        var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "children": [id],
+        var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "tool_previews": true, "children": [id],
                                       "mobile_children": true, "indicators": [] as [String], "live_activity": true, "usage": false]
         if let editHead { request["edit_after"] = [id: editHead] }
         return try await call(request, retryStale: true, fastResume: true)

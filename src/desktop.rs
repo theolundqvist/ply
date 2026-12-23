@@ -549,6 +549,11 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
             let mut page = transcript::page(&tx, id, &Value::Null)?;
             reply["older"][id] = page["older"].take();
             reply["head"][id] = page["head"].take();
+            if req["tool_previews"] == true
+                && let Some(events) = page["events"].as_array_mut()
+            {
+                transcript::clip(events);
+            }
             page["events"].take()
         } else {
             events(&tx, id, cursor, false)?
@@ -671,6 +676,35 @@ mod tests {
         assert_eq!(menu["sidebar_history"], *history);
         assert_eq!(menu["sessions"][0]["id"], "child");
         assert!(menu["crons"].is_array());
+    }
+
+    #[test]
+    fn tool_previews_clip_long_commands_and_expanding_returns_the_whole_input() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch("INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','','',1,1)")
+            .unwrap();
+        let long = "å".repeat(2000);
+        let linked = format!("{long} https://example.com");
+        for (i, body) in [long.as_str(), linked.as_str(), "ls"].iter().enumerate() {
+            db.execute(
+                "INSERT INTO events(agent,kind,body,time,data) VALUES('a','shell',?1,1,json_object('id','c','index',?2))",
+                (body, i as i64),
+            )
+            .unwrap();
+        }
+        let read = |req| super::transcript(&db, &req).unwrap();
+        let page = read(json!({"agent":"a","tool_previews":true}));
+        let events = page["events"].as_array().unwrap();
+        assert!(events[0]["body"].as_str().unwrap().len() <= 600);
+        assert_eq!(events[0]["clipped"], true);
+        assert_eq!(events[1]["body"], linked);
+        assert_eq!(events[2]["body"], "ls");
+        assert!(events[2]["clipped"].is_null());
+        let whole = read(json!({"agent":"a"}));
+        assert_eq!(whole["events"][0]["body"], long);
+        let tool = read(json!({"agent":"a","tool":events[0]["seq"]}));
+        assert_eq!(tool["input"], long);
     }
 
     #[test]

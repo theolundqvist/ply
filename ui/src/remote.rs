@@ -153,6 +153,7 @@ fn host_command(target: Target, program: &str) -> io::Result<Command> {
             .arg(socket);
         cmd.args([
             "-T",
+            "-oCompression=yes",
             "-oBatchMode=yes",
             "-oConnectTimeout=6",
             "-oServerAliveInterval=5",

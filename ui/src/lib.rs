@@ -163,6 +163,12 @@ enum ToolView {
     Quiet,
     Answers,
 }
+impl ToolView {
+    // Whether commands start collapsed, so their full text can wait.
+    fn previews(self) -> bool {
+        !matches!(self, Self::Full | Self::Inputs)
+    }
+}
 
 impl ToolView {
     fn level(self) -> u8 {

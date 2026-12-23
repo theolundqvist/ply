@@ -890,6 +890,7 @@ struct Tool {
     detail: Option<Box<OnceCell<Rich>>>,
     input_only: bool,
     lazy: bool,
+    clipped: bool,
     through: i64,
     loading: Option<Task<()>>,
     pending: Vec<serde_json::Value>,
@@ -1043,29 +1044,32 @@ impl Tool {
             .min_w_0()
             .when(!compact, |d| d.text_size(unit(16.)).line_height(unit(23.)))
             .child(header)
-            .when(open && self.lazy && self.loading.is_none(), |d| {
-                let view = cx.weak_entity();
-                d.child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, w, cx| {
-                            if bounds.intersects(&w.content_mask().bounds) {
-                                cx.defer(move |cx| {
-                                    let _ = view.update(cx, |v, cx| {
-                                        if let Some(p) = v.chat_pane(pane)
-                                            && let Some(i) = p.index(index as i64)
-                                        {
-                                            p.load_tool(pane, i, cx);
-                                        }
+            .when(
+                (open && self.lazy || self.input_only && self.clipped) && self.loading.is_none(),
+                |d| {
+                    let view = cx.weak_entity();
+                    d.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, w, cx| {
+                                if bounds.intersects(&w.content_mask().bounds) {
+                                    cx.defer(move |cx| {
+                                        let _ = view.update(cx, |v, cx| {
+                                            if let Some(p) = v.chat_pane(pane)
+                                                && let Some(i) = p.index(index as i64)
+                                            {
+                                                p.load_tool(pane, i, cx);
+                                            }
+                                        });
                                     });
-                                });
-                            }
-                        },
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
                     )
-                    .absolute()
-                    .inset_0(),
-                )
-            })
+                },
+            )
             .when_some(self.detail.as_ref(), |d, detail| {
                 let body = detail.get_or_init(|| {
                     let mut draft = Draft::default();
@@ -1121,7 +1125,8 @@ pub struct Block {
 }
 impl super::Pane {
     pub(super) fn load_tool(&mut self, id: usize, i: usize, cx: &mut Context<Preview>) {
-        if !matches!(&self.blocks[i].body, Body::Tool(t) if t.lazy && t.loading.is_none()) {
+        if !matches!(&self.blocks[i].body, Body::Tool(t) if (t.lazy || t.clipped) && t.loading.is_none())
+        {
             return;
         }
         let seq = self.blocks[i].seq;
@@ -1145,6 +1150,16 @@ impl super::Pane {
                 match result {
                     Ok(data) => {
                         tool.lazy = false;
+                        if mem::take(&mut tool.clipped)
+                            && let Some(input) = data["input"].as_str()
+                        {
+                            tool.body = input.to_owned();
+                            tool.command_len = input.len();
+                            tool.breaks = input.matches('\n').count();
+                            if let Some(detail) = &mut tool.detail {
+                                detail.take();
+                            }
+                        }
                         for e in super::live::rows(&data["events"]).iter().chain(&pending) {
                             block.append_result(e, super::live::s(&e["body"]));
                         }
@@ -1307,6 +1322,7 @@ impl Block {
                 detail: None,
                 input_only: false,
                 lazy: event["lazy"] == true,
+                clipped: event["clipped"] == true,
                 through: 0,
                 loading: None,
                 pending: Vec::new(),

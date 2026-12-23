@@ -516,13 +516,12 @@ struct Account<'a> {
 }
 
 impl Account<'_> {
-    // A reading can go stale while the account still works, so only a real sign-out offers a login.
+    // A late reading isn't a sign-out. Antigravity never reports sign-outs.
     fn login(&self) -> Option<&'static str> {
-        self.signed_out?;
         match self.provider {
-            "claude" => Some("ply login claude"),
-            "codex" => Some("ply login codex"),
-            p if registry::agy_profile(p) => Some("ply login agy"),
+            "claude" if self.signed_out.is_some() => Some("ply login claude"),
+            "codex" if self.signed_out.is_some() => Some("ply login codex"),
+            p if registry::agy_profile(p) && self.status == Some("Stale") => Some("ply login agy"),
             _ => None,
         }
     }
@@ -616,7 +615,15 @@ impl Account<'_> {
                         .child(label(who, SOFT).text_size(unit(13.)).truncate()),
                 )
                 .child(
-                    label(status, if status == "Stale" { GOLD } else { DIM }).text_size(unit(13.)),
+                    label(
+                        status,
+                        if matches!(status, "Stale" | "Signed out") {
+                            GOLD
+                        } else {
+                            DIM
+                        },
+                    )
+                    .text_size(unit(13.)),
                 );
         }
         if let Some(command) = login {
@@ -761,8 +768,9 @@ impl Usage {
             let reset = bucket["reset"].as_i64().filter(|_| !disabled);
             let status = if disabled {
                 Some("Disabled")
+            } else if signed_out.is_some() {
+                Some("Signed out")
             } else if bucket["stale"] == true
-                || signed_out.is_some()
                 || fetched.is_some_and(|t| freshness::stale(t, reset, now))
             {
                 Some("Stale")

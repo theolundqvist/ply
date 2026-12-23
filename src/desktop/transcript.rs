@@ -6,6 +6,7 @@ use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 
 const PAGE: usize = 100;
+const PREVIEW: usize = 600;
 const VISIBLE: &str = "(kind IN ('user','shell','error','tool_call','media') OR (kind='assistant' AND body<>'') OR seq=?3)";
 
 pub(crate) fn transcript(db: &Connection, req: &Value) -> Result<Value> {
@@ -33,9 +34,26 @@ pub(crate) fn transcript(db: &Connection, req: &Value) -> Result<Value> {
     }
     tx.commit()?;
     if let Some(events) = reply["events"].as_array_mut() {
+        if req["tool_previews"] == true {
+            clip(events);
+        }
         super::inline_media(events, &mut (64 * 1024));
     }
     Ok(reply)
+}
+
+// Collapsed commands only show their first line. Keep commands with links whole
+// because clients list the pull requests they mention.
+pub(super) fn clip(events: &mut [Value]) {
+    for event in events.iter_mut().filter(|e| e["kind"] == "shell") {
+        if let Value::String(body) = &mut event["body"]
+            && body.len() > PREVIEW
+            && !body.contains("://")
+        {
+            body.truncate(body.floor_char_boundary(PREVIEW));
+            event["clipped"] = true.into();
+        }
+    }
 }
 
 fn slice(
@@ -149,6 +167,13 @@ pub(super) fn page(db: &Connection, id: &str, req: &Value) -> Result<Value> {
     if let Some(seq) = req["tool"].as_i64() {
         let mut reply = json!({"head":head});
         reply["events"] = Value::Array(results(db, id, seq)?);
+        reply["input"] = db
+            .query_row(
+                "SELECT body FROM events WHERE agent=? AND seq=?",
+                (id, seq),
+                |r| r.get::<_, String>(0),
+            )?
+            .into();
         return Ok(reply);
     }
     let prompt = req["prompt"] == true;

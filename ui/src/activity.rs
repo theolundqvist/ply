@@ -43,6 +43,8 @@ pub(super) struct Live {
     tools: Vec<Task>,
     offsets: [usize; 2],
     pub waiting: Option<String>,
+    // Partial polls can return a session row without its activity.
+    pub requested: bool,
 }
 
 struct Task {
@@ -56,6 +58,9 @@ impl Live {
     pub fn update(&mut self, enabled: bool, data: &Value) {
         if !enabled {
             *self = Self::default();
+            return;
+        }
+        if !self.requested {
             return;
         }
         let tasks = |group: &str| {
@@ -291,14 +296,21 @@ mod tests {
 
     #[test]
     fn switching_off_ignores_in_flight_work_and_reenabling_uses_fresh_data() {
-        let mut live = Live::default();
+        let mut live = Live {
+            requested: true,
+            ..Default::default()
+        };
         let data = json!({"subagents":[{"id":"a","started":12}],"tools":[{"started":15}],"waiting_for":["A"]});
         live.update(true, &data);
         assert_eq!((live.subagents.len(), live.tools.len()), (1, 1));
         assert!(live.waiting.is_some());
         live.update(false, &data);
         assert!(live.subagents.is_empty() && live.tools.is_empty() && live.waiting.is_none());
+        live.requested = true;
         live.update(true, &json!({"tools":[{"started":42}]}));
         assert!(live.subagents.is_empty() && live.tools.len() == 1 && live.tools[0].started == 42);
+        live.requested = false;
+        live.update(true, &serde_json::Value::Null);
+        assert_eq!(live.tools.len(), 1);
     }
 }

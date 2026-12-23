@@ -117,7 +117,7 @@ impl Pane {
         if id == import::PREVIEW {
             json!({"op":"import","action":"preview","windowed":true,"id":self.agent})
         } else {
-            json!({"op":"transcript","agent":self.agent})
+            json!({"op":"transcript","agent":self.agent,"tool_previews":self.tool_view.previews()})
         }
     }
 

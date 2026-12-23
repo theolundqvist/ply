@@ -630,18 +630,21 @@ impl Preview {
         let mut opened = json!({});
         let mut edit_after = json!({});
         let mut skipped = false;
+        let mut previews = true;
         for (&id, p) in &mut self.panes {
             if p.agent.is_empty() {
                 continue;
             }
             let busy =
                 p.state == "running" || p.pending() || !p.queued.is_empty() || !p.history.received;
-            if !poll.includes(&self.tabs[self.current], id, busy) {
+            p.live.requested = poll.includes(&self.tabs[self.current], id, busy);
+            if !p.live.requested {
                 skipped = true;
                 continue;
             }
             p.history.polled = p.cursor;
             opened[&p.agent] = json!(p.cursor);
+            previews &= p.tool_view.previews();
             if let Some(head) = p.history.edits.head {
                 edit_after[&p.agent] = head.into();
             }
@@ -729,7 +732,7 @@ impl Preview {
             "op":"desktop", "commands":true, "recent_input":self.report_activity && recent_input(),
             "children":full.then_some(children), "read_baseline":self.workspace.reads.baseline.is_none() || self.alerts.needs_baseline(&self.settings),
             "ping_version":self.ping_inbox.version, "pings":notifications::enabled(&self.settings),
-            "indicators":full.then_some(indicators), "placement_after":self.workspace.placement, "windowed":true,
+            "indicators":full.then_some(indicators), "placement_after":self.workspace.placement, "windowed":true, "tool_previews":previews,
             "opened":opened, "edit_after":edit_after, "directory":directory,
             "directory_children":children_only, "directory_parent":parent, "live_activity":self.settings.show_live_activity,
             "defer_usage":poll != Poll::Live || self.initial
