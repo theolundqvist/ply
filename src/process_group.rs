@@ -47,6 +47,8 @@ pub fn init() -> io::Result<()> {
         let _ = fs::write(daemon.join("cgroup.procs"), pid);
     }
     fs::write(base.join("cgroup.subtree_control"), "+cpu +memory")?;
+    // Chats must stay responsive while agents saturate the host.
+    fs::write(daemon.join("cpu.weight"), "10000")?;
     for entry in fs::read_dir(base)? {
         let entry = entry?;
         if entry

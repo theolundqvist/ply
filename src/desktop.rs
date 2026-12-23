@@ -1,4 +1,9 @@
 use crate::{Connection, Result, Value, agents::rows, json};
+use rusqlite::OptionalExtension;
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
 
 pub(crate) mod agy_usage;
 pub(crate) mod dashboard;
@@ -317,22 +322,58 @@ pub(crate) struct Client {
 // Only the sidebar needs a history sweep. Keep it independent of directory
 // menus and usage rollups. Open panes also need a sort key, even if a pane is
 // older than the history window, imported or a child in a split tab.
+// The last human message and unread notice only change when a chat gets new events.
+type Recent = (i64, Option<i64>, i64);
+static RECENT: LazyLock<Mutex<HashMap<(String, String), Recent>>> = LazyLock::new(Default::default);
+
+fn recent(db: &Connection, agent: &str) -> Result<Recent> {
+    let head: i64 = db
+        .prepare_cached("SELECT coalesce(max(seq),0) FROM events WHERE agent=?")?
+        .query_row([agent], |r| r.get(0))?;
+    // In-memory databases have no path to tell them apart.
+    let key = db
+        .path()
+        .filter(|p| !p.is_empty())
+        .map(|p| (p.to_owned(), agent.to_owned()));
+    let last = key
+        .as_ref()
+        .and_then(|k| RECENT.lock().unwrap().get(k).copied())
+        .filter(|r| r.0 <= head);
+    if let Some(last) = last.filter(|r| r.0 == head) {
+        return Ok(last);
+    }
+    let (from, before) = last.map_or((0, None), |r| (r.0, r.1));
+    let sent = db
+        .prepare_cached(
+            "SELECT time FROM events INDEXED BY activity WHERE agent=? AND seq>?
+                AND kind IN ('user','assistant','shell','tool_call','error') AND kind='user'
+                AND json_extract(data,'$.sender') IS NULL ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row((agent, from), |r| r.get(0))
+        .optional()?
+        .or(before);
+    let latest = (head, sent, notice(db, agent)?);
+    if let Some(key) = key {
+        RECENT.lock().unwrap().insert(key, latest);
+    }
+    Ok(latest)
+}
+
 fn sidebar_history(db: &Connection, opened: &str) -> Result<Value> {
     let mut history = rows(
         db,
         "WITH recent AS (SELECT id FROM agents WHERE parent IS NULL AND source IS NULL
             ORDER BY updated DESC LIMIT 500)
-         SELECT a.id,a.title,a.state,a.cwd,a.created,a.updated,a.parent,a.source,
-            (SELECT e.time FROM events e INDEXED BY activity WHERE e.agent=a.id
-                AND e.kind IN ('user','assistant','shell','tool_call','error') AND e.kind='user'
-                AND json_extract(e.data,'$.sender') IS NULL ORDER BY e.seq DESC LIMIT 1) sent
+         SELECT a.id,a.title,a.state,a.cwd,a.created,a.updated,a.parent,a.source
          FROM agents a WHERE a.id IN (SELECT id FROM recent UNION SELECT key FROM json_each(?1))
          ORDER BY a.updated DESC,a.id",
         [opened],
     )?;
     // The background state observer only sees a bounded subset of these rows.
     for row in history.as_array_mut().unwrap() {
-        row["notice"] = notice(db, row["id"].as_str().unwrap())?.into();
+        let (_, sent, notice) = recent(db, row["id"].as_str().unwrap())?;
+        row["sent"] = sent.into();
+        row["notice"] = notice.into();
     }
     Ok(history)
 }
@@ -630,6 +671,36 @@ mod tests {
         assert_eq!(menu["sidebar_history"], *history);
         assert_eq!(menu["sessions"][0]["id"], "child");
         assert!(menu["crons"].is_array());
+    }
+
+    #[test]
+    fn sidebar_history_follows_new_events_after_a_cached_read() {
+        let path = std::env::temp_dir().join(format!("ply-sidebar-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            "INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','','',1,1);
+             INSERT INTO events(agent,kind,body,time) VALUES('a','user','First',1);",
+        )
+        .unwrap();
+        let read = || {
+            let page = super::sidebar_history(&db, "{}").unwrap();
+            (page[0]["sent"].clone(), page[0]["notice"].clone())
+        };
+        assert_eq!(read(), (json!(1), json!(0)));
+        db.execute_batch(
+            r#"INSERT INTO events(agent,kind,body,time,data) VALUES
+             ('a','delivery','',2,'{"seq":1}'),('a','assistant','Done',3,NULL),
+             ('a','end','',4,'{"state":"idle","seq":1}');"#,
+        )
+        .unwrap();
+        assert_eq!(read(), (json!(1), json!(3)));
+        db.execute_batch("INSERT INTO events(agent,kind,body,time) VALUES('a','user','Next',5)")
+            .unwrap();
+        assert_eq!(read(), (json!(5), json!(3)));
+        assert_eq!(read(), (json!(5), json!(3)));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
