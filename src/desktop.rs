@@ -1038,6 +1038,49 @@ mod tests {
     }
 
     #[test]
+    fn unpriced_chats_never_delay_messages_and_connections_share_totals() {
+        let path = std::env::temp_dir().join(format!("ply-usage-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO agents(id,title,cwd,model,effort,created,updated) VALUES('a','','','','',1,1);
+             INSERT INTO agents(id,title,cwd,model,effort,created,updated,parent) VALUES('b','','','','',1,1,'a');
+             INSERT INTO events(agent,kind,body,time,data) VALUES
+             ('a','assistant','First',1,'{"usage":{"input":10,"usd":1}}'),
+             ('b','assistant','Child',1,'{"usage":{"input":5,"usd":2}}');"#,
+        )
+        .unwrap();
+        let req = json!({"opened":{"a":0}});
+        let mut client = Client::default();
+        let first = snapshot(&db, &req, &mut client).unwrap();
+        assert_eq!(first["events"]["a"][0]["body"], "First");
+        assert!(first.get("usage").is_none());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let usage = loop {
+            let next = snapshot(&db, &json!({"opened":{"a":9}}), &mut client).unwrap();
+            if let Some(usage) = next.get("usage") {
+                break usage.clone();
+            }
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(usage[0]["input"], 10);
+        assert_eq!(usage[0]["subagents"]["priced_usd"], 2.);
+        db.execute_batch(
+            r#"INSERT INTO events(agent,kind,body,time,data) VALUES
+             ('a','assistant','Second',2,'{"usage":{"input":3,"usd":1}}');"#,
+        )
+        .unwrap();
+        // A new connection starts from the shared totals and only adds what is new.
+        let other = snapshot(&db, &req, &mut Client::default()).unwrap();
+        assert_eq!(other["usage"][0]["input"], 13);
+        assert_eq!(other["usage"][0]["priced_usd"], 2.);
+        let same = snapshot(&db, &req, &mut client).unwrap();
+        assert_eq!(same["usage"][0]["input"], 13);
+    }
+
+    #[test]
     fn restore_defers_usage_without_losing_replies_or_totals() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("schema.sql")).unwrap();

@@ -3676,6 +3676,48 @@ esac
 }
 
 #[test]
+fn an_update_does_not_forget_the_users_unanswered_question() {
+    let mut host = Host::new("update-question");
+    let agent = host.root();
+    let curl = host.dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > input
+if grep -q 'Private check:' input; then
+    text='<reply>\nThe page is ready.\n</reply>\n<stop/>'
+elif grep -q 'server updated' input; then
+    text='My alerts survived the update.\n<stop/>'
+else
+    touch working
+    while :; do sleep .01; done
+fi
+printf 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$text"
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(&["agent", "send", &agent, "Where is the page?"], None);
+    host.wait_for_file("working");
+    host.db()
+        .execute(
+            "INSERT INTO settings SELECT 'update_after',max(seq) FROM events",
+            [],
+        )
+        .unwrap();
+    let mut child = host.child.take().unwrap();
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    assert!(child.wait().unwrap().success());
+    host.start();
+    assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+    let page = host.request(&json!({"op":"transcript","agent":agent}));
+    let replies: Vec<_> = page["ok"]["events"].as_array().unwrap().iter()
+        .filter(|e| e["reply_phase"] == "reply")
+        .map(|e| e["body"].as_str().unwrap()).collect();
+    assert_eq!(replies, ["The page is ready."]);
+}
+
+#[test]
 fn restart_only_continues_the_child_that_was_working() {
     let mut host = Host::new("recover-child");
     let parent = host.root();
@@ -5842,7 +5884,7 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
     let sol = step(10_000);
     assert_eq!(
         fs::read_to_string(host.dir.join("preparations")).unwrap(),
-        "checked\nchecked\n"
+        "checked\n"
     );
     let header = sol["systemPrompt"][0].as_str().unwrap();
     assert!(header.contains("openai-codex/gpt-6.2-sol") && header.contains("272000"));

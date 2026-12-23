@@ -2,7 +2,38 @@ use crate::{Connection, OptionalExtension, Result, Value, catalog::route, json, 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+// Folding a long chat takes seconds, so connections share finished ledgers by
+// database and agent, tagged with the pricing they used.
+type Folded = HashMap<(String, String), (i64, Ledger)>;
+static FOLDED: LazyLock<Mutex<Folded>> = LazyLock::new(Default::default);
+static FOLDING: AtomicBool = AtomicBool::new(false);
+
+// Price unseen chats off the request path. A later poll picks up the result.
+fn fold(path: &str, cold: Vec<Value>) {
+    if FOLDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        match Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(db) => {
+                for chat in cold {
+                    if let Err(e) = Usage::default().rows(&db, &[chat], true, None) {
+                        eprintln!("folding usage: {e}");
+                    }
+                }
+            }
+            Err(e) => eprintln!("folding usage: {e}"),
+        }
+        FOLDING.store(false, Ordering::Release);
+    });
+}
 
 // A bridge polls repeatedly; fold the imported prefix once and only append new live replies.
 #[derive(Default)]
@@ -11,6 +42,7 @@ pub struct Usage {
     descendants: Vec<Descendant>,
     pricing: Value,
     version: i64,
+    waiting: bool,
 }
 
 struct Descendant {
@@ -20,7 +52,7 @@ struct Descendant {
     last: i64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Ledger {
     model: String,
     last: i64,
@@ -29,13 +61,14 @@ struct Ledger {
     imported: Option<Imported>,
 }
 
+#[derive(Clone)]
 struct Imported {
     source: String,
     external: String,
     version: Version,
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Version {
     reply: i64,
     usage: i64,
@@ -50,6 +83,7 @@ impl Version {
     }
 }
 
+#[derive(Clone)]
 struct Totals {
     last: i64,
     tokens: Option<u64>,
@@ -417,7 +451,7 @@ impl Usage {
         refresh: bool,
         opened: Option<&str>,
     ) -> Result<Option<Value>> {
-        let mut changed = refresh;
+        let mut changed = refresh || self.waiting;
         if let Some(ids) = opened {
             let mut query = db.prepare_cached(
                 "WITH RECURSIVE tree(root,id) AS (
@@ -545,6 +579,35 @@ impl Usage {
                 ledger.groups.clear();
             }
         }
+        // In-memory databases have no path to tell them apart.
+        let path = db.path().filter(|p| !p.is_empty());
+        if let Some(path) = path {
+            let shared = FOLDED.lock().unwrap();
+            let mut cold = Vec::new();
+            for (id, model) in agents.clone() {
+                let ledger = self.agents.get_mut(id).unwrap();
+                if ledger.last > 0 || !ledger.groups.is_empty() {
+                    continue;
+                }
+                let version = |l: &Ledger| l.imported.as_ref().map(|i| i.version.clone());
+                match shared.get(&(path.to_owned(), id.to_owned())) {
+                    Some((priced, done))
+                        if *priced == self.version && version(done) == version(ledger) =>
+                    {
+                        ledger.last = done.last;
+                        ledger.metered = done.metered;
+                        ledger.groups = done.groups.clone();
+                    }
+                    _ => cold.push(json!({"id":id,"model":model})),
+                }
+            }
+            drop(shared);
+            self.waiting = opened.is_some() && !cold.is_empty();
+            if self.waiting {
+                fold(path, cold);
+                return Ok(None);
+            }
+        }
         let mut stmt = db.prepare_cached(
             "SELECT e.seq,coalesce(json_extract(e.data,'$.usage.model'),
                 json_extract(e.data,'$.provider')||'/'||json_extract(e.data,'$.model'),
@@ -585,6 +648,7 @@ impl Usage {
                 ledger.last = imported.version.through();
                 ledger.metered = false;
             }
+            let before = ledger.last;
             let mut rows = stmt.query((id, ledger.last))?;
             while let Some(row) = rows.next()? {
                 let seq = row.get(0)?;
@@ -608,6 +672,17 @@ impl Usage {
                     &usage,
                     &self.pricing,
                 );
+            }
+            if let Some(path) = path {
+                let key = (path.to_owned(), id.to_owned());
+                let mut shared = FOLDED.lock().unwrap();
+                if before != ledger.last
+                    || shared
+                        .get(&key)
+                        .is_none_or(|(priced, _)| *priced != self.version)
+                {
+                    shared.insert(key, (self.version, ledger.clone()));
+                }
             }
         }
         let mut spend = HashMap::new();

@@ -327,6 +327,27 @@ struct TurnInputs {
     check_direct: bool,
 }
 
+// An update can interrupt an answer. Its resume notice is not the user's
+// request, so look for one that still has no published reply.
+fn unanswered(db: &Connection, agent: &str, notice: i64) -> Result<bool> {
+    let asked: Option<i64> = db.query_row(
+        "SELECT max(e.seq) FROM events e JOIN inbox i ON i.seq=e.seq
+         WHERE e.agent=?1 AND e.kind='user' AND e.seq<?2 AND i.state<>'pending'
+           AND json_extract(e.data,'$.sender') IS NULL AND json_extract(e.data,'$.compact') IS NULL",
+        (agent, notice),
+        |r| r.get(0),
+    )?;
+    let Some(asked) = asked else {
+        return Ok(false);
+    };
+    Ok(!db
+        .prepare(
+            "SELECT 1 FROM events WHERE agent=? AND seq>? AND kind='assistant'
+             AND json_extract(data,'$.reply_phase')='reply'",
+        )?
+        .exists((agent, asked))?)
+}
+
 fn drain(db: &mut Connection, agent: &str, when: Drain, turn: &mut TurnInputs) -> Result<usize> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Reserve queued inputs for the next working inference, not private preparation.
@@ -407,11 +428,12 @@ fn run_loop(
     } else {
         crate::catalog::thinking(&db, &history.model)?
     };
-    let (soft, started, mut turn) = db.query_row(
+    let (soft, started, mut turn, resumed) = db.query_row(
         "SELECT json_extract(data,'$.compact') IS 'soft',json_extract(data,'$.compact') IS 'maintenance',time,
             json_extract(data,'$.mode')='queue' AND (json_extract(data,'$.compact') IS NULL OR json_extract(data,'$.compact')='maintenance')
          AND json_extract(data,'$.sender') IS NOT NULL,
-         json_extract(data,'$.sender') IS NULL AND json_extract(data,'$.compact') IS NULL,coalesce(key,'')
+         json_extract(data,'$.sender') IS NULL AND json_extract(data,'$.compact') IS NULL,coalesce(key,''),
+         coalesce(key GLOB 'update:*',0)
          FROM events WHERE seq=?",
         [seq],
         |r| Ok((
@@ -423,8 +445,13 @@ fn run_loop(
                 check_direct: r.get(4)?,
                 wake: automatic_wake(r.get_ref(5)?.as_str()?),
             },
+            r.get::<_, bool>(6)?,
         )),
     )?;
+    if resumed {
+        turn.notification = true;
+        turn.check_direct = unanswered(&db, agent, seq)?;
+    }
     emit(
         &db,
         agent,
