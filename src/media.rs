@@ -427,7 +427,7 @@ fn preview(file: &fs::File, path: &Path, size: u64) -> Option<(Vec<u8>, u64)> {
         .args(["-i", "/dev/stdin", "-frames:v", "1", "-vf"])
         .arg("scale='min(iw,1600)':'min(ih,640)':force_original_aspect_ratio=decrease")
         .args(["-threads", "1", "-quality", "83", "-compression_level", "1"])
-        .args(["-f", "webp", "-"])
+        .args(["-c:v", "libwebp", "-f", "image2pipe", "-"])
         .stdin(file.try_clone().ok()?)
         .output()
         .ok()?;
