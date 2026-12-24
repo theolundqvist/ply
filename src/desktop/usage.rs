@@ -285,6 +285,10 @@ pub(crate) fn estimate_call(pricing: &Value, model: &str, usage: &Value) -> Opti
 impl Totals {
     fn add(&mut self, seq: i64, model: &str, u: &Value, pricing: &Value) {
         let counts = counts(u);
+        let billed = charge(pricing, model, u, counts);
+        if u["failed"] == true && counts == [None; 4] && billed.is_none() {
+            return;
+        }
         if seq > self.last && !u["handoff"].is_i64() {
             self.last = seq;
             self.tokens = if u["agy_turn_ms"].is_number() {
@@ -296,7 +300,7 @@ impl Totals {
         for (total, count) in self.counts.iter_mut().zip(counts) {
             *total = total.and_then(|n| n.checked_add(count?));
         }
-        if let Some((price, parts)) = charge(pricing, model, u, counts) {
+        if let Some((price, parts)) = billed {
             self.priced += price;
             self.parts = self.parts.zip(parts).map(|(mut totals, parts)| {
                 for (total, amount) in totals.iter_mut().zip(parts) {
@@ -655,16 +659,17 @@ impl Usage {
                 ledger.last = seq;
                 let kind = row.get_ref(4)?.as_str()?;
                 // Live usage is authoritative even when no assistant follows or a poll splits the pair.
-                if std::mem::replace(&mut ledger.metered, kind == "usage") && kind == "assistant" {
+                if kind == "assistant" && std::mem::take(&mut ledger.metered) {
                     continue;
                 }
-                let route = row.get_ref(1)?.as_str_or_null()?.unwrap_or_default();
                 let usage: Value = row
                     .get_ref(2)?
                     .as_bytes_or_null()?
                     .map(serde_json::from_slice)
                     .transpose()?
                     .unwrap_or(Value::Null);
+                ledger.metered = kind == "usage" && usage["failed"] != true;
+                let route = row.get_ref(1)?.as_str_or_null()?.unwrap_or_default();
                 let legacy_cleanup = row.get::<_, Option<bool>>(5)? == Some(true);
                 ledger.groups.entry(row.get(3)?).or_insert(EMPTY).add(
                     if legacy_cleanup { 0 } else { seq },
@@ -713,5 +718,81 @@ impl Usage {
             }
         }
         Ok(Some(Value::Array(result)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EMPTY, Value, json};
+
+    #[test]
+    fn failed_tokenless_usage_preserves_context_totals_and_pricing() {
+        let mut totals = EMPTY;
+        let pricing = Value::Null;
+        totals.add(
+            10,
+            "opus",
+            &json!({
+                "input": 188_047,
+                "cached": 187_674,
+                "output": 103,
+                "cache_write": 369,
+                "request_usd": 0.0425,
+                "model": "opus",
+            }),
+            &pricing,
+        );
+        let priced_before = totals.priced;
+        assert!(priced_before > 0.);
+        totals.add(
+            11,
+            "opus",
+            &json!({
+                "cached_prefix_tokens": null,
+                "context_window": 1_000_000,
+                "failed": true,
+                "model": "opus",
+                "request_ms": 1307,
+            }),
+            &pricing,
+        );
+        totals.add(
+            12,
+            "neon",
+            &json!({
+                "agy_turn_ms": 4125,
+                "context_used": 0,
+                "context_window": 1_048_576,
+                "failed": true,
+                "model": "neon",
+            }),
+            &pricing,
+        );
+        assert_eq!(totals.last, 10);
+        assert_eq!(totals.tokens, Some(188_047));
+        assert_eq!(
+            totals.counts,
+            [Some(188_047), Some(187_674), Some(103), Some(369)]
+        );
+        assert_eq!(totals.unpriced, 0);
+        assert!((totals.priced - priced_before).abs() < 1e-12);
+
+        totals.add(
+            13,
+            "opus",
+            &json!({
+                "input": 190_000,
+                "cached": 188_000,
+                "output": 10,
+                "cache_write": 0,
+                "request_usd": 0.05,
+                "failed": true,
+                "model": "opus",
+            }),
+            &pricing,
+        );
+        assert_eq!(totals.last, 13);
+        assert_eq!(totals.tokens, Some(190_000));
+        assert!(totals.priced > priced_before);
     }
 }

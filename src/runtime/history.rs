@@ -585,6 +585,9 @@ impl History {
                     continue;
                 }
                 "usage" => {
+                    if data["failed"] == true && data["input"].is_null() {
+                        continue;
+                    }
                     self.pending_feedback =
                         data["request_ms"].is_u64() || data["agy_turn_ms"].is_u64();
                     if self.handoff.is_some() {

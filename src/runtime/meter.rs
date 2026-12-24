@@ -199,8 +199,11 @@ impl Meter {
     }
 
     pub(super) fn charge(&mut self, usage: &Value) {
-        self.steps += 1;
         let tokens = COUNTERS.map(|key| usage[key].as_u64());
+        if usage["failed"] == true && tokens == [None; 5] {
+            return;
+        }
+        self.steps += 1;
         for (total, count) in self.totals.iter_mut().zip(tokens) {
             *total = total.zip(count).map(|(sum, n)| sum + n);
         }
@@ -232,6 +235,9 @@ impl Meter {
     }
 
     pub fn record(&mut self, mut usage: Value) {
+        if usage["failed"] == true && COUNTERS.iter().all(|key| usage[*key].is_null()) {
+            return;
+        }
         self.charge(&usage);
         if let Some(fields) = usage.as_object_mut() {
             fields.remove("cttl");
@@ -345,5 +351,39 @@ impl Meter {
             report["pricing_error"] = error.clone();
         }
         report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Meter;
+    use crate::{Connection, json};
+
+    #[test]
+    fn failed_tokenless_usage_does_not_wipe_meter_state() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../schema.sql")).unwrap();
+        let mut meter = Meter::new(&db, "opus").unwrap();
+        meter.record(json!({
+            "input": 188_047,
+            "output": 103,
+            "cached": 187_674,
+            "cache_write": 369,
+            "reasoning": 0,
+            "request_usd": 0.0425,
+            "model": "opus",
+        }));
+        meter.record(json!({
+            "cached_prefix_tokens": null,
+            "context_window": 1_000_000,
+            "failed": true,
+            "model": "opus",
+            "request_ms": 1307,
+        }));
+        let report = meter.report("opus");
+        assert_eq!(report["steps"], 1);
+        assert_eq!(report["last"]["input"], 188_047);
+        assert_eq!(report["total"]["input"], 188_047);
+        assert!((report["total_usd"].as_f64().unwrap() - 0.0425).abs() < 1e-9);
     }
 }
