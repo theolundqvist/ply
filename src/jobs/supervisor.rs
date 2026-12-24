@@ -5,6 +5,7 @@ pub(super) use super::macos::Signals;
 #[cfg(target_os = "macos")]
 use super::macos::socket;
 use super::{Result, db, finish, home, log_path, now, status};
+use crate::process_group::{self, Group};
 use rusqlite::{Connection, params};
 use std::{
     collections::VecDeque,
@@ -366,6 +367,15 @@ impl Drop for Session {
     }
 }
 
+struct Teardown(Option<Group>);
+impl Drop for Teardown {
+    fn drop(&mut self) {
+        if let Some(group) = &self.0 {
+            group.kill();
+        }
+    }
+}
+
 struct WriteRequest {
     stream: UnixStream,
     bytes: Vec<u8>,
@@ -606,7 +616,6 @@ fn execute(
     };
     command.current_dir(job["cwd"].as_str().unwrap());
     if let Some(owner) = job["owner"].as_str() {
-        crate::process_group::attach(&mut command, owner);
         command.env("PLY_AGENT", owner);
     } else {
         command.env_remove("PLY_AGENT");
@@ -636,6 +645,12 @@ fn execute(
     })? {
         return Err("stopped before launch".into());
     }
+    // Dropped after the session, to stop descendants that left it.
+    let group = Teardown(Group::job(job["owner"].as_str(), id));
+    if let Some(group) = &group.0 {
+        process_group::attach(&mut command, group);
+    }
+    process_group::expendable();
     let mut session = Session::spawn(&mut command, pty)?;
     drop(command);
     let stopping=db.query_row("UPDATE jobs SET state='running',pid=?2,started=?3 WHERE id=?1 AND state='starting' RETURNING stop_requested",params![id,session.child.id(),now()],|r|r.get(0))?;

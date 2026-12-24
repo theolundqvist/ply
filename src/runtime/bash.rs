@@ -1,5 +1,8 @@
 use super::DisplayFile;
-use crate::{Result, emit, home, process_group};
+use crate::{
+    Result, emit, home,
+    process_group::{self, Group},
+};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
@@ -240,7 +243,7 @@ impl Stream {
     }
 }
 
-struct Process(Child);
+struct Process(Child, Option<Group>);
 
 impl Process {
     fn exited(&self) -> io::Result<bool> {
@@ -269,13 +272,24 @@ impl Process {
             libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL);
         }
     }
+
+    /// Also stop children that left the process group.
+    fn abort(&self) {
+        self.terminate();
+        if let Some(group) = &self.1 {
+            group.kill();
+        }
+    }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
         if let Ok(None) = self.0.try_wait() {
-            self.terminate();
+            self.abort();
             let _ = self.0.wait();
+        }
+        if let Some(group) = &self.1 {
+            group.close();
         }
     }
 }
@@ -301,6 +315,7 @@ impl Running {
     ) -> Result<Self> {
         let display = DisplayFile::new()?;
         let start = Instant::now();
+        let group = Group::shell(batch.agent, seq, index);
         let mut cmd = if let Some(seq) = batch.handoff {
             // An automatic switch authorizes context edits, not arbitrary shell effects.
             let words = shlex::split(command).ok_or("Expected a ply context command")?;
@@ -312,11 +327,11 @@ impl Running {
                     "Only direct ply context commands are available during a model switch".into(),
                 );
             }
-            let mut cmd = process_group::command(batch.agent, std::env::current_exe()?);
+            let mut cmd = process_group::command(group.as_ref(), std::env::current_exe()?);
             cmd.args(&words[1..]).env("PLY_HANDOFF", seq.to_string());
             cmd
         } else {
-            let mut cmd = process_group::command(batch.agent, "bash");
+            let mut cmd = process_group::command(group.as_ref(), "bash");
             cmd.args(["-eo", "pipefail", "-c", command]);
             cmd
         };
@@ -349,7 +364,7 @@ impl Running {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut process = Process(cmd.spawn()?);
+        let mut process = Process(cmd.spawn()?, group);
         let streams = [
             Stream::open(process.0.stdout.take().unwrap(), limit)?,
             Stream::open(process.0.stderr.take().unwrap(), limit)?,
@@ -380,9 +395,11 @@ impl Running {
         } else {
             None
         };
-        if reason.is_some() {
+        match reason {
+            None => (),
             // A background descendant may keep a pipe open. Managed jobs run in their own session.
-            self.process.terminate();
+            Some("exited") => self.process.terminate(),
+            Some(_) => self.process.abort(),
         }
         let flush = reason.is_some() || self.last.elapsed() >= Duration::from_millis(50);
         for (stream, name) in self.streams.iter_mut().zip(["stdout", "stderr"]) {

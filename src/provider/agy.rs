@@ -2,6 +2,7 @@ use super::{
     Emit, Result, Session, check, count, field, media, messages, pipe::Pipe, previous_request,
     usage,
 };
+use crate::process_group::{self, Group};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -210,7 +211,9 @@ fn command(profile: &str, req: &Value) -> Result<Command> {
     let path = env::var_os("PATH").unwrap_or_default();
     let bin = env::join_paths(std::iter::once(home.join("bin")).chain(env::split_paths(&path)))?;
     let mut cmd = super::agy_command(profile);
-    crate::process_group::attach(&mut cmd, field(req, "agent")?);
+    if let Some(group) = Group::agent(field(req, "agent")?) {
+        process_group::attach(&mut cmd, &group);
+    }
     cmd.args(["acp", "--stdio"]);
     if req["handoff"] != true {
         cmd.arg("--dangerously-skip-permissions");

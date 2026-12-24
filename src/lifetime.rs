@@ -4,6 +4,7 @@ use crate::{Connection, Result, Value, agents, daemon, now, process_group};
 use rusqlite::TransactionBehavior;
 
 const UNDO_MS: i64 = 30_000;
+const STRAY_IDLE_MS: i64 = 10 * 60 * 1000;
 const SUBAGENT_IDLE_MS: i64 = 3 * 60 * 60 * 1000;
 
 pub(super) fn close_idle_subagents(c: &mut Connection) -> Result<()> {
@@ -45,6 +46,11 @@ pub(super) fn close_idle_subagents(c: &mut Connection) -> Result<()> {
         daemon::wake();
     }
     Ok(())
+}
+
+/// Once a subagent has reported and stayed idle, nobody uses what it left running.
+pub fn sweep_processes(c: &Connection) -> Result<()> {
+    process_group::sweep(c, now() - STRAY_IDLE_MS)
 }
 
 pub fn sync(c: &mut Connection, opened: &Value) -> Result<Value> {

@@ -843,6 +843,9 @@ pub fn serve() -> Result<()> {
             if let Err(e) = lifetime::close_idle_subagents(&mut c) {
                 eprintln!("Closing idle subagents: {e}");
             }
+            if let Err(e) = lifetime::sweep_processes(&c) {
+                eprintln!("Stopping leftover processes: {e}");
+            }
             sweep = instant + Duration::from_secs(60);
         }
         let tick = instant >= check;

@@ -171,3 +171,39 @@ fn stop_escalates_and_cleans_up_separate_terminal_groups() {
         thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finished_and_stopped_jobs_leave_no_process_that_left_their_session() {
+    let home = Home::new();
+    let script = "cat /proc/self/cgroup > group; setsid sleep 300 & echo $! > pid; ";
+    for end in ["", "exec sleep 300"] {
+        let _ = fs::remove_file(home.0.join("pid"));
+        let job = home.job(&["run", "--no-wake", &format!("{script}{end}")]);
+        let id = job["id"].as_str().unwrap();
+        if end.is_empty() {
+            home.job(&["wait", id]);
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while fs::read_to_string(home.0.join("pid")).map_or(true, |s| s.is_empty()) {
+                assert!(Instant::now() < deadline, "job did not start");
+                thread::sleep(Duration::from_millis(10));
+            }
+            home.job(&["stop", id]);
+        }
+        // Hosts that refuse to delegate cgroups only get the session cleanup.
+        if !fs::read_to_string(home.0.join("group"))
+            .unwrap()
+            .contains(id)
+        {
+            return;
+        }
+        let pid = fs::read_to_string(home.0.join("pid")).unwrap();
+        let stat = PathBuf::from(format!("/proc/{}/stat", pid.trim()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs::read_to_string(&stat).is_ok_and(|s| !s.contains(") Z")) {
+            assert!(Instant::now() < deadline, "{pid} outlived its job");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}

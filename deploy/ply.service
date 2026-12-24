@@ -13,6 +13,7 @@ RestartSec=5s
 # Detached terminal supervisors reattach after a daemon restart.
 KillMode=process
 # Lets Ply limit each agent, e.g. PLY_AGENT_CPU_MAX="1000000 100000" for 10 cores.
+# MemoryMax= limits all agents together; see docs/setup.md.
 Delegate=yes
 DelegateSubgroup=ply-daemon
 UMask=0077

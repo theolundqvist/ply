@@ -1,6 +1,14 @@
 //! A child can leave a Bash/PTY process group with setsid(). On hosts with
 //! delegated cgroup v2, keep those descendants in the agent's scope too.
 //! Otherwise the normal shell and job supervisor group cleanup still applies.
+//!
+//! Next to the daemon's own group (`ply-daemon`) there is a limited group for
+//! each agent, `ply-agent-ID`, with an inner group for each shell command
+//! (`sh-SEQ-INDEX`) and job (`job-ID`), so either can be stopped as a whole.
+//! A job without an agent gets a limited `ply-job-ID`. Supervisors stay out of
+//! all of these, in `ply-supervisors`.
+use crate::{Connection, Result};
+use rusqlite::OptionalExtension;
 use std::{
     env,
     ffi::OsStr,
@@ -18,11 +26,23 @@ use std::{
 const DAEMON: &str = "ply-daemon";
 #[cfg(target_os = "linux")]
 const EXEC: &str = "__exec";
+const AGENT: &str = "ply-agent-";
+const JOB: &str = "ply-job-";
+const SUPERVISORS: &str = "ply-supervisors";
 
 fn current() -> Option<PathBuf> {
     let groups = fs::read_to_string("/proc/self/cgroup").ok()?;
     let relative = groups.lines().find_map(|s| s.strip_prefix("0::/"))?;
     Some(PathBuf::from("/sys/fs/cgroup").join(relative))
+}
+
+fn name(dir: &Path) -> &str {
+    dir.file_name().and_then(OsStr::to_str).unwrap_or_default()
+}
+
+/// The kernel picks a victim by size and this score. Never the daemon.
+pub fn expendable() {
+    let _ = fs::write("/proc/self/oom_score_adj", "500");
 }
 
 // Each agent's commands share one limit, so a runaway build can't starve the host.
@@ -53,58 +73,112 @@ pub fn init() -> io::Result<()> {
     fs::write(base.join("cgroup.subtree_control"), "+cpu +memory")?;
     // Chats must stay responsive while agents saturate the host.
     fs::write(daemon.join("cpu.weight"), "10000")?;
-    for entry in fs::read_dir(base)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("ply-agent-")
-        {
-            limit(&entry.path());
+    // And when their groups together reach a limit on the whole unit.
+    fs::write(daemon.join("memory.min"), "2G")?;
+    for dir in children(base) {
+        if name(&dir).starts_with(AGENT) || name(&dir).starts_with(JOB) {
+            limit(&dir);
         }
     }
     Ok(())
 }
 
-fn path(agent: &str) -> Option<PathBuf> {
+fn children(dir: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
+}
+
+fn base() -> Option<&'static Path> {
     static BASE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
-        let mut dir = current()?;
-        // A job supervisor launched from Bash already lives in a scope.
-        if dir.ends_with(DAEMON) || dir.file_name()?.to_str()?.starts_with("ply-agent-") {
-            dir.pop();
-        }
-        Some(dir)
+        let dir = current()?;
+        // A CLI launched by an agent or a job already lives in one of the groups.
+        let group = dir.ancestors().find(|d| {
+            [DAEMON, SUPERVISORS].contains(&name(d))
+                || name(d).starts_with(AGENT)
+                || name(d).starts_with(JOB)
+        });
+        Some(group.and_then(Path::parent).unwrap_or(&dir).into())
     });
+    BASE.as_deref()
+}
+
+fn path(agent: &str) -> Option<PathBuf> {
     if !matches!(agent.len(), 8 | 32) || !agent.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    Some(BASE.as_ref()?.join(format!("ply-agent-{agent}")))
+    Some(base()?.join(format!("{AGENT}{agent}")))
 }
 
-fn create(agent: &str) -> Option<PathBuf> {
-    let dir = path(agent)?;
-    if fs::create_dir(&dir).is_ok() {
-        limit(&dir);
+/// The group of one shell command or job.
+pub struct Group(PathBuf);
+
+impl Group {
+    pub fn agent(agent: &str) -> Option<Self> {
+        Self::create(path(agent)?, None)
     }
-    Some(dir.join("cgroup.procs"))
+
+    pub fn shell(agent: &str, seq: i64, index: usize) -> Option<Self> {
+        Self::create(path(agent)?, Some(&format!("sh-{seq}-{index}")))
+    }
+
+    pub fn job(agent: Option<&str>, id: &str) -> Option<Self> {
+        match agent {
+            Some(agent) => Self::create(path(agent)?, Some(&format!("job-{id}"))),
+            None => Self::create(base()?.join(format!("{JOB}{id}")), None),
+        }
+    }
+
+    fn create(outer: PathBuf, inner: Option<&str>) -> Option<Self> {
+        // `sweep` may remove an empty outer group in between.
+        for _ in 0..2 {
+            if fs::create_dir(&outer).is_ok() {
+                limit(&outer);
+            }
+            let dir = inner.map_or(outer.clone(), |inner| outer.join(inner));
+            if inner.is_some() {
+                let _ = fs::create_dir(&dir);
+            }
+            if dir.is_dir() {
+                return Some(Self(dir));
+            }
+        }
+        None
+    }
+
+    fn procs(&self) -> PathBuf {
+        self.0.join("cgroup.procs")
+    }
+
+    pub fn kill(&self) {
+        let _ = fs::write(self.0.join("cgroup.kill"), "1");
+        self.close();
+    }
+
+    /// Fails while a daemonized process remains. `sweep` retries.
+    pub fn close(&self) {
+        let _ = fs::remove_dir(&self.0);
+    }
 }
 
-/// Runs `program` in the agent's group, killed when the calling thread dies. `pre_exec` would make
+/// Runs `program` in `group`, killed when the calling thread dies. `pre_exec` would make
 /// std fork, copying the daemon's page tables while every other thread waits on its memory lock,
 /// so `exec` does the setup after a posix_spawn instead.
 #[cfg(target_os = "linux")]
-pub fn command(agent: &str, program: impl AsRef<OsStr>) -> Command {
+pub fn command(group: Option<&Group>, program: impl AsRef<OsStr>) -> Command {
     // Unlike current_exe, this link still runs after an update replaced the binary.
     let mut cmd = Command::new("/proc/self/exe");
     cmd.arg(EXEC)
         .arg(std::process::id().to_string())
-        .arg(create(agent).unwrap_or_default())
+        .arg(group.map(Group::procs).unwrap_or_default())
         .arg(program);
     cmd
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn command(_agent: &str, program: impl AsRef<OsStr>) -> Command {
+pub fn command(_group: Option<&Group>, program: impl AsRef<OsStr>) -> Command {
     Command::new(program)
 }
 
@@ -127,6 +201,7 @@ pub fn exec(mut args: env::ArgsOs) {
         }
         // Some hosts refuse migration; the inherited group and normal supervision still apply.
         let _ = fs::write(procs, "0");
+        expendable();
         Err(Command::new(program).args(args.by_ref()).exec())
     };
     if let Err(e) = run() {
@@ -135,9 +210,17 @@ pub fn exec(mut args: env::ArgsOs) {
     std::process::exit(127)
 }
 
-pub fn attach(cmd: &mut Command, agent: &str) {
-    let Some(procs) = create(agent) else { return };
-    let Ok(procs) = fs::OpenOptions::new().write(true).open(procs) else {
+/// Supervisors outlive the shell or job that launched them and must survive
+/// tearing down their own.
+pub fn supervise(cmd: &mut Command) {
+    if let Some(dir) = base().map(|dir| dir.join(SUPERVISORS)) {
+        let _ = fs::create_dir(&dir);
+        attach(cmd, &Group(dir));
+    }
+}
+
+pub fn attach(cmd: &mut Command, group: &Group) {
+    let Ok(procs) = fs::OpenOptions::new().write(true).open(group.procs()) else {
         return;
     };
     // Move only the child, before it can fork. No allocation after fork.
@@ -159,7 +242,67 @@ pub fn kill(agent: &str) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     }
+    for group in children(&dir) {
+        let _ = fs::remove_dir(group);
+    }
     let _ = fs::remove_dir(dir);
+    Ok(())
+}
+
+/// Stop what finished work left behind: everything of a killed agent, jobs that
+/// lost their supervisor, and processes daemonized from the shells of a subagent
+/// that has been idle since `idle`. A root agent keeps those: its user may still
+/// be using them. Also removes empty groups.
+pub fn sweep(c: &Connection, idle: i64) -> Result<()> {
+    // Not a nested daemon, which shares these groups with its parent.
+    let Some(base) = base().filter(|_| current().is_some_and(|d| d.ends_with(DAEMON))) else {
+        return Ok(());
+    };
+    let empty = |dir: &Path| {
+        fs::read_to_string(dir.join("cgroup.events")).is_ok_and(|s| s.contains("populated 0"))
+    };
+    // A new group is empty until its command starts.
+    let settled = |dir: &Path| {
+        let created = fs::metadata(dir).and_then(|m| m.modified()).ok();
+        created.is_some_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(60)))
+    };
+    let ended = |job: &str| {
+        c.prepare_cached("SELECT 1 FROM jobs WHERE id=? AND ended IS NOT NULL")?
+            .exists([job])
+    };
+    for dir in children(base).into_iter().filter(|dir| settled(dir)) {
+        if let Some(job) = name(&dir).strip_prefix(JOB) {
+            if empty(&dir) || ended(job)? {
+                Group(dir).kill();
+            }
+            continue;
+        }
+        let Some(agent) = name(&dir).strip_prefix(AGENT) else {
+            continue;
+        };
+        let (killed, idle) = c
+            .prepare_cached(
+                "SELECT state='killed',parent IS NOT NULL AND updated<=?2
+                   AND state IN ('idle','interrupted','error') FROM agents WHERE id=?1",
+            )?
+            .query_row((agent, idle), |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or((false, false));
+        if killed {
+            kill(agent)?;
+            continue;
+        }
+        for dir in children(&dir).into_iter().filter(|dir| settled(dir)) {
+            let done = match name(&dir).strip_prefix("job-") {
+                Some(job) => ended(job)?,
+                None => idle,
+            };
+            if done || empty(&dir) {
+                Group(dir).kill();
+            }
+        }
+        Group(dir).close();
+    }
     Ok(())
 }
 

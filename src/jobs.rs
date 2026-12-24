@@ -468,6 +468,7 @@ fn launch(db: &Connection, pty: bool, options: Launch<'_>) -> Result<Value> {
                 Ok(())
             });
         }
+        crate::process_group::supervise(&mut command);
         Ok((caller, command.spawn()?))
     };
     let (mut caller, mut child) = match start() {

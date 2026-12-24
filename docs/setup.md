@@ -61,7 +61,7 @@ The desktop reconnects automatically. Sessions interrupted by the update continu
 
 The [daemon updater](../deploy/update-daemon.py) needs Python 3, Git, Cargo, and a systemd service with `KillMode=process`. **Update daemon** can start a stopped service for the default home. It supports a user service or the system service when connected as root. The binary must be `~/.local/bin/ply` or `/usr/local/bin/ply` (non-interactive sudo required if the latter directory is not writable).
 
-To stop one agent’s builds from taking over the host, set limits in `ply.service` (systemd 254 or later). They apply to all commands an agent has running, together:
+To keep agents from taking over the host, set limits in `ply.service` (systemd 254 or later). `PLY_AGENT_*` applies to all commands one agent has running, together. The other limits cover all agents:
 
 ```ini
 [Service]
@@ -70,6 +70,10 @@ DelegateSubgroup=ply-daemon
 Environment="PLY_AGENT_CPU_MAX=1000000 100000"
 Environment=PLY_AGENT_MEMORY_MAX=64G
 Environment=PLY_AGENT_SWAP_MAX=0
+MemoryMax=200G
+MemorySwapMax=0
 ```
 
-This allows 10 cores and 64 GB per agent. The values use the cgroup v2 formats of `cpu.max`, `memory.max` and `memory.swap.max`.
+This allows 10 cores and 64 GB per agent, and 200 GB in total. The `PLY_AGENT_*` values use the cgroup v2 formats of `cpu.max`, `memory.max` and `memory.swap.max`. At a limit the kernel stops the largest command, never the daemon. Avoid `MemoryHigh`, also on parent slices: it slows everything in the group down instead, which can freeze Ply and even SSH logins.
+
+When a job ends or a shell command times out, Ply also stops the processes it started in the background. Those of a finished shell command keep running until a subagent has been idle for 10 minutes, or the agent is closed.
