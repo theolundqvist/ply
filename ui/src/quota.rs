@@ -516,11 +516,11 @@ struct Account<'a> {
 }
 
 impl Account<'_> {
-    // A late reading isn't a sign-out. Antigravity never reports sign-outs.
     fn login(&self) -> Option<&'static str> {
         match self.provider {
-            "claude" if self.signed_out.is_some() => Some("ply login claude"),
-            "codex" if self.signed_out.is_some() => Some("ply login codex"),
+            "claude" => Some("ply login claude"),
+            "codex" => Some("ply login codex"),
+            // Antigravity sign-in adds a profile instead of renewing this one.
             p if registry::agy_profile(p) && self.status == Some("Stale") => Some("ply login agy"),
             _ => None,
         }
@@ -562,10 +562,15 @@ impl Account<'_> {
             );
         }
         let login = self.login().filter(|_| !pool.usage.local_login_pending);
+        let action = if self.signed_out.is_some() || registry::agy_profile(self.provider) {
+            "Log in"
+        } else {
+            "Renew"
+        };
         if login.is_some() {
             about.push(match self.email {
-                Some(email) => format!("Log in as {email}"),
-                None => "Log in to refresh this account".into(),
+                Some(email) => format!("{action}: sign in as {email}"),
+                None => format!("{action}: sign in to this account again"),
             });
         }
         let about = about.join("\n");
@@ -630,7 +635,7 @@ impl Account<'_> {
             let account = self.label.to_owned();
             let email = self.email.map(str::to_owned);
             line = line.child(
-                label("Log in", FG)
+                label(action, FG)
                     .id(("quota-log-in", index))
                     .text_size(unit(13.))
                     .px(unit(8.))
