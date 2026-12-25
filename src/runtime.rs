@@ -478,9 +478,10 @@ fn run_loop(
         }
         let (effort, cwd, resolved, parent, switching, changed) = db
             .prepare_cached(
-                "SELECT effort,cwd,resolved_effort,parent,
-                 EXISTS(SELECT 1 FROM model_handoffs WHERE agent=?1),model<>?2
-                 FROM agents WHERE id=?1",
+                "SELECT a.effort,a.cwd,a.resolved_effort,p.id,
+                 EXISTS(SELECT 1 FROM model_handoffs WHERE agent=?1),a.model<>?2
+                 FROM agents a LEFT JOIN agents p ON p.id=a.parent AND p.state NOT IN ('killing','killed')
+                 WHERE a.id=?1",
             )?
             .query_row((agent, &history.model), |r| {
                 Ok((

@@ -594,7 +594,9 @@ pub(crate) fn desktop(db: &rusqlite::Connection, q: &Value) -> Result<Value> {
         )
     } else {
         db.query_row(
-            "SELECT cwd,model,parent FROM agents WHERE id=?",
+            "SELECT a.cwd,a.model,p.id FROM agents a
+             LEFT JOIN agents p ON p.id=a.parent AND p.state NOT IN ('killing','killed')
+             WHERE a.id=?",
             [id],
             |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get(1)?, r.get(2)?)),
         )?

@@ -2753,6 +2753,39 @@ printf 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"
 }
 
 #[test]
+fn agent_with_killed_parent_keeps_background_wake_notes_private() {
+    let host = Host::new("killed-parent");
+    let dead_parent = host.root();
+    let child = host.root();
+    let peer = host.root();
+    let db = rusqlite::Connection::open(host.dir.join("sessions.db")).unwrap();
+    db.execute("UPDATE agents SET state='killed' WHERE id=?", [&dead_parent])
+        .unwrap();
+    db.execute("UPDATE agents SET parent=? WHERE id=?", [&dead_parent, &child])
+        .unwrap();
+    let curl = host.dir.join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+set -eu
+cd "$PLY_HOME"
+cat > input
+printf '%s\n' 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"text","text":"<stop/>Tube\n<stop/>"}]}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    host.call(&["agent", "send", &child, "P1 reproduced"], Some(&peer));
+    assert_eq!(host.call(&["agent", "wait", &child], None)["state"], "idle");
+    let input = fs::read_to_string(host.dir.join("input")).unwrap();
+    assert!(!input.contains("You are a subagent."));
+    let page = host.request(&json!({"op":"transcript","agent":child}));
+    let rows = page["ok"]["events"].as_array().unwrap();
+    assert!(rows.iter().all(|r| r["reply_phase"] != "reply"));
+    assert_eq!(rows.last().unwrap()["reply_phase"], "progress");
+}
+
+#[test]
 fn expired_job_cannot_skip_the_goal_check_with_a_visible_update() {
     let host = Host::new("expired-wake");
     let agent = host.root();
