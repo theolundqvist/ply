@@ -1,5 +1,6 @@
 use super::{
-    Emit, Result, check, field, media, messages, omp::stdio, pipe::Pipe, previous_request, usage,
+    Emit, Result, check, field, media, messages, omitted, omp::stdio, pipe::Pipe, previous_request,
+    usage,
 };
 use serde_json::{Value, json, to_writer};
 use std::{
@@ -189,16 +190,6 @@ fn native(m: &Value) -> Option<&Value> {
     let native = &m["native"];
     (m["role"] == "assistant" && native["role"] == "assistant" && native["content"].is_array())
         .then_some(native)
-}
-
-fn omitted(item: &Value) -> Value {
-    let text = match item["path"].as_str() {
-        Some(path) => format!(
-            "[Image omitted from this request to stay under the provider size limit. Reopen with: ply file inspect {path}]"
-        ),
-        None => "[Image omitted from this request to stay under the provider size limit.]".into(),
-    };
-    json!({"type":"text","text":text})
 }
 
 // Encoded image sizes in request order, from metadata only.

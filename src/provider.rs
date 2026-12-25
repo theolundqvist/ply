@@ -113,6 +113,26 @@ fn usage(answer: &mut Value, tokens: Value, emit: &mut Emit<'_>) -> Result<()> {
     Ok(())
 }
 
+fn omitted(item: &Value) -> Value {
+    let kind = if item["mime"]
+        .as_str()
+        .is_some_and(|m| m.starts_with("image/"))
+    {
+        "Image"
+    } else {
+        "Media"
+    };
+    let text = match item["path"].as_str() {
+        Some(path) => format!(
+            "[{kind} omitted from this request to stay under the provider size limit. Reopen with: ply file inspect {path}]"
+        ),
+        None => {
+            format!("[{kind} omitted from this request to stay under the provider size limit.]")
+        }
+    };
+    json!({"type":"text","text":text})
+}
+
 fn media(item: &Value, acp: bool, cancel: &AtomicBool) -> Result<Value> {
     let mime = field(item, "mime")?;
     let kind = match mime.split_once('/') {

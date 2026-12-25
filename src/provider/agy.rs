@@ -1,6 +1,6 @@
 use super::{
-    Emit, Result, Session, check, count, field, media, messages, pipe::Pipe, previous_request,
-    usage,
+    Emit, Result, Session, check, count, field, media, messages, omitted, pipe::Pipe,
+    previous_request, usage,
 };
 use crate::process_group::{self, Group};
 use serde_json::{Value, json};
@@ -229,7 +229,30 @@ fn command(profile: &str, req: &Value) -> Result<Command> {
     Ok(cmd)
 }
 
+// AGY ACP rejects prompts whose decoded inline media exceeds 30 MB.
+const INLINE_MEDIA_BUDGET: usize = 28 * 1024 * 1024;
+
+fn raw_media_size(item: &Value) -> usize {
+    match item["data"].as_str() {
+        Some(data) => data.len().div_ceil(4) * 3,
+        None => item["path"]
+            .as_str()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map_or(0, |meta| meta.len() as usize),
+    }
+}
+
 fn prompt(req: &Value, history: &[Value], resume: bool, cancel: &AtomicBool) -> Result<Value> {
+    prompt_with_budget(req, history, resume, INLINE_MEDIA_BUDGET, cancel)
+}
+
+fn prompt_with_budget(
+    req: &Value,
+    history: &[Value],
+    resume: bool,
+    budget: usize,
+    cancel: &AtomicBool,
+) -> Result<Value> {
     let start = if resume {
         history
             .len()
@@ -237,8 +260,23 @@ fn prompt(req: &Value, history: &[Value], resume: bool, cancel: &AtomicBool) -> 
     } else {
         0
     };
+    let slice = &history[start..];
+    let sizes: Vec<usize> = slice
+        .iter()
+        .flat_map(|m| m["media"].as_array().into_iter().flatten())
+        .map(raw_media_size)
+        .collect();
+    let mut keep = vec![false; sizes.len()];
+    let mut remaining = budget;
+    for (i, &size) in sizes.iter().enumerate().rev() {
+        if size <= remaining {
+            keep[i] = true;
+            remaining -= size;
+        }
+    }
     let mut blocks = Vec::new();
-    for m in &history[start..] {
+    let mut media_index = 0;
+    for m in slice {
         check(cancel)?;
         let text = m["content"].as_str().unwrap_or_default();
         match field(m, "role")? {
@@ -256,7 +294,12 @@ fn prompt(req: &Value, history: &[Value], resume: bool, cancel: &AtomicBool) -> 
         }
         if let Some(items) = m["media"].as_array() {
             for item in items {
-                blocks.push(media(item, true, cancel)?);
+                blocks.push(if keep[media_index] {
+                    media(item, true, cancel)?
+                } else {
+                    omitted(item)
+                });
+                media_index += 1;
             }
         }
         blocks.extend(previous_request(m));
@@ -564,5 +607,60 @@ fn run(
         }
         "cancelled" if client.steered => Ok(answer),
         reason => Err(format!("{profile} turn stopped: {reason}").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(name: &str, raw_bytes: usize) -> Value {
+        let b64_len = raw_bytes.div_ceil(3) * 4;
+        json!({
+            "mime": "image/png",
+            "path": format!("/media/{name}.png"),
+            "data": "A".repeat(b64_len),
+        })
+    }
+
+    #[test]
+    fn prompt_omits_oldest_media_above_inline_budget() {
+        let history = vec![
+            json!({"role": "user", "content": "one", "media": [image("a", 120), image("b", 120)]}),
+            json!({"role": "user", "content": "two", "media": [image("c", 120), image("d", 120)]}),
+        ];
+        let cancel = AtomicBool::new(false);
+        let blocks = prompt_with_budget(&json!({}), &history, false, 250, &cancel).unwrap();
+        let blocks = blocks.as_array().unwrap();
+        let images: Vec<_> = blocks.iter().filter(|b| b["type"] == "image").collect();
+        let omitted: Vec<_> = blocks
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .filter(|t| t.starts_with("[Image omitted"))
+            .collect();
+        assert_eq!(images.len(), 2);
+        assert_eq!(omitted.len(), 2);
+        assert!(omitted[0].contains("/media/a.png"));
+        assert!(omitted[1].contains("/media/b.png"));
+    }
+
+    #[test]
+    fn prompt_skips_oversized_single_item_without_dropping_smaller_media() {
+        let history = vec![
+            json!({"role": "user", "content": "small", "media": [image("ok", 100)]}),
+            json!({"role": "user", "content": "huge", "media": [image("big", 500)]}),
+        ];
+        let cancel = AtomicBool::new(false);
+        let blocks = prompt_with_budget(&json!({}), &history, false, 200, &cancel).unwrap();
+        let blocks = blocks.as_array().unwrap();
+        let images: Vec<_> = blocks.iter().filter(|b| b["type"] == "image").collect();
+        let omitted: Vec<_> = blocks
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .filter(|t| t.starts_with("[Image omitted"))
+            .collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!(omitted.len(), 1);
+        assert!(omitted[0].contains("/media/big.png"));
     }
 }
