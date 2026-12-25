@@ -323,7 +323,7 @@ impl Preview {
             Balance | Stack | Columns | Swap(_) | Zoom | Show(Panes) => split,
             Show(MoveTab) => split || self.tabs.len() > 1,
             Show(Resize) => split && !t.zoom,
-            Direction(key, _) => neighbor(&self.rects, t.focus, key).is_some(),
+            Direction(key, _) => split && has_neighbor(&t.tree, t.focus, &self.rects, key),
             Close => {
                 (self.has_peer && self.sole_blank(cx))
                     || !p.agent.is_empty()
@@ -707,5 +707,39 @@ impl Preview {
         } else {
             "dispatched"
         })
+    }
+}
+
+fn has_neighbor(tree: &Layout, focus: usize, rects: &[(usize, Rect)], key: &str) -> bool {
+    let area = rects
+        .iter()
+        .map(|&(_, r)| r)
+        .reduce(Rect::union)
+        .unwrap_or(Rect {
+            min: [0., 0.],
+            max: [1000., 1000.],
+        });
+    tree.neighbor(area, focus, key).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Layout, Rect, has_neighbor};
+
+    #[test]
+    fn direction_finds_neighbor_while_zoomed() {
+        let mut tree = Layout::Pane(1);
+        tree.split(1, 2, true);
+        let zoomed_rects = vec![(
+            2,
+            Rect {
+                min: [0., 0.],
+                max: [1200., 800.],
+            },
+        )];
+        assert!(has_neighbor(&tree, 2, &zoomed_rects, "h"));
+        assert!(!has_neighbor(&tree, 2, &zoomed_rects, "l"));
+        assert!(has_neighbor(&tree, 1, &zoomed_rects, "l"));
+        assert!(!has_neighbor(&tree, 1, &zoomed_rects, "h"));
     }
 }

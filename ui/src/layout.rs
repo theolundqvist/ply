@@ -7,6 +7,12 @@ impl Rect {
     pub fn size(self) -> [f32; 2] {
         [self.max[0] - self.min[0], self.max[1] - self.min[1]]
     }
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            min: [self.min[0].min(other.min[0]), self.min[1].min(other.min[1])],
+            max: [self.max[0].max(other.max[0]), self.max[1].max(other.max[1])],
+        }
+    }
     fn snapped(self) -> Self {
         Self {
             min: self.min.map(f32::round),
@@ -176,6 +182,11 @@ impl Layout {
         });
         first.arrange(a, out, handles);
         second.arrange(b, out, handles);
+    }
+    pub fn neighbor(&self, area: Rect, id: usize, key: &str) -> Option<usize> {
+        let mut rects = Vec::new();
+        self.arrange(area, &mut rects, &mut Vec::new());
+        neighbor(&rects, id, key)
     }
 }
 
