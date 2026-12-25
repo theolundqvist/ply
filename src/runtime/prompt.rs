@@ -465,7 +465,11 @@ pub(super) fn prepare(
             if history.session.is_some()
                 && !db
                     .prepare_cached(
-                        "SELECT 1 FROM events WHERE agent=? AND kind='assistant' AND seq>?",
+                        "SELECT 1 FROM events WHERE agent=? AND seq>?
+                         AND (kind='assistant'
+                              OR (kind='usage'
+                                  AND coalesce(json_extract(data,'$.failed'),0)=0
+                                  AND json_extract(data,'$.handoff') IS NULL))",
                     )?
                     .exists((agent, since))?
             {
@@ -672,4 +676,103 @@ fn save(path: &Path, before: Option<&str>, text: &str) -> Result<()> {
     })();
     let _ = fs::remove_file(temp);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare;
+    use crate::{Connection, emit, runtime::history::History};
+    use serde_json::json;
+
+    fn setup_neon_agent(db: &mut Connection) -> (String, String) {
+        db.execute_batch(include_str!("../schema.sql")).unwrap();
+        let cwd = std::env::temp_dir()
+            .join(format!("ply-prompt-test-{}", crate::id()))
+            .to_string_lossy()
+            .into_owned();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let agent = "agent-test-1".to_owned();
+        let now = crate::now();
+        db.execute(
+            "INSERT INTO agents(id,title,model,effort,cwd,state,created,updated) VALUES(?,?,?,?,?,?,?,?)",
+            (&agent, "Test", "neon", "medium", &cwd, "running", now, now),
+        )
+        .unwrap();
+        emit(db, &agent, "user", "hello", None).unwrap();
+        let mut history = History::new(db, &agent).unwrap();
+        history.refresh(db, &agent, false).unwrap();
+        let mut req = json!({"cwd": cwd, "model": "neon"});
+        prepare(db, &agent, None, &mut history, &mut req).unwrap();
+        emit(
+            db,
+            &agent,
+            "session",
+            "sess-1",
+            Some(&json!({"profile": "agy2"})),
+        )
+        .unwrap();
+        (agent, cwd)
+    }
+
+    #[test]
+    fn quiet_stop_turn_keeps_acp_session_on_next_wake() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let (agent, cwd) = setup_neon_agent(&mut db);
+        emit(
+            &db,
+            &agent,
+            "usage",
+            "",
+            Some(&json!({"model": "neon", "input": 1000, "agy_turn_ms": 500})),
+        )
+        .unwrap();
+        emit(&db, &agent, "user", "wake", None).unwrap();
+
+        let mut history = History::new(&db, &agent).unwrap();
+        history.refresh(&db, &agent, false).unwrap();
+        assert_eq!(
+            history.session.as_ref().map(|s| s.id.as_str()),
+            Some("sess-1")
+        );
+
+        let mut req = json!({"cwd": cwd, "model": "neon"});
+        prepare(&mut db, &agent, None, &mut history, &mut req).unwrap();
+        assert_eq!(
+            history.session.as_ref().map(|s| s.id.as_str()),
+            Some("sess-1")
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn failed_or_handoff_usage_still_restarts_acp_session() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let (agent, cwd) = setup_neon_agent(&mut db);
+        emit(
+            &db,
+            &agent,
+            "usage",
+            "",
+            Some(&json!({"model": "neon", "failed": true, "agy_turn_ms": 500})),
+        )
+        .unwrap();
+        emit(
+            &db,
+            &agent,
+            "usage",
+            "",
+            Some(&json!({"model": "neon", "handoff": 1, "input": 1000})),
+        )
+        .unwrap();
+        emit(&db, &agent, "user", "wake", None).unwrap();
+
+        let mut history = History::new(&db, &agent).unwrap();
+        history.refresh(&db, &agent, false).unwrap();
+        assert!(history.session.is_some());
+
+        let mut req = json!({"cwd": cwd, "model": "neon"});
+        prepare(&mut db, &agent, None, &mut history, &mut req).unwrap();
+        assert!(history.session.is_none());
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
 }
