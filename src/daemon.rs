@@ -551,9 +551,16 @@ fn request(
                 .as_str()
                 .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                 .ok_or("invalid close token")?;
-            crate::commands::dispatch(
-                json!({"command":op,"target":agents::resolve(c,agent)?,"token":token}),
-            )
+            let agent = agents::resolve(c, agent)?;
+            let tx = c.transaction()?;
+            let reply = if op == "close-chat" {
+                panes::close_chat(&tx, &agent, token)?
+            } else {
+                panes::reopen_chat(&tx, &agent, Some(token))?
+            };
+            tx.commit()?;
+            dispatch();
+            Ok(reply)
         }
         Some("rename-tab") => panes::rename_tab(c, &q),
         Some("workspace") => {

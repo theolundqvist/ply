@@ -462,6 +462,9 @@ fn send(
         attachments.push(snapshot(&path, media::image_file(&path)?)?);
     }
     let data = json!({"mode":mode,"sender":caller,"attachments":attachments});
+    if caller.is_none() {
+        crate::panes::reopen_chat(c, target, None)?;
+    }
     let seq = deliver(c, target, text, mode, key, data)?;
     crate::import::continue_children(c, target, key, text)?;
     Ok(json!({"id":target,"seq":seq,"key":key,"accepted":true}))

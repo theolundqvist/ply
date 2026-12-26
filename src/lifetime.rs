@@ -101,6 +101,28 @@ pub fn sync(c: &mut Connection, opened: &Value) -> Result<Value> {
     Ok(true.into())
 }
 
+/// The phone can close a chat while no desktop is connected to report it.
+pub fn close(c: &Connection, agent: &str) -> Result<()> {
+    c.execute("DELETE FROM context_wakes WHERE agent=?", [agent])?;
+    // Closing a subagent only hides it, as on the desktop.
+    c.execute(
+        "DELETE FROM agent_panes WHERE agent=?1 AND EXISTS (SELECT 1 FROM agents WHERE id=?1 AND parent IS NOT NULL)",
+        [agent],
+    )?;
+    c.execute(
+        "INSERT INTO agent_panes SELECT id,?2 FROM agents
+         WHERE id=?1 AND parent IS NULL AND state NOT IN ('killing','killed')
+         ON CONFLICT(agent) DO UPDATE SET deadline=excluded.deadline WHERE deadline IS NULL",
+        (agent, now() + UNDO_MS),
+    )?;
+    Ok(())
+}
+
+pub fn reopen(c: &Connection, agent: &str) -> Result<()> {
+    c.execute("INSERT OR REPLACE INTO agent_panes VALUES(?,NULL)", [agent])?;
+    Ok(())
+}
+
 // A desktop spawn already has a pane but its ID isn't known to the desktop
 // until delivery. Bound the lifetime even if that receipt never arrives.
 pub fn spawning(c: &Connection, agent: &str) -> Result<()> {

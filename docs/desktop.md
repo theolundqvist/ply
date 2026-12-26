@@ -75,7 +75,7 @@ Changing a tab’s project doesn’t move files, create worktrees, change existi
 | ⌘W | Close pane |
 | ⌘Z | Reopen the last closed pane |
 
-Closing a top-level agent’s last pane starts a **30-second** countdown on the server. Reopen it with **⌘Z** or from Sessions to cancel the countdown. Closing a subagent pane only hides it. Quitting with panes open leaves their agents running.
+Closing a top-level agent’s last pane starts a **30-second** countdown on the server. Reopen it with **⌘Z** or from Sessions to cancel the countdown. Closing a chat on the iPhone works the same way, even with no desktop connected. Closing a subagent pane only hides it. Quitting with panes open leaves their agents running.
 
 When a tree is killed, Ply tells the active agent that created it which session ended, how many helpers stopped and why. `ply agent logs ID` keeps the cause as a `killed` event.
 

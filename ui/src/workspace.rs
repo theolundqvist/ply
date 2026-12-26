@@ -629,6 +629,29 @@ impl Preview {
             let caller = data["caller"].as_str();
             let (anchor, title, direction) =
                 placement_target(data, &self.tabs, |agent| self.agent_pane(agent));
+            if let Some(agent) = data["mobile_tab"]["close"].as_str() {
+                if let Some(id) = self.agent_pane(agent) {
+                    if self.panes[&id].pending() {
+                        break;
+                    }
+                    let token = live::s(&data["mobile_tab"]["token"]);
+                    if let Err(e) = self.mobile_close(agent, token, false, cx) {
+                        self.error.get_or_insert(e.into());
+                    }
+                    self.refocus_needed = true;
+                }
+                self.workspace.placement = seq;
+                continue;
+            }
+            if let Some(token) = data["mobile_tab"]["reopen"].as_str()
+                && let Some(agent) = data["agents"][0].as_str()
+                && self.agent_pane(agent).is_none()
+                && self.mobile_close(agent, token, true, cx).is_ok()
+            {
+                self.refocus_needed = true;
+                self.workspace.placement = seq;
+                continue;
+            }
             if let Some(target) = data.get("mobile_tab")
                 && let [Value::String(agent)] = live::rows(&data["agents"])
             {

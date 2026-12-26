@@ -454,30 +454,118 @@ fn phone_clear_frees_the_pane_for_the_next_chat_and_older_desktops_skip_it() {
 }
 
 #[test]
-fn phone_close_and_undo_target_the_same_session() {
+fn phone_closes_and_reopens_chats_without_a_desktop() {
     let host = Host::new("phone-close");
-    let agent = host.root();
-    let token = "0123456789abcdef0123456789abcdef";
+    let (a, b, c) = (host.root(), host.root(), host.root());
+    let saved = json!({"current":1,"tabs":[["Work",{"Split":{"horizontal":true,"ratio":0.5,
+        "first":{"Pane":1},"second":{"Pane":2}}},2,true],["Solo",{"Pane":3},3,false]],"panes":{
+        "1":{"agent":a,"cwd":host.dir},"2":{"agent":b,"cwd":host.dir},"3":{"agent":c,"cwd":host.dir}}});
+    host.request(&json!({"op":"workspace","state":saved.to_string()}));
+    host.request(&json!({"op":"agent-panes","opened":[a,b,c]}));
+    let phone = || {
+        let reply = host.request(&json!({"op":"workspace","mobile":true}));
+        serde_json::from_str::<Value>(reply["ok"].as_str().unwrap()).unwrap()
+    };
+    let deadline = |id: &str| {
+        host.db()
+            .query_row(
+                "SELECT deadline FROM agent_panes WHERE agent=?",
+                [id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+    };
+    let change = |op: &str, id: &str, token: &str| {
+        let started = Instant::now();
+        let reply = host.request(&json!({"op":op,"agent":id,"token":token}));
+        assert!(reply["ok"]["queued"].is_i64(), "{reply}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    };
+    let poll = |closes: bool| {
+        let mut request = json!({"op":"desktop","opened":{},"placement_after":0});
+        if closes {
+            request["close_version"] = 1.into();
+        }
+        host.request(&request)["ok"]["placements"].take()
+    };
+    let (one, two) = ("1".repeat(32), "2".repeat(32));
     for op in ["close-chat", "undo-close-chat"] {
-        assert!(host.request(&json!({"op":op,"agent":agent,"token":""}))["error"].is_string());
-        let request = json!({"op":op,"agent":agent,"token":token});
-        std::thread::scope(|scope| {
-            let pending = scope.spawn(|| host.request(&request));
-            let end = Instant::now() + Duration::from_secs(5);
-            let command = loop {
-                let mut reply = host.request(&json!({"op":"desktop","opened":{},"commands":true}));
-                if reply["ok"]["command"].is_object() {
-                    break reply["ok"]["command"].take();
-                }
-                assert!(Instant::now() < end);
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            host.request(&json!({"op":"command-result","id":command["id"],"status":"done"}));
-            assert_eq!(pending.join().unwrap()["ok"]["status"], "done");
-            assert_eq!(command["command"], op);
-            assert_eq!(command["target"], agent);
-            assert_eq!(command["token"], token);
-        });
+        assert!(host.request(&json!({"op":op,"agent":a,"token":""}))["error"].is_string());
+    }
+
+    change("close-chat", &b, &one);
+    change("close-chat", &c, &two);
+    let layout = phone();
+    assert_eq!(layout["tabs"], json!([["Work", {"Pane":1}, 1, false]]));
+    assert_eq!(layout["panes"], json!({"1":saved["panes"]["1"]}));
+    assert_eq!(layout["current"], 0);
+    assert!(deadline(&a).is_none() && deadline(&b).is_some() && deadline(&c).is_some());
+
+    // Undo restores the exact layout and stops the countdown.
+    change("undo-close-chat", &b, &one);
+    assert!(deadline(&b).is_none());
+    assert_eq!(phone()["tabs"], json!([saved["tabs"][0]]));
+    // So does messaging the chat before the desktop has seen the close.
+    host.call(&["agent", "send", &c, "Still needed"], None);
+    assert!(deadline(&c).is_none());
+    assert_eq!(phone(), saved);
+
+    // An older desktop skips the close and cannot acknowledge it away.
+    change("close-chat", &b, &one);
+    let older = poll(false);
+    assert_eq!(older.as_array().unwrap().len(), 2);
+    host.call(&["ui", "open", &a], None);
+    let last = poll(false)[2]["seq"].clone();
+    host.request(&json!({"op":"workspace","state":saved.to_string(),"placement_ack":last}));
+    assert_eq!(phone()["tabs"][0], json!(["Work", {"Pane":1}, 1, false]));
+    let newer = poll(true);
+    assert_eq!(newer.as_array().unwrap().len(), 1);
+    assert_eq!(
+        newer[0]["data"],
+        json!({"mobile_tab":{"close":b,"token":one},"agents":[]})
+    );
+
+    // After the desktop saves the close, undo brings the chat back as a tab.
+    host.request(
+        &json!({"op":"workspace","state":phone().to_string(),"placement_ack":newer[0]["seq"],"close_version":1}),
+    );
+    assert_eq!(poll(true), json!([]));
+    change("undo-close-chat", &b, &one);
+    let layout = phone();
+    assert_eq!(layout["tabs"].as_array().unwrap().len(), 3);
+    assert!(
+        layout["panes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|p| p["agent"] == b)
+    );
+    assert_eq!(poll(false)[0]["data"]["tab"], "New tab");
+}
+
+#[test]
+fn phone_close_stops_a_chat_the_desktop_never_opened() {
+    let host = Host::new("phone-close-new");
+    let id = host.request(&json!({"op":"spawn","key":"New","mobile_tab":"new","cwd":host.dir,"args":["--title","New"]}))
+        ["ok"]["id"].as_str().unwrap().to_owned();
+    host.request(&json!({"op":"close-chat","agent":id,"token":"3".repeat(32)}));
+    let phone = host.request(&json!({"op":"workspace","mobile":true}));
+    let layout: Value = serde_json::from_str(phone["ok"].as_str().unwrap()).unwrap();
+    assert_eq!(layout, json!({"tabs":[],"panes":{},"current":0}));
+    host.db()
+        .execute("UPDATE agent_panes SET deadline=1 WHERE agent=?", [&id])
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state: String = host
+            .db()
+            .query_row("SELECT state FROM agents WHERE id=?", [&id], |r| r.get(0))
+            .unwrap();
+        if state == "killed" {
+            break;
+        }
+        assert!(Instant::now() < end, "{state}");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
