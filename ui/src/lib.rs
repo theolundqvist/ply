@@ -1732,6 +1732,7 @@ pub fn run() {
                 include_bytes!("../fonts/JetBrainsMono.ttf").as_slice(),
             )])
             .expect("JetBrains Mono");
+        chat::math::load_fonts(cx);
         input::bind(cx);
         cx.set_global(Selection::default());
         cx.set_global(chat::Typeface(SharedString::default()));

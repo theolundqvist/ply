@@ -45,6 +45,7 @@ impl Code {
                                     text,
                                     runs,
                                     links,
+                                    math: Vec::new(),
                                     flash: None,
                                 });
                                 let _ = view.update(cx, |_, cx| cx.notify());

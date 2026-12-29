@@ -69,22 +69,40 @@ impl Selection {
                 .retain(|key, _| key[1] == usize::MAX || keep(key[1] as i64));
         }
     }
-    fn range(&self, owner: EntityId, key: Key, text: &SharedString) -> Option<Range<usize>> {
+    fn range(
+        &self,
+        owner: EntityId,
+        key: Key,
+        text: &SharedString,
+        sources: &[(Range<usize>, SharedString)],
+    ) -> Option<Range<usize>> {
         let span = self.spans.get(&owner)?;
         let (a, b) = (span.anchor, span.end);
         let ((first, start), (last, end)) = (a.min(b), a.max(b));
         if key < first || key > last {
             return None;
         }
-        let start = if key == first { start } else { 0 };
-        let end = if key == last { end } else { text.len() };
+        let mut start = if key == first { start } else { 0 };
+        let mut end = if key == last { end } else { text.len() };
         if start >= end || text.get(start..end).is_none() {
             span.parts.borrow_mut().remove(&key);
             return None;
         }
-        span.parts
-            .borrow_mut()
-            .insert(key, (text.clone(), start..end));
+        // Formulas are selected whole and copied as their source.
+        for (drawn, _) in sources {
+            if drawn.start < end && drawn.end > start {
+                start = start.min(drawn.start);
+                end = end.max(drawn.end);
+            }
+        }
+        let part = if sources.is_empty() {
+            (text.clone(), start..end)
+        } else {
+            let copied = chat::math::expand(text, start..end, sources);
+            let all = 0..copied.len();
+            (copied.into(), all)
+        };
+        span.parts.borrow_mut().insert(key, part);
         Some(start..end)
     }
 }
@@ -132,6 +150,7 @@ pub fn styled(
     key: Key,
     text: SharedString,
     mut runs: Vec<TextRun>,
+    sources: &[(Range<usize>, SharedString)],
     cx: &Context<Preview>,
 ) -> StyledText {
     let family = &cx.global::<chat::Typeface>().0;
@@ -142,7 +161,10 @@ pub fn styled(
             }
         }
     }
-    if let Some(range) = cx.global::<Selection>().range(cx.entity_id(), key, &text) {
+    if let Some(range) = cx
+        .global::<Selection>()
+        .range(cx.entity_id(), key, &text, sources)
+    {
         shade(&mut runs, range, rgba(0x519bf578).into());
     }
     StyledText::new(text).with_runs(runs)
@@ -236,10 +258,10 @@ mod tests {
         };
         let mut selections = Selection::default();
         selections.spans.insert(cloud, span());
-        assert_eq!(selections.range(cloud, key, &"one".into()), Some(0..3));
-        assert_eq!(selections.range(mac, key, &"two".into()), None);
+        assert_eq!(selections.range(cloud, key, &"one".into(), &[]), Some(0..3));
+        assert_eq!(selections.range(mac, key, &"two".into(), &[]), None);
         selections.spans.insert(mac, span());
-        assert_eq!(selections.range(mac, key, &"two".into()), Some(0..3));
+        assert_eq!(selections.range(mac, key, &"two".into(), &[]), Some(0..3));
         assert_eq!(selections.spans[&cloud].text(), "one");
         assert_eq!(selections.spans[&mac].text(), "two");
         selections.retain_messages(mac, 7, |_| false);

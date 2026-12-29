@@ -8,6 +8,7 @@ use markdown::{
 };
 use std::{borrow::Cow, cell::OnceCell, cmp::Ordering, mem, ops::Range, rc::Rc, time::Instant};
 
+pub(super) mod math;
 mod syntax;
 
 // Use the bundled face on every platform. Missing system fonts fall back to
@@ -24,6 +25,7 @@ pub(super) const CODE: u32 = 0x00ff88;
 pub(super) const LINK: u32 = 0x09b3ff;
 
 pub(super) type Links = Vec<(Range<usize>, String)>;
+type Formulas = Vec<(Range<usize>, Rc<math::Formula>)>;
 
 const CHAT_PREFIX: &str = "ply://chat/";
 
@@ -103,6 +105,7 @@ struct Draft {
     text: String,
     runs: Vec<TextRun>,
     links: Links,
+    math: Formulas,
 }
 impl Draft {
     fn push(&mut self, text: &str, run: &TextRun) {
@@ -136,11 +139,32 @@ impl Draft {
         self.push(&text[from..], run);
     }
 
+    fn formula(&mut self, source: &str, formula: Rc<math::Formula>, run: &TextRun) {
+        let start = self.text.len();
+        self.push(source, run);
+        self.math.push((start..self.text.len(), formula));
+    }
+
+    fn trim_end(&mut self) {
+        let mut extra = self.text.len() - self.text.trim_end_matches([' ', '\n']).len();
+        self.text.truncate(self.text.len() - extra);
+        while extra > 0 {
+            let run = self.runs.last_mut().unwrap();
+            let cut = extra.min(run.len);
+            run.len -= cut;
+            extra -= cut;
+            if run.len == 0 {
+                self.runs.pop();
+            }
+        }
+    }
+
     fn finish(self) -> Rich {
         Rich {
             text: self.text.into(),
             runs: self.runs,
             links: (!self.links.is_empty()).then(|| Rc::new(self.links)),
+            math: self.math,
             flash: None,
         }
     }
@@ -155,6 +179,8 @@ struct Rich {
     text: SharedString,
     runs: Vec<TextRun>,
     links: Option<Rc<Links>>,
+    // Formulas and the source text they cover.
+    math: Formulas,
     flash: Option<Box<Flash>>,
 }
 impl Rich {
@@ -197,22 +223,50 @@ impl Rich {
                 selection::shade(runs.to_mut(), flash.range.clone(), blue.into());
             }
         }
-        let Some(links) = &self.links else {
+        if self.links.is_none() && self.math.is_empty() {
             let mut runs = runs.into_owned();
             super::Theme::current(cx).paint(&mut runs);
-            let body = selection::styled(key, self.text.clone(), runs, cx);
-            let watch = viewport::watch(key, &self.text, body.layout(), None, cx);
+            let body = selection::styled(key, self.text.clone(), runs, &[], cx);
+            let watch = viewport::watch(key, &self.text, body.layout(), None, &[], cx);
             return selection::selectable(key, self.text.clone(), body.layout().clone(), body, cx)
                 .when_some(watch, Div::on_children_prepainted)
                 .into_any_element();
-        };
-        let links = links.clone();
+        }
+        let links = self.links.clone().unwrap_or_default();
         let mut ranges = Vec::with_capacity(links.len());
         let mut decorated = Draft::default();
         let mut badges = Vec::new();
+        let mut sources = math::Sources::new();
+        let mut formulas = Vec::new();
+        let mut math = self.math.iter().peekable();
         let mut offset = 0;
         for run in runs.iter() {
             let end = offset + run.len;
+            if let Some((span, formula)) = math.peek()
+                && span.start <= offset
+            {
+                // Reserve unbroken blank text; the formula is painted over it.
+                if span.start == offset {
+                    let mut run = run.clone();
+                    run.font = font(UI);
+                    let family = &cx.global::<Typeface>().0;
+                    let family = if family.is_empty() {
+                        &run.font.family
+                    } else {
+                        family
+                    };
+                    let start = decorated.text.len();
+                    decorated.push(&formula.placeholder(family, cx), &run);
+                    let drawn = start..decorated.text.len();
+                    sources.push((drawn.clone(), self.text[span.clone()].to_owned().into()));
+                    formulas.push((drawn, decorated.runs.len() - 1, formula.clone()));
+                }
+                offset = end;
+                if span.end <= end {
+                    math.next();
+                }
+                continue;
+            }
             decorated.push(&self.text[offset..end], run);
             offset = end;
             if let Some((span, url)) = links.get(ranges.len())
@@ -234,10 +288,21 @@ impl Rich {
             }
         }
         super::Theme::current(cx).paint(&mut decorated.runs);
+        let formulas: Vec<_> = formulas
+            .into_iter()
+            .map(|(range, run, formula)| (range, decorated.runs[run].color, formula))
+            .collect();
         let content: SharedString = decorated.text.into();
-        let text = selection::styled(key, content.clone(), decorated.runs, cx);
+        let text = selection::styled(key, content.clone(), decorated.runs, &sources, cx);
         let layout = text.layout().clone();
-        let watch = viewport::watch(key, &content, &layout, Some((&links, &ranges)), cx);
+        let watch = viewport::watch(
+            key,
+            &content,
+            &layout,
+            Some((&links, &ranges)),
+            &sources,
+            cx,
+        );
         // A click can originate in the unfocused workspace. Pane IDs and
         // relative paths are meaningful only in the Preview that drew them.
         let origin = cx.weak_entity();
@@ -264,7 +329,7 @@ impl Rich {
         );
         let body = selection::selectable(key, content, layout.clone(), body, cx)
             .when_some(watch, Div::on_children_prepainted);
-        if badges.is_empty() {
+        if badges.is_empty() && formulas.is_empty() {
             return body.into_any_element();
         }
         div()
@@ -274,7 +339,7 @@ impl Rich {
             .child(
                 canvas(
                     move |_, w, cx| {
-                        badges
+                        let chips = badges
                             .into_iter()
                             .filter_map(|(end, badge)| {
                                 let at = layout.position_for_index(end)?;
@@ -295,9 +360,13 @@ impl Rich {
                                 );
                                 Some(chip)
                             })
-                            .collect::<Vec<_>>()
+                            .collect::<Vec<_>>();
+                        (chips, layout)
                     },
-                    |_, chips, w, cx| {
+                    move |_, (chips, layout), w, cx| {
+                        for (range, color, formula) in formulas {
+                            formula.paint(&layout, range, color, w, cx);
+                        }
                         for mut chip in chips {
                             chip.paint(w, cx);
                         }
@@ -318,6 +387,7 @@ enum Group {
 
 enum Section {
     Text(Rich),
+    Math(Rich),
     Code(syntax::Code),
     Table(Table),
     Group { kind: Group, end: usize },
@@ -337,6 +407,22 @@ impl Section {
             let section = &sections[part];
             let element = match section {
                 Self::Text(text) => text.draw([pane, index, part, 0, 0], cx),
+                Self::Math(math) => div()
+                    .id(("math", part))
+                    .flex()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(
+                        div()
+                            .flex_none()
+                            .mx_auto()
+                            .whitespace_nowrap()
+                            .line_height(relative(math.math[0].1.line_height()))
+                            .child(math.draw([pane, index, part, 0, 0], cx)),
+                    )
+                    .into_any_element(),
                 Self::Code(code) => code.draw([pane, index, part, 0, 0], cx),
                 Self::Table(table) => table.draw(part, index, pane, cx).into_any_element(),
                 Self::Group { kind, end } => {
@@ -390,10 +476,15 @@ struct Markdown<'a> {
     sections: Vec<Section>,
     draft: Draft,
     definitions: Vec<(&'a str, &'a str)>,
+    math: math::Document,
+    in_table: bool,
 }
 impl<'a> Markdown<'a> {
-    fn parse(root: &'a Node) -> Vec<Section> {
-        let mut md = Self::default();
+    fn parse(root: &'a Node, math: math::Document) -> Vec<Section> {
+        let mut md = Self {
+            math,
+            ..Self::default()
+        };
         md.definitions(root);
         md.append(root, style(UI, FG));
         md.flush();
@@ -415,6 +506,37 @@ impl<'a> Markdown<'a> {
             let text = mem::take(&mut self.draft).finish();
             self.sections.push(Section::Text(text));
         }
+    }
+
+    fn display(&mut self, source: &str, formula: Rc<math::Formula>, run: &TextRun) {
+        self.draft.trim_end();
+        self.flush();
+        let mut draft = Draft::default();
+        draft.formula(source, formula, run);
+        self.sections.push(Section::Math(draft.finish()));
+    }
+
+    fn text(&mut self, text: &str, run: &TextRun) {
+        let math = mem::take(&mut self.math);
+        let mut after_display = false;
+        for part in math.parts(text) {
+            match part {
+                math::Part::Text(text) if after_display => {
+                    self.draft.literal(text.trim_start(), run);
+                }
+                math::Part::Text(text) => self.draft.literal(text, run),
+                math::Part::Math(source, formula) if formula.display && !self.in_table => {
+                    self.display(source, formula.clone(), run);
+                    after_display = true;
+                    continue;
+                }
+                math::Part::Math(source, formula) => {
+                    self.draft.formula(source, formula.clone(), run);
+                }
+            }
+            after_display = false;
+        }
+        self.math = math;
     }
 
     fn group(&mut self, kind: Group, node: &Node, run: &TextRun) {
@@ -441,6 +563,12 @@ impl<'a> Markdown<'a> {
             }
             Node::Code(t) => {
                 self.flush();
+                if t.lang.as_deref() == Some("math")
+                    && let Some(formula) = math::Formula::new(&t.value, true)
+                {
+                    self.display(&t.value, Rc::new(formula), &run);
+                    return;
+                }
                 self.sections.push(Section::Code(syntax::Code::new(
                     &t.value,
                     t.lang.as_deref(),
@@ -455,9 +583,11 @@ impl<'a> Markdown<'a> {
         };
         if let Some(text) = literal {
             if run.underline.is_some() {
-                self.draft.push(text, &run);
+                self.draft.push(&self.math.restore(text), &run);
+            } else if matches!(node, Node::Text(_)) {
+                self.text(text, &run);
             } else {
-                self.draft.literal(text, &run);
+                self.draft.literal(&self.math.restore(text), &run);
             }
             return;
         }
@@ -560,6 +690,7 @@ impl<'a> Markdown<'a> {
     }
 
     fn table(&mut self, table: &MdTable, run: &TextRun) -> Table {
+        self.in_table = true;
         let mut rows = Vec::with_capacity(table.children.len());
         for (i, row) in table.children.iter().enumerate() {
             let mut run = run.clone();
@@ -575,6 +706,7 @@ impl<'a> Markdown<'a> {
             cells.resize_with(table.align.len(), || Draft::default().finish());
             rows.push(cells);
         }
+        self.in_table = false;
         Table::new(&table.align, rows)
     }
 }
@@ -757,7 +889,9 @@ impl Table {
                     }
                     let label = div()
                         .min_w_0()
-                        .when(rich.links.is_none(), |d| d.text_align(col.align))
+                        .when(rich.links.is_none() && rich.math.is_empty(), |d| {
+                            d.text_align(col.align)
+                        })
                         .child(rich.draw([pane, index, part, pos, i], cx));
                     if r != 0 {
                         return cell
@@ -1192,7 +1326,13 @@ impl Block {
         } else if kind != "error"
             && let Ok(root) = to_mdast(body, &ParseOptions::gfm())
         {
-            Markdown::parse(&root)
+            // Formulas are found around the parsed code and links, then hidden from Markdown.
+            match math::Document::extract(body, &root)
+                .and_then(|m| Some((to_mdast(&m.markdown, &ParseOptions::gfm()).ok()?, m)))
+            {
+                Some((root, math)) => Markdown::parse(&root, math),
+                None => Markdown::parse(&root, math::Document::default()),
+            }
         } else {
             let mut draft = Draft::default();
             if kind == "error" {
@@ -1339,7 +1479,7 @@ impl Block {
             let before = old.get(i);
             let text = match section {
                 Section::Group { .. } => continue,
-                Section::Text(text) => text,
+                Section::Text(text) | Section::Math(text) => text,
                 Section::Code(code) => &mut code.plain,
                 Section::Table(table) => {
                     for (r, row) in table.rows.iter_mut().enumerate() {
@@ -1355,7 +1495,7 @@ impl Block {
                 }
             };
             let old = match before {
-                Some(Section::Text(text)) => Some(text),
+                Some(Section::Text(text) | Section::Math(text)) => Some(text),
                 Some(Section::Code(code)) => Some(&code.plain),
                 _ => None,
             };
@@ -1526,7 +1666,7 @@ impl Block {
         };
         let text = sections.iter().find_map(|section| match section {
             Section::Group { .. } => None,
-            Section::Text(r) => Some(&r.text),
+            Section::Text(r) | Section::Math(r) => Some(&r.text),
             Section::Code(c) => Some(&c.plain.text),
             Section::Table(table) => table.rows.first()?.first().map(|r| &r.text),
         })?;
@@ -1561,7 +1701,7 @@ impl Block {
                     };
                     for section in sections {
                         match section {
-                            Section::Group { .. } => (),
+                            Section::Group { .. } | Section::Math(_) => (),
                             Section::Text(text) => collect(text),
                             Section::Code(code) => collect(&code.plain),
                             Section::Table(table) => {

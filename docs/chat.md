@@ -32,4 +32,6 @@ Ply commands do one job and write to standard output. Use shell pipelines for fi
 
 On desktop, click a Markdown file link like `[Plan](docs/plan.md)` to open a read-only pane on the right. Paths resolve on the agent host, relative to the session working directory or the linking document. Absolute paths, `~/` and `file:///` also work. Markdown renders in the pane; other UTF-8 text opens as plain text. The viewer reads regular files up to 512 KiB, not symlinks.
 
+The desktop typesets LaTeX in chats and Markdown files: `\(…\)` and `$…$` inline, and `\[…\]`, `$$…$$` and `math` code blocks on their own row. Wide formulas scroll sideways. Copying a formula copies its LaTeX. Prices, code and formulas that don't parse stay as text.
+
 Agents post corrections as new replies. Older chats retain their edits and folded updates. Expand **Earlier update** or choose **Show edits** to inspect them. Private context edits do not change the conversation you see.

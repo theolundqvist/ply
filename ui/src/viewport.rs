@@ -35,6 +35,7 @@ struct Piece {
     mask: Bounds<Pixels>,
     align: TextAlign,
     links: Option<(Rc<chat::Links>, Vec<Range<usize>>)>,
+    sources: Rc<chat::math::Sources>,
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +117,7 @@ pub(super) fn watch(
     text: &SharedString,
     layout: &TextLayout,
     links: Option<(&Rc<chat::Links>, &[Range<usize>])>,
+    sources: &[(Range<usize>, SharedString)],
     cx: &Context<Preview>,
 ) -> Option<impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + use<>> {
     if let Some(probe) = cx.try_global::<revisions::Measure>() {
@@ -129,6 +131,7 @@ pub(super) fn watch(
     let pieces = capture.pieces.clone();
     let text = text.clone();
     let layout = layout.clone();
+    let sources = Rc::new(sources.to_vec());
     let links = Cell::new(links.map(|(targets, ranges)| (targets.clone(), ranges.to_vec())));
     Some(move |_, w: &mut Window, _: &mut App| {
         let mask = w.content_mask().bounds;
@@ -141,6 +144,7 @@ pub(super) fn watch(
                     mask,
                     align: w.text_style().text_align,
                     links: links.take(),
+                    sources: sources.clone(),
                 },
             );
         }
@@ -301,7 +305,9 @@ impl<'a> Bucket<'a> {
             }
         }
         self.last = Some((key, range.end));
-        message.text.push_str(&piece.text[range]);
+        message
+            .text
+            .push_str(&chat::math::expand(&piece.text, range, &piece.sources));
         for target in targets {
             if !message.links.contains(&target) {
                 message.links.push(target);

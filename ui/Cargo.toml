@@ -47,6 +47,8 @@ jiff = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "bmp", "ico", "pnm"] }
 
 tempfile = "3"
+mathglyph = "0.1"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 curl = { version = "0.4.51", default-features = false, features = ["force-system-lib-on-osx"] }
