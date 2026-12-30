@@ -85,14 +85,19 @@ final class FormulaTests: XCTestCase {
         | Norm | \\(\\|x\\|_2\\) |
         """
         let controller = UIHostingController(rootView: RichText(source: source).padding().frame(width: 390).background(Color.black))
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 800))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
         window.rootViewController = controller
         window.makeKeyAndVisible()
         window.layoutIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        defer { window.isHidden = true }
+        var drawn = false
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
-            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            drawn = window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
         }
+        XCTAssertTrue(drawn)
         XCTAssertGreaterThan(controller.sizeThatFits(in: CGSize(width: 390, height: CGFloat.infinity)).height, 400)
         let attachment = XCTAttachment(image: image)
         attachment.name = "formulas"

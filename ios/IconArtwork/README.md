@@ -13,7 +13,7 @@ an inset face, a macOS corner mask and a shadow. iOS supplies its own outer mask
 python3 -m pip install -r ios/IconArtwork/requirements.txt
 python3 ios/IconArtwork/generate.py
 python3 ios/IconArtwork/generate.py --check
-python3 -m unittest discover -s ios/Tests -p 'test_appearance_assets.py'
+python3 -m unittest discover -s ios/IconArtwork -p 'test_appearance_assets.py'
 ```
 
 The unittest suite needs only the Python standard library (including its PNG

@@ -1,6 +1,6 @@
 """Linux-safe validation of iOS appearance assets; no Pillow or Xcode required.
 
-Run: python3 -m unittest discover -s ios/Tests -p 'test_appearance_assets.py'
+Run: python3 -m unittest discover -s ios/IconArtwork -p 'test_appearance_assets.py'
 Masters and desktop provenance are in ios/IconArtwork/manifest.json. All iOS
 artwork is full-bleed: only the OS applies the outer corner mask. In particular,
 Puffin must not inherit the desktop ICNS's 824px inset or #1c1c1c surround.
