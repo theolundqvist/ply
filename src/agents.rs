@@ -1,4 +1,4 @@
-use crate::{daemon::cancel, *};
+use crate::{daemon::cancel, workdir::Workdir, *};
 use rusqlite::TransactionBehavior;
 
 pub(crate) struct Args {
@@ -391,15 +391,13 @@ fn new_id(c: &Connection) -> Result<String> {
 pub fn create(
     c: &Connection,
     creator: Option<&str>,
-    cwd: &str,
+    dir: &Workdir,
     model: &str,
     effort: &str,
     title: Option<&str>,
     independent: bool,
 ) -> Result<String> {
-    if !std::path::Path::new(cwd).is_dir() {
-        return Err(format!("not a working directory: {cwd}").into());
-    }
+    let cwd = dir.path.as_str();
     let key = new_id(c)?;
     let t = now();
     let label = title
@@ -414,6 +412,9 @@ pub fn create(
         return Err("empty title".into());
     }
     c.execute("INSERT INTO agents(id,title,title_source,cwd,model,effort,parent,creator,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",params![key,if title.is_none(){label.to_uppercase()}else{label.into()},if title.is_none(){"auto"}else{"manual"},cwd,model,effort,creator.filter(|_|!independent),creator,t,t])?;
+    if let Some(notice) = &dir.notice {
+        crate::emit(c, &key, "notice", notice, None)?;
+    }
     Ok(key)
 }
 pub(crate) fn alive(c: &Connection, agent: &str) -> Result<()> {
@@ -688,7 +689,11 @@ pub fn handle(
     if a.has("from") && direction.is_none() {
         return Err("--from requires --right or --down".into());
     }
-    let cwd = a.get("cwd").or(req["cwd"].as_str()).unwrap_or(".");
+    let cwd = req["cwd"].as_str().unwrap_or(".");
+    let requested = a
+        .get("cwd")
+        .map(|dir| PathBuf::from(cwd).join(dir).to_string_lossy().into_owned());
+    let cwd = requested.as_deref().unwrap_or(cwd);
     let target = || resolve(c, a.first()?);
     match op {
         "list" | "ls" => return listing(c, a.scope(c, caller, false)?.as_deref(), None, &a),
@@ -841,15 +846,9 @@ pub fn handle(
             }
             let (model, effort) = selection(c, &a, caller.is_some())?;
             let root = caller.is_none() || a.has("root") || a.has("detach");
-            // An app tab can outlive its folder. Start at home instead of refusing the message.
-            let app = req["desktop_pane"] == true || req.get("mobile_tab").is_some();
-            let home = user_home()?;
-            let cwd = if app && !std::path::Path::new(cwd).is_dir() {
-                &home
-            } else {
-                cwd
-            };
-            let id = create(c, caller, cwd, &model, &effort, a.get("title"), root)?;
+            let dir = workdir::ensure(cwd);
+            let cwd = dir.path.as_str();
+            let id = create(c, caller, &dir, &model, &effort, a.get("title"), root)?;
             if let Some(target) = req.get("mobile_tab") {
                 let split = &target["split"];
                 let session = |v: &Value| {
@@ -896,11 +895,15 @@ pub fn handle(
             if a.has("notify") {
                 subscribe(c, caller.ok_or("--notify requires a calling agent")?, &id)?;
             }
-            if a.words.is_empty() {
+            let mut receipt = if a.words.is_empty() {
                 json!({"id":id})
             } else {
                 send(c, &id, &a.text(0)?, caller, &a, key.unwrap(), req)?
+            };
+            if let Some(notice) = dir.notice {
+                receipt["cwd_notice"] = notice.into();
             }
+            receipt
         }
         "clear" => {
             if caller.is_some() {

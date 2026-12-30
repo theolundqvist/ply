@@ -59,6 +59,8 @@ Chats prefetch about ten screens of history beyond the current view. Desktop kee
 
 Parallel Bash commands return individual results as they finish, with each command’s original index and the number still outstanding. Sequential batches stop on failure and report which command failed and why. Each command runs in a fresh shell. Use `ply agent cwd DIR` to change the starting directory for subsequent commands.
 
+If a working directory is missing, including behind a dangling link, Ply recreates it empty and tells the agent. If it can’t be created, work continues in your home directory. This covers commands, jobs, terminals, schedules and new agents. Deleted files and Git checkouts are not restored.
+
 In the native shell tool, start a command with a separate `# yield 2s` line to keep working if the batch still runs after two seconds. The result arrives automatically. The timeout still applies. This is not a persistent job. A possible broken pipe is explained alongside the original failure. Workspace hints show available command alternatives when common tools are missing.
 
 `limit` counts characters separately for stdout and stderr. The default (`null`) keeps the first and last 5,000 characters; `0` is unlimited. A truncated preview includes the omitted count and the path to the full output on the host.

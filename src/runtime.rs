@@ -462,6 +462,8 @@ fn run_loop(
     title::start(&db, agent, seq);
     req["tools"] = Value::Array(vec![bash::schema(true)]);
     let mut fresh = 1;
+    let mut notices = 0;
+    let mut told = None;
     let mut checking: Option<String> = None;
     let mut worked = false;
     let mut checked_job = 0_i64;
@@ -519,8 +521,16 @@ fn run_loop(
             };
             automatic = None;
         }
-        if req["cwd"] != cwd {
-            req["cwd"] = cwd.into();
+        let dir = crate::workdir::ensure(&cwd);
+        if let Some(notice) = &dir.notice
+            && dir.notice != told
+        {
+            emit(&db, agent, "notice", notice, None)?;
+            notices += 1;
+        }
+        told = dir.notice;
+        if req["cwd"] != dir.path {
+            req["cwd"] = dir.path.into();
             history.prompt = None;
         }
         if effort == "auto" {
@@ -559,8 +569,11 @@ fn run_loop(
         history.meter.begin_turn(fresh != 0);
         let updated = prompt::prepare(&mut db, agent, parent.as_deref(), &mut history, &mut req)?;
         req["stop_check"] = checking.as_deref().into();
-        req["new_messages"] =
-            (fresh + usize::from(updated) + usize::from(checking.is_some())).into();
+        req["new_messages"] = (fresh
+            + std::mem::take(&mut notices)
+            + usize::from(updated)
+            + usize::from(checking.is_some()))
+        .into();
         let display = if acp {
             let file = DisplayFile::new()?;
             req["display_file"] = json!(file.path);

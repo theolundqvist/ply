@@ -302,6 +302,7 @@ struct Running {
     timeout: Option<Duration>,
     streams: [Stream; 2],
     display: DisplayFile,
+    notice: Option<String>,
 }
 
 impl Running {
@@ -343,6 +344,7 @@ impl Running {
                 std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?,
             );
         }
+        let mut notice = None;
         if batch.handoff.is_some() {
             cmd.current_dir(home());
         } else {
@@ -353,7 +355,9 @@ impl Running {
                     .query_row("SELECT cwd FROM agents WHERE id=?", [batch.agent], |r| {
                         r.get(0)
                     })?;
-            cmd.current_dir(cwd);
+            let dir = crate::workdir::ensure(&cwd);
+            cmd.current_dir(dir.path);
+            notice = dir.notice;
         }
         cmd.process_group(0)
             .env("PLY_AGENT", batch.agent)
@@ -377,6 +381,7 @@ impl Running {
             timeout,
             streams,
             display,
+            notice,
         })
     }
 
@@ -427,6 +432,9 @@ impl Running {
                 || status.signal() == Some(libc::SIGPIPE))
         {
             result["hint"] = "Possible SIGPIPE: an early reader exit (e.g. head) can break the upstream pipe and fail the pipeline under pipefail.".into();
+        }
+        if let Some(notice) = self.notice.take() {
+            result["cwd_notice"] = notice.into();
         }
         result["stdout"] = Value::String(self.streams[0].take());
         result["stderr"] = Value::String(self.streams[1].take());

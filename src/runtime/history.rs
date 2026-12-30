@@ -25,7 +25,7 @@ const EVENTS: &str = "SELECT e.seq,coalesce(u.seq,e.seq),coalesce(u.kind,e.kind)
     CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.model') END,
     CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.sent') END
     FROM events e LEFT JOIN events u ON u.seq=CASE WHEN e.kind='delivery' THEN json_extract(e.data,'$.seq') END AND u.agent=e.agent
-    WHERE e.agent=?1 AND e.seq>?2 AND e.kind IN ('delivery','user','assistant','tool_call','tool_result','tool','session','usage','context','branch_summary','custom_message')
+    WHERE e.agent=?1 AND e.seq>?2 AND e.kind IN ('delivery','user','assistant','tool_call','tool_result','tool','session','usage','context','branch_summary','custom_message','notice')
     AND (e.kind!='session' OR e.key IS NULL)
     AND (e.kind!='user' OR NOT EXISTS (SELECT 1 FROM inbox WHERE seq=e.seq)) ORDER BY e.seq";
 
@@ -724,6 +724,10 @@ impl History {
                     if let Some(sender) = data["sender"].as_str() {
                         body.insert_str(0, &format!("[From {sender}]\n"));
                     }
+                }
+                "notice" => {
+                    msg["role"] = "user".into();
+                    body.insert_str(0, "[Ply notice]\n");
                 }
                 _ => {
                     msg["role"] = "user".into();

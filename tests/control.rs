@@ -105,30 +105,157 @@ impl Drop for Host {
 }
 
 #[test]
-fn chats_from_a_tab_whose_folder_is_gone_start_at_home() {
+fn new_chats_recreate_a_missing_folder_or_start_at_home() {
     let host = Host::new("tab-folder-gone");
-    let spawn = |key: &str, app: bool| {
-        let mut request = json!({"op":"spawn","key":key,"cwd":"/gone","args":["--title",key]});
-        if app {
-            request["desktop_pane"] = true.into();
-        }
-        host.request(&request)
-    };
     let home = host.dir.canonicalize().unwrap();
+    fs::write(home.join("file"), "keep").unwrap();
+    let gone = home.join("file/gone");
+    let lost = home.join("lost/tree");
     assert_eq!(
         host.request(&json!({"op":"hello"}))["ok"]["cwd"],
         json!(home)
     );
-    let id = spawn("app", true)["ok"]["id"].as_str().unwrap().to_owned();
-    let cwd: String = host
-        .db()
-        .query_row("SELECT cwd FROM agents WHERE id=?", [id], |r| r.get(0))
-        .unwrap();
-    assert_eq!(cwd, home.to_str().unwrap());
-    assert_eq!(
-        spawn("cli", false)["error"],
-        "not a working directory: /gone"
+    for (key, app, cwd, expected) in [
+        ("app", true, &gone, &home),
+        ("cli", false, &gone, &home),
+        ("lost", false, &lost, &lost),
+    ] {
+        let mut request = json!({"op":"spawn","key":key,"cwd":cwd,"args":["--title",key]});
+        if app {
+            request["desktop_pane"] = true.into();
+        }
+        let receipt = host.request(&request)["ok"].take();
+        let notice = receipt["cwd_notice"].as_str().unwrap();
+        assert!(notice.contains(cwd.to_str().unwrap()), "{notice}");
+        let (stored, told): (String, String) = host
+            .db()
+            .query_row(
+                "SELECT cwd,(SELECT body FROM events WHERE agent=agents.id AND kind='notice') FROM agents WHERE id=?",
+                [receipt["id"].as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (stored.as_str(), told.as_str()),
+            (expected.to_str().unwrap(), notice)
+        );
+    }
+    assert!(lost.is_dir());
+    // A relative directory belongs to the caller, not the daemon.
+    let sub = json!({"op":"spawn","key":"sub","cwd":lost,"args":["--cwd","sub","--title","sub"]});
+    assert!(host.request(&sub)["ok"]["cwd_notice"].is_string());
+    assert!(lost.join("sub").is_dir());
+    assert_eq!(fs::read_to_string(home.join("file")).unwrap(), "keep");
+}
+
+#[test]
+fn a_missing_directory_never_stops_an_agent() {
+    let host = Host::new("missing-cwd");
+    let home = host.dir.canonicalize().unwrap();
+    let curl = home.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+cat > "$PLY_HOME/request"
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"}],"stopReason":"stop"}}'
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(home.join("file"), "keep").unwrap();
+    let agent = host.root();
+    let point = |cwd: &PathBuf| {
+        host.db()
+            .execute("UPDATE agents SET cwd=? WHERE id=?", (cwd.to_str(), &agent))
+            .unwrap();
+    };
+    let shell = |command: &str| {
+        let batch = json!({"commands":[{"command":command}]}).to_string();
+        host.call(&["shell", &batch], Some(&agent))["results"][0].take()
+    };
+
+    // A deleted folder, then a link whose target was deleted.
+    let folder = home.join("trees/one");
+    let target = home.join("targets/two");
+    let link = home.join("link");
+    std::os::unix::fs::symlink("targets/two", &link).unwrap();
+    for (cwd, real) in [(&folder, &folder), (&link, &target)] {
+        point(cwd);
+        let first = shell("pwd -P");
+        assert_eq!(first["exit"], 0, "{first}");
+        assert_eq!(first["stdout"], format!("{}\n", real.display()));
+        let notice = first["cwd_notice"].as_str().unwrap();
+        assert!(notice.contains(cwd.to_str().unwrap()) && notice.contains("empty"));
+        assert!(shell("true")["cwd_notice"].is_null());
+    }
+    assert!(link.is_symlink());
+
+    // A command can delete its own folder and still reach Ply.
+    let own = shell(&format!(
+        "rmdir '{}'; ply agent status still-here",
+        target.display()
+    ));
+    assert_eq!(own["exit"], 0, "{own}");
+
+    // The model is told once when a turn recreates the folder.
+    let ask = |text| {
+        host.call(&["agent", "send", &agent, text], None);
+        assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
+        fs::read_to_string(home.join("request")).unwrap()
+    };
+    for text in ["first", "second"] {
+        assert_eq!(ask(text).matches("[Ply notice]").count(), 1);
+    }
+    assert!(target.is_dir());
+
+    // Nothing can be created below a file, so run at home and say so every time.
+    let blocked = home.join("file/below");
+    point(&blocked);
+    for _ in 0..2 {
+        let result = shell("pwd -P");
+        assert_eq!(result["stdout"], format!("{}\n", home.display()));
+        let notice = result["cwd_notice"].as_str().unwrap();
+        assert!(notice.contains(&format!("Running in {}", home.display())));
+    }
+    assert!(ask("third").contains("could not be created"));
+    assert_eq!(fs::read_to_string(home.join("file")).unwrap(), "keep");
+    point(&home);
+
+    for kind in ["run", "pty"] {
+        let cwd = home.join(format!("jobs/{kind}"));
+        let path = cwd.to_str().unwrap();
+        let job = host.call(
+            &["job", kind, "--no-wake", "--cwd", path, "pwd -P"],
+            Some(&agent),
+        );
+        assert!(job["cwd_notice"].as_str().unwrap().contains(path), "{job}");
+        let id = job["id"].as_str().unwrap();
+        assert_eq!(host.call(&["job", "wait", id], None)["code"], 0);
+        let log = host.call(&["job", "logs", id], None).to_string();
+        assert!(log.contains("[ply] The working directory"), "{log}");
+        assert_eq!(log.matches(path).count(), 2, "{log}");
+    }
+
+    let lost = home.join("scheduled");
+    let due = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() + 1500;
+    let at = due.to_string();
+    host.call(
+        &[
+            "schedule", "add", "--at", &at, "-m", "astra", "-e", "high", "check",
+        ],
+        None,
     );
+    host.db()
+        .execute("UPDATE automations SET cwd=?", [lost.to_str()])
+        .unwrap();
+    host.wait_for_file("scheduled");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !host
+        .db()
+        .prepare("SELECT 1 FROM agents a JOIN events e ON e.agent=a.id AND e.kind='notice' WHERE a.cwd=?")
+        .unwrap()
+        .exists([lost.to_str()])
+        .unwrap()
+    {
+        assert!(Instant::now() < deadline, "scheduled agent missing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -286,14 +413,18 @@ fn mobile_desktop_reports_open_children_for_saved_panes() {
     let host = Host::new("mobile-children");
     let parent = host.root();
     let active = host.call(
-        &["agent", "spawn", "-m", "astra", "-e", "high", "--title", "worker", "hi"],
+        &[
+            "agent", "spawn", "-m", "astra", "-e", "high", "--title", "worker", "hi",
+        ],
         Some(&parent),
     )["id"]
         .as_str()
         .unwrap()
         .to_owned();
     let dead = host.call(
-        &["agent", "spawn", "-m", "astra", "-e", "high", "--title", "old", "hi"],
+        &[
+            "agent", "spawn", "-m", "astra", "-e", "high", "--title", "old", "hi",
+        ],
         Some(&parent),
     )["id"]
         .as_str()
@@ -1460,8 +1591,14 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
     fs::write(host.dir.join("release"), "").unwrap();
     host.wait_for_file("sent");
     let args = ["agent", "send", id, "--key", "during-import", "--", "steer"];
-    let mut send = host.cmd().args(args).stdout(Stdio::piped()).spawn().unwrap();
-    let mut job = host.cmd()
+    let mut send = host
+        .cmd()
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut job = host
+        .cmd()
         .args(["job", "run", "--", "printf once >> effect"])
         .stdout(Stdio::piped())
         .spawn()
@@ -1486,7 +1623,15 @@ printf '%s\n' 'data: {"type":"done","message":{"content":[{"type":"text","text":
         fs::read_to_string(host.dir.join("requests")).unwrap(),
         "request\nrequest\n"
     );
-    assert_eq!(db.query_row("SELECT count(*) FROM events WHERE key='during-import' AND body='steer'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM events WHERE key='during-import' AND body='steer'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
     let log = host.call(&["agent", "logs", id], None);
     assert!(
         log.as_array()
@@ -1615,7 +1760,10 @@ fn bridge_tunnels_raw_bytes_to_loopback_without_a_daemon() {
         std::thread::spawn(move || server.write_all(&sent).unwrap());
         let result = bridge.wait_with_output().unwrap();
         assert!(result.status.success());
-        assert_eq!(result.stdout, [b"{\"ok\":true}\n".as_slice(), &body].concat());
+        assert_eq!(
+            result.stdout,
+            [b"{\"ok\":true}\n".as_slice(), &body].concat()
+        );
         // A closed phone connection must not leave the bridge waiting on the server.
         let (bridge, input) = open(listener.local_addr().unwrap().port());
         let _held = listener.accept().unwrap();
@@ -1922,13 +2070,22 @@ fn independent_shell_results_and_pipeline_failure() {
     assert!(h.dir.join("second").exists());
     assert!(result.to_string().contains("separate"));
     let broken = h.call(
-        &["shell", &json!({"parallel":false,"commands":[
-            {"command":"yes | head -n 1"}, {"command":"touch lost"}
-        ]}).to_string()],
+        &[
+            "shell",
+            &json!({"parallel":false,"commands":[
+                {"command":"yes | head -n 1"}, {"command":"touch lost"}
+            ]})
+            .to_string(),
+        ],
         Some(&id),
     );
     assert_eq!(broken["results"][0]["exit"], 141);
-    assert!(broken["results"][0]["hint"].as_str().unwrap().contains("SIGPIPE"));
+    assert!(
+        broken["results"][0]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("SIGPIPE")
+    );
     assert_eq!(broken["results"][1]["status"], "skipped");
     assert!(!h.dir.join("lost").exists());
 }
@@ -2791,7 +2948,8 @@ printf 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","
                         .query_row("SELECT id FROM jobs WHERE owner=?", [&agent], |r| r.get(0))
                         .unwrap();
                     let follow_up = || {
-                        let page = host.request(&json!({"op":"desktop","opened":{(&agent):0},"usage":false}));
+                        let page = host
+                            .request(&json!({"op":"desktop","opened":{(&agent):0},"usage":false}));
                         page["ok"]["sessions"][0]["next_check"].clone()
                     };
                     assert!(follow_up().is_null());
@@ -2830,10 +2988,16 @@ printf 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"
     assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     assert!(!host.dir.join("checks").exists());
     fs::remove_file(host.dir.join("notices")).unwrap();
-    host.call(&["job", "stop", pending["id"].as_str().unwrap()], Some(&agent));
+    host.call(
+        &["job", "stop", pending["id"].as_str().unwrap()],
+        Some(&agent),
+    );
     host.wait_for_file("notices");
     assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
-    assert_eq!(fs::read_to_string(host.dir.join("checks")).unwrap(), "checked\n");
+    assert_eq!(
+        fs::read_to_string(host.dir.join("checks")).unwrap(),
+        "checked\n"
+    );
     let page = host.request(&json!({"op":"transcript","agent":agent}));
     let answer = page["ok"]["events"].as_array().unwrap().last().unwrap();
     assert_eq!(answer["reply_phase"], "reply");
@@ -2847,10 +3011,16 @@ fn agent_with_killed_parent_keeps_background_wake_notes_private() {
     let child = host.root();
     let peer = host.root();
     let db = rusqlite::Connection::open(host.dir.join("sessions.db")).unwrap();
-    db.execute("UPDATE agents SET state='killed' WHERE id=?", [&dead_parent])
-        .unwrap();
-    db.execute("UPDATE agents SET parent=? WHERE id=?", [&dead_parent, &child])
-        .unwrap();
+    db.execute(
+        "UPDATE agents SET state='killed' WHERE id=?",
+        [&dead_parent],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE agents SET parent=? WHERE id=?",
+        [&dead_parent, &child],
+    )
+    .unwrap();
     let curl = host.dir.join("curl");
     fs::write(
         &curl,
@@ -3009,16 +3179,23 @@ esac
     host.call(&["agent", "send", &agent, "start"], None);
     assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     let logs = host.call(&["agent", "logs", &agent], None);
-    let results: Vec<Value> = logs.as_array().unwrap().iter()
-        .filter(|e| e["kind"]=="tool" || e["kind"]=="tool_result")
-        .map(|e| serde_json::from_str(e["body"].as_str().unwrap()).unwrap()).collect();
+    let results: Vec<Value> = logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "tool" || e["kind"] == "tool_result")
+        .map(|e| serde_json::from_str(e["body"].as_str().unwrap()).unwrap())
+        .collect();
     assert_eq!(results.len(), 3);
     assert_eq!(results[0]["results"][0]["stdout"], "EARLY");
     assert_eq!(results[1]["status"], "backgrounded");
     assert_eq!(results[2]["background_call"], "slow");
     assert_eq!(results[2]["results"][0]["stdout"], "LATE");
     assert_eq!(results[2]["results"][1]["stdout"], "NEXT");
-    assert_eq!(fs::read_to_string(host.dir.join("effects")).unwrap(), "once\n");
+    assert_eq!(
+        fs::read_to_string(host.dir.join("effects")).unwrap(),
+        "once\n"
+    );
 }
 
 #[test]
@@ -3382,13 +3559,26 @@ printf 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
     host.call(&["agent", "send", &agent, "worker update"], Some(&peer));
     host.wait_for_file("working");
-    host.call(&["agent", "send", &agent, "--steer", "Can I read and send offline?"], None);
+    host.call(
+        &[
+            "agent",
+            "send",
+            &agent,
+            "--steer",
+            "Can I read and send offline?",
+        ],
+        None,
+    );
     fs::write(host.dir.join("release"), "").unwrap();
     assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     let page = host.request(&json!({"op":"transcript","agent":agent}));
-    let replies: Vec<_> = page["ok"]["events"].as_array().unwrap().iter()
+    let replies: Vec<_> = page["ok"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
         .filter(|e| e["reply_phase"] == "reply")
-        .map(|e| e["body"].as_str().unwrap()).collect();
+        .map(|e| e["body"].as_str().unwrap())
+        .collect();
     assert_eq!(replies, ["Offline reading works. Sending is not ready."]);
 }
 
@@ -3878,9 +4068,13 @@ printf 'data: {"type":"done","message":{"stopReason":"stop","content":[{"type":"
     host.start();
     assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
     let page = host.request(&json!({"op":"transcript","agent":agent}));
-    let replies: Vec<_> = page["ok"]["events"].as_array().unwrap().iter()
+    let replies: Vec<_> = page["ok"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
         .filter(|e| e["reply_phase"] == "reply")
-        .map(|e| e["body"].as_str().unwrap()).collect();
+        .map(|e| e["body"].as_str().unwrap())
+        .collect();
     assert_eq!(replies, ["The page is ready."]);
 }
 
@@ -3908,7 +4102,7 @@ set -eu
 cd "$PLY_HOME"
 input=$(cat)
 case "$input" in
-    *'finished: interrupted.'*|*'finished: idle.'*) printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<stop/>"}]}}' ;;
+    *'was killed'*|*'finished: interrupted.'*|*'finished: idle.'*) printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<stop/>"}]}}' ;;
     *'server updated'*) printf '%s\n' 'data: {"type":"done","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"<reply>\ndone\n</reply>\n<stop/>"}]}}' ;;
     *'pause here'*) touch paused; exec sleep 15 ;;
     *) touch working; exec sleep 15 ;;
@@ -5424,7 +5618,10 @@ echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"
     let status = host.call(&["agent", "status"], Some(&agent));
     assert_eq!(status["status"], "Approve JUNIPER?");
     assert_eq!(status["attention"], true);
-    assert_eq!(host.call(&["agent", "status", "--agent", &agent], None), status);
+    assert_eq!(
+        host.call(&["agent", "status", "--agent", &agent], None),
+        status
+    );
     db.execute("INSERT INTO jobs(id,owner,command,cwd,pty,detached,state,created) VALUES('build-watch',?,'true','/',0,1,'running',1)",[&agent]).unwrap();
     let stale: i64 = db
         .query_row(
@@ -5574,7 +5771,16 @@ fn imported_agent_stop_chunks_are_not_messages() {
     let host = Host::new("imported-stop");
     let agent = host.root();
     let db = host.db();
-    for (n, body) in ["Result", "\n\n<stop/>", "`<stop/>`", "<stop/>\r\n", "<stop/><stop/>"].iter().enumerate() {
+    for (n, body) in [
+        "Result",
+        "\n\n<stop/>",
+        "`<stop/>`",
+        "<stop/>\r\n",
+        "<stop/><stop/>",
+    ]
+    .iter()
+    .enumerate()
+    {
         db.execute(
             r#"INSERT INTO events(agent,kind,body,time,key,data) VALUES(?,'assistant',?,0,?,'{"sessionUpdate":"agent_message_chunk"}')"#,
             (&agent, body, format!("i:{agent}:{n}")),
@@ -5776,7 +5982,8 @@ printf 'data: {"type":"done","message":{"content":[{"type":"text","text":"<reply
         fs::write(host.dir.join("proceed"), "").unwrap();
         assert_eq!(host.call(&["agent", "wait", &agent], None)["state"], "idle");
         assert!(!host.dir.join("preparing").exists());
-        let next: Value = serde_json::from_slice(&fs::read(host.dir.join("request")).unwrap()).unwrap();
+        let next: Value =
+            serde_json::from_slice(&fs::read(host.dir.join("request")).unwrap()).unwrap();
         assert_eq!(next["modelId"], "anthropic/claude-opus-5-6");
         let replay = next["context"]["messages"].to_string();
         assert!(replay.contains("obsolete track data") && replay.contains("CHECKPOINT"));
@@ -6365,11 +6572,21 @@ fn t3_history_counts_native_sessions_once_and_keeps_t3_only_threads() {
     fs::create_dir_all(&sessions).unwrap();
     let journal = sessions.join("rollout-cx.jsonl");
     let line = |kind: &str, payload: Value| {
-        format!("{}\n", json!({"timestamp":"2026-01-02T00:00:00Z","type":kind,"payload":payload}))
+        format!(
+            "{}\n",
+            json!({"timestamp":"2026-01-02T00:00:00Z","type":kind,"payload":payload})
+        )
     };
     let message = |role: &str, text: &str| {
-        let part = if role == "user" { "input_text" } else { "output_text" };
-        line("response_item", json!({"type":"message","role":role,"content":[{"type":part,"text":text}]}))
+        let part = if role == "user" {
+            "input_text"
+        } else {
+            "output_text"
+        };
+        line(
+            "response_item",
+            json!({"type":"message","role":role,"content":[{"type":part,"text":text}]}),
+        )
     };
     fs::write(
         &journal,
@@ -6396,7 +6613,8 @@ fn t3_history_counts_native_sessions_once_and_keeps_t3_only_threads() {
     )
     .unwrap();
     let thread = |id: &str, title: &str, lineage: Value| {
-        let payload = json!({"worktreePath":null,"modelSelection":{"model":"gpt-5.5"},"lineage":lineage});
+        let payload =
+            json!({"worktreePath":null,"modelSelection":{"model":"gpt-5.5"},"lineage":lineage});
         t3.execute(
             "INSERT INTO orchestration_v2_projection_threads VALUES(?1,'p',?2,?1||'-pt','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,NULL,?3)",
             [id, title, &payload.to_string()],
@@ -6404,7 +6622,8 @@ fn t3_history_counts_native_sessions_once_and_keeps_t3_only_threads() {
         .unwrap();
     };
     let native = |id: &str, driver: &str, native: &str| {
-        let payload = json!({"nativeThreadRef":{"driver":driver,"nativeId":native,"strength":"strong"}});
+        let payload =
+            json!({"nativeThreadRef":{"driver":driver,"nativeId":native,"strength":"strong"}});
         t3.execute(
             "INSERT INTO orchestration_v2_projection_provider_threads VALUES(?1||'-pt',?1,NULL,?2)",
             [id, &payload.to_string()],
@@ -6432,7 +6651,11 @@ fn t3_history_counts_native_sessions_once_and_keeps_t3_only_threads() {
     native("cursor", "cursor", "cur-1");
     say("cursor", "c1", "user", "plan the grid");
     say("cursor", "c2", "assistant", "grid planned");
-    thread("child", "New thread", json!({"parentThreadId":"cursor","relationshipToParent":"subagent"}));
+    thread(
+        "child",
+        "New thread",
+        json!({"parentThreadId":"cursor","relationshipToParent":"subagent"}),
+    );
     say("child", "k1", "user", "check the edges");
     t3.execute_batch(
         "INSERT INTO projection_threads VALUES('legacy','p','Old thread','{\"provider\":\"claudeAgent\",\"model\":\"claude-opus-4-7\"}',NULL,'2025-06-01T00:00:00Z','2025-06-01T00:00:00Z',NULL,NULL);
@@ -6451,8 +6674,14 @@ fn t3_history_counts_native_sessions_once_and_keeps_t3_only_threads() {
             )
             .unwrap();
         stmt.query_map([], |r| {
-            Ok(json!([r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?]))
+            Ok(json!([
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?
+            ]))
         })
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
@@ -6464,14 +6693,45 @@ fn t3_history_counts_native_sessions_once_and_keeps_t3_only_threads() {
     let expected = |native: &str, codex: bool| {
         let mut rows = vec![
             json!(["codex:cx-1", "Fix tiles", home, "astra", "", native]),
-            json!(["t3:child", "check the edges", "/work/tiles", "astra", "cursor", "check the edges"]),
-            json!(["t3:cursor", "Cursor work", "/work/tiles", "astra", "", "plan the grid|grid planned"]),
+            json!([
+                "t3:child",
+                "check the edges",
+                "/work/tiles",
+                "astra",
+                "cursor",
+                "check the edges"
+            ]),
+            json!([
+                "t3:cursor",
+                "Cursor work",
+                "/work/tiles",
+                "astra",
+                "",
+                "plan the grid|grid planned"
+            ]),
             json!(["t3:fork-a", "fork-a", "/work/tiles", "astra", "", "fork-a"]),
             json!(["t3:fork-b", "fork-b", "/work/tiles", "astra", "", "fork-b"]),
-            json!(["t3:legacy", "Old thread", "/work/tiles", "opus", "", "legacy question"]),
+            json!([
+                "t3:legacy",
+                "Old thread",
+                "/work/tiles",
+                "opus",
+                "",
+                "legacy question"
+            ]),
         ];
         if codex {
-            rows.insert(1, json!(["codex:cx-2", "shared origin", home, "astra", "", "shared origin"]));
+            rows.insert(
+                1,
+                json!([
+                    "codex:cx-2",
+                    "shared origin",
+                    home,
+                    "astra",
+                    "",
+                    "shared origin"
+                ]),
+            );
         }
         rows
     };
@@ -6497,7 +6757,15 @@ fn t3_history_counts_native_sessions_once_and_keeps_t3_only_threads() {
         std::thread::sleep(Duration::from_millis(20));
         status = host.request(&json!({"op":"import","action":"status"}))["ok"].clone();
     }
-    let t3 = status["sources"].as_array().unwrap().iter().find(|s| s["id"] == "t3").unwrap();
+    let t3 = status["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "t3")
+        .unwrap();
     assert_eq!((&t3["found"], &t3["matched"]), (&json!(6), &json!(6)));
-    assert_eq!(status["shared"], json!([{"sources":["codex","t3"],"found":1,"matched":1}]));
+    assert_eq!(
+        status["shared"],
+        json!([{"sources":["codex","t3"],"found":1,"matched":1}])
+    );
 }

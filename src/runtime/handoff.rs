@@ -84,7 +84,7 @@ pub(crate) fn prepare_context(
     } else {
         &effort
     };
-    let mut req = json!({"agent":agent,"model":history.model,"effort":effort,"handoff":true,"cwd":cwd,
+    let mut req = json!({"agent":agent,"model":history.model,"effort":effort,"handoff":true,"cwd":crate::workdir::existing(cwd),
         "system":prompt::saved(&tx, agent)?,"tools":[bash::schema(true)]});
     tx.commit()?;
     let eligible = if indexed {

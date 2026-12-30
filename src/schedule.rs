@@ -176,16 +176,12 @@ pub fn fire(c: &mut Connection) -> Result<i64> {
         let target = if let Some(target) = job["target"].as_str() {
             target.to_owned()
         } else {
-            let cwd = job["cwd"].as_str().unwrap();
-            if !std::path::Path::new(cwd).is_dir() {
-                tx.execute("UPDATE automations SET enabled=0,error='Working directory unavailable' WHERE id=?",[id])?;
-                continue;
-            }
+            let dir = crate::workdir::ensure(job["cwd"].as_str().unwrap());
             let independent = job["owner"].is_null();
             let agent = agents::create(
                 &tx,
                 job["creator"].as_str(),
-                cwd,
+                &dir,
                 job["model"].as_str().unwrap(),
                 job["effort"].as_str().unwrap(),
                 None,

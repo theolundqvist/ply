@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     net::Shutdown,
     os::{
         fd::OwnedFd,
@@ -341,10 +341,12 @@ fn launch(db: &Connection, pty: bool, options: Launch<'_>) -> Result<Value> {
     let requested_owner = owner.map(|id| crate::agents::resolve(db, id)).transpose()?;
     let owner = requested_owner.as_deref().or(creator.as_deref());
     let creator = creator.as_deref().or(owner);
-    let cwd = fs::canonicalize(cwd.unwrap_or("."))?;
-    if !cwd.is_dir() {
-        return Err("job cwd is not a directory".into());
+    let mut wanted = crate::workdir::current();
+    if let Some(cwd) = cwd {
+        wanted.push(cwd);
     }
+    let dir = crate::workdir::ensure(wanted.to_str().ok_or("job cwd must be UTF-8")?);
+    let cwd = fs::canonicalize(dir.path)?;
     let cwd = cwd.to_str().ok_or("job cwd must be UTF-8")?;
     let command = match args {
         [] if pty => env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
@@ -414,6 +416,9 @@ fn launch(db: &Connection, pty: bool, options: Launch<'_>) -> Result<Value> {
             .optional()?
         {
             receipt["reused"] = true.into();
+            if let Some(notice) = dir.notice {
+                receipt["cwd_notice"] = notice.into();
+            }
             receipt["hint"] =
                 "Already active. Use ply job run --new for an independent copy.".into();
             return Ok(receipt);
@@ -448,6 +453,10 @@ fn launch(db: &Connection, pty: bool, options: Launch<'_>) -> Result<Value> {
         return Err(e.into());
     }
     let start = || -> Result<_> {
+        if let Some(notice) = &dir.notice {
+            let end = if pty { "\r\n" } else { "\n" };
+            (&log).write_all(format!("[ply] {notice}{end}").as_bytes())?;
+        }
         if let Some(agent) = creator
             && !pty
         {
@@ -492,7 +501,11 @@ fn launch(db: &Connection, pty: bool, options: Launch<'_>) -> Result<Value> {
         reconcile(db, &id, false)?;
         return Err(format!("job {id} supervisor did not acknowledge launch: {e}").into());
     }
-    status(db, &id)
+    let mut receipt = status(db, &id)?;
+    if let Some(notice) = dir.notice {
+        receipt["cwd_notice"] = notice.into();
+    }
+    Ok(receipt)
 }
 
 pub fn cli(args: &[String]) -> Result<Value> {

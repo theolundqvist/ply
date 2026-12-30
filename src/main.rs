@@ -29,6 +29,7 @@ mod runtime;
 mod schedule;
 mod states;
 mod tunnel;
+mod workdir;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -557,7 +558,7 @@ fn run() -> Result<Value> {
 fn execute(op: &str, rest: &[String]) -> Result<Value> {
     match op {
         "where" if rest.is_empty() => Ok(json!({
-            "os": env::consts::OS, "arch": env::consts::ARCH, "cwd": env::current_dir()?,
+            "os": env::consts::OS, "arch": env::consts::ARCH, "cwd": workdir::current(),
         })),
         "where" => Err("usage: ply where".into()),
         "init" => {
@@ -688,7 +689,7 @@ fn execute(op: &str, rest: &[String]) -> Result<Value> {
             Ok(answer)
         }
         _ => {
-            let mut q = json!({"op":op,"args":rest,"caller":env::var("PLY_AGENT").ok(),"cwd":env::current_dir()?});
+            let mut q = json!({"op":op,"args":rest,"caller":env::var("PLY_AGENT").ok(),"cwd":workdir::current()});
             if op == "wait" {
                 if env::var_os("PLY_JOB").is_some() {
                     q["caller"] = Value::Null;
