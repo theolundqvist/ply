@@ -137,7 +137,10 @@ struct CockpitMedia: View {
 
 struct MediaText: View {
     let text: AttributedString
+    var style = UIFont.TextStyle.body
+    var limit: CGFloat = 330
     @Environment(\.cockpitMedia) private var bridge
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private enum Part { case text(AttributedString), media(URL) }
 
@@ -158,18 +161,19 @@ struct MediaText: View {
     }
 
     var body: some View {
+        let _ = typeSize // Formulas are drawn at the current text size.
         if let bridge, text.runs.contains(where: { $0.imageURL.map(CockpitMedia.supports) == true }) {
             let parts = parts
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(parts.indices, id: \.self) { index in
                     switch parts[index] {
-                    case .text(let text): Text(text)
+                    case .text(let text): Formula.text(text, style: style, limit: limit)
                     case .media(let url): CockpitMedia(url: url, bridge: bridge).id(url)
                     }
                 }
             }
         } else {
-            Text(text)
+            Formula.text(text, style: style, limit: limit)
         }
     }
 }

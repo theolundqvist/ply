@@ -7,7 +7,7 @@ extension Color {
 
 struct MarkdownBlock {
     enum Kind {
-        case paragraph, heading(Int), code(String?), rule, table([TextAlignment])
+        case paragraph, heading(Int), code(String?), rule, table([TextAlignment]), math(Formula)
     }
 
     var kind: Kind = .paragraph
@@ -37,7 +37,7 @@ struct MarkdownBlock {
     }
 
     private static func build(_ source: String) -> [Self] {
-        guard let markdown = try? Self.markdown(source) else { return [Self(text: AttributedString(source))] }
+        guard let markdown = try? Self.formatted(source) else { return [Self(text: AttributedString(source))] }
         var blocks: [Self] = []
         var marked = Set<Int>()
         var tableID: Int?, rowID: Int?
@@ -104,10 +104,46 @@ struct MarkdownBlock {
                     slice = parsed.rest
                 }
                 block.text = styled(slice)
-                blocks.append(block)
+                if case .code(let language?) = block.kind, language.lowercased() == "math",
+                   let formula = Formula(String(block.text.characters), display: true) {
+                    block.kind = .math(formula)
+                }
+                blocks += block.separated()
             }
         }
         return blocks.isEmpty ? [Self(text: AttributedString(source))] : blocks
+    }
+
+    /// Gives displayed formulas in a paragraph their own rows.
+    private func separated() -> [Self] {
+        guard case .paragraph = kind, text.runs.contains(where: { $0[FormulaKey.self]?.display == true }) else { return [self] }
+        var blocks: [Self] = [], pending = AttributedString()
+        func add(_ kind: Kind, _ text: AttributedString) {
+            var block = self
+            block.kind = kind
+            block.text = text
+            if !blocks.isEmpty {
+                block.marker = nil
+                block.checked = nil
+            }
+            blocks.append(block)
+        }
+        func flush() {
+            while let first = pending.characters.first, first.isWhitespace { pending.characters.removeFirst() }
+            while let last = pending.characters.last, last.isWhitespace { pending.characters.removeLast() }
+            if !pending.characters.isEmpty { add(.paragraph, pending) }
+            pending = AttributedString()
+        }
+        for run in text.runs {
+            if let formula = run[FormulaKey.self], formula.display {
+                flush()
+                add(.math(formula), AttributedString(text[run.range]))
+            } else {
+                pending.append(text[run.range])
+            }
+        }
+        flush()
+        return blocks
     }
 
     private static func task(_ value: AttributedSubstring) -> (checked: Bool, rest: AttributedSubstring)? {
@@ -138,6 +174,11 @@ struct MarkdownBlock {
 
     // GFM splits on pipes before it recognizes inline code, including in a table header.
     private static let codeSpans = try! NSRegularExpression(pattern: #"(?<![`\\])(`+)(?!`)[^\r\n]*?(?<!`)\1(?!`)"#)
+
+    private static func formatted(_ source: String) throws -> AttributedString {
+        guard let scanner = FormulaScanner(source) else { return try markdown(source) }
+        return scanner.restore(try markdown(scanner.markdown))
+    }
 
     private static func markdown(_ source: String) throws -> AttributedString {
         guard source.contains("|"), source.contains("`") else { return try AttributedString(markdown: source) }
@@ -230,7 +271,8 @@ struct RichText: View, Equatable {
         case .paragraph:
             MediaText(text: block.text).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
         case .heading(let level):
-            Text(block.text).font(level == 1 ? .title2 : level == 2 ? .title3 : .headline)
+            Formula.text(block.text, style: level == 1 ? .title2 : level == 2 ? .title3 : .headline, limit: 300)
+                .font(level == 1 ? .title2 : level == 2 ? .title3 : .headline)
                 .fontWeight(.semibold).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
                 .fixedSize(horizontal: false, vertical: true)
         case .rule:
@@ -251,9 +293,11 @@ struct RichText: View, Equatable {
                 }.scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
             .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
+        case .math(let formula):
+            FormulaRow(formula: formula)
         case .table(let alignments):
             MessageTable(rows: block.rows.count, columns: alignments.count, alignments: alignments) { row, column in
-                MediaText(text: block.rows[row][column])
+                MediaText(text: block.rows[row][column], style: .subheadline, limit: 210)
             }
         }
     }

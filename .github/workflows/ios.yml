@@ -24,4 +24,12 @@ jobs:
           python3 configure.py
           phone=$(xcrun simctl list devices available -j | jq -er '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
           xcodebuild -quiet -project Ply.xcodeproj -scheme Ply -disableAutomaticPackageResolution \
-            -destination "platform=iOS Simulator,id=$phone" -parallel-testing-enabled NO test
+            -destination "platform=iOS Simulator,id=$phone" -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/ply.xcresult" test
+      - if: always()
+        run: xcrun xcresulttool export attachments --path "$RUNNER_TEMP/ply.xcresult" --output-path "$RUNNER_TEMP/attachments"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: ${{ runner.temp }}/attachments
+          retention-days: 7

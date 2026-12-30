@@ -9,6 +9,9 @@ packages:
   swift-nio:
     url: https://github.com/apple/swift-nio.git
     from: 2.81.0
+  RaTeX:
+    url: https://github.com/erweixin/RaTeX.git
+    exactVersion: 0.1.16
 settings:
   base:
     SWIFT_VERSION: 5.0
@@ -48,6 +51,7 @@ targets:
         product: NIOCore
       - package: swift-nio
         product: NIOPosix
+      - package: RaTeX
   PlyTests:
     type: bundle.unit-test
     platform: iOS

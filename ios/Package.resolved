@@ -1,6 +1,14 @@
 {
-  "originHash" : "c57ae01523e6bd9b5c597bd79fffc2dce63826e635c2cb30b3ffe047a5e16608",
   "pins" : [
+    {
+      "identity" : "ratex",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/erweixin/RaTeX.git",
+      "state" : {
+        "revision" : "e9ecec7ae0a73c4c4e1c2fd1846f2c288f7f2f7f",
+        "version" : "0.1.16"
+      }
+    },
     {
       "identity" : "swift-asn1",
       "kind" : "remoteSourceControl",
@@ -65,5 +73,5 @@
       }
     }
   ],
-  "version" : 3
+  "version" : 2
 }
