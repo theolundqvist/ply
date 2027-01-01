@@ -69,6 +69,21 @@ In the native shell tool, start a command with a separate `# yield 2s` line to k
 
 `ply file display --table old.png new.png` puts each image in its own clickable cell. For labeled rows, use `ply file display --table '[["Case","Before","After"],["Map",{"file":"old.png"},{"file":"new.png"}]]'`. Only the row and file counts go back to the model.
 
+### Keys, pastes and uploads
+
+`ply file request` lets an agent ask for something it shouldn't see in chat:
+
+```bash
+ply file request .env --env STRIPE_SECRET_KEY --note 'Test key from dashboard.stripe.com/test/apikeys'
+ply file request import/customers.csv --note 'Export from the old CRM'
+```
+
+The command returns immediately. The request waits on the host until you answer, so no app needs to be open. It appears above the composer on desktop and iPhone, in the agent's chat and the chats above it, and marks an idle chat as waiting on you. Click **Fill in** to enter the values, paste text or choose a file. **Decline** tells the agent no. From any terminal on the host, such as SSH, use `ply file requests` and `ply file fill ID` instead. Input is hidden. Add a path to hand over a file.
+
+With `--env`, Ply merges the values into the dotenv file and keeps every other line. Without it, your text or file is saved at the path. An existing file is only replaced if the agent passed `--replace`. New files are readable by your account only. The agent is woken with the names it asked for, or the file's size and original name. The contents are never stored in the session, and the agent is warned if Git doesn't ignore the dotenv file.
+
+This keeps secrets out of chats and model requests by default. **It is not a sandbox:** agents run as your user and can still read the file.
+
 Choose **Auto (Jev)** under `/effort` or Default effort, or pass `-e auto` to `ply agent spawn` or `ply agent model`. Auto keeps your model and asks `typesafe/jev-latest` through the OMP gateway to choose low, medium, high or extra high once per turn. Only the first 16,000 characters of the incoming prompt go to Jev, not attachments, tools or earlier messages. Tool calls and steering keep that turn’s choice. If Jev is unavailable or takes more than two seconds, Ply requests high, adjusted to the model’s supported levels. The session header changes from `auto` to the chosen level, for example `medium (auto)`, before generation starts. `ply agent logs ID` shows the requested level and its source in usage events. The default remains high.
 
 `ply context meter` shows how much room is left and how much input came from cache. `ply context list --largest 10` ranks active messages by estimated tokens (text and shell command bytes divided by four, excluding images). Use `--origin human` to revisit instructions or `--origin tool --largest 10` to find bulky results. Plain `list` includes hidden entries in conversation order. `ply context read ID` shows the full entry. Agents can `ply context drop` and `ply context restore` messages without deleting the original conversation.

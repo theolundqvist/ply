@@ -14,6 +14,7 @@ use std::{
 };
 
 const THUMBNAIL_SIZE: u32 = 168;
+const PASTED: &str = "Pasted text";
 
 #[derive(Clone)]
 pub struct Attachment {
@@ -89,6 +90,22 @@ impl Attachment {
             source: Source::File(path),
             preview: Arc::default(),
         })
+    }
+
+    /// The name on the user's device, if the contents came from a file.
+    pub fn source_name(&self) -> Option<&str> {
+        (!self.name.starts_with(PASTED) || matches!(self.source, Source::File(_)))
+            .then_some(self.name.as_str())
+    }
+
+    pub fn text(text: String) -> Self {
+        Self {
+            name: format!("{PASTED} · {} KB", text.len() / 1024),
+            span: 0..0,
+            token: super::remote::key().expect("draft key"),
+            source: Source::Bytes(Arc::new(text.into_bytes())),
+            preview: Arc::default(),
+        }
     }
 
     fn image(format: ImageFormat, bytes: Vec<u8>) -> Self {

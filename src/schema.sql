@@ -166,3 +166,18 @@ CREATE INDEX IF NOT EXISTS jobs_by_creator ON jobs(creator,created DESC);
 CREATE INDEX IF NOT EXISTS jobs_by_creation ON jobs(created DESC);
 CREATE INDEX IF NOT EXISTS live_jobs ON jobs(state) WHERE state IN ('starting','running');
 CREATE INDEX IF NOT EXISTS pending_job_notices ON jobs(notified) WHERE notified=0;
+
+-- Files the user fills in for an agent. Never store what they entered.
+CREATE TABLE IF NOT EXISTS file_requests(
+ id TEXT PRIMARY KEY, agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, path TEXT NOT NULL,
+ names TEXT NOT NULL, note TEXT NOT NULL, replace INTEGER NOT NULL, created INTEGER NOT NULL,
+ state TEXT NOT NULL DEFAULT 'pending', ended INTEGER
+);
+CREATE INDEX IF NOT EXISTS pending_file_requests ON file_requests(agent) WHERE state='pending';
+-- A subagent's request also shows in the chats above it.
+CREATE VIEW IF NOT EXISTS file_request_chats AS
+ WITH RECURSIVE up(request,chat) AS (
+  SELECT r.id,r.agent FROM file_requests r JOIN agents a ON a.id=r.agent
+  WHERE r.state='pending' AND a.state NOT IN ('killed','killing')
+  UNION SELECT up.request,a.parent FROM up JOIN agents a ON a.id=up.chat WHERE a.parent IS NOT NULL
+ ) SELECT request,chat FROM up;

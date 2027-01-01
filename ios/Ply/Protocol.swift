@@ -215,6 +215,7 @@ struct Snapshot: Decodable {
     let edit_head: [String: Int64]?
     let children: [String: Children]?
     let live_activity: [String: LiveActivity]?
+    let file_requests: [String: [FileRequest]]?
 }
 
 struct History: Decodable {
@@ -382,7 +383,7 @@ extension SSHBridge {
 
     func snapshot(_ id: String, after cursor: Int64, editHead: Int64? = nil) async throws -> Snapshot {
         var request: [String: Any] = ["op": "desktop", "opened": [id: cursor], "windowed": true, "tool_previews": true, "children": [id],
-                                      "mobile_children": true, "indicators": [] as [String], "live_activity": true, "usage": false]
+                                      "mobile_children": true, "indicators": [] as [String], "live_activity": true, "file_requests": true, "usage": false]
         if let editHead { request["edit_after"] = [id: editHead] }
         return try await call(request, retryStale: true, fastResume: true)
     }

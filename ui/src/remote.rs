@@ -585,6 +585,34 @@ pub fn send(
         .map_err(|e| e.to_string())
 }
 
+/// Answers a file request over its own connection. Nothing is queued or retried.
+pub(super) async fn answer(
+    target: Target,
+    mut q: Value,
+    file: Option<Attachment>,
+) -> Result<(), String> {
+    let (send, recv) = async_channel::bounded(1);
+    std::thread::Builder::new()
+        .name("file-request".into())
+        .spawn(move || {
+            let result = (|| {
+                if let Some(file) = &file {
+                    let uploaded = upload(target, std::slice::from_ref(file))?;
+                    q["upload"] = uploaded[0]["path"].clone();
+                    q["name"] = file.source_name().into();
+                }
+                let reply = discover(target, &q).map_err(|e| e.to_string())?;
+                match reply["error"].as_str() {
+                    Some(e) => Err(e.to_owned()),
+                    None => Ok(()),
+                }
+            })();
+            let _ = send.send_blocking(result);
+        })
+        .map_err(|e| e.to_string())?;
+    recv.recv().await.map_err(|e| e.to_string())?
+}
+
 fn discover(target: Target, request: &Value) -> io::Result<Value> {
     Bridge::connect(target)?.call(request)
 }

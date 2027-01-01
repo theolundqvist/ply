@@ -104,7 +104,8 @@ impl Drop for DisplayFile {
 
 pub(crate) const EVENT_WAKE: &str = "EXISTS(SELECT 1 FROM jobs INDEXED BY pending_job_notices WHERE owner=a.id AND notified=0
     UNION ALL SELECT 1 FROM subscriptions s JOIN agents t ON t.id=s.target WHERE s.owner=a.id AND t.state='running'
-    UNION ALL SELECT 1 FROM agents WHERE parent=a.id AND state='running')";
+    UNION ALL SELECT 1 FROM agents WHERE parent=a.id AND state='running'
+    UNION ALL SELECT 1 FROM file_requests WHERE agent=a.id AND state='pending')";
 
 const STOP_CHECK: &str = "Private check: compare each outstanding user goal with the actual result, including after a wake. A progress report or handoff doesn't finish the goal. Continue unfinished work now, choosing safe next steps within your authority. Never bypass approvals. If only the user can unblock you, make the exact decision visible here once. For each wait, check that its wake tracks the actual dependency, not just a timer or unrelated job. Fix stale checks now. End with <stop/> alone on its line. For routine updates and unchanged waits, send nothing else.";
 const NO_WAKE_CHECK: &str =
@@ -315,7 +316,10 @@ enum Drain {
 fn automatic_wake(key: &str) -> bool {
     matches!(
         key.split_once(':'),
-        Some(("job" | "finish" | "cron" | "killed" | "cockpit", _))
+        Some((
+            "job" | "finish" | "cron" | "killed" | "cockpit" | "request",
+            _
+        ))
     )
 }
 

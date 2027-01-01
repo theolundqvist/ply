@@ -122,6 +122,9 @@ fn final_reply(c: &Connection, id: &str) -> Result<Option<(i64, String)>> {
 // Phone alerts also work without Jev, using only the local fallback in that
 // case. Never send replies to the gateway on the strength of push opt-in.
 pub(crate) fn waiting_for_user(c: &Connection, id: &str) -> Result<bool> {
+    if file_requests::waiting(c, id)? {
+        return Ok(true);
+    }
     if !enabled(c) {
         return Ok(final_reply(c, id)?.is_some_and(|(_, text)| fallback(&text) == "waiting_user"));
     }
@@ -157,6 +160,7 @@ fn snapshot(c: &Connection, id: Option<&str>, limit: i64, time: i64) -> Result<S
             _ if row.get::<_, bool>(4)? => ("working", "queued"),
             "error" => ("erroring", "turn_error"),
             "interrupted" | "killing" | "killed" => ("done", "stopped"),
+            _ if file_requests::waiting(&tx, &id)? => ("waiting_user", "file_request"),
             _ if !classify => ("done", "idle"),
             _ => {
                 if let Some((seq, text)) = final_reply(&tx, &id)? {

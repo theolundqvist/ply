@@ -18,6 +18,7 @@ struct Chat: View {
     @State private var children = Snapshot.Children.empty
     @State private var childIndicators: [String: Desktop.Indicator] = [:]
     @State private var liveActivity: LiveActivity?
+    @State private var fileRequests: [FileRequest] = []
     @State private var draft: ChatDraft?
     @State private var model = ""
     @State private var effort = "high"
@@ -79,6 +80,9 @@ struct Chat: View {
                 VStack(spacing: 0) {
                     if agent != nil, let liveActivity, !liveActivity.isEmpty {
                         LiveActivityPanel(activity: liveActivity, open: openSubagent)
+                    }
+                    if agent != nil, !fileRequests.isEmpty {
+                        FileRequestPanel(requests: fileRequests, bridge: bridge, done: answered)
                     }
                     composer(draft)
                 }
@@ -210,6 +214,7 @@ struct Chat: View {
                     children = page.children?[agent] ?? .empty
                     childIndicators = page.indicators ?? [:]
                     liveActivity = page.live_activity?[agent]
+                    fileRequests = page.file_requests?[agent] ?? []
                     let restore = !follow && !scrolling && page.edits?[agent]?.isEmpty == false ? anchors.center : nil
                     transcript.apply(page, for: agent)
                     workspace.transcripts[agent] = transcript
@@ -454,6 +459,11 @@ struct Chat: View {
             .padding(10).background(Color.surface, in: RoundedRectangle(cornerRadius: 12))
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
+    }
+
+    private func answered(_ request: FileRequest) {
+        fileRequests.removeAll { $0.id == request.id }
+        refresh = UUID()
     }
 
     private func openSubagent(_ item: LiveActivity.Item) {

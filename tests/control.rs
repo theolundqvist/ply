@@ -6769,3 +6769,136 @@ fn t3_history_counts_native_sessions_once_and_keeps_t3_only_threads() {
         json!([{"sources":["codex","t3"],"found":1,"matched":1}])
     );
 }
+
+#[test]
+fn a_file_request_reaches_the_agent_without_its_contents() {
+    let host = Host::new("file-request");
+    let home = host.dir.canonicalize().unwrap();
+    let curl = home.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+cat >> "$PLY_HOME/model-input"
+echo 'data: {"type":"done","message":{"content":[{"type":"text","text":"<stop/>"}],"stopReason":"stop"}}'
+"#).unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let root = host.root();
+    let child = host.call(
+        &[
+            "agent", "spawn", "-m", "astra", "-e", "high", "--title", "Worker",
+        ],
+        Some(&root),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let full = |id: &str| -> String {
+        host.db()
+            .query_row("SELECT id FROM agents WHERE id GLOB ?||'*'", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let (root, child) = (full(&root), full(&child));
+    let project = home.join("project");
+    fs::create_dir(&project).unwrap();
+    let env = project.join(".env");
+    fs::write(&env, "KEEP=1\nAPI_KEY=old\n").unwrap();
+    fs::set_permissions(&env, fs::Permissions::from_mode(0o640)).unwrap();
+    let ask =
+        |agent: &str, args: &[&str]| host.call(&[&["file", "request"], args].concat(), Some(agent));
+    let env_args = [
+        env.to_str().unwrap(),
+        "--env",
+        "API_KEY",
+        "OTHER",
+        "--note",
+        "Test key",
+    ];
+    let request = ask(&child, &env_args);
+    assert_eq!(request["state"], "pending");
+    assert_eq!(ask(&child, &env_args)["id"], request["id"]);
+
+    // No client is connected. Any client that opens the chat or its parent sees it later.
+    let snapshot = |agent: &str| {
+        let q = json!({"op":"desktop","opened":{agent:0},"file_requests":true,"usage":false});
+        host.request(&q)["ok"]["file_requests"][agent].take()
+    };
+    assert_eq!(snapshot(&child)[0]["env"], json!(["API_KEY", "OTHER"]));
+    assert!(snapshot(&child)[0]["title"].is_null());
+    assert_eq!(snapshot(&root)[0]["title"], "Worker");
+    let states = host.call(&["agent", "states", &root, "--local"], None);
+    assert_eq!(states[0]["state"], "waiting_user");
+
+    let secret = "sk-never-store 'this'";
+    let fill = |body: Value| {
+        let mut q = json!({"op":"file-fill"});
+        q.as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        host.request(&q)
+    };
+    let blank = fill(json!({"id":request["id"],"env":{"API_KEY":"  "}}));
+    assert!(blank["error"].as_str().unwrap().contains("at least one"));
+    let saved = fill(json!({"id":request["id"],"env":{"API_KEY":format!("{secret}\n")}}));
+    assert_eq!(saved["ok"]["state"], "done", "{saved}");
+    assert_eq!(
+        fs::read_to_string(&env).unwrap(),
+        "KEEP=1\nAPI_KEY=\"sk-never-store 'this'\"\n"
+    );
+    assert_eq!(
+        fs::metadata(&env).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert!(fill(json!({"id":request["id"],"env":{"API_KEY":"x"}}))["error"].is_string());
+    assert!(snapshot(&root).is_null());
+    assert_eq!(host.call(&["agent", "wait", &child], None)["state"], "idle");
+    let input = fs::read_to_string(home.join("model-input")).unwrap();
+    assert!(input.contains("The user set API_KEY in") && input.contains("Left blank: OTHER"));
+
+    // Whole files never overwrite one the agent did not say would be replaced.
+    let notes = project.join("notes.txt");
+    let request = ask(&root, &[notes.to_str().unwrap()]);
+    fs::write(&notes, "mine").unwrap();
+    let taken = fill(json!({"id":request["id"],"text":secret}));
+    assert!(
+        taken["error"].as_str().unwrap().contains("not changed"),
+        "{taken}"
+    );
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "mine");
+    fs::remove_file(&notes).unwrap();
+    let upload = host.request(&json!({"op":"upload","name":"a.txt","offset":0,"base64":"c2stbmV2ZXItc3RvcmU=","final":true}));
+    let path = upload["ok"]["path"].as_str().unwrap();
+    let escape = fill(json!({"id":request["id"],"upload":env,"name":"a.txt"}));
+    assert!(escape["error"].is_string() && env.exists());
+    let saved = fill(json!({"id":request["id"],"upload":path,"name":"a.txt"}));
+    assert_eq!(saved["ok"]["state"], "done", "{saved}");
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "sk-never-store");
+    assert_eq!(
+        fs::metadata(&notes).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!fs::exists(path).unwrap());
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 2);
+
+    let request = ask(&root, &[project.join("no").to_str().unwrap()]);
+    assert!(host.request(&json!({"op":"file-decline","id":request["id"]}))["ok"].is_object());
+    let request = ask(&root, &[project.join("later").to_str().unwrap()]);
+    host.call(
+        &["file", "cancel", request["id"].as_str().unwrap()],
+        Some(&root),
+    );
+    assert_eq!(host.call(&["file", "requests"], None), json!([]));
+    host.call(&["agent", "wait", &root], None);
+    let input = fs::read_to_string(home.join("model-input")).unwrap();
+    assert!(input.contains("from the file named \\\"a.txt\\\"") && input.contains("declined"));
+
+    for file in fs::read_dir(&home).unwrap().flatten() {
+        if file.file_type().unwrap().is_file() {
+            let bytes = fs::read(file.path()).unwrap();
+            assert!(
+                !bytes.windows(14).any(|w| w == b"sk-never-store"),
+                "{:?} kept the contents",
+                file.path()
+            );
+        }
+    }
+}

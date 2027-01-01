@@ -38,6 +38,8 @@ Use the magnifying glass to search all sessions. By default, you see the latest 
 
 Scroll up for earlier messages and tap the down arrow to return to the latest reply. Tap an inline image or table thumbnail to open the original. The copy button beside a queued or paused message copies the full text.
 
+When an agent asks for a key, a long paste or a file, tap **Fill in** above the composer. Values go straight to a file on the host, not into the chat or a draft. Use the paste button for keys with line breaks.
+
 LaTeX formulas in chats and pull requests are typeset as on the desktop, using the same delimiters. Wide formulas scroll sideways. Touch and hold a formula on its own row to copy its LaTeX.
 
 Tap a plain or Markdown `prcockpit://pr/owner/repo/number` link to open the PR in Ply. When the connected host has the `pr-cockpit` plugin installed, GitHub pull request links in Ply open the same way. Otherwise GitHub links open normally. The reader uses the host’s PR Cockpit backend: description, conversation, reviewers and changed files. Tap a GitHub image or video preview to open it. **Review** comments, approves or requests changes on GitHub as the account signed in to Cockpit. On your own PR, **Approve for safe merge** grants or revokes Cockpit consent when enabled. It never submits a GitHub review. **Edit** changes the requested reviewers and **⋯** closes or reopens the PR. Merging uses Cockpit’s method for the base branch and never bypasses merge requirements. With **GitHub stacks** enabled in Cockpit, a stacked PR lists its layers and merges together with every unmerged layer below it, or not at all. Ply refuses a review or merge if the PR changed after you loaded it; pull to refresh first.

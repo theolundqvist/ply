@@ -137,6 +137,9 @@ pub struct TextInput {
     content: SharedString,
     pub files: Vec<Attachment>,
     multiline: bool,
+    // Drawn as asterisks unless revealed. Never leaves through the clipboard.
+    secret: bool,
+    revealed: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -166,6 +169,8 @@ impl TextInput {
             content,
             files: Vec::new(),
             multiline: false,
+            secret: false,
+            revealed: false,
             selection_reversed: false,
             marked_range: None,
             upstream: false,
@@ -175,6 +180,30 @@ impl TextInput {
             reveal_cursor: true,
             is_selecting: false,
             word_anchor: None,
+        }
+    }
+
+    pub fn secret(cx: &mut Context<Self>) -> Self {
+        Self {
+            secret: true,
+            ..Self::new(SharedString::default(), cx)
+        }
+    }
+
+    pub fn reveal(&mut self, revealed: bool, cx: &mut Context<Self>) {
+        self.revealed = revealed;
+        self.reset_layout();
+        cx.notify();
+    }
+
+    // One byte for every byte, so offsets in the drawn text and the value agree.
+    fn display(&self) -> SharedString {
+        if !self.secret {
+            self.content.clone()
+        } else if self.revealed {
+            self.content.replace(['\n', '\r'], " ").into()
+        } else {
+            "*".repeat(self.content.len()).into()
         }
     }
 
@@ -362,7 +391,7 @@ impl TextInput {
             });
             let mut content = String::with_capacity(self.content.len() - range.len() + text.len());
             content.push_str(&self.content[..range.start]);
-            if !self.multiline && text.contains(['\n', '\r']) {
+            if !self.multiline && !self.secret && text.contains(['\n', '\r']) {
                 content.push_str(&text.replace(['\n', '\r'], " "));
             } else {
                 content.push_str(text);
@@ -567,6 +596,9 @@ impl TextInput {
     }
 
     fn word_at(&self, index: usize) -> Range<usize> {
+        if self.secret {
+            return 0..self.content.len();
+        }
         self.files
             .iter()
             .find(|f| f.span.contains(&index))
@@ -651,14 +683,14 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.secret && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.secret && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -690,6 +722,8 @@ impl TextInput {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // A click can land inside a character drawn as several asterisks.
+        let offset = self.content.floor_char_boundary(offset);
         let offset = self
             .files
             .iter()
@@ -779,6 +813,9 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.secret {
+            return None;
+        }
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
         Some(self.content[range].to_string())
@@ -1172,13 +1209,7 @@ impl Element for TextElement {
             let font_size = window.text_style().font_size.to_pixels(window.rem_size());
             lines = window
                 .text_system()
-                .shape_text(
-                    input.content.clone(),
-                    font_size,
-                    &input.runs(window),
-                    wrap,
-                    None,
-                )
+                .shape_text(input.display(), font_size, &input.runs(window), wrap, None)
                 .unwrap()
                 .into_vec();
         }

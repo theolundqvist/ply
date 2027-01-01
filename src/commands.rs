@@ -44,7 +44,10 @@ const GROUPS: &[(&str, &str)] = &[
     ("reply", "published chat replies"),
     ("context", "private model input"),
     ("ui", "desktop and current viewport"),
-    ("file", "inspect privately or display to the user"),
+    (
+        "file",
+        "inspect privately, display to the user or ask for private input",
+    ),
     ("mcp", "live external tools; only call executes one"),
 ];
 

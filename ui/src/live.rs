@@ -477,6 +477,7 @@ impl Pane {
             collapsed_activity: settings.collapsed_activity,
             next_check: None,
             queued: Vec::new(),
+            file_requests: Vec::new(),
             smooth: None,
             following: true,
             expanded: Default::default(),
@@ -735,6 +736,7 @@ impl Preview {
             "indicators":full.then_some(indicators), "placement_after":self.workspace.placement, "windowed":true, "tool_previews":previews,
             "opened":opened, "edit_after":edit_after, "directory":directory,
             "directory_children":children_only, "directory_parent":parent, "live_activity":self.settings.show_live_activity,
+            "file_requests":true,
             "defer_usage":poll != Poll::Live || self.initial
         }));
         if alerts::enabled(&self.settings) && self.unread_alerts.baseline.is_none() {
@@ -1098,6 +1100,10 @@ impl Preview {
                             self.settings.show_live_activity,
                             &data["live_activity"][&p.agent],
                         );
+                        if p.live.requested {
+                            p.file_requests =
+                                file_request::FileRequest::list(&data["file_requests"][&p.agent]);
+                        }
                         if p.live.waiting.is_some() {
                             p.indicator = Indicator::new("running", "waiting_other");
                         }

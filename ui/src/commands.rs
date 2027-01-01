@@ -595,6 +595,7 @@ impl Preview {
         if self.panel.is_some()
             || self.rename.is_some()
             || self.viewer.is_some()
+            || self.file_form.is_some()
             || self.moving.is_some()
             || self.drag.is_some()
             || self.confirming

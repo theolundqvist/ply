@@ -23,6 +23,7 @@ mod app_icon;
 mod artifact;
 mod chat;
 mod extensions;
+mod file_request;
 mod filters;
 mod frames;
 mod history;
@@ -214,6 +215,7 @@ struct Pane {
     collapsed_activity: activity::Collapsed,
     next_check: Option<i64>,
     queued: Vec<Queued>,
+    file_requests: Vec<file_request::FileRequest>,
     smooth: Option<std::time::Instant>,
     following: bool,
     expanded: std::collections::BTreeSet<i64>,
@@ -512,6 +514,7 @@ impl Pane {
                     cx,
                 ))
             })
+            .children(self.requests(id, inset, cx))
             .child(input)
     }
 }
@@ -632,6 +635,7 @@ struct Preview {
     #[cfg(feature = "plugins")]
     plugin_catalog: palette::PluginCatalog,
     viewer: Option<viewer::Viewer>,
+    file_form: Option<file_request::Form>,
     table_drag: Option<chat::TableDrag>,
     settings: Preferences,
     preferences: preferences::Sync,
@@ -702,6 +706,7 @@ impl Preview {
             #[cfg(feature = "plugins")]
             plugin_catalog: Default::default(),
             viewer: None,
+            file_form: None,
             table_drag: None,
             error: None,
             models: Default::default(),
@@ -747,9 +752,10 @@ impl Preview {
         }
         let pane = &self.panes[&self.tabs[self.current].focus];
         let input = self
-            .panel
+            .file_form
             .as_ref()
-            .map(|m| &m.input)
+            .map(|form| form.input())
+            .or(self.panel.as_ref().map(|m| &m.input))
             .or(self.rename.as_ref())
             .or_else(|| pane.instruction_input())
             .unwrap_or(&pane.input);
@@ -897,6 +903,10 @@ impl Preview {
         let is_view = self.panes[&id].is_view();
         self.moving = None;
         self.drag = None;
+        if self.file_form.is_some() && !matches!(binding, Some(ZoomIn | ZoomOut | ResetZoom | Quit))
+        {
+            return self.form_key(stroke, w, cx);
+        }
         if cmd
             && !m.shift
             && !m.alt
@@ -1621,6 +1631,9 @@ impl Preview {
             d.child(self.palette(menu, window, cx))
         })
         .when_some(self.viewer.as_ref(), |d, viewer| d.child(viewer.draw(cx)))
+        .when_some(self.file_form.as_ref(), |d, form| {
+            d.child(self.form_panel(form, window, cx))
+        })
     }
 }
 

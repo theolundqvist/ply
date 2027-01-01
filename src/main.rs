@@ -5,6 +5,7 @@ mod commands;
 mod costs;
 mod daemon;
 mod desktop;
+mod file_requests;
 mod filters;
 #[path = "../shared/telemetry.rs"]
 mod telemetry;
@@ -432,6 +433,7 @@ fn usage(cmd: &registry::HostCommand) -> Value {
         | "ply join-pane" | "ply new-window" | "ply split-window" => panes::help().into(),
         "ply file display" => DISPLAY_HELP.into(),
         "ply file inspect" => INSPECT_HELP.into(),
+        "ply file request" => file_requests::HELP.into(),
         _ => format!("{} {}", cmd.name, cmd.usage).into(),
     }
 }
@@ -519,6 +521,8 @@ fn run() -> Result<Value> {
         ("context", "compact") => execute("compact", rest),
         ("context", _) => runtime::context(tail),
         ("reply", "read") => execute("reply-read", rest),
+        ("file", "fill") => file_requests::fill_from_terminal(rest),
+        ("file", "request" | "requests" | "cancel") => execute(&format!("file-{verb}"), rest),
         ("schedule", "add") => execute("schedule", rest),
         ("schedule", "list") => execute("automations", rest),
         ("schedule", "resume") => execute("enable", rest),

@@ -22,6 +22,7 @@ pub(super) fn close_idle_subagents(c: &mut Connection) -> Result<()> {
            AND NOT EXISTS (SELECT 1 FROM subscriptions s JOIN agents t ON t.id=s.target WHERE s.owner=a.id AND t.state='running')
            AND NOT EXISTS (SELECT 1 FROM import_moves WHERE agent=a.id AND acked=0)
            AND NOT EXISTS (SELECT 1 FROM import_continuations WHERE agent=a.id)
+           AND NOT EXISTS (SELECT 1 FROM file_requests WHERE agent=a.id AND state='pending')
          RETURNING id",
     )?
     .query_map([now() - SUBAGENT_IDLE_MS], |r| r.get::<_, String>(0))?

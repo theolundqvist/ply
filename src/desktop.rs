@@ -245,6 +245,7 @@ const EVENT_FIELDS: &str = "SELECT seq,CASE WHEN kind='tool' THEN 'tool_result' 
                          WHEN json_extract(data,'$.sender') LIKE 'schedule:%' THEN 'Schedule'
                          WHEN json_extract(data,'$.sender')='server' THEN 'Server'
                          WHEN json_extract(data,'$.sender')='cockpit' THEN 'PR Cockpit'
+                         WHEN json_extract(data,'$.sender')='file-request' THEN 'File request'
                          ELSE coalesce((SELECT title FROM agents WHERE id=json_extract(events.data,'$.sender')), 'Agent')
                     END END sender,
                 CASE WHEN kind='assistant' THEN json_array_length(data,'$.calls') END calls,
@@ -433,6 +434,9 @@ pub fn snapshot(db: &Connection, req: &Value, client: &mut Client) -> Result<Val
     let directory = req["directory"] == true && !(history && req["history_only"] == true);
     if req["live_activity"] == true {
         reply["live_activity"] = crate::daemon::activity::snapshot(&tx, opened, &ids)?;
+    }
+    if req["file_requests"] == true {
+        reply["file_requests"] = crate::file_requests::open(&tx, &ids)?;
     }
     // Only aggregate requested parents; never fetch child transcripts.
     if req["children"].is_array() {
