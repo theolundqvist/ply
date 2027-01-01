@@ -35,14 +35,20 @@ impl Terminal {
         Ok(())
     }
 
-    // A newline followed at once by more input is part of a paste.
+    // A newline followed at once by more input is part of a paste. On macOS,
+    // poll() doesn't support /dev/tty.
     fn more(&self) -> bool {
-        let mut poll = libc::pollfd {
-            fd: self.file.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
+        let fd = self.file.as_raw_fd();
+        let mut wait = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 60_000,
         };
-        unsafe { libc::poll(&mut poll, 1, 60) == 1 }
+        unsafe {
+            let mut ready = std::mem::zeroed::<libc::fd_set>();
+            libc::FD_SET(fd, &mut ready);
+            let none = std::ptr::null_mut();
+            libc::select(fd + 1, &mut ready, none, none, &mut wait) == 1
+        }
     }
 
     fn read(&mut self, lines: bool) -> Result<String> {
